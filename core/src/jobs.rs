@@ -760,7 +760,8 @@ async fn run_browser_task_job(
             if !approved {
                 let hint = view.get("authHint").and_then(|v| v.as_str()).unwrap_or("login_required");
                 let msg = format!(
-                    "Login or verification required at {cur_url} ({hint}). Run `mayphus browser-login {cur_url}`, sign in, close the browser, then approve this decision."
+                    "Login or verification required at {cur_url} ({hint}). Run `mayphus browser-login {cur_url} --sync {}` (or omit --sync if local), sign in, then approve this decision.",
+                    state.config.node_id
                 );
                 let _ = state.jobs.record_step(job.id, "login_required", "pending", &msg);
                 let _ = state.jobs.request_decision(job.id, &msg);

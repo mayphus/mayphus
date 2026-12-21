@@ -37,7 +37,7 @@ Commands:
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [URL]               Check local config, brain syntax, and daemon health
   eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
-  browser-login [URL]        Open dedicated browser profile to sign in to sites
+  browser-login [URL] [--sync HOST]  Sign in to sites (optionally sync state to remote node)
   help, -h, --help           Show this help message
   version, -V, --version     Show version
 ";
@@ -92,6 +92,13 @@ async fn main() {
         Some("browser-login") => {
             #[cfg(feature = "browser")]
             {
+                let (url, sync_host) = match parse_browser_login_args(&args[1..]) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        eprintln!("mayphus browser-login error: {err}");
+                        std::process::exit(2);
+                    }
+                };
                 let data_dir = std::env::var("MAYPHUS_DATA_DIR")
                     .ok()
                     .map(|s| s.trim().to_string())
@@ -103,7 +110,8 @@ async fn main() {
                     });
                 if let Err(err) = mayphus_core::browser::run_browser_login(
                     &data_dir,
-                    args.get(1).map(String::as_str),
+                    url.as_deref(),
+                    sync_host.as_deref(),
                 ) {
                     eprintln!("mayphus browser-login error: {err}");
                     std::process::exit(1);
@@ -181,6 +189,37 @@ async fn main() {
         eprintln!("mayphus fatal error: {err}");
         std::process::exit(1);
     }
+}
+
+#[cfg(any(feature = "browser", test))]
+fn parse_browser_login_args(args: &[String]) -> Result<(Option<String>, Option<String>), String> {
+    let mut url: Option<String> = None;
+    let mut sync_host: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--sync" {
+            let Some(host) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                return Err("--sync requires a host (e.g. --sync pb62)".into());
+            };
+            sync_host = Some(host.to_string());
+            i += 2;
+        } else if let Some(host) = args[i].strip_prefix("--sync=") {
+            let h = host.trim();
+            if h.is_empty() {
+                return Err("--sync requires a host (e.g. --sync pb62)".into());
+            }
+            sync_host = Some(h.to_string());
+            i += 1;
+        } else if args[i].starts_with('-') {
+            return Err(format!("unknown flag: {}", args[i]));
+        } else if url.is_none() {
+            url = Some(args[i].clone());
+            i += 1;
+        } else {
+            return Err(format!("unexpected argument: {}", args[i]));
+        }
+    }
+    Ok((url, sync_host))
 }
 
 fn split_cmd_line(cmd: &str) -> Vec<String> {
@@ -1191,6 +1230,26 @@ mod tests {
     fn earcon_args_formats_optional_volume() {
         assert_eq!(earcon_args("wake", None), vec!["earcon", "wake"]);
         assert_eq!(earcon_args("volume", Some(60)), vec!["earcon", "volume", "60"]);
+    }
+
+    #[test]
+    fn parses_browser_login_cli_args() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_browser_login_args(&s(&[])).unwrap(), (None, None));
+        assert_eq!(
+            parse_browser_login_args(&s(&["https://example.com"])).unwrap(),
+            (Some("https://example.com".into()), None)
+        );
+        assert_eq!(
+            parse_browser_login_args(&s(&["https://example.com", "--sync", "pb62"])).unwrap(),
+            (Some("https://example.com".into()), Some("pb62".into()))
+        );
+        assert_eq!(
+            parse_browser_login_args(&s(&["--sync=pb62", "https://example.com"])).unwrap(),
+            (Some("https://example.com".into()), Some("pb62".into()))
+        );
+        assert!(parse_browser_login_args(&s(&["--sync"])).is_err());
+        assert!(parse_browser_login_args(&s(&["--bad"])).is_err());
     }
 
 }

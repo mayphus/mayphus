@@ -15,6 +15,7 @@ struct BrowserState {
     last_used: Option<Instant>,
     last_snapshot: String,
     profile_dir: Option<PathBuf>,
+    last_state_mtime: Option<std::time::SystemTime>,
 }
 
 static STATE: OnceLock<Mutex<BrowserState>> = OnceLock::new();
@@ -70,6 +71,21 @@ pub fn browser_profile_dir(data_dir: &Path) -> PathBuf {
         }
     }
     data_dir.join("browser-profile")
+}
+
+pub fn browser_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser-state.json")
+}
+
+fn no_sandbox_mode() -> bool {
+    matches!(
+        std::env::var("MAYPHUS_BROWSER_NO_SANDBOX")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 fn find_in_path(bin: &str) -> Option<String> {
@@ -352,6 +368,9 @@ async fn run_ab(data_dir: &Path, subargs: &[&str], with_profile: bool) -> Result
         if headed_mode() {
             cmd.arg("--headed");
         }
+        if no_sandbox_mode() {
+            cmd.arg("--args").arg("--no-sandbox");
+        }
     }
     if let Some(chrome) = find_chrome_binary() {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome);
@@ -384,6 +403,26 @@ async fn touch_state(profile_dir: &Path, snapshot: Option<String>) {
 
 pub async fn browser_open(data_dir: &Path, url: &str, wait_ms: u64) -> Result<Value, String> {
     let valid = validate_browser_url(url)?;
+    let state_path = browser_state_path(data_dir);
+    if let Ok(meta) = std::fs::metadata(&state_path) {
+        let mtime = meta.modified().ok();
+        let should_load = {
+            let st = state_mutex().lock().await;
+            mtime.is_some() && mtime != st.last_state_mtime
+        };
+        if should_load {
+            let sp = state_path.to_string_lossy().to_string();
+            match run_ab(data_dir, &["state", "load", &sp], true).await {
+                Ok(_) => {
+                    let mut st = state_mutex().lock().await;
+                    st.last_state_mtime = mtime;
+                }
+                Err(err) => {
+                    tracing::warn!("browser state load failed ({}): {err}", state_path.display());
+                }
+            }
+        }
+    }
     let _ = run_ab(data_dir, &["open", &valid], true).await?;
     if wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(wait_ms.min(5_000))).await;
@@ -528,7 +567,20 @@ pub async fn browser_close(data_dir: &Path) -> Result<Value, String> {
     }
 }
 
-pub fn run_browser_login(data_dir: &Path, url: Option<&str>) -> Result<(), String> {
+fn set_mode_600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = path;
+}
+
+pub fn run_browser_login(
+    data_dir: &Path,
+    url: Option<&str>,
+    sync_host: Option<&str>,
+) -> Result<(), String> {
     let profile_dir = browser_profile_dir(data_dir);
     ensure_private_dir(&profile_dir)?;
 
@@ -547,6 +599,89 @@ pub fn run_browser_login(data_dir: &Path, url: Option<&str>) -> Result<(), Strin
         Some(u) => validate_browser_url(u)?,
         None => "about:blank".to_string(),
     };
+
+    if let Some(host) = sync_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let ab = find_agent_browser_binary()?;
+        let state_path = browser_state_path(data_dir);
+        let sess = session_name();
+
+        println!(
+            "Opening dedicated Mayphus browser profile: {}",
+            profile_dir.display()
+        );
+        let mut open_cmd = StdCommand::new(&ab);
+        open_cmd
+            .arg("--session")
+            .arg(&sess)
+            .arg("--profile")
+            .arg(&profile_dir)
+            .arg("--headed");
+        if let Some(chrome) = find_chrome_binary() {
+            open_cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome);
+        }
+        let open_status = open_cmd
+            .args(["open", &start_url])
+            .status()
+            .map_err(|e| format!("failed to launch agent-browser '{ab}': {e}"))?;
+        if !open_status.success() {
+            return Err(format!("agent-browser open exited with status {open_status}"));
+        }
+
+        print!("Sign in to your sites in the browser window, then press Enter here to save & sync cookies to {host}: ");
+        {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_line(&mut buf);
+
+        let save_status = StdCommand::new(&ab)
+            .args([
+                "--session",
+                &sess,
+                "state",
+                "save",
+                &state_path.to_string_lossy(),
+            ])
+            .status()
+            .map_err(|e| format!("failed to save browser state: {e}"))?;
+        if !save_status.success() {
+            return Err(format!("agent-browser state save failed ({save_status})"));
+        }
+        set_mode_600(&state_path);
+
+        let _ = StdCommand::new(&ab)
+            .args(["--session", &sess, "close"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        println!("Syncing browser state to {host}:~/.mayphus/browser-state.json ...");
+        let scp_status = StdCommand::new("scp")
+            .args([
+                "-q",
+                &state_path.to_string_lossy(),
+                &format!("{host}:~/.mayphus/browser-state.json"),
+            ])
+            .status()
+            .map_err(|e| format!("scp failed: {e}"))?;
+        if !scp_status.success() {
+            return Err(format!("scp to {host} failed ({scp_status})"));
+        }
+        let ssh_status = StdCommand::new("ssh")
+            .args([
+                host,
+                "chmod 600 ~/.mayphus/browser-state.json && (export PATH=\"$HOME/.local/bin:$PATH\"; agent-browser --session mayphus close >/dev/null 2>&1 || true)",
+            ])
+            .status()
+            .map_err(|e| format!("ssh post-sync failed: {e}"))?;
+        if !ssh_status.success() {
+            return Err(format!("ssh post-sync on {host} failed ({ssh_status})"));
+        }
+        println!("Synced browser login state to {host}.");
+        return Ok(());
+    }
 
     println!(
         "Opening dedicated Mayphus browser profile: {}",
@@ -665,6 +800,12 @@ mod tests {
             Some("提交订单")
         );
         assert_eq!(extract_ref_label_from_snapshot(snap, "e99"), None);
+    }
+
+    #[test]
+    fn resolves_browser_state_path() {
+        let p = browser_state_path(Path::new("/tmp/mayphus-test"));
+        assert_eq!(p, PathBuf::from("/tmp/mayphus-test/browser-state.json"));
     }
 
     #[tokio::test]

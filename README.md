@@ -22,11 +22,11 @@ examples/             generic env & systemd templates
 ## Fleet
 | Device | Role | Features |
 |---|---|---|
-| Hub server | HA automations, durable job queue & decisions | `jobs` |
+| Hub server | HA automations, durable job queue, decisions & `agent-browser` | `jobs, browser` |
 | Echo Dot 2 | Standalone speaker (Amazon daemons disabled, 7-mic wake/AEC) | minimal |
 | Xiaomi Mi 8 | Handheld voice + car copilot (Amap + GCJ-02 + sticky nav card) | `copilot` |
 | Pi TV | Native Wayland display + media + local `/card` overlay | minimal |
-| MacBook | Workstation (`shell` + optional `browser` via `agent-browser` & persistent `~/.mayphus/browser-profile/`) | `browser` |
+| MacBook | Workstation (`shell` tools + `browser-login --sync pb62`) | minimal |
 
 ## Quickstart
 ```sh
