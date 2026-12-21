@@ -61,6 +61,10 @@ public final class MayphusVoiceService extends Service {
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
     private final Object locationLock = new Object();
+    private final Object micPrebufLock = new Object();
+    private final java.util.ArrayDeque<byte[]> micPrebuf = new java.util.ArrayDeque<>();
+    private int micPrebufBytes = 0;
+    private static final int MIC_PREBUF_MAX_BYTES = 80_000;
     private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
 
     private volatile boolean running = false;
@@ -891,6 +895,10 @@ public final class MayphusVoiceService extends Service {
         voiceEndSessionPending = false;
         voiceLastActivityMs = System.currentTimeMillis();
         ttsSampleRate = 24000;
+        synchronized (micPrebufLock) {
+            micPrebuf.clear();
+            micPrebufBytes = 0;
+        }
         refreshSingleLocation();
 
         try {
@@ -940,6 +948,8 @@ public final class MayphusVoiceService extends Service {
             });
             voiceWs = ws;
             ws.connectAsync();
+            // Start mic capture immediately so first spoken words are buffered during connect.
+            startMicCapture();
         } catch (Throwable err) {
             Log.w(TAG, "startVoiceSession failed: " + err.getMessage());
             sendLed("error");
@@ -964,9 +974,21 @@ public final class MayphusVoiceService extends Service {
                         applySpeakerVolume(targetVolumePct, true);
                     }
                 }
-                voiceReady = true;
+                synchronized (micPrebufLock) {
+                    voiceReady = true;
+                    SimpleWebSocket cur = voiceWs;
+                    while (!micPrebuf.isEmpty()) {
+                        byte[] chunk = micPrebuf.pollFirst();
+                        if (chunk != null) {
+                            micPrebufBytes = Math.max(0, micPrebufBytes - chunk.length);
+                            if (cur != null && cur.isOpen()) {
+                                cur.sendBinary(chunk, 0, chunk.length);
+                            }
+                        }
+                    }
+                    micPrebufBytes = 0;
+                }
                 sendLed("listening");
-                startMicCapture();
             } else if ("speech_started".equals(type) || "transcript_interim".equals(type)) {
                 sendLed("listening");
             } else if ("transcript_final".equals(type)) {
@@ -1115,12 +1137,27 @@ public final class MayphusVoiceService extends Service {
                 audioRecord = rec;
                 rec.startRecording();
                 byte[] buf = new byte[1280]; // 40ms @ 16kHz mono PCM16
-                while (running && voiceWs != null && voiceReady) {
+                while (running && voiceWs != null) {
                     int n = rec.read(buf, 0, buf.length);
                     if (n > 0) {
-                        SimpleWebSocket ws = voiceWs;
-                        if (ws != null && ws.isOpen()) {
-                            ws.sendBinary(buf, 0, n);
+                        synchronized (micPrebufLock) {
+                            if (!voiceReady) {
+                                byte[] copy = new byte[n];
+                                System.arraycopy(buf, 0, copy, 0, n);
+                                while (!micPrebuf.isEmpty() && micPrebufBytes + n > MIC_PREBUF_MAX_BYTES) {
+                                    byte[] dropped = micPrebuf.pollFirst();
+                                    if (dropped != null) {
+                                        micPrebufBytes = Math.max(0, micPrebufBytes - dropped.length);
+                                    }
+                                }
+                                micPrebuf.addLast(copy);
+                                micPrebufBytes += n;
+                            } else {
+                                SimpleWebSocket ws = voiceWs;
+                                if (ws != null && ws.isOpen()) {
+                                    ws.sendBinary(buf, 0, n);
+                                }
+                            }
                         }
                     } else if (n < 0) {
                         break;
@@ -1191,6 +1228,10 @@ public final class MayphusVoiceService extends Service {
             voiceReady = false;
             voiceSpeaking = false;
             voiceEndSessionPending = false;
+            synchronized (micPrebufLock) {
+                micPrebuf.clear();
+                micPrebufBytes = 0;
+            }
             SimpleWebSocket ws = voiceWs;
             voiceWs = null;
             if (ws != null) {

@@ -99,6 +99,13 @@ pub struct GateDecision {
     pub redirect: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScmReflex {
+    pub id: String,
+    pub patterns: Vec<String>,
+    pub body: Vec<Sexp>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScmProgram {
     pub rules: Vec<LifeRule>,
@@ -110,6 +117,7 @@ pub struct ScmProgram {
     pub schedules: Vec<ScmSchedule>,
     pub auto_rules: Vec<ScmRule>,
     pub gates: Vec<ScmGate>,
+    pub reflexes: Vec<ScmReflex>,
     pub quiet_hours: Option<(u16, u16)>,
     pub defs: Vec<Sexp>,
     pub raw_source: String,
@@ -467,6 +475,41 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
                 }
             }
         }
+        "reflex" if items.len() >= 4 => {
+            if let Sexp::Atom(id) | Sexp::Str(id) = &items[1] {
+                let mut patterns = Vec::new();
+                let mut body = Vec::new();
+                for clause in &items[2..] {
+                    let Sexp::List(sub) = clause else {
+                        continue;
+                    };
+                    let Some(Sexp::Atom(k)) = sub.first() else {
+                        continue;
+                    };
+                    match k.as_str() {
+                        "match" => {
+                            for p in &sub[1..] {
+                                if let Sexp::Str(s) | Sexp::Atom(s) = p {
+                                    patterns.extend(expand_reflex_pattern(s));
+                                }
+                            }
+                        }
+                        "do" => {
+                            body.extend(sub[1..].iter().cloned());
+                        }
+                        _ => {}
+                    }
+                }
+                if !patterns.is_empty() && !body.is_empty() {
+                    prog.reflexes.retain(|r| r.id != *id);
+                    prog.reflexes.push(ScmReflex {
+                        id: id.clone(),
+                        patterns,
+                        body,
+                    });
+                }
+            }
+        }
         "rule" => {
             if let [_, Sexp::Atom(id), Sexp::Str(desc)] = items.as_slice() {
                 rules.insert(
@@ -748,6 +791,73 @@ pub fn check_output_gate(
     }
 }
 
+pub fn normalize_reflex_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch.is_whitespace() {
+            cleaned.push(ch);
+        } else {
+            cleaned.push(' ');
+        }
+    }
+    cleaned
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn expand_reflex_pattern(pat: &str) -> Vec<String> {
+    let mut variants = vec![String::new()];
+    let mut rest = pat;
+    while let Some(open) = rest.find('[') {
+        let before = &rest[..open];
+        for v in &mut variants {
+            v.push_str(before);
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            for v in &mut variants {
+                v.push('[');
+                v.push_str(after_open);
+            }
+            rest = "";
+            break;
+        };
+        let opt = &after_open[..close];
+        let mut expanded = Vec::with_capacity(variants.len() * 2);
+        for v in &variants {
+            let mut with_opt = v.clone();
+            with_opt.push_str(opt);
+            expanded.push(with_opt);
+            expanded.push(v.clone());
+        }
+        variants = expanded;
+        rest = &after_open[close + 1..];
+    }
+    for v in &mut variants {
+        v.push_str(rest);
+    }
+    let mut out = Vec::new();
+    for v in variants {
+        let norm = normalize_reflex_text(&v);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+pub fn match_reflex<'a>(prog: &'a ScmProgram, utterance: &str) -> Option<&'a ScmReflex> {
+    let norm = normalize_reflex_text(utterance);
+    if norm.is_empty() {
+        return None;
+    }
+    prog.reflexes
+        .iter()
+        .find(|r| r.patterns.iter().any(|p| p == &norm))
+}
+
 const ALLOWED_EVOLUTION_HEADS: &[&str] = &[
     "prompt",
     "rule",
@@ -757,6 +867,7 @@ const ALLOWED_EVOLUTION_HEADS: &[&str] = &[
     "on",
     "every",
     "gate",
+    "reflex",
     "quiet-hours",
     "define",
     "defmacro",
@@ -891,7 +1002,7 @@ pub fn merge_scm_evolution(current_custom: &str, proposal: &str) -> Result<Strin
         }
         let raw_form = trimmed[*start..*end].trim();
         match head {
-            "rule" | "principle" | "prompt" | "fact" | "tool" | "gate" => {
+            "rule" | "principle" | "prompt" | "fact" | "tool" | "gate" | "reflex" => {
                 let k = key.ok_or_else(|| format!("({head} ...) requires a name/key"))?;
                 merged = upsert_top_level_form(&merged, head, k, raw_form);
             }
@@ -2098,5 +2209,28 @@ mod tests {
         assert!(merge_scm_evolution(existing, "(rule broken").is_err());
         assert!(merge_scm_evolution(existing, "(sh \"rm -rf /\")").is_err());
         assert!(merge_scm_evolution(existing, "plain text").is_err());
+    }
+
+    #[test]
+    fn expands_and_matches_exact_local_reflexes() {
+        let prog = parse_program(DEFAULT_MAYPHUS_SCM);
+        assert!(prog.reflexes.len() >= 5);
+        assert_eq!(
+            expand_reflex_pattern("pause [the] tv"),
+            vec!["pause the tv".to_string(), "pause tv".to_string()]
+        );
+        assert_eq!(
+            match_reflex(&prog, "Pause the TV!").map(|r| r.id.as_str()),
+            Some("tv-play-pause")
+        );
+        assert_eq!(
+            match_reflex(&prog, "pause tv").map(|r| r.id.as_str()),
+            Some("tv-play-pause")
+        );
+        assert_eq!(
+            match_reflex(&prog, "暂停电视").map(|r| r.id.as_str()),
+            Some("tv-play-pause")
+        );
+        assert!(match_reflex(&prog, "please do not pause the tv right now").is_none());
     }
 }

@@ -68,9 +68,55 @@ impl NodeStore {
                key TEXT PRIMARY KEY,
                value TEXT NOT NULL,
                updated_at_ms INTEGER NOT NULL
-             );",
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+               note, content='memories', content_rowid='id', tokenize='unicode61'
+             );
+             CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+               INSERT INTO memories_fts(rowid, note) VALUES (new.id, new.note);
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+               INSERT INTO memories_fts(memories_fts, rowid, note) VALUES('delete', old.id, old.note);
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+               INSERT INTO memories_fts(memories_fts, rowid, note) VALUES('delete', old.id, old.note);
+               INSERT INTO memories_fts(rowid, note) VALUES (new.id, new.note);
+             END;
+             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+               text, content='messages', content_rowid='id', tokenize='unicode61'
+             );
+             CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+               INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+               INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+               INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
+               INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+             END;",
         )
         .map_err(|e| e.to_string())?;
+
+        // Backfill FTS indexes when opening an existing pre-FTS database.
+        let mem_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mem_fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        if mem_count != mem_fts_count {
+            let _ = conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')", []);
+        }
+        let msg_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap_or(0);
+        let msg_fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        if msg_count != msg_fts_count {
+            let _ = conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", []);
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -168,8 +214,36 @@ impl NodeStore {
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<ThreadMessage>, String> {
-        let q = format!("%{}%", escape_like(query.trim()));
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        if let Some(fts_q) = build_fts_query(query) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT m.id, m.thread_id, m.role, m.text, m.created_at_ms
+                 FROM messages_fts f
+                 JOIN messages m ON m.id = f.rowid
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY bm25(messages_fts)
+                 LIMIT ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_q, limit as i64], |row| {
+                    Ok(ThreadMessage {
+                        id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        role: row.get(2)?,
+                        text: row.get(3)?,
+                        created_at_ms: row.get(4)?,
+                    })
+                }) {
+                    let mut out = Vec::new();
+                    for row in rows.flatten() {
+                        out.push(row);
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        let q = format!("%{}%", escape_like(query.trim()));
         let mut stmt = conn
             .prepare(
                 "SELECT id, thread_id, role, text, created_at_ms
@@ -197,8 +271,30 @@ impl NodeStore {
     }
 
     pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<String>, String> {
-        let q = format!("%{}%", escape_like(query.trim()));
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        if let Some(fts_q) = build_fts_query(query) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT m.note
+                 FROM memories_fts f
+                 JOIN memories m ON m.id = f.rowid
+                 WHERE memories_fts MATCH ?1
+                 ORDER BY bm25(memories_fts)
+                 LIMIT ?2",
+            ) {
+                if let Ok(rows) =
+                    stmt.query_map(params![fts_q, limit as i64], |row| row.get::<_, String>(0))
+                {
+                    let mut out = Vec::new();
+                    for row in rows.flatten() {
+                        out.push(row);
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        let q = format!("%{}%", escape_like(query.trim()));
         let mut stmt = conn
             .prepare(
                 "SELECT note FROM memories
@@ -432,6 +528,31 @@ impl NodeStore {
     }
 }
 
+fn build_fts_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('%') || trimmed.contains('_') {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for part in trimmed.split(|c: char| !c.is_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let has_non_ascii = !part.is_ascii();
+        if has_non_ascii || part.len() >= 2 {
+            terms.push(format!("\"{}\"*", part.replace('"', "")));
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
 fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -552,6 +673,23 @@ mod tests {
         assert_eq!(store.merge_memories(&incoming).expect("merge"), 1);
         assert_eq!(store.count_memories().expect("mem count after"), 3);
         assert_eq!(store.merge_memories(&incoming).expect("merge dup"), 0);
+
+        // FTS5 multi-word recall & BM25 ranking.
+        store
+            .add_memory("Desk lamp brightness 1% at night", "voice")
+            .expect("mem desk lamp");
+        let oolong = store
+            .search_memories("oolong beverage", 5)
+            .expect("fts oolong");
+        assert_eq!(oolong, vec!["Likes oolong tea".to_string()]);
+        let desk = store
+            .search_memories("desk lights", 5)
+            .expect("fts desk");
+        assert_eq!(desk, vec!["Desk lamp brightness 1% at night".to_string()]);
+        assert_eq!(
+            store.search_messages("third", 5).expect("fts msg").len(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

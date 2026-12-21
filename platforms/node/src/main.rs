@@ -1,5 +1,6 @@
 mod init;
 mod led;
+mod status;
 mod tools;
 
 use futures_util::{SinkExt, StreamExt};
@@ -30,6 +31,13 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("init") {
         if let Err(err) = init::run_init_wizard() {
             eprintln!("mayphus-node init error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("status") {
+        if let Err(err) = status::run_status_cli(std::env::args().nth(2).as_deref()).await {
+            eprintln!("mayphus-node status error: {err}");
             std::process::exit(1);
         }
         return;

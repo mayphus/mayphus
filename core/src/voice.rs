@@ -8,9 +8,10 @@ use crate::node::{
     NodeDiagnostics,
 };
 use crate::scm::{
-    build_voice_instructions_with_context, eval_scm_string_with_prog, eval_scm_tool_with_prog,
-    format_local_time, merge_scm_evolution, push_scm_to_peer, remove_top_level_form,
-    save_mayphus_scm, scm_rev_hash, upsert_top_level_form, ScmTool,
+    build_voice_instructions_with_context, eval_scm_block_with_prog, eval_scm_string_with_prog,
+    eval_scm_tool_with_prog, format_local_time, match_reflex, merge_scm_evolution,
+    push_scm_to_peer, remove_top_level_form, save_mayphus_scm, scm_rev_hash,
+    upsert_top_level_form, ScmProgram, ScmTool,
 };
 use axum::{
     extract::{
@@ -768,7 +769,13 @@ async fn connect_and_setup_gemini(
 
 async fn build_initial_voice_context(
     state: &AppState,
-) -> (String, Arc<Vec<ScmTool>>, Vec<Value>, Arc<HashMap<String, String>>) {
+) -> (
+    Arc<ScmProgram>,
+    String,
+    Arc<Vec<ScmTool>>,
+    Vec<Value>,
+    Arc<HashMap<String, String>>,
+) {
     let prog = state.brain.read().await.program.clone();
     let store_mems = state.store.list_memories(30).unwrap_or_default();
     let recent_msgs = state
@@ -791,9 +798,15 @@ async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
-    let scm_tools = Arc::new(prog.tools);
+    let scm_tools = Arc::new(prog.tools.clone());
     let (tool_decls, tool_owners_map) = build_live_tools(state, &scm_tools).await;
-    (instructions, scm_tools, tool_decls, Arc::new(tool_owners_map))
+    (
+        Arc::new(prog),
+        instructions,
+        scm_tools,
+        tool_decls,
+        Arc::new(tool_owners_map),
+    )
 }
 
 async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
@@ -833,7 +846,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     );
 
     // Overlap TLS/WebSocket handshake with local brain/SQLite/tools assembly.
-    let (conn_res, (instructions, scm_tools, tool_decls, tool_owners)) = tokio::join!(
+    let (conn_res, (prog, instructions, scm_tools, tool_decls, tool_owners)) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
         build_initial_voice_context(&state),
     );
@@ -967,6 +980,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
         let mut tts_started = false;
         let mut showed_tool_card_this_turn = false;
+        let mut reflex_fired_this_turn = false;
         let mut pending_go_away_resume = false;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
@@ -1196,6 +1210,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         assistant_buf.clear();
                         tts_started = false;
+                        reflex_fired_this_turn = false;
                         let _ = c_tx
                             .send(Message::Text(
                                 json!({ "type": "tts_end", "interrupted": true })
@@ -1219,6 +1234,32 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                         .into(),
                                 ))
                                 .await;
+                            if !reflex_fired_this_turn {
+                                if let Some(reflex) = match_reflex(&prog, &user_buf) {
+                                    reflex_fired_this_turn = true;
+                                    let rid = reflex.id.clone();
+                                    let body = reflex.body.clone();
+                                    let prog_bg = prog.clone();
+                                    let st_bg = state.clone();
+                                    tracing::info!("voice reflex fired: {rid}");
+                                    let _ = c_tx
+                                        .send(Message::Text(
+                                            json!({ "type": "reflex", "id": rid })
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    tokio::spawn(async move {
+                                        let ctx = scm_ctx(&st_bg, st_bg.config.allow_eval_shell);
+                                        if let Err(err) =
+                                            eval_scm_block_with_prog(&prog_bg, &body, &[], &ctx)
+                                                .await
+                                        {
+                                            tracing::warn!("voice reflex '{rid}' failed: {err}");
+                                        }
+                                    });
+                                }
+                            }
                         }
                     }
                     if let Some(txt) = sc
@@ -1280,6 +1321,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             }
                         }
                         showed_tool_card_this_turn = false;
+                        reflex_fired_this_turn = false;
                         if tts_started {
                             tts_started = false;
                             let _ = c_tx

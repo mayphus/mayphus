@@ -48,3 +48,24 @@
 (on "bus:phone_call"
   (when (= (json-get event "value") "active")
     (peer-call "tv_pause" (dict))))
+
+; Instant Local Voice Reflexes (exact normalized transcript match)
+(reflex tv-play-pause
+  (match "pause [the] tv" "resume [the] tv" "play pause tv" "unpause [the] tv" "暂停电视" "继续播放" "播放暂停电视")
+  (do (peer-call "tv_play_pause" (dict))))
+
+(reflex tv-stop
+  (match "stop [the] tv" "停止电视" "关掉电视")
+  (do (peer-call "tv_stop" (dict))))
+
+(reflex tv-mute
+  (match "mute [the] tv" "unmute [the] tv" "电视静音" "取消静音")
+  (do (peer-call "tv_mute" (dict))))
+
+(reflex tv-volume-up
+  (match "tv volume up" "turn up the tv" "volume up tv" "louder" "电视声音大一点" "声音大一点")
+  (do (peer-call "tv_volume_up" (dict))))
+
+(reflex tv-volume-down
+  (match "tv volume down" "turn down the tv" "volume down tv" "quieter" "电视声音小一点" "声音小一点")
+  (do (peer-call "tv_volume_down" (dict))))

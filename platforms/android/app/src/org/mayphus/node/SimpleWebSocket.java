@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -157,7 +158,7 @@ public final class SimpleWebSocket {
                 throw new IOException("Invalid Sec-WebSocket-Accept");
             }
 
-            socket.setSoTimeout(0);
+            socket.setSoTimeout(25_000);
             listener.onOpen();
             readFrames(in);
         } catch (Throwable err) {
@@ -176,10 +177,22 @@ public final class SimpleWebSocket {
     private void readFrames(InputStream in) throws IOException {
         ByteArrayOutputStream fragBuf = new ByteArrayOutputStream();
         int fragOpcode = -1;
+        boolean awaitingPong = false;
 
         while (!closed) {
-            int b0 = in.read();
+            int b0;
+            try {
+                b0 = in.read();
+            } catch (SocketTimeoutException ste) {
+                if (awaitingPong) {
+                    throw new IOException("WebSocket ping timeout");
+                }
+                awaitingPong = true;
+                sendRawFrame(0x9, new byte[0]);
+                continue;
+            }
             if (b0 < 0) break;
+            awaitingPong = false;
             int b1 = in.read();
             if (b1 < 0) break;
 
