@@ -93,7 +93,17 @@ async fn main() {
             return;
         }
         Some("version") | Some("-V") | Some("--version") => {
-            println!("mayphus {}", env!("CARGO_PKG_VERSION"));
+            let features: &[&str] = &[
+                #[cfg(feature = "jobs")]
+                "jobs",
+                #[cfg(feature = "copilot")]
+                "copilot",
+            ];
+            if features.is_empty() {
+                println!("mayphus {}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!("mayphus {} ({})", env!("CARGO_PKG_VERSION"), features.join(", "));
+            }
             return;
         }
         Some(other) => {

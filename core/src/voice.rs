@@ -279,13 +279,13 @@ async fn build_live_tools(
     {
         decls.push(json!({
             "name": "job_enqueue",
-            "description": "Queue a long-running background job (e.g. mac_agy, mac_pi, slow mac_bash, or scm_eval) so voice stays responsive. Completion is announced automatically.",
+            "description": "Queue a long-running background job (e.g. shell_exec or scm_eval) so voice stays responsive. Completion is announced automatically.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "title": { "type": "STRING", "description": "Short human-readable job title" },
                     "kind": { "type": "STRING", "description": "Job kind: 'peer_tool' or 'scm_eval'" },
-                    "tool": { "type": "STRING", "description": "For peer_tool: tool name to run (e.g. mac_agy, mac_pi, mac_bash)" },
+                    "tool": { "type": "STRING", "description": "For peer_tool: tool name to run (e.g. shell_exec)" },
                     "node": { "type": "STRING", "description": "Optional target node id (leave empty to auto-resolve)" },
                     "args": { "type": "STRING", "description": "Optional JSON object string of tool arguments" },
                     "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" }
@@ -352,7 +352,7 @@ async fn build_live_tools(
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    // Peer-registered tools (e.g. pi-tv's tv_speak / tv_calm, macbook's mac_*) take precedence
+    // Peer-registered tools (e.g. tv_speak, shell_exec) take precedence
     // over declarative fallback definitions in DEFAULT_TOOLS_SCM to avoid duplicate declarations.
     let mut tool_owners = HashMap::new();
     let peers = state.peers.read().await;

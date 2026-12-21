@@ -26,7 +26,7 @@ examples/             generic env & systemd templates
 | Echo Dot 2 | Standalone speaker (Amazon daemons disabled, 7-mic wake/AEC) | minimal |
 | Xiaomi Mi 8 | Handheld voice + car copilot (Amap + GCJ-02 + sticky nav card) | `copilot` |
 | Pi TV | Native Wayland display + media + local `/card` overlay | minimal |
-| MacBook | Dev/tool host (`mac_*` tools) | minimal |
+| MacBook | Workstation (`shell` tools: `shell_exec`, `file_read`, `file_write`) | minimal |
 
 ## Quickstart
 ```sh

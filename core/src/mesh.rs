@@ -31,8 +31,8 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(75);
 
 pub fn peer_tool_timeout(tool_name: &str) -> Duration {
     match tool_name {
-        "mac_agy" | "mac_pi" => Duration::from_secs(185),
-        "mac_bash" | "mac_xcode" | "mac_simctl" => Duration::from_secs(65),
+        "shell_exec" => Duration::from_secs(185),
+        "file_read" | "file_write" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
 }
@@ -849,11 +849,9 @@ mod tests {
 
     #[test]
     fn assigns_realistic_timeouts_per_tool() {
-        assert_eq!(peer_tool_timeout("mac_agy"), Duration::from_secs(185));
-        assert_eq!(peer_tool_timeout("mac_pi"), Duration::from_secs(185));
-        assert_eq!(peer_tool_timeout("mac_bash"), Duration::from_secs(65));
-        assert_eq!(peer_tool_timeout("mac_xcode"), Duration::from_secs(65));
-        assert_eq!(peer_tool_timeout("mac_simctl"), Duration::from_secs(65));
+        assert_eq!(peer_tool_timeout("shell_exec"), Duration::from_secs(185));
+        assert_eq!(peer_tool_timeout("file_read"), Duration::from_secs(30));
+        assert_eq!(peer_tool_timeout("file_write"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("tv_speak"), Duration::from_secs(15));
     }
 
@@ -872,11 +870,11 @@ mod tests {
             "macbook".to_string(),
             json!({
                 "nodeId": "macbook",
-                "tools": [{ "name": "mac_bash" }]
+                "tools": [{ "name": "shell_exec" }]
             }),
         );
         assert_eq!(find_tool_owner_in_map(&peers, "tv_speak").as_deref(), Some("pi-tv"));
-        assert_eq!(find_tool_owner_in_map(&peers, "mac_bash").as_deref(), Some("macbook"));
+        assert_eq!(find_tool_owner_in_map(&peers, "shell_exec").as_deref(), Some("macbook"));
         assert_eq!(find_tool_owner_in_map(&peers, "missing_tool"), None);
     }
 

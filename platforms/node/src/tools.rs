@@ -9,16 +9,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-pub fn mac_tool_decls() -> Vec<Value> {
+pub fn shell_tool_decls() -> Vec<Value> {
     vec![
-        json!({ "name": "mac_bash", "description": "Execute a shell command on MacBook (darwin).", "parameters": { "command": { "type": "string" } } }),
-        json!({ "name": "mac_read", "description": "Read a UTF-8 file from MacBook.", "parameters": { "path": { "type": "string" } } }),
-        json!({ "name": "mac_write", "description": "Write a UTF-8 file on MacBook.", "parameters": { "path": { "type": "string" }, "content": { "type": "string" } } }),
-        json!({ "name": "mac_say", "description": "Speak text aloud through MacBook's speaker.", "parameters": { "text": { "type": "string" } } }),
-        json!({ "name": "mac_agy", "description": "Run Antigravity CLI (agy) on MacBook.", "parameters": { "prompt": { "type": "string" } } }),
-        json!({ "name": "mac_pi", "description": "Run pi coding agent on MacBook.", "parameters": { "prompt": { "type": "string" } } }),
-        json!({ "name": "mac_xcode", "description": "Run xcodebuild on MacBook.", "parameters": { "action": { "type": "string" } } }),
-        json!({ "name": "mac_simctl", "description": "Control iOS/macOS Simulators via xcrun simctl.", "parameters": { "action": { "type": "string" } } }),
+        json!({
+            "name": "shell_exec",
+            "description": "Execute a shell command on this node.",
+            "parameters": {
+                "command": { "type": "string" },
+                "cwd": { "type": "string" },
+                "timeoutSecs": { "type": "integer" }
+            }
+        }),
+        json!({
+            "name": "file_read",
+            "description": "Read a UTF-8 file on this node.",
+            "parameters": { "path": { "type": "string" } }
+        }),
+        json!({
+            "name": "file_write",
+            "description": "Write a UTF-8 file on this node.",
+            "parameters": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+            }
+        }),
     ]
 }
 
@@ -47,75 +61,44 @@ async fn run_command_with_timeout(
     }
 }
 
-pub fn mac_tool_executor() -> ToolExecutor {
+pub fn shell_tool_executor() -> ToolExecutor {
     Arc::new(|name, args| {
         Box::pin(async move {
             match name.as_str() {
-                "mac_bash" => {
+                "shell_exec" => {
                     let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+                    let cwd_raw = args
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(".");
+                    let cwd = expand_tilde(cwd_raw);
+                    let timeout_secs = args
+                        .get("timeoutSecs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(60)
+                        .clamp(1, 300);
                     let mut cmd = Command::new("bash");
                     cmd.args(["-lc", cmd_str]).current_dir(cwd);
-                    let out = run_command_with_timeout(cmd, 60).await?;
+                    let out = run_command_with_timeout(cmd, timeout_secs).await?;
                     Ok(json!({
                         "code": out.status.code(),
                         "stdout": truncate_utf8(&out.stdout),
                         "stderr": truncate_utf8(&out.stderr),
                     }))
                 }
-                "mac_read" => {
+                "file_read" => {
                     let p = expand_tilde(args.get("path").and_then(|v| v.as_str()).unwrap_or(""));
                     let content = tokio::fs::read_to_string(&p).await.map_err(|e| e.to_string())?;
-                    Ok(json!({ "path": p, "content": content }))
+                    Ok(json!({ "path": p, "content": truncate_utf8(content.as_bytes()) }))
                 }
-                "mac_write" => {
+                "file_write" => {
                     let p = expand_tilde(args.get("path").and_then(|v| v.as_str()).unwrap_or(""));
                     let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
                     tokio::fs::write(&p, content).await.map_err(|e| e.to_string())?;
                     Ok(json!({ "path": p, "bytes": content.len() }))
                 }
-                "mac_say" => {
-                    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let status = Command::new("say")
-                        .arg(text)
-                        .status()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(json!({ "spoken": status.success() }))
-                }
-                "mac_agy" | "mac_pi" => {
-                    let bin = if name == "mac_agy" { "agy" } else { "pi" };
-                    let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                    let mut cmd = Command::new(bin);
-                    cmd.args(["-p", prompt]);
-                    let out = run_command_with_timeout(cmd, 180).await?;
-                    Ok(json!({
-                        "code": out.status.code(),
-                        "stdout": truncate_utf8(&out.stdout),
-                        "stderr": truncate_utf8(&out.stderr),
-                    }))
-                }
-                "mac_xcode" => {
-                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("-list");
-                    let mut cmd = Command::new("xcodebuild");
-                    cmd.arg(action);
-                    let out = run_command_with_timeout(cmd, 60).await?;
-                    Ok(json!({
-                        "code": out.status.code(),
-                        "stdout": truncate_utf8(&out.stdout),
-                    }))
-                }
-                "mac_simctl" => {
-                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
-                    let mut cmd = Command::new("xcrun");
-                    cmd.args(["simctl", action]);
-                    let out = run_command_with_timeout(cmd, 60).await?;
-                    Ok(json!({
-                        "code": out.status.code(),
-                        "stdout": truncate_utf8(&out.stdout),
-                    }))
-                }
-                other => Err(format!("Unknown Mac tool: {other}")),
+                other => Err(format!("Unknown shell tool: {other}")),
             }
         })
     })
@@ -164,14 +147,14 @@ pub fn display_tool_decls() -> Vec<Value> {
 pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, Option<ToolExecutor>) {
     let has = |name: &str| features.iter().any(|f| f == name);
     let mut decls = Vec::new();
-    let has_mac = has("mac") || (has("shell") && cfg!(target_os = "macos"));
+    let has_shell = has("shell");
     let has_speaker = has("speaker") || has("audio") || has("tv");
     let has_media = has("media") || has("tv");
     let has_display = has("display") || has("tv");
     let has_led = has("led") || has("edge");
 
-    if has_mac {
-        decls.extend(mac_tool_decls());
+    if has_shell {
+        decls.extend(shell_tool_decls());
     }
     if has_speaker {
         decls.extend(speaker_tool_decls());
@@ -190,7 +173,7 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
         return (decls, None);
     }
 
-    let mac_exec = if has_mac { Some(mac_tool_executor()) } else { None };
+    let shell_exec = if has_shell { Some(shell_tool_executor()) } else { None };
     let tv_exec = if has_speaker || has_media || has_display {
         Some(tv_tool_executor(cfg))
     } else {
@@ -199,12 +182,12 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
     let led_exec = if has_led { Some(edge_tool_executor()) } else { None };
 
     let exec: ToolExecutor = Arc::new(move |name, args| {
-        let mac_exec = mac_exec.clone();
+        let shell_exec = shell_exec.clone();
         let tv_exec = tv_exec.clone();
         let led_exec = led_exec.clone();
         Box::pin(async move {
-            if name.starts_with("mac_") {
-                if let Some(e) = mac_exec {
+            if matches!(name.as_str(), "shell_exec" | "file_read" | "file_write") {
+                if let Some(e) = shell_exec {
                     return e(name, args).await;
                 }
             } else if name.starts_with("tv_") {
@@ -371,4 +354,67 @@ pub fn edge_tool_executor() -> ToolExecutor {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> NodeConfig {
+        NodeConfig::from_env()
+    }
+
+    #[test]
+    fn shell_feature_registers_cross_platform_tools() {
+        let (decls, exec) = tools_for_features(&["shell".into()], test_config());
+        let names: Vec<&str> = decls
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names, vec!["shell_exec", "file_read", "file_write"]);
+        assert!(exec.is_some());
+    }
+
+    #[test]
+    fn default_features_register_no_shell_tools() {
+        let (decls, exec) = tools_for_features(&["voice".into(), "mesh".into()], test_config());
+        assert!(decls.is_empty());
+        assert!(exec.is_none());
+    }
+
+    #[tokio::test]
+    async fn shell_tools_roundtrip() {
+        let (_, exec) = tools_for_features(&["shell".into()], test_config());
+        let exec = exec.expect("shell executor must exist");
+        let path = std::env::temp_dir().join(format!(
+            "mayphus-shell-test-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path_str = path.to_string_lossy().to_string();
+
+        let written = exec("file_write".into(), json!({ "path": path_str, "content": "hello mesh" }))
+            .await
+            .expect("file_write ok");
+        assert_eq!(written["bytes"], 10);
+
+        let read = exec("file_read".into(), json!({ "path": path_str }))
+            .await
+            .expect("file_read ok");
+        assert_eq!(read["content"], "hello mesh");
+
+        let ran = exec(
+            "shell_exec".into(),
+            json!({ "command": format!("cat '{}'", path_str) }),
+        )
+        .await
+        .expect("shell_exec ok");
+        assert_eq!(ran["code"], 0);
+        assert_eq!(ran["stdout"], "hello mesh");
+
+        let _ = tokio::fs::remove_file(&path).await;
+    }
 }
