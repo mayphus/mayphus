@@ -88,6 +88,58 @@ fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     }))
 }
 
+fn pick_display_peer_from_map(peers: &HashMap<String, Value>, preferred: Option<&str>) -> Option<String> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if peers.contains_key(pref) {
+            return Some(pref.to_string());
+        }
+    }
+    // Prefer any node advertising the `display` capability.
+    let mut display_peers: Vec<&str> = peers
+        .iter()
+        .filter(|(_, meta)| {
+            meta.get("features")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|f| f.as_str() == Some("display")))
+                .unwrap_or(false)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    display_peers.sort();
+    if let Some(first) = display_peers.first() {
+        return Some((*first).to_string());
+    }
+    // Fallback for legacy peers that expose `tv_show_card` without the `display` feature tag.
+    for (id, meta) in peers {
+        if let Some(tools) = meta.get("tools").and_then(|v| v.as_array()) {
+            if tools
+                .iter()
+                .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("tv_show_card"))
+            {
+                return Some(id.clone());
+            }
+        }
+    }
+    if peers.contains_key("pi-tv") {
+        return Some("pi-tv".to_string());
+    }
+    None
+}
+
+fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
+        let owner = {
+            let peers = state.peers.read().await;
+            pick_display_peer_from_map(&peers, preferred.as_deref())
+        };
+        if let Some(owner) = owner {
+            let _ = call_peer_tool(&state, &owner, tool, &args).await;
+        }
+    });
+}
+
 fn voice_dev_tools_enabled() -> bool {
     matches!(
         std::env::var("MAYPHUS_VOICE_DEV_TOOLS")
@@ -648,6 +700,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     let turns_clone = session_turns.clone();
     let mut from_gemini = tokio::spawn(async move {
         let mut tts_started = false;
+        let mut showed_tool_card_this_turn = false;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
 
@@ -695,11 +748,14 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     json!({ "type": "clear_card" }).to_string().into(),
                                 ))
                                 .await;
+                            spawn_display_forward(&state_clone, "tv_clear_card", json!({}));
                         }
                         if let Some(card) = build_tool_card(name, &res) {
+                            showed_tool_card_this_turn = true;
                             let _ = c_tx
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
+                            spawn_display_forward(&state_clone, "tv_show_card", card);
                         }
                         if name == "end_session" {
                             let reason = res
@@ -805,7 +861,21 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         .write()
                         .await
                         .push(format!("User: {u}\nMayphus: {a}"));
+                    if !a.is_empty() && !showed_tool_card_this_turn {
+                        spawn_display_forward(
+                            &state_clone,
+                            "tv_show_card",
+                            json!({
+                                "kind": "voice",
+                                "state": "calm",
+                                "title": if u.is_empty() { "Mayphus" } else { &u },
+                                "body": a,
+                                "ttlSecs": 12
+                            }),
+                        );
+                    }
                 }
+                showed_tool_card_this_turn = false;
                 if tts_started {
                     tts_started = false;
                     let _ = c_tx

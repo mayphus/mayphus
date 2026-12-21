@@ -56,7 +56,7 @@ if [ "${1:-}" = "--watchdog" ]; then
     if [ -z "$npid" ] || ! kill -0 "$npid" 2>/dev/null; then
       echo "[mayphus/watchdog] mayphus-node not running; restarting..." >> "$LOG_FILE"
       sleep 2
-      nohup "$BASE/mayphus-node" --edge >> "$LOG_FILE" 2>&1 < /dev/null &
+      nohup "$BASE/mayphus-node" >> "$LOG_FILE" 2>&1 < /dev/null &
       echo $! > "$PID_FILE"
     fi
   done
@@ -303,10 +303,11 @@ if [ -f "$WAKE_MODEL" ]; then
 fi
 export MAYPHUS_VOICE_URL="${MAYPHUS_VOICE_URL:-${VOICE_URL:-ws://127.0.0.1:9123/voice/stream}}"
 export MAYPHUS_PEERS="${MAYPHUS_PEERS:-${PEERS:-}}"
+export MAYPHUS_EDGE_AUDIO="${MAYPHUS_EDGE_AUDIO:-1}"
 export MAYPHUS_SELF_EVOLVE="0"
 
-echo "[mayphus] starting mayphus-node --edge..."
-nohup "$BASE/mayphus-node" --edge >> "$LOG_FILE" 2>&1 < /dev/null &
+echo "[mayphus] starting mayphus-node..."
+nohup "$BASE/mayphus-node" >> "$LOG_FILE" 2>&1 < /dev/null &
 echo $! > "$PID_FILE"
 echo "[mayphus] started pid=$(cat "$PID_FILE")"
 

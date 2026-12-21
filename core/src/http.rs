@@ -1,4 +1,7 @@
-use crate::audio::{play_media_url, play_tts_locally_with_client, stop_local_audio, stop_local_media};
+use crate::audio::{
+    mpv_control, mpv_status, play_media_url, play_tts_locally_with_client, stop_local_audio,
+    stop_local_media,
+};
 use crate::devices::{ha_call_service, ha_get_states};
 use crate::gemini::synthesize_gemini_tts_wav;
 use crate::mesh::{broadcast_brain_updated, handle_mesh_ws};
@@ -78,6 +81,11 @@ pub struct MediaPlayRequest {
     pub url: String,
 }
 
+#[derive(Deserialize)]
+pub struct MediaControlRequest {
+    pub action: String,
+}
+
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", get(handle_health))
@@ -97,6 +105,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/audio/stop", post(handle_audio_stop))
         .route("/media/play", post(handle_media_play))
         .route("/media/stop", post(handle_media_stop))
+        .route("/media/control", post(handle_media_control))
+        .route("/media/status", get(handle_media_status))
         .route("/mesh/ws", get(handle_mesh_ws))
         .route("/ws", get(handle_mesh_ws))
         .route("/voice/stream", get(handle_voice_ws));
@@ -497,6 +507,17 @@ async fn handle_media_play(Json(req): Json<MediaPlayRequest>) -> impl IntoRespon
 async fn handle_media_stop() -> Json<Value> {
     stop_local_media().await;
     Json(json!({ "ok": true }))
+}
+
+async fn handle_media_control(Json(req): Json<MediaControlRequest>) -> impl IntoResponse {
+    match mpv_control(&req.action).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_media_status() -> Json<Value> {
+    Json(mpv_status().await)
 }
 
 async fn handle_tts(

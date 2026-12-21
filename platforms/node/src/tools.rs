@@ -1,10 +1,12 @@
 use crate::led::{set_led, write_led_ring_frame};
 use mayphus_core::{
+    audio::{mpv_control, mpv_status},
     config::NodeConfig,
     node::{play_media_url, play_tts_locally, stop_local_audio, stop_local_media, ToolExecutor},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
 
 pub fn mac_tool_decls() -> Vec<Value> {
@@ -103,30 +105,124 @@ pub fn mac_tool_executor() -> ToolExecutor {
     })
 }
 
-pub fn tv_tool_decls() -> Vec<Value> {
+pub fn speaker_tool_decls() -> Vec<Value> {
     vec![
-        json!({ "name": "tv_speak", "description": "Speak text aloud on Pi TV.", "parameters": { "text": { "type": "string" } } }),
-        json!({ "name": "tv_calm", "description": "Stop Pi TV speech/audio and dismiss any active card.", "parameters": {} }),
-        json!({ "name": "tv_play", "description": "Play a media URL fullscreen on Pi TV via mpv.", "parameters": { "url": { "type": "string" } } }),
-        json!({ "name": "tv_stop", "description": "Stop fullscreen media playback on Pi TV.", "parameters": {} }),
+        json!({ "name": "tv_speak", "description": "Speak text aloud on this node's speaker.", "parameters": { "text": { "type": "string" } } }),
+        json!({ "name": "tv_calm", "description": "Stop speech/audio and dismiss any active card on this node.", "parameters": {} }),
+    ]
+}
+
+pub fn media_tool_decls() -> Vec<Value> {
+    vec![
+        json!({ "name": "tv_play", "description": "Play a media URL fullscreen via mpv.", "parameters": { "url": { "type": "string" } } }),
+        json!({ "name": "tv_stop", "description": "Stop fullscreen media playback.", "parameters": {} }),
+        json!({ "name": "tv_play_pause", "description": "Toggle play/pause on media playback.", "parameters": {} }),
+        json!({ "name": "tv_pause", "description": "Pause media playback.", "parameters": {} }),
+        json!({ "name": "tv_resume", "description": "Resume media playback.", "parameters": {} }),
+        json!({ "name": "tv_mute", "description": "Toggle mute on media playback.", "parameters": {} }),
+        json!({ "name": "tv_volume_up", "description": "Increase media volume.", "parameters": {} }),
+        json!({ "name": "tv_volume_down", "description": "Decrease media volume.", "parameters": {} }),
+        json!({ "name": "tv_status", "description": "Get media playback status.", "parameters": {} }),
+    ]
+}
+
+pub fn display_tool_decls() -> Vec<Value> {
+    vec![
         json!({
             "name": "tv_show_card",
-            "description": "Show an ephemeral minimal card on Pi TV's Wayland display (auto-dismisses after ttlSecs).",
+            "description": "Show an ephemeral minimal card on this node's display (auto-dismisses after ttlSecs).",
             "parameters": {
                 "kind": { "type": "string" },
                 "title": { "type": "string" },
                 "body": { "type": "string" },
                 "items": { "type": "array" },
+                "state": { "type": "string" },
+                "source": { "type": "string" },
                 "ttlSecs": { "type": "integer" }
             }
         }),
-        json!({ "name": "tv_clear_card", "description": "Dismiss any active card on Pi TV's display.", "parameters": {} }),
+        json!({ "name": "tv_clear_card", "description": "Dismiss any active card on this node's display.", "parameters": {} }),
     ]
 }
 
+pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, Option<ToolExecutor>) {
+    let has = |name: &str| features.iter().any(|f| f == name);
+    let mut decls = Vec::new();
+    let has_mac = has("mac") || (has("shell") && cfg!(target_os = "macos"));
+    let has_speaker = has("speaker") || has("audio") || has("tv");
+    let has_media = has("media") || has("tv");
+    let has_display = has("display") || has("tv");
+    let has_led = has("led") || has("edge");
+
+    if has_mac {
+        decls.extend(mac_tool_decls());
+    }
+    if has_speaker {
+        decls.extend(speaker_tool_decls());
+    }
+    if has_media {
+        decls.extend(media_tool_decls());
+    }
+    if has_display {
+        decls.extend(display_tool_decls());
+    }
+    if has_led {
+        decls.extend(edge_tool_decls());
+    }
+
+    if decls.is_empty() {
+        return (decls, None);
+    }
+
+    let mac_exec = if has_mac { Some(mac_tool_executor()) } else { None };
+    let tv_exec = if has_speaker || has_media || has_display {
+        Some(tv_tool_executor(cfg))
+    } else {
+        None
+    };
+    let led_exec = if has_led { Some(edge_tool_executor()) } else { None };
+
+    let exec: ToolExecutor = Arc::new(move |name, args| {
+        let mac_exec = mac_exec.clone();
+        let tv_exec = tv_exec.clone();
+        let led_exec = led_exec.clone();
+        Box::pin(async move {
+            if name.starts_with("mac_") {
+                if let Some(e) = mac_exec {
+                    return e(name, args).await;
+                }
+            } else if name.starts_with("tv_") {
+                if let Some(e) = tv_exec {
+                    return e(name, args).await;
+                }
+            } else if name.starts_with("echo_") {
+                if let Some(e) = led_exec {
+                    return e(name, args).await;
+                }
+            }
+            Err(format!("Unsupported tool on this node: {name}"))
+        })
+    });
+    (decls, Some(exec))
+}
+
+#[allow(dead_code)]
+pub fn tv_tool_decls() -> Vec<Value> {
+    let mut decls = Vec::new();
+    decls.extend(speaker_tool_decls());
+    decls.extend(media_tool_decls());
+    decls.extend(display_tool_decls());
+    decls
+}
+
 pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     Arc::new(move |name, args| {
         let cfg = cfg.clone();
+        let http = http.clone();
         Box::pin(async move {
             match name.as_str() {
                 "tv_speak" => {
@@ -136,10 +232,12 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                 }
                 "tv_calm" => {
                     stop_local_audio().await;
-                    let _ = reqwest_tv_card_post("/card/clear", &json!({})).await;
+                    let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
                     Ok(json!({ "calmed": true }))
                 }
                 "tv_play" => {
+                    stop_local_audio().await;
+                    let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
                     play_media_url(url).await?;
                     Ok(json!({ "playing": url }))
@@ -148,12 +246,18 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                     stop_local_media().await;
                     Ok(json!({ "stopped": true }))
                 }
+                "tv_play_pause" | "tv_pause" | "tv_resume" | "tv_mute" | "tv_volume_up"
+                | "tv_volume_down" => {
+                    let action = name.strip_prefix("tv_").unwrap_or("play_pause");
+                    mpv_control(action).await
+                }
+                "tv_status" => Ok(mpv_status().await),
                 "tv_show_card" => {
-                    reqwest_tv_card_post("/card", &args).await?;
+                    post_tv_card(&http, "/card", &args).await?;
                     Ok(json!({ "shown": true }))
                 }
                 "tv_clear_card" => {
-                    reqwest_tv_card_post("/card/clear", &json!({})).await?;
+                    post_tv_card(&http, "/card/clear", &json!({})).await?;
                     Ok(json!({ "cleared": true }))
                 }
                 other => Err(format!("Unknown TV tool: {other}")),
@@ -162,19 +266,18 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
     })
 }
 
-async fn reqwest_tv_card_post(path: &str, body: &Value) -> Result<(), String> {
+async fn post_tv_card(http: &reqwest::Client, path: &str, body: &Value) -> Result<(), String> {
     let base = std::env::var("MAYPHUS_TV_CARD_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:9131".into());
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let payload = body.to_string();
-    let status = Command::new("curl")
-        .args(["-fsS", "-X", "POST", "-H", "Content-Type: application/json", "-d", &payload, &url])
-        .stdout(std::process::Stdio::null())
-        .status()
+    let res = http
+        .post(&url)
+        .json(body)
+        .send()
         .await
-        .map_err(|e| format!("tv card post: {e}"))?;
-    if !status.success() {
-        return Err(format!("tv card request failed: {url}"));
+        .map_err(|e| format!("tv card post {url}: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("tv card request failed ({}): {url}", res.status()));
     }
     Ok(())
 }

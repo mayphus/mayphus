@@ -19,10 +19,7 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tools::{
-    edge_tool_decls, edge_tool_executor, mac_tool_decls, mac_tool_executor, tv_tool_decls,
-    tv_tool_executor,
-};
+use tools::tools_for_features;
 use tracing::{info, warn};
 
 #[tokio::main]
@@ -43,13 +40,17 @@ async fn main() {
         .init();
 
     let mut config = NodeConfig::from_env();
-    let mode = std::env::var("MAYPHUS_MODE").unwrap_or_default();
-    let is_mac = std::env::args().any(|a| a == "--mac") || mode == "mac";
-    let is_tv = std::env::args().any(|a| a == "--tv") || mode == "tv";
-    let edge_mode = std::env::args().any(|a| a == "--edge")
-        || std::env::var("MAYPHUS_EDGE_AUDIO").as_deref() == Ok("1");
+    let has_nonempty_env = |key: &str| {
+        std::env::var(key)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let edge_io = std::env::var("MAYPHUS_EDGE_AUDIO").as_deref() == Ok("1")
+        || has_nonempty_env("MAYPHUS_EVDEV_PATH")
+        || has_nonempty_env("MAYPHUS_WAKE_CMD")
+        || has_nonempty_env("MAYPHUS_LED_RING_PATH");
 
-    if edge_mode {
+    if edge_io {
         let local_addr = config.listen_addr.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -57,29 +58,14 @@ async fn main() {
         });
     }
 
-    let (tools, exec): (Vec<Value>, Option<ToolExecutor>) = if is_mac {
-        if config.node_id == "mayphus-node" {
-            config.node_id = "macbook".into();
-        }
-        (mac_tool_decls(), Some(mac_tool_executor()))
-    } else if is_tv {
-        if config.node_id == "mayphus-node" {
-            config.node_id = "pi-tv".into();
-        }
-        let cfg_clone = config.clone();
-        (tv_tool_decls(), Some(tv_tool_executor(cfg_clone)))
-    } else if edge_mode
-        && std::env::var("MAYPHUS_LED_RING_PATH")
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
+    if has_nonempty_env("MAYPHUS_LED_RING_PATH")
+        && !config.features.iter().any(|f| f == "led")
     {
-        if config.node_id == "mayphus-node" {
-            config.node_id = "echo-dot".into();
-        }
-        (edge_tool_decls(), Some(edge_tool_executor()))
-    } else {
-        (vec![], None)
-    };
+        config.features.push("led".to_string());
+    }
+
+    let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
+        tools_for_features(&config.features, config.clone());
 
     if let Err(err) = run_node_with_tools(config, tools, exec).await {
         eprintln!("mayphus-node fatal error: {err}");
@@ -290,7 +276,7 @@ async fn watch_edge_io(listen_addr: &str) {
         .filter(|s| !s.is_empty());
 
     if evdev_path.trim().is_empty() && wake_cmd.is_none() {
-        info!("mayphus-node --edge active (no evdev/wake configured; voice endpoint at {ws_url})");
+        info!("mayphus-node edge I/O active (no evdev/wake configured; voice endpoint at {ws_url})");
         return;
     }
 
