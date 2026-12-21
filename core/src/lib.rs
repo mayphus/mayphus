@@ -10,6 +10,7 @@ pub mod http;
 pub mod jobs;
 pub mod mesh;
 pub mod node;
+pub mod rsi;
 pub mod scm;
 pub mod store;
 pub mod voice;
@@ -62,6 +63,7 @@ pub async fn run_node_with_tools(
     run_peer_connectors(state.clone()).await;
     spawn_scm_scheduler(state.clone());
     automation::spawn_automation_engine(state.clone());
+    rsi::spawn_rsi_scheduler(state.clone());
     #[cfg(feature = "jobs")]
     jobs::spawn_job_worker(state.clone());
 

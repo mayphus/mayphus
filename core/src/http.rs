@@ -7,9 +7,10 @@ use crate::mesh::{
     broadcast_and_sync_memories, broadcast_brain_updated, broadcast_memory_updated, handle_mesh_ws,
 };
 use crate::node::{
-    check_node_gate, constant_time_eq, extract_bearer, is_authorized, reload_brain, scm_ctx,
-    unauthorized_response, AppState,
+    check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms, reload_brain,
+    scm_ctx, unauthorized_response, AppState,
 };
+use crate::rsi::{evaluate_scm_candidate, rollback_last_evolution, run_reflection_cycle};
 use crate::scm::{
     eval_scm_block_with_prog, eval_scm_string_with_prog, save_mayphus_scm, scm_rev_hash, Sexp, Val,
 };
@@ -86,6 +87,11 @@ pub struct ScmWriteRequest {
 }
 
 #[derive(Deserialize)]
+pub struct RsiEvalRequest {
+    pub proposal: String,
+}
+
+#[derive(Deserialize)]
 pub struct ScmEvalRequest {
     pub code: String,
 }
@@ -116,6 +122,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules", get(handle_rules))
         .route("/api/scm", get(handle_scm_read).post(handle_scm_write))
         .route("/api/scm/eval", post(handle_scm_eval))
+        .route("/api/rsi/status", get(handle_rsi_status))
+        .route("/api/rsi/eval", post(handle_rsi_eval))
+        .route("/api/rsi/reflect", post(handle_rsi_reflect))
+        .route("/api/rsi/rollback", post(handle_rsi_rollback))
         .route("/api/memory", get(handle_memory_read).post(handle_memory_write))
         .route("/api/memory/sync", post(handle_memory_sync))
         .route("/api/nodes", get(handle_nodes))
@@ -240,16 +250,22 @@ async fn handle_decision_resolve(
 
 async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     let peer_count = state.peers.read().await.len();
-    let (brain_rev, auto_rules_count, gates_count) = {
+    let (brain_rev, auto_rules_count, gates_count, reflexes_count) = {
         let brain = state.brain.read().await;
         (
             brain.rev.clone(),
             brain.program.auto_rules.len(),
             brain.program.gates.len(),
+            brain.program.reflexes.len(),
         )
     };
     let diag = state.diagnostics.read().await.clone();
     let memories_count = state.store.count_memories().unwrap_or(0);
+    let since_24h = now_unix_ms().saturating_sub(86_400_000);
+    let (episodes_24h, avg_friction_24h) = state
+        .store
+        .recent_episode_summary(since_24h)
+        .unwrap_or((0, 0.0));
     #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
     let mut payload = json!({
         "ok": true,
@@ -268,7 +284,10 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "phoneCallActive": diag.phone_call_active,
         "autoRulesCount": auto_rules_count,
         "gatesCount": gates_count,
+        "reflexesCount": reflexes_count,
         "memoriesCount": memories_count,
+        "episodes24h": episodes_24h,
+        "avgFriction24h": avg_friction_24h,
         "lastAutomationRuns": diag.last_automation_runs,
     });
     #[cfg(feature = "jobs")]
@@ -336,6 +355,80 @@ async fn handle_scm_eval(
     let prog = state.brain.read().await.program.clone();
     match eval_scm_string_with_prog(&prog, &req.code, &ctx).await {
         Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_rsi_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let (rev, policy) = {
+        let brain = state.brain.read().await;
+        (brain.rev.clone(), brain.program.rsi.clone())
+    };
+    let since_24h = now_unix_ms().saturating_sub(86_400_000);
+    let (episodes_24h, avg_friction_24h) = state
+        .store
+        .recent_episode_summary(since_24h)
+        .unwrap_or((0, 0.0));
+    let rev_stats = state.store.brain_rev_stats(&rev).ok();
+    let evolutions = state.store.list_evolutions(20).unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "brainRev": rev,
+            "policy": policy,
+            "episodes24h": episodes_24h,
+            "avgFriction24h": avg_friction_24h,
+            "revStats": rev_stats,
+            "evolutions": evolutions,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_rsi_eval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RsiEvalRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let custom = state.brain.read().await.custom_source.clone();
+    let since_48h = now_unix_ms().saturating_sub(2 * 86_400_000);
+    let recent_eps = state.store.list_episodes(since_48h, 100).unwrap_or_default();
+    let report = evaluate_scm_candidate(&custom, &req.proposal, &recent_eps);
+    (StatusCode::OK, Json(json!({ "ok": true, "eval": report }))).into_response()
+}
+
+async fn handle_rsi_reflect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match run_reflection_cycle(&state, true).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_rsi_rollback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match rollback_last_evolution(&state).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
     }
 }

@@ -104,6 +104,13 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
     if let Some(pending) = health.get("pendingDecisions").and_then(|v| v.as_u64()) {
         counts.push_str(&format!("   pending_decisions: {pending}"));
     }
+    if let Some(eps) = health.get("episodes24h").and_then(|v| v.as_u64()) {
+        let fric = health
+            .get("avgFriction24h")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        counts.push_str(&format!("   episodes(24h): {eps} (friction {fric:.2})"));
+    }
     out.push_str(&counts);
     out.push('\n');
 
@@ -215,6 +222,30 @@ pub async fn run_status_cli(arg_url: Option<&str>) -> Result<(), String> {
     };
 
     print!("{}", format_fleet_status(&health, &nodes, &base, now_ms()));
+    Ok(())
+}
+
+pub fn run_eval_cli(proposal_path: Option<&str>) -> Result<(), String> {
+    let cfg = mayphus_core::config::NodeConfig::from_env();
+    let current = mayphus_core::scm::read_custom_scm_source(&cfg.data_dir);
+    let since_48h = mayphus_core::node::now_unix_ms().saturating_sub(2 * 86_400_000);
+    let recent_eps = mayphus_core::store::NodeStore::open(&cfg.data_dir)
+        .ok()
+        .and_then(|s| s.list_episodes(since_48h, 100).ok())
+        .unwrap_or_default();
+    let (base_for_eval, proposal) = match proposal_path {
+        Some(p) => (
+            current.as_str(),
+            std::fs::read_to_string(p).map_err(|e| format!("read {p}: {e}"))?,
+        ),
+        // With no proposal file, verify the currently loaded brain's safety & reflex invariants.
+        None => (current.as_str(), "(fact _eval_check true)".to_string()),
+    };
+    let report = mayphus_core::rsi::evaluate_scm_candidate(base_for_eval, &proposal, &recent_eps);
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    if !report.passed {
+        return Err("evaluation failed".into());
+    }
     Ok(())
 }
 

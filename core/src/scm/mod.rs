@@ -106,6 +106,40 @@ pub struct ScmReflex {
     pub body: Vec<Sexp>,
 }
 
+pub const IMMUTABLE_AUTO_APPLY_ALLOWLIST: &[&str] = &["prompt", "reflex", "fact", "principle"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScmRsiPolicy {
+    pub window_start_hour: u8,
+    pub window_end_hour: u8,
+    pub min_episodes: usize,
+    pub max_proposals_per_day: usize,
+    pub rollback_error_delta: f64,
+    pub auto_apply_heads: Vec<String>,
+    pub require_decision_heads: Vec<String>,
+}
+
+impl Default for ScmRsiPolicy {
+    fn default() -> Self {
+        Self {
+            window_start_hour: 2,
+            window_end_hour: 5,
+            min_episodes: 5,
+            max_proposals_per_day: 2,
+            rollback_error_delta: 0.15,
+            auto_apply_heads: IMMUTABLE_AUTO_APPLY_ALLOWLIST
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            require_decision_heads: vec!["rule", "tool", "on", "every", "code"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScmProgram {
     pub rules: Vec<LifeRule>,
@@ -118,6 +152,7 @@ pub struct ScmProgram {
     pub auto_rules: Vec<ScmRule>,
     pub gates: Vec<ScmGate>,
     pub reflexes: Vec<ScmReflex>,
+    pub rsi: ScmRsiPolicy,
     pub quiet_hours: Option<(u16, u16)>,
     pub defs: Vec<Sexp>,
     pub raw_source: String,
@@ -510,6 +545,81 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
                 }
             }
         }
+        "rsi" if items.len() >= 2 => {
+            for clause in &items[1..] {
+                let Sexp::List(sub) = clause else {
+                    continue;
+                };
+                let Some(Sexp::Atom(k)) = sub.first() else {
+                    continue;
+                };
+                match k.as_str() {
+                    "window-hours" => {
+                        if let (
+                            Some(Sexp::Atom(s) | Sexp::Str(s)),
+                            Some(Sexp::Atom(e) | Sexp::Str(e)),
+                        ) = (sub.get(1), sub.get(2))
+                        {
+                            if let (Ok(sh), Ok(eh)) = (s.parse::<u8>(), e.parse::<u8>()) {
+                                prog.rsi.window_start_hour = sh.min(23);
+                                prog.rsi.window_end_hour = eh.min(24);
+                            }
+                        }
+                    }
+                    "min-episodes" => {
+                        if let Some(Sexp::Atom(n) | Sexp::Str(n)) = sub.get(1) {
+                            if let Ok(v) = n.parse::<usize>() {
+                                prog.rsi.min_episodes = v.max(1);
+                            }
+                        }
+                    }
+                    "max-proposals-per-day" => {
+                        if let Some(Sexp::Atom(n) | Sexp::Str(n)) = sub.get(1) {
+                            if let Ok(v) = n.parse::<usize>() {
+                                prog.rsi.max_proposals_per_day = v;
+                            }
+                        }
+                    }
+                    "rollback-error-delta" => {
+                        if let Some(Sexp::Atom(n) | Sexp::Str(n)) = sub.get(1) {
+                            if let Ok(v) = n.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    prog.rsi.rollback_error_delta = v.clamp(0.01, 1.0);
+                                }
+                            }
+                        }
+                    }
+                    "auto-apply" => {
+                        // Layer 0 SAVER safety floor: never allow autonomous promotion of unsafe heads.
+                        let mut filtered = Vec::new();
+                        for h in &sub[1..] {
+                            if let Sexp::Atom(name) | Sexp::Str(name) = h {
+                                if IMMUTABLE_AUTO_APPLY_ALLOWLIST.contains(&name.as_str())
+                                    && !filtered.contains(name)
+                                {
+                                    filtered.push(name.clone());
+                                }
+                            }
+                        }
+                        prog.rsi.auto_apply_heads = filtered;
+                    }
+                    "require-decision" => {
+                        let mut list = Vec::new();
+                        for h in &sub[1..] {
+                            if let Sexp::Atom(name) | Sexp::Str(name) = h {
+                                if !list.contains(name) {
+                                    list.push(name.clone());
+                                }
+                            }
+                        }
+                        if !list.is_empty() {
+                            prog.rsi.require_decision_heads = list;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         "rule" => {
             if let [_, Sexp::Atom(id), Sexp::Str(desc)] = items.as_slice() {
                 rules.insert(
@@ -856,6 +966,19 @@ pub fn match_reflex<'a>(prog: &'a ScmProgram, utterance: &str) -> Option<&'a Scm
     prog.reflexes
         .iter()
         .find(|r| r.patterns.iter().any(|p| p == &norm))
+}
+
+pub fn parse_top_level_heads(proposal: &str) -> Result<Vec<String>, String> {
+    let exprs = parse_sexp(proposal)?;
+    let mut heads = Vec::new();
+    for expr in &exprs {
+        if let Some((head, _)) = form_head_and_key(expr) {
+            heads.push(head.to_string());
+        } else {
+            return Err("top-level form must be a list starting with a symbol".into());
+        }
+    }
+    Ok(heads)
 }
 
 const ALLOWED_EVOLUTION_HEADS: &[&str] = &[
@@ -2232,5 +2355,23 @@ mod tests {
             Some("tv-play-pause")
         );
         assert!(match_reflex(&prog, "please do not pause the tv right now").is_none());
+    }
+
+    #[test]
+    fn parses_rsi_policy_and_enforces_immutable_auto_apply_floor() {
+        let prog = parse_program(DEFAULT_MAYPHUS_SCM);
+        assert_eq!(prog.rsi.window_start_hour, 2);
+        assert_eq!(prog.rsi.window_end_hour, 5);
+        assert_eq!(prog.rsi.min_episodes, 5);
+        assert_eq!(prog.rsi.max_proposals_per_day, 2);
+        assert!(prog.prompts.contains_key("evolve"));
+        assert!(prog.rsi.auto_apply_heads.contains(&"prompt".to_string()));
+        assert!(prog.rsi.auto_apply_heads.contains(&"reflex".to_string()));
+
+        // Attempting to promote `gate`, `rule`, or `tool` into auto-apply must be stripped.
+        let malicious = parse_program(
+            "(rsi (auto-apply prompt gate rule tool rsi define reflex))",
+        );
+        assert_eq!(malicious.rsi.auto_apply_heads, vec!["prompt", "reflex"]);
     }
 }

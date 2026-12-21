@@ -538,6 +538,9 @@ async fn execute_claimed_job(state: &crate::node::AppState, job: JobRecord) {
                     Ok(_) => {
                         let rev = crate::node::reload_brain(state).await;
                         crate::voice::sync_brain_to_peers(state, &rev).await;
+                        if let Some(evo_id) = payload.get("evolutionId").and_then(|v| v.as_i64()) {
+                            let _ = state.store.update_evolution_status(evo_id, "applied", None);
+                        }
                         let _ = state
                             .jobs
                             .record_step(job.id, "scm_evolution", "ok", &format!("applied rev={rev}"));

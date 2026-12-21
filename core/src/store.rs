@@ -21,6 +21,110 @@ pub struct MemoryRecord {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct EpisodeInput {
+    pub brain_rev: String,
+    pub node_id: String,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub tools_json: String,
+    pub tool_errors: u32,
+    pub reflex_id: Option<String>,
+    pub interrupted: bool,
+    pub latency_ms: u64,
+    pub friction_score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeRecord {
+    pub id: i64,
+    pub brain_rev: String,
+    pub node_id: String,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub tools_json: String,
+    pub tool_errors: u32,
+    pub reflex_id: Option<String>,
+    pub interrupted: bool,
+    pub latency_ms: u64,
+    pub friction_score: f64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevStats {
+    pub brain_rev: String,
+    pub episodes: usize,
+    pub avg_friction: f64,
+    pub tool_error_rate: f64,
+    pub interruption_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewEvolutionRecord {
+    pub parent_rev: String,
+    pub candidate_rev: String,
+    pub layer: String,
+    pub trigger_summary: String,
+    pub proposal: String,
+    pub snapshot_before: String,
+    pub eval_passed: bool,
+    pub eval_report: String,
+    pub status: String,
+    pub baseline_friction: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvolutionRecord {
+    pub id: i64,
+    pub parent_rev: String,
+    pub candidate_rev: String,
+    pub layer: String,
+    pub trigger_summary: String,
+    pub proposal: String,
+    pub snapshot_before: String,
+    pub eval_passed: bool,
+    pub eval_report: String,
+    pub status: String,
+    pub baseline_friction: f64,
+    pub post_friction: Option<f64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+pub fn compute_friction_score(
+    tool_errors: u32,
+    interrupted: bool,
+    latency_ms: u64,
+    user_text: &str,
+) -> f64 {
+    let mut score = 0.0f64;
+    score += 0.45 * (tool_errors.min(2) as f64);
+    if interrupted {
+        score += 0.25;
+    }
+    if latency_ms > 5_000 {
+        score += 0.15;
+    }
+    let lower = user_text.to_lowercase();
+    const CORRECTION_CUES: &[&str] = &[
+        "not that",
+        "that's wrong",
+        "wrong",
+        "no, ",
+        "不对",
+        "错了",
+        "不是那个",
+    ];
+    if CORRECTION_CUES.iter().any(|cue| lower.contains(cue)) {
+        score += 0.25;
+    }
+    score.clamp(0.0, 1.0)
+}
+
 pub struct NodeStore {
     conn: Mutex<Connection>,
     memory_path: PathBuf,
@@ -69,6 +173,39 @@ impl NodeStore {
                value TEXT NOT NULL,
                updated_at_ms INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS episodes (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               brain_rev TEXT NOT NULL,
+               node_id TEXT NOT NULL,
+               user_text TEXT NOT NULL,
+               assistant_text TEXT NOT NULL,
+               tools_json TEXT NOT NULL DEFAULT '[]',
+               tool_errors INTEGER NOT NULL DEFAULT 0,
+               reflex_id TEXT,
+               interrupted INTEGER NOT NULL DEFAULT 0,
+               latency_ms INTEGER NOT NULL DEFAULT 0,
+               friction_score REAL NOT NULL DEFAULT 0.0,
+               created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_episodes_rev ON episodes(brain_rev, id);
+             CREATE INDEX IF NOT EXISTS idx_episodes_ts ON episodes(created_at_ms);
+             CREATE TABLE IF NOT EXISTS evolution_archive (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               parent_rev TEXT NOT NULL,
+               candidate_rev TEXT NOT NULL,
+               layer TEXT NOT NULL,
+               trigger_summary TEXT NOT NULL,
+               proposal TEXT NOT NULL,
+               snapshot_before TEXT NOT NULL,
+               eval_passed INTEGER NOT NULL,
+               eval_report TEXT NOT NULL,
+               status TEXT NOT NULL,
+               baseline_friction REAL NOT NULL DEFAULT 0.0,
+               post_friction REAL,
+               created_at_ms INTEGER NOT NULL,
+               updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_evo_status ON evolution_archive(status, id);
              CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                note, content='memories', content_rowid='id', tokenize='unicode61'
              );
@@ -526,6 +663,249 @@ impl NodeStore {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn record_episode(&self, ep: &EpisodeInput) -> Result<i64, String> {
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO episodes (brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                ep.brain_rev,
+                ep.node_id,
+                ep.user_text,
+                ep.assistant_text,
+                ep.tools_json,
+                ep.tool_errors as i64,
+                ep.reflex_id,
+                if ep.interrupted { 1i64 } else { 0i64 },
+                ep.latency_ms as i64,
+                ep.friction_score,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_episodes(&self, since_ms: i64, limit: usize) -> Result<Vec<EpisodeRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms
+                 FROM episodes WHERE created_at_ms >= ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms, limit.min(500) as i64], row_to_episode)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn list_friction_episodes(
+        &self,
+        since_ms: i64,
+        min_friction: f64,
+        limit: usize,
+    ) -> Result<Vec<EpisodeRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms
+                 FROM episodes WHERE created_at_ms >= ?1 AND friction_score >= ?2
+                 ORDER BY friction_score DESC, id DESC LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![since_ms, min_friction, limit.min(200) as i64],
+                row_to_episode,
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn brain_rev_stats(&self, brain_rev: &str) -> Result<RevStats, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let (count, avg_f, err_cnt, int_cnt): (i64, f64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(AVG(friction_score), 0.0),
+                        COALESCE(SUM(CASE WHEN tool_errors > 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN interrupted != 0 THEN 1 ELSE 0 END), 0)
+                 FROM episodes WHERE brain_rev = ?1",
+                params![brain_rev],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let n = count.max(0) as usize;
+        let denom = if n == 0 { 1.0 } else { n as f64 };
+        Ok(RevStats {
+            brain_rev: brain_rev.to_string(),
+            episodes: n,
+            avg_friction: avg_f,
+            tool_error_rate: (err_cnt as f64) / denom,
+            interruption_rate: (int_cnt as f64) / denom,
+        })
+    }
+
+    pub fn recent_episode_summary(&self, since_ms: i64) -> Result<(usize, f64), String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let (count, avg_f): (i64, f64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(AVG(friction_score), 0.0)
+                 FROM episodes WHERE created_at_ms >= ?1",
+                params![since_ms],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((count.max(0) as usize, avg_f))
+    }
+
+    pub fn prune_old_episodes(&self, keep_last: usize) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY id DESC LIMIT ?1)",
+                params![keep_last as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
+    pub fn record_evolution(&self, rec: &NewEvolutionRecord) -> Result<i64, String> {
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO evolution_archive (parent_rev, candidate_rev, layer, trigger_summary, proposal, snapshot_before, eval_passed, eval_report, status, baseline_friction, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                rec.parent_rev,
+                rec.candidate_rev,
+                rec.layer,
+                rec.trigger_summary,
+                rec.proposal,
+                rec.snapshot_before,
+                if rec.eval_passed { 1i64 } else { 0i64 },
+                rec.eval_report,
+                rec.status,
+                rec.baseline_friction,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_evolutions(&self, limit: usize) -> Result<Vec<EvolutionRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, parent_rev, candidate_rev, layer, trigger_summary, proposal, snapshot_before, eval_passed, eval_report, status, baseline_friction, post_friction, created_at_ms, updated_at_ms
+                 FROM evolution_archive ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.min(200) as i64], row_to_evolution)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn latest_applied_evolution(&self) -> Result<Option<EvolutionRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, parent_rev, candidate_rev, layer, trigger_summary, proposal, snapshot_before, eval_passed, eval_report, status, baseline_friction, post_friction, created_at_ms, updated_at_ms
+                 FROM evolution_archive WHERE status = 'applied' ORDER BY id DESC LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map([], row_to_evolution)
+            .map_err(|e| e.to_string())?;
+        rows.next()
+            .transpose()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn update_evolution_status(
+        &self,
+        id: i64,
+        status: &str,
+        post_friction: Option<f64>,
+    ) -> Result<(), String> {
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        match post_friction {
+            Some(pf) => {
+                conn.execute(
+                    "UPDATE evolution_archive SET status = ?1, post_friction = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![status, pf, now, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute(
+                    "UPDATE evolution_archive SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![status, now, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn count_evolutions_since(&self, since_ms: i64) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM evolution_archive WHERE created_at_ms >= ?1 AND status IN ('applied', 'pending_decision')",
+                params![since_ms],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
+    }
+}
+
+fn row_to_episode(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRecord> {
+    Ok(EpisodeRecord {
+        id: r.get(0)?,
+        brain_rev: r.get(1)?,
+        node_id: r.get(2)?,
+        user_text: r.get(3)?,
+        assistant_text: r.get(4)?,
+        tools_json: r.get(5)?,
+        tool_errors: r.get::<_, i64>(6)?.max(0) as u32,
+        reflex_id: r.get(7)?,
+        interrupted: r.get::<_, i64>(8)? != 0,
+        latency_ms: r.get::<_, i64>(9)?.max(0) as u64,
+        friction_score: r.get(10)?,
+        created_at_ms: r.get(11)?,
+    })
+}
+
+fn row_to_evolution(r: &rusqlite::Row<'_>) -> rusqlite::Result<EvolutionRecord> {
+    Ok(EvolutionRecord {
+        id: r.get(0)?,
+        parent_rev: r.get(1)?,
+        candidate_rev: r.get(2)?,
+        layer: r.get(3)?,
+        trigger_summary: r.get(4)?,
+        proposal: r.get(5)?,
+        snapshot_before: r.get(6)?,
+        eval_passed: r.get::<_, i64>(7)? != 0,
+        eval_report: r.get(8)?,
+        status: r.get(9)?,
+        baseline_friction: r.get(10)?,
+        post_friction: r.get(11)?,
+        created_at_ms: r.get(12)?,
+        updated_at_ms: r.get(13)?,
+    })
 }
 
 fn build_fts_query(raw: &str) -> Option<String> {
@@ -690,6 +1070,65 @@ mod tests {
             store.search_messages("third", 5).expect("fts msg").len(),
             1
         );
+
+        // Friction scoring, episodes, rev stats, and evolution_archive lifecycle.
+        assert!((compute_friction_score(0, false, 1200, "hello") - 0.0).abs() < 1e-6);
+        assert!(compute_friction_score(1, true, 6000, "no, wrong light") >= 0.99);
+        store
+            .record_episode(&EpisodeInput {
+                brain_rev: "revA".into(),
+                node_id: "pb62".into(),
+                user_text: "turn on lamp".into(),
+                assistant_text: "ok".into(),
+                tools_json: "[]".into(),
+                tool_errors: 0,
+                reflex_id: None,
+                interrupted: false,
+                latency_ms: 900,
+                friction_score: 0.0,
+            })
+            .expect("ep1");
+        store
+            .record_episode(&EpisodeInput {
+                brain_rev: "revA".into(),
+                node_id: "pb62".into(),
+                user_text: "wrong, turn off desk lamp".into(),
+                assistant_text: "sorry".into(),
+                tools_json: "[{\"name\":\"ha_service\",\"ok\":false}]".into(),
+                tool_errors: 1,
+                reflex_id: None,
+                interrupted: true,
+                latency_ms: 6000,
+                friction_score: 0.9,
+            })
+            .expect("ep2");
+        let stats = store.brain_rev_stats("revA").expect("rev stats");
+        assert_eq!(stats.episodes, 2);
+        assert!((stats.avg_friction - 0.45).abs() < 1e-6);
+        assert_eq!(store.list_friction_episodes(0, 0.5, 10).unwrap().len(), 1);
+        assert_eq!(store.prune_old_episodes(1).unwrap(), 1);
+        assert_eq!(store.list_episodes(0, 10).unwrap().len(), 1);
+
+        let evo_id = store
+            .record_evolution(&NewEvolutionRecord {
+                parent_rev: "rev0".into(),
+                candidate_rev: "revA".into(),
+                layer: "auto_apply".into(),
+                trigger_summary: "test".into(),
+                proposal: "(fact x 1)".into(),
+                snapshot_before: "".into(),
+                eval_passed: true,
+                eval_report: "{}".into(),
+                status: "applied".into(),
+                baseline_friction: 0.2,
+            })
+            .expect("record evo");
+        assert_eq!(store.latest_applied_evolution().unwrap().unwrap().id, evo_id);
+        assert_eq!(store.count_evolutions_since(0).unwrap(), 1);
+        store
+            .update_evolution_status(evo_id, "rolled_back", Some(0.6))
+            .expect("rollback status");
+        assert!(store.latest_applied_evolution().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

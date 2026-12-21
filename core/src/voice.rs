@@ -9,10 +9,10 @@ use crate::node::{
 };
 use crate::scm::{
     build_voice_instructions_with_context, eval_scm_block_with_prog, eval_scm_string_with_prog,
-    eval_scm_tool_with_prog, format_local_time, match_reflex, merge_scm_evolution,
-    push_scm_to_peer, remove_top_level_form, save_mayphus_scm, scm_rev_hash,
-    upsert_top_level_form, ScmProgram, ScmTool,
+    eval_scm_tool_with_prog, format_local_time, match_reflex, push_scm_to_peer,
+    remove_top_level_form, save_mayphus_scm, upsert_top_level_form, ScmProgram, ScmTool,
 };
+use crate::store::EpisodeInput;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -982,6 +982,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut showed_tool_card_this_turn = false;
         let mut reflex_fired_this_turn = false;
         let mut pending_go_away_resume = false;
+        let mut turn_tools: Vec<Value> = Vec::new();
+        let mut turn_tool_errors: u32 = 0;
+        let mut turn_interrupted = false;
+        let mut turn_reflex_id: Option<String> = None;
+        let mut turn_started_at: Option<tokio::time::Instant> = None;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
         let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
@@ -1026,7 +1031,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         tracing::info!("ignored cancelled voice tool call: {name} ({call_id})");
                         continue;
                     }
-                    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    let ok = res.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                    turn_tools.push(json!({ "name": name, "ok": ok }));
+                    if !ok {
+                        turn_tool_errors = turn_tool_errors.saturating_add(1);
+                    }
+                    if ok {
                         tracing::info!("voice tool call: {name} -> ok");
                         #[cfg(feature = "copilot")]
                         if name == "copilot_stop" {
@@ -1211,6 +1221,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         assistant_buf.clear();
                         tts_started = false;
                         reflex_fired_this_turn = false;
+                        turn_interrupted = true;
                         let _ = c_tx
                             .send(Message::Text(
                                 json!({ "type": "tts_end", "interrupted": true })
@@ -1225,6 +1236,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             .await;
                     }
                     if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
+                        if turn_started_at.is_none() && !txt.trim().is_empty() {
+                            turn_started_at = Some(tokio::time::Instant::now());
+                        }
                         user_buf.push_str(txt);
                         if !txt.trim().is_empty() {
                             let _ = c_tx
@@ -1237,6 +1251,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             if !reflex_fired_this_turn {
                                 if let Some(reflex) = match_reflex(&prog, &user_buf) {
                                     reflex_fired_this_turn = true;
+                                    turn_reflex_id = Some(reflex.id.clone());
                                     let rid = reflex.id.clone();
                                     let body = reflex.body.clone();
                                     let prog_bg = prog.clone();
@@ -1302,6 +1317,28 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         }
                         if !u.is_empty() || !a.is_empty() {
                             tracing::info!("voice turn: user={u:?} assistant={a:?}");
+                            let latency_ms = turn_started_at
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            let friction_score = crate::store::compute_friction_score(
+                                turn_tool_errors,
+                                turn_interrupted,
+                                latency_ms,
+                                &u,
+                            );
+                            let brain_rev = state.brain.read().await.rev.clone();
+                            let _ = state.store.record_episode(&EpisodeInput {
+                                brain_rev,
+                                node_id: state.config.node_id.clone(),
+                                user_text: u.clone(),
+                                assistant_text: a.clone(),
+                                tools_json: Value::Array(turn_tools.clone()).to_string(),
+                                tool_errors: turn_tool_errors,
+                                reflex_id: turn_reflex_id.clone(),
+                                interrupted: turn_interrupted,
+                                latency_ms,
+                                friction_score,
+                            });
                             session_turns
                                 .write()
                                 .await
@@ -1322,6 +1359,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         }
                         showed_tool_card_this_turn = false;
                         reflex_fired_this_turn = false;
+                        turn_tools.clear();
+                        turn_tool_errors = 0;
+                        turn_interrupted = false;
+                        turn_reflex_id = None;
+                        turn_started_at = None;
                         if tts_started {
                             tts_started = false;
                             let _ = c_tx
@@ -1436,6 +1478,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     client_reader.abort();
 
     let _ = state.store.prune_old_messages("general", 2000);
+    let _ = state.store.prune_old_episodes(2000);
 
     let transcript = session_turns.read().await.join("\n\n");
     let has_text_llm = !state.config.deepinfra_api_key.trim().is_empty()
@@ -1497,50 +1540,29 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             .await
             {
                 Ok(Some(candidate)) => {
-                    let merged = match merge_scm_evolution(&current_custom, &candidate) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            tracing::warn!("rejected invalid self-evolved mayphus.scm proposal: {err}");
-                            return;
-                        }
-                    };
-                    let next_rev = scm_rev_hash(&merged);
-                    if next_rev == current_rev {
-                        return;
-                    }
                     // Guard against concurrent edits made while the LLM was running.
                     if state_bg.brain.read().await.rev != current_rev {
                         tracing::warn!("skipped self-evolution: mayphus.scm changed concurrently");
                         return;
                     }
-                    #[cfg(feature = "jobs")]
-                    if std::env::var("MAYPHUS_SELF_EVOLVE_MODE")
-                        .unwrap_or_default()
-                        .trim()
-                        .eq_ignore_ascii_case("review")
+                    let since_48h = crate::node::now_unix_ms().saturating_sub(2 * 86_400_000);
+                    let recent_eps = state_bg.store.list_episodes(since_48h, 100).unwrap_or_default();
+                    let (_, baseline_friction) = state_bg
+                        .store
+                        .recent_episode_summary(since_48h)
+                        .unwrap_or((0, 0.0));
+                    let report =
+                        crate::rsi::evaluate_scm_candidate(&current_custom, &candidate, &recent_eps);
+                    if let Err(err) = crate::rsi::apply_or_stage_evolution(
+                        &state_bg,
+                        "post_session_voice",
+                        &candidate,
+                        &report,
+                        baseline_friction,
+                    )
+                    .await
                     {
-                        let payload = json!({
-                            "proposal": candidate,
-                            "summary": format!("Apply proposed mayphus.scm update?\n{candidate}")
-                        });
-                        let _ = state_bg.jobs.enqueue_job(
-                            "Review mayphus.scm evolution",
-                            "scm_evolution",
-                            &payload.to_string(),
-                            1,
-                        );
-                        tracing::info!("staged self-evolution proposal for human review");
-                        return;
-                    }
-                    match save_mayphus_scm(&state_bg.config.data_dir, &merged) {
-                        Ok(_) => {
-                            let rev = reload_brain(&state_bg).await;
-                            sync_brain_to_peers(&state_bg, &rev).await;
-                            tracing::info!("self-evolved mayphus.scm (merged rev={rev})");
-                        }
-                        Err(err) => {
-                            tracing::warn!("rejected invalid self-evolved mayphus.scm: {err}");
-                        }
+                        tracing::warn!("RSI post-session evolution failed: {err}");
                     }
                 }
                 Ok(None) => {}

@@ -42,6 +42,13 @@ async fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("eval") {
+        if let Err(err) = status::run_eval_cli(std::env::args().nth(2).as_deref()) {
+            eprintln!("mayphus-node eval error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(

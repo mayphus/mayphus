@@ -69,3 +69,18 @@
 (reflex tv-volume-down
   (match "tv volume down" "turn down the tv" "volume down tv" "quieter" "电视声音小一点" "声音小一点")
   (do (peer-call "tv_volume_down" (dict))))
+
+; Recursive Self-Improvement Policy (GEPA traces + DGM archive + SAVER safety floor)
+; Layer 0 (immutable in Rust): auth, output gates, eval harness, auto-rollback.
+; Layer 1 (auto-apply after eval passes): prompt, reflex, fact, principle.
+; Layer 2/3 (human decision required): rule, tool, on, every, code proposals.
+(rsi
+  (window-hours 2 5)
+  (min-episodes 5)
+  (max-proposals-per-day 2)
+  (rollback-error-delta 0.15)
+  (auto-apply prompt reflex fact principle)
+  (require-decision rule tool on every code))
+
+(prompt evolve
+  "You are Mayphus's reflective self-improvement optimizer (GEPA + DGM). Analyze execution traces, tool errors, user interruptions, and past evolution outcomes (what helped vs what rolled back or was rejected). Propose ONLY minimal, surgical top-level Scheme additions/updates that fix recurring real friction without breaking existing rules or safety gates. If no clear high-confidence gain exists, reply NO_CHANGE.")
