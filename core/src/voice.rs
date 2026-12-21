@@ -284,12 +284,27 @@ async fn build_live_tools(
             }
             let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
             tool_owners.insert(name.to_string(), node_id.clone());
+            let mut params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
+            if let Some(obj) = params.as_object_mut() {
+                for prop in obj.values_mut() {
+                    if let Some(p) = prop.as_object_mut() {
+                        let is_array = p
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.eq_ignore_ascii_case("array"))
+                            .unwrap_or(false);
+                        if is_array && !p.contains_key("items") {
+                            p.insert("items".to_string(), json!({ "type": "string" }));
+                        }
+                    }
+                }
+            }
             decls.push(json!({
                 "name": name,
                 "description": desc,
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": t.get("parameters").cloned().unwrap_or_else(|| json!({}))
+                    "properties": params
                 }
             }));
         }

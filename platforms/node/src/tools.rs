@@ -135,7 +135,7 @@ pub fn display_tool_decls() -> Vec<Value> {
                 "kind": { "type": "string" },
                 "title": { "type": "string" },
                 "body": { "type": "string" },
-                "items": { "type": "array" },
+                "items": { "type": "array", "items": { "type": "string" } },
                 "state": { "type": "string" },
                 "source": { "type": "string" },
                 "ttlSecs": { "type": "integer" }

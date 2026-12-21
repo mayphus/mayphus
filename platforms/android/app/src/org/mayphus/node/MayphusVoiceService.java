@@ -476,7 +476,7 @@ public final class MayphusVoiceService extends Service {
                             .put("kind", new JSONObject().put("type", "string"))
                             .put("title", new JSONObject().put("type", "string"))
                             .put("body", new JSONObject().put("type", "string"))
-                            .put("items", new JSONObject().put("type", "array"))
+                            .put("items", new JSONObject().put("type", "array").put("items", new JSONObject().put("type", "string")))
                             .put("ttlSecs", new JSONObject().put("type", "number"))));
             tools.put(makeTool(
                     "mi8_clear_card",
