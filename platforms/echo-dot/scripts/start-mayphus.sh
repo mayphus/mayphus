@@ -34,7 +34,9 @@ if [ "${1:-}" = "--watchdog" ]; then
     wip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -n 1)
     if [ -z "$wip" ]; then
       wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconnect >/dev/null 2>&1 || true
-      dhcpcd -n wlan0 >/dev/null 2>&1 || true
+      if ! ps 2>/dev/null | grep -q '[d]hcpcd'; then
+        dhcpcd wlan0 </dev/null >/dev/null 2>&1 &
+      fi
     else
       # Retry NTP whenever the clock is still unset (e.g. cold boot before Wi-Fi), or daily.
       cur_year=$(date -u +%Y 2>/dev/null || echo 2010)
