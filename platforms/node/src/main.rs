@@ -14,7 +14,7 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -149,16 +149,38 @@ fn read_volume_file(path: &str, fallback: u8) -> u8 {
         .unwrap_or(fallback)
 }
 
-async fn play_earcon(freq: u32, ms: u32, vol: u32) {
+static EARCON_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn earcon_lock() -> &'static tokio::sync::Mutex<()> {
+    EARCON_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn earcon_args(kind: &str, vol: Option<u8>) -> Vec<String> {
+    let mut args = vec!["earcon".to_string(), kind.to_string()];
+    if let Some(v) = vol {
+        args.push(v.to_string());
+    }
+    args
+}
+
+async fn play_earcon(kind: &str, vol: Option<u8>, skip_if_busy: bool) {
     let Ok(bin) = std::env::var("MAYPHUS_AUDIO_BIN") else { return };
     let bin = bin.trim().to_string();
     if bin.is_empty() {
         return;
     }
+    let _guard = if skip_if_busy {
+        match earcon_lock().try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        }
+    } else {
+        earcon_lock().lock().await
+    };
     let _ = tokio::time::timeout(
-        std::time::Duration::from_millis(800),
+        std::time::Duration::from_millis(2000),
         Command::new(&bin)
-            .args(["tone", &freq.to_string(), &ms.to_string(), &vol.to_string()])
+            .args(earcon_args(kind, vol))
             .status(),
     )
     .await;
@@ -255,6 +277,9 @@ fn spawn_volume_watcher(
                 *g = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(1200));
             }
             write_led_ring_frame(&led_ring_volume_frame(next));
+            tokio::spawn(async move {
+                play_earcon("volume", Some(next), true).await;
+            });
             let seq = overlay_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
             let led_clone = current_led.clone();
             let seq_clone = overlay_seq.clone();
@@ -362,14 +387,24 @@ async fn watch_edge_io(listen_addr: &str) {
         match ev {
             EdgeTrigger::MuteChanged(is_muted) => {
                 if is_muted {
+                    let was_active = active;
                     wake_gen = wake_gen.wrapping_add(1);
                     if let Some(tx) = stop_tx.take() {
                         let _ = tx.send(SessionCmd::ForceStop);
                     }
                     stop_wake_child(&mut wake_child).await;
                     update_led_state(&current_led, "muted");
+                    tokio::spawn(async move {
+                        if was_active {
+                            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                        }
+                        play_earcon("mute_on", None, false).await;
+                    });
                 } else if !active {
                     update_led_state(&current_led, "idle");
+                    tokio::spawn(async move {
+                        play_earcon("mute_off", None, false).await;
+                    });
                     if let Some(cmd) = wake_cmd.as_deref() {
                         stop_wake_child(&mut wake_child).await;
                         wake_gen = wake_gen.wrapping_add(1);
@@ -608,7 +643,7 @@ async fn run_edge_voice_session(
     let session_start = tokio::time::Instant::now();
     update_led_state(&current_led, "connecting");
     tokio::spawn(async move {
-        play_earcon(784, 75, 44).await;
+        play_earcon("wake", None, false).await;
     });
 
     let cap_cmd = std::env::var("MAYPHUS_CAPTURE_CMD")
@@ -689,6 +724,7 @@ async fn run_edge_voice_session(
             let _ = c.kill().await;
         }
         update_led_state(&current_led, "error");
+        play_earcon("error", None, false).await;
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         update_led_state(&current_led, "idle");
         return;
@@ -711,7 +747,7 @@ async fn run_edge_voice_session(
     let mut prebuf: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
     let mut prebuf_bytes: usize = 0;
     const PREBUF_MAX_BYTES: usize = 80_000;
-    let earcon_skip_until = session_start + std::time::Duration::from_millis(150);
+    let earcon_skip_until = session_start + std::time::Duration::from_millis(200);
 
     let mut speaking = false;
     let mut had_turn = false;
@@ -1000,7 +1036,9 @@ async fn run_edge_voice_session(
     if let Some(mut c) = rec {
         let _ = c.kill().await;
     }
-    play_earcon(440, 75, 36).await;
+    if exit_reason != "mute_stop" {
+        play_earcon("end", None, false).await;
+    }
     update_led_state(&current_led, "idle");
 }
 
@@ -1048,6 +1086,12 @@ mod tests {
         }
         assert!(!is_speech_rms(600, &mut loud_floor));
         assert!(is_speech_rms(1700, &mut loud_floor));
+    }
+
+    #[test]
+    fn earcon_args_formats_optional_volume() {
+        assert_eq!(earcon_args("wake", None), vec!["earcon", "wake"]);
+        assert_eq!(earcon_args("volume", Some(60)), vec!["earcon", "volume", "60"]);
     }
 
 }

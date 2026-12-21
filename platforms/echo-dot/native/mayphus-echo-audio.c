@@ -23,9 +23,10 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define JACK_STATE_PATH  "/sys/class/switch/h2w/state"
-#define VOLUME_FILE_PATH "/data/local/mayphus/volume"
-#define HOLD_INFERENCES  33 /* ~1s warmup matching ESPHome microWakeWord */
+#define JACK_STATE_PATH    "/sys/class/switch/h2w/state"
+#define VOLUME_FILE_PATH   "/data/local/mayphus/volume"
+#define EARCON_DIR_DEFAULT "/system/local/share/earcon/base"
+#define HOLD_INFERENCES    33 /* ~1s warmup matching ESPHome microWakeWord */
 
 int cmd_sync_clock(int argc, char **argv);
 
@@ -1141,7 +1142,7 @@ static int cmd_probe(struct tinyalsa_api *api) {
     return 0;
 }
 
-static struct pcm *open_playback(struct tinyalsa_api *api) {
+static struct pcm *open_playback_ex(struct tinyalsa_api *api, int quiet) {
     struct pcm_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.channels = PLAY_CHANS;
@@ -1152,11 +1153,25 @@ static struct pcm *open_playback(struct tinyalsa_api *api) {
 
     struct pcm *pcm = api->pcm_open(CARD_DEFAULT, PLAY_DEVICE, PCM_OUT, &cfg);
     if (!pcm || !api->pcm_is_ready(pcm)) {
-        fprintf(stderr, "pcm_open playback failed: %s\n", pcm ? api->pcm_get_error(pcm) : "null");
+        if (!quiet) {
+            fprintf(stderr, "pcm_open playback failed: %s\n", pcm ? api->pcm_get_error(pcm) : "null");
+        }
         if (pcm) api->pcm_close(pcm);
         return NULL;
     }
     return pcm;
+}
+
+static struct pcm *open_playback(struct tinyalsa_api *api) {
+    return open_playback_ex(api, 0);
+}
+
+static void write_silent_periods(struct tinyalsa_api *api, struct pcm *pcm,
+                                 int16_t *out_buf, int count) {
+    memset(out_buf, 0, PLAY_PERIOD * PLAY_CHANS * sizeof(int16_t));
+    for (int i = 0; i < count; i++) {
+        (void)api->pcm_write(pcm, out_buf, PLAY_PERIOD * PLAY_CHANS * sizeof(int16_t));
+    }
 }
 
 static void write_upsampled_period(struct tinyalsa_api *api, struct pcm *pcm,
@@ -1377,11 +1392,356 @@ static int cmd_tone(struct tinyalsa_api *api, int freq_hz, int ms, int vol_pct) 
         done += PLAY_PERIOD;
     }
 
-    memset(out_buf, 0, sizeof(out_buf));
-    (void)api->pcm_write(pcm, out_buf, sizeof(out_buf));
+    write_silent_periods(api, pcm, out_buf, 2);
     set_speaker_amp(api, 0);
     api->pcm_close(pcm);
     return rc;
+}
+
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+/* Returns -1 if file missing/invalid/unsupported, 0 on success, 1 on playback failure/busy. */
+static int play_wav_file(struct tinyalsa_api *api, const char *path, int vol_pct, int quiet) {
+    if (vol_pct < 0) vol_pct = 0;
+    if (vol_pct > 100) vol_pct = 100;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    uint8_t riff[12];
+    if (fread(riff, 1, sizeof(riff), f) != sizeof(riff) ||
+        memcmp(riff, "RIFF", 4) != 0 ||
+        memcmp(riff + 8, "WAVE", 4) != 0) {
+        fclose(f);
+        return -1;
+    }
+
+    int have_fmt = 0;
+    int have_data = 0;
+    uint16_t channels = 0;
+    uint32_t sample_rate = 0;
+    long data_offset = 0;
+    uint32_t data_bytes = 0;
+
+    while (!have_data) {
+        uint8_t hdr[8];
+        if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+            break;
+        }
+        uint32_t csz = read_u32_le(hdr + 4);
+        long body_pos = ftell(f);
+        if (body_pos < 0) {
+            fclose(f);
+            return -1;
+        }
+        if (memcmp(hdr, "fmt ", 4) == 0 && csz >= 16u) {
+            uint8_t fmt[16];
+            if (fread(fmt, 1, sizeof(fmt), f) != sizeof(fmt)) {
+                fclose(f);
+                return -1;
+            }
+            uint16_t audio_fmt = read_u16_le(fmt + 0);
+            uint16_t ch = read_u16_le(fmt + 2);
+            uint32_t sr = read_u32_le(fmt + 4);
+            uint16_t bits = read_u16_le(fmt + 14);
+            if (audio_fmt != 1u || (ch != 1u && ch != 2u) ||
+                sr < 8000u || sr > 96000u || bits != 16u) {
+                fclose(f);
+                return -1;
+            }
+            channels = ch;
+            sample_rate = sr;
+            have_fmt = 1;
+        } else if (memcmp(hdr, "data", 4) == 0) {
+            data_offset = body_pos;
+            data_bytes = csz;
+            have_data = 1;
+            break;
+        }
+        uint32_t skip = csz + (csz & 1u);
+        if (fseek(f, body_pos + (long)skip, SEEK_SET) != 0) {
+            fclose(f);
+            return -1;
+        }
+    }
+
+    if (!have_fmt || !have_data || data_bytes == 0u) {
+        fclose(f);
+        return -1;
+    }
+    if (fseek(f, data_offset, SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
+
+    struct pcm *pcm = open_playback_ex(api, quiet);
+    if (!pcm) {
+        /* Never mute speaker amp when playback device is busy or failed to open. */
+        fclose(f);
+        return 1;
+    }
+
+    int16_t out_buf[PLAY_PERIOD * PLAY_CHANS];
+    float gain = volume_pct_to_gain(vol_pct);
+    const size_t fade_in_frames = 96u; /* 2 ms @ 48 kHz */
+    size_t out_frame = 0;
+    int rc = 0;
+
+    write_silent_periods(api, pcm, out_buf, 1);
+    set_speaker_amp(api, 1);
+
+    if (sample_rate == PLAY_RATE) {
+        const size_t frame_bytes = (size_t)channels * sizeof(int16_t);
+        int16_t in_buf[PLAY_PERIOD * 2u];
+        size_t bytes_left = (size_t)data_bytes;
+        while (bytes_left >= frame_bytes && g_running) {
+            size_t want_frames = PLAY_PERIOD;
+            size_t max_frames = bytes_left / frame_bytes;
+            if (want_frames > max_frames) want_frames = max_frames;
+            size_t want_bytes = want_frames * frame_bytes;
+            size_t got_bytes = fread(in_buf, 1, want_bytes, f);
+            size_t got_frames = got_bytes / frame_bytes;
+            if (got_frames == 0) break;
+            bytes_left -= got_bytes;
+
+            for (size_t i = 0; i < PLAY_PERIOD; i++) {
+                int16_t l = 0, r = 0;
+                if (i < got_frames) {
+                    float env = (out_frame < fade_in_frames)
+                        ? ((float)out_frame / (float)fade_in_frames)
+                        : 1.0f;
+                    float g = gain * env;
+                    if (channels == 1u) {
+                        l = clamp_i16((float)in_buf[i] * g);
+                        r = l;
+                    } else {
+                        l = clamp_i16((float)in_buf[i * 2u + 0u] * g);
+                        r = clamp_i16((float)in_buf[i * 2u + 1u] * g);
+                    }
+                    out_frame++;
+                }
+                out_buf[i * 2u + 0u] = l;
+                out_buf[i * 2u + 1u] = r;
+            }
+            if (api->pcm_write(pcm, out_buf, sizeof(out_buf)) != 0) {
+                if (!quiet) {
+                    fprintf(stderr, "pcm_write wav failed: %s\n", api->pcm_get_error(pcm));
+                }
+                rc = 1;
+                break;
+            }
+        }
+    } else {
+        const size_t frame_bytes = (size_t)channels * sizeof(int16_t);
+        const size_t max_read = 4u * 1024u * 1024u;
+        size_t read_bytes = (size_t)data_bytes;
+        if (read_bytes > max_read) read_bytes = max_read;
+        read_bytes -= (read_bytes % frame_bytes);
+        int16_t *src = (read_bytes > 0) ? malloc(read_bytes) : NULL;
+        if (!src) {
+            rc = 1;
+        } else {
+            size_t got_bytes = fread(src, 1, read_bytes, f);
+            size_t in_frames = got_bytes / frame_bytes;
+            size_t total_out = (size_t)(((double)in_frames * (double)PLAY_RATE) / (double)sample_rate);
+            double step = (double)sample_rate / (double)PLAY_RATE;
+
+            while (out_frame < total_out && g_running) {
+                for (size_t i = 0; i < PLAY_PERIOD; i++) {
+                    int16_t l = 0, r = 0;
+                    if (out_frame < total_out && in_frames > 0) {
+                        double pos = (double)out_frame * step;
+                        size_t idx = (size_t)pos;
+                        if (idx >= in_frames) idx = in_frames - 1u;
+                        size_t idx2 = (idx + 1u < in_frames) ? (idx + 1u) : idx;
+                        float frac = (float)(pos - (double)idx);
+                        float env = (out_frame < fade_in_frames)
+                            ? ((float)out_frame / (float)fade_in_frames)
+                            : 1.0f;
+                        float g = gain * env;
+                        if (channels == 1u) {
+                            float s = (float)src[idx] + ((float)src[idx2] - (float)src[idx]) * frac;
+                            l = clamp_i16(s * g);
+                            r = l;
+                        } else {
+                            float sl = (float)src[idx * 2u] + ((float)src[idx2 * 2u] - (float)src[idx * 2u]) * frac;
+                            float sr = (float)src[idx * 2u + 1u] + ((float)src[idx2 * 2u + 1u] - (float)src[idx * 2u + 1u]) * frac;
+                            l = clamp_i16(sl * g);
+                            r = clamp_i16(sr * g);
+                        }
+                        out_frame++;
+                    }
+                    out_buf[i * 2u + 0u] = l;
+                    out_buf[i * 2u + 1u] = r;
+                }
+                if (api->pcm_write(pcm, out_buf, sizeof(out_buf)) != 0) {
+                    if (!quiet) {
+                        fprintf(stderr, "pcm_write wav resample failed: %s\n", api->pcm_get_error(pcm));
+                    }
+                    rc = 1;
+                    break;
+                }
+            }
+            free(src);
+        }
+    }
+
+    write_silent_periods(api, pcm, out_buf, 2);
+    set_speaker_amp(api, 0);
+    api->pcm_close(pcm);
+    fclose(f);
+    return rc;
+}
+
+struct chime_note {
+    float start_s;
+    float dur_s;
+    float f0;
+    float f1;
+    float amp;
+    float decay;
+    float h2;
+    float h3;
+};
+
+static int play_synth_earcon(struct tinyalsa_api *api, const char *name, int vol_pct, int quiet) {
+    if (vol_pct < 0) vol_pct = 0;
+    if (vol_pct > 100) vol_pct = 100;
+
+    struct chime_note notes[2];
+    size_t num_notes = 0;
+    if (strcmp(name, "volume") == 0) {
+        float base = 380.0f + 3.2f * (float)vol_pct;
+        notes[0] = (struct chime_note){0.0f, 0.115f, base * 1.03f, base, 0.85f, 26.0f, 0.25f, 0.08f};
+        num_notes = 1;
+    } else if (strcmp(name, "error") == 0) {
+        notes[0] = (struct chime_note){0.0f, 0.16f, 392.0f, 386.0f, 0.72f, 16.0f, 0.18f, 0.04f};
+        notes[1] = (struct chime_note){0.12f, 0.22f, 311.1f, 305.0f, 0.78f, 13.0f, 0.18f, 0.04f};
+        num_notes = 2;
+    } else if (strcmp(name, "wake") == 0) {
+        notes[0] = (struct chime_note){0.0f, 0.22f, 587.3f, 587.3f, 0.65f, 11.0f, 0.22f, 0.07f};
+        notes[1] = (struct chime_note){0.085f, 0.255f, 880.0f, 880.0f, 0.75f, 10.0f, 0.22f, 0.07f};
+        num_notes = 2;
+    } else if (strcmp(name, "end") == 0) {
+        notes[0] = (struct chime_note){0.0f, 0.20f, 880.0f, 880.0f, 0.55f, 12.0f, 0.20f, 0.05f};
+        notes[1] = (struct chime_note){0.085f, 0.255f, 587.3f, 587.3f, 0.60f, 11.0f, 0.20f, 0.05f};
+        num_notes = 2;
+    } else if (strcmp(name, "mute_on") == 0) {
+        notes[0] = (struct chime_note){0.0f, 0.18f, 523.3f, 392.0f, 0.65f, 18.0f, 0.20f, 0.05f};
+        num_notes = 1;
+    } else if (strcmp(name, "mute_off") == 0) {
+        notes[0] = (struct chime_note){0.0f, 0.18f, 392.0f, 523.3f, 0.65f, 18.0f, 0.20f, 0.05f};
+        num_notes = 1;
+    } else {
+        fprintf(stderr, "unknown earcon: %s\n", name);
+        return 1;
+    }
+
+    float total_s = 0.0f;
+    for (size_t n = 0; n < num_notes; n++) {
+        float end_s = notes[n].start_s + notes[n].dur_s;
+        if (end_s > total_s) total_s = end_s;
+    }
+    size_t total_frames = (size_t)((double)total_s * (double)PLAY_RATE);
+
+    struct pcm *pcm = open_playback_ex(api, quiet);
+    if (!pcm) return 1;
+
+    int16_t out_buf[PLAY_PERIOD * PLAY_CHANS];
+    float master = 0.42f * 32767.0f * volume_pct_to_gain(vol_pct);
+    size_t done = 0;
+    int rc = 0;
+
+    write_silent_periods(api, pcm, out_buf, 1);
+    set_speaker_amp(api, 1);
+
+    while (done < total_frames && g_running) {
+        for (size_t i = 0; i < PLAY_PERIOD; i++) {
+            int16_t s = 0;
+            size_t idx = done + i;
+            if (idx < total_frames) {
+                double t = (double)idx / (double)PLAY_RATE;
+                float mix = 0.0f;
+                for (size_t n = 0; n < num_notes; n++) {
+                    const struct chime_note *cn = &notes[n];
+                    double dt = t - (double)cn->start_s;
+                    if (dt < 0.0 || dt >= (double)cn->dur_s) continue;
+                    double atk = (dt < 0.005) ? (0.5 * (1.0 - cos(M_PI * dt / 0.005))) : 1.0;
+                    double rem = (double)cn->dur_s - dt;
+                    double rel = (rem < 0.005) ? (0.5 * (1.0 - cos(M_PI * rem / 0.005))) : 1.0;
+                    double env = atk * rel * exp(-dt * (double)cn->decay);
+                    double ph = 2.0 * M_PI * ((double)cn->f0 * dt +
+                                0.5 * (double)(cn->f1 - cn->f0) * dt * dt / (double)cn->dur_s);
+                    double tone = sin(ph) +
+                                  (double)cn->h2 * exp(-dt * (double)cn->decay * 0.8) * sin(2.0 * ph) +
+                                  (double)cn->h3 * exp(-dt * (double)cn->decay * 2.2) * sin(3.0 * ph);
+                    mix += (float)((double)cn->amp * env * tone);
+                }
+                s = clamp_i16(tanhf(mix) * master);
+            }
+            out_buf[i * 2u + 0u] = s;
+            out_buf[i * 2u + 1u] = s;
+        }
+        if (api->pcm_write(pcm, out_buf, sizeof(out_buf)) != 0) {
+            if (!quiet) {
+                fprintf(stderr, "pcm_write earcon failed: %s\n", api->pcm_get_error(pcm));
+            }
+            rc = 1;
+            break;
+        }
+        done += PLAY_PERIOD;
+    }
+
+    write_silent_periods(api, pcm, out_buf, 2);
+    set_speaker_amp(api, 0);
+    api->pcm_close(pcm);
+    return rc;
+}
+
+static int cmd_earcon(struct tinyalsa_api *api, const char *name, int vol_pct) {
+    if (vol_pct < 0) vol_pct = read_saved_volume(70);
+    if (vol_pct < 0) vol_pct = 0;
+    if (vol_pct > 100) vol_pct = 100;
+    int quiet = (strcmp(name, "volume") == 0) ? 1 : 0;
+
+    char path[512];
+    const char *env_dir = getenv("MAYPHUS_EARCON_DIR");
+    if (env_dir && env_dir[0]) {
+        int n = snprintf(path, sizeof(path), "%s/%s.wav", env_dir, name);
+        if (n > 0 && (size_t)n < sizeof(path) && access(path, R_OK) == 0) {
+            int rc = play_wav_file(api, path, vol_pct, quiet);
+            if (rc >= 0) return rc;
+        }
+    }
+
+    const char *stock = NULL;
+    if (strcmp(name, "wake") == 0) {
+        stock = "ui_wakesound.wav";
+    } else if (strcmp(name, "end") == 0) {
+        stock = "ui_endpointing.wav";
+    } else if (strcmp(name, "mute_on") == 0) {
+        stock = "state_privacy_mode_on.wav";
+    } else if (strcmp(name, "mute_off") == 0) {
+        stock = "state_privacy_mode_off.wav";
+    }
+    if (stock) {
+        int n = snprintf(path, sizeof(path), "%s/%s", EARCON_DIR_DEFAULT, stock);
+        if (n > 0 && (size_t)n < sizeof(path) && access(path, R_OK) == 0) {
+            int rc = play_wav_file(api, path, vol_pct, quiet);
+            if (rc >= 0) return rc;
+        }
+    }
+
+    return play_synth_earcon(api, name, vol_pct, quiet);
 }
 
 struct mww_runner {
@@ -1741,11 +2101,13 @@ static void usage(const char *prog) {
             "  %s capture [channel]                                 # 0..8, default 6 -> S16_LE 16k mono stdout\n"
             "  %s play [vol_pct]                                    # S16_LE 24k mono stdin -> 48k stereo/jack\n"
             "  %s tone <freq_hz> <ms> [vol_pct]                     # play sine chime (defaults 660 150 saved_vol)\n"
+            "  %s wav <path.wav> [vol_pct]                          # play PCM16 mono/stereo WAV file\n"
+            "  %s earcon <wake|end|mute_on|mute_off|volume|error> [vol_pct]\n"
             "  %s probe                                             # capture 16 periods and print RMS per channel\n"
             "  %s wake <model.tflite> [cutoff] [window] [channel]   # run local microWakeWord; exit 0 on WAKE\n"
             "  %s wake-test <model.tflite> [cutoff] [window]        # test model against S16_LE 16k mono stdin\n"
             "  %s sync-clock [ntp_host ...]                         # sync UTC clock via SNTP (UDP 123)\n",
-            prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -1788,6 +2150,26 @@ int main(int argc, char **argv) {
         int ms = (argc >= 4) ? atoi(argv[3]) : 150;
         int vol = (argc >= 5) ? atoi(argv[4]) : read_saved_volume(40);
         rc = cmd_tone(&api, freq, ms, vol);
+    } else if (strcmp(argv[1], "wav") == 0) {
+        if (argc < 3) {
+            usage(argv[0]);
+        } else {
+            int vol = (argc >= 4) ? atoi(argv[3]) : read_saved_volume(70);
+            int wrc = play_wav_file(&api, argv[2], vol, 0);
+            if (wrc < 0) {
+                fprintf(stderr, "failed to read supported PCM16 WAV: %s\n", argv[2]);
+                rc = 1;
+            } else {
+                rc = wrc;
+            }
+        }
+    } else if (strcmp(argv[1], "earcon") == 0) {
+        if (argc < 3) {
+            usage(argv[0]);
+        } else {
+            int vol = (argc >= 4) ? atoi(argv[3]) : -1;
+            rc = cmd_earcon(&api, argv[2], vol);
+        }
     } else if (strcmp(argv[1], "probe") == 0) {
         rc = cmd_probe(&api);
     } else if (strcmp(argv[1], "wake") == 0) {

@@ -11,7 +11,7 @@ PID_FILE="$BASE/mayphus-node.pid"
 SUPERVISOR_PID_FILE="$BASE/supervisor.pid"
 LED_DIR="/sys/devices/soc/11007000.i2c/i2c-0/0-003f"
 VOL_FILE="$BASE/volume"
-WAKE_MODEL="$BASE/hey_jarvis.tflite"
+WAKE_MODEL="$BASE/alexa.tflite"
 
 # Detached watchdog mode (run via exec/nohup so adbd/init shell FDs are released).
 if [ "${1:-}" = "--watchdog" ]; then
@@ -298,7 +298,7 @@ export MAYPHUS_AUDIO_BIN="$BASE/mayphus-echo-audio"
 export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-700}"
 export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-1}"
 export MAYPHUS_VOICE_IDLE_SECS="${MAYPHUS_VOICE_IDLE_SECS:-20}"
-export MAYPHUS_WAKE_CUTOFF="${MAYPHUS_WAKE_CUTOFF:-0.45}"
+export MAYPHUS_WAKE_CUTOFF="${MAYPHUS_WAKE_CUTOFF:-0.50}"
 export MAYPHUS_WAKE_WINDOW="${MAYPHUS_WAKE_WINDOW:-4}"
 export MAYPHUS_TZ_OFFSET_SECS="${MAYPHUS_TZ_OFFSET_SECS:-28800}"
 if [ -f "$WAKE_MODEL" ]; then
