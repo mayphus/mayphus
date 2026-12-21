@@ -1,0 +1,11 @@
+# Core system & connectivity services kept running on Echo Dot 2 (RS03QR)
+adbd
+wifisvc
+wpa_supplicant
+netmgrd
+avahi-daemon
+dbus
+servicemanager
+vold
+logd
+mayphus-node

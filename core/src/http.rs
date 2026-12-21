@@ -1,0 +1,528 @@
+use crate::audio::{play_media_url, play_tts_locally_with_client, stop_local_audio, stop_local_media};
+use crate::devices::{ha_call_service, ha_get_states};
+use crate::gemini::synthesize_gemini_tts_wav;
+use crate::mesh::{broadcast_brain_updated, handle_mesh_ws};
+use crate::node::{
+    extract_bearer, is_authorized, reload_brain, scm_ctx, unauthorized_response, AppState,
+};
+use crate::scm::{
+    eval_scm_block_with_prog, eval_scm_string_with_prog, save_mayphus_scm, scm_rev_hash, Sexp, Val,
+};
+use crate::voice::handle_voice_ws;
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::HashMap, time::Duration};
+use tracing::warn;
+
+#[derive(Deserialize)]
+pub struct TtsRequest {
+    pub text: String,
+    pub voice: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MemoryWriteRequest {
+    pub note: String,
+}
+
+#[derive(Deserialize)]
+pub struct EnrollRequest {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    pub name: Option<String>,
+    #[serde(rename = "deviceKind")]
+    pub device_kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BusPublishRequest {
+    pub kind: String,
+    pub sender: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Deserialize)]
+pub struct HaServiceRequest {
+    pub domain: String,
+    pub service: String,
+    #[serde(rename = "entityId")]
+    pub entity_id: Option<String>,
+    pub data: Option<Value>,
+}
+
+#[derive(Deserialize)]
+pub struct ScmWriteRequest {
+    pub content: String,
+}
+
+#[derive(Deserialize)]
+pub struct ScmEvalRequest {
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct SpeakRequest {
+    pub text: String,
+    pub voice: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MediaPlayRequest {
+    pub url: String,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let router = Router::new()
+        .route("/health", get(handle_health))
+        .route("/api/auth/enroll", post(handle_enroll))
+        .route("/api/auth/status", get(handle_auth_status))
+        .route("/api/rules", get(handle_rules))
+        .route("/api/scm", get(handle_scm_read).post(handle_scm_write))
+        .route("/api/scm/eval", post(handle_scm_eval))
+        .route("/api/memory", get(handle_memory_read).post(handle_memory_write))
+        .route("/api/nodes", get(handle_nodes))
+        .route("/api/bus/publish", post(handle_bus_publish))
+        .route("/api/bus/tail", get(handle_bus_tail))
+        .route("/api/ha/states", get(handle_ha_states))
+        .route("/api/ha/service", post(handle_ha_service))
+        .route("/api/voice/tts", post(handle_tts))
+        .route("/speak", post(handle_local_speak))
+        .route("/audio/stop", post(handle_audio_stop))
+        .route("/media/play", post(handle_media_play))
+        .route("/media/stop", post(handle_media_stop))
+        .route("/mesh/ws", get(handle_mesh_ws))
+        .route("/ws", get(handle_mesh_ws))
+        .route("/voice/stream", get(handle_voice_ws));
+
+    #[cfg(feature = "jobs")]
+    let router = {
+        if let Ok(js) = crate::jobs::JobStore::open(&state.config.data_dir) {
+            let _ = js.recover_interrupted();
+        }
+        router
+            .route("/api/jobs", get(handle_jobs_list).post(handle_jobs_enqueue))
+            .route("/api/decisions", get(handle_decisions_list))
+            .route("/api/decisions/{id}", post(handle_decision_resolve))
+    };
+
+    router.with_state(state)
+}
+
+#[cfg(feature = "jobs")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueJobRequest {
+    pub title: String,
+    #[serde(default = "default_job_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+}
+
+#[cfg(feature = "jobs")]
+fn default_job_kind() -> String {
+    "task".into()
+}
+
+#[cfg(feature = "jobs")]
+fn default_max_attempts() -> u32 {
+    3
+}
+
+#[cfg(feature = "jobs")]
+#[derive(Deserialize)]
+pub struct ResolveDecisionRequest {
+    pub approved: bool,
+    #[serde(default)]
+    pub answer: String,
+}
+
+#[cfg(feature = "jobs")]
+async fn handle_jobs_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match crate::jobs::JobStore::open(&state.config.data_dir).and_then(|s| s.list_jobs(50)) {
+        Ok(jobs) => (StatusCode::OK, Json(json!({ "ok": true, "jobs": jobs }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[cfg(feature = "jobs")]
+async fn handle_jobs_enqueue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EnqueueJobRequest>,
+) -> axum::response::Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let payload_str = req.payload.to_string();
+    match crate::jobs::JobStore::open(&state.config.data_dir)
+        .and_then(|s| s.enqueue_job(&req.title, &req.kind, &payload_str, req.max_attempts))
+    {
+        Ok(id) => (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[cfg(feature = "jobs")]
+async fn handle_decisions_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match crate::jobs::JobStore::open(&state.config.data_dir)
+        .and_then(|s| s.list_pending_decisions(50))
+    {
+        Ok(decisions) => {
+            (StatusCode::OK, Json(json!({ "ok": true, "decisions": decisions }))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[cfg(feature = "jobs")]
+async fn handle_decision_resolve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Json(req): Json<ResolveDecisionRequest>,
+) -> axum::response::Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match crate::jobs::JobStore::open(&state.config.data_dir)
+        .and_then(|s| s.resolve_decision(id, req.approved, &req.answer))
+    {
+        Ok(job_id) => {
+            (StatusCode::OK, Json(json!({ "ok": true, "jobId": job_id }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn handle_health(State(state): State<AppState>) -> Json<Value> {
+    let peer_count = state.peers.read().await.len();
+    let brain_rev = state.brain.read().await.rev.clone();
+    Json(json!({
+        "ok": true,
+        "engine": "mayphus",
+        "nodeId": state.config.node_id,
+        "features": state.config.features,
+        "voice": state.config.voice,
+        "playbackSpeed": state.config.playback_speed,
+        "volume": state.config.volume,
+        "peers": peer_count,
+        "brainRev": brain_rev,
+    }))
+}
+
+async fn handle_rules(State(state): State<AppState>) -> Json<Value> {
+    let rules = state.brain.read().await.program.rules.clone();
+    Json(json!({ "ok": true, "rules": rules }))
+}
+
+async fn handle_scm_read(State(state): State<AppState>) -> Json<Value> {
+    let brain = state.brain.read().await;
+    let tools: Vec<String> = brain.program.tools.iter().map(|t| t.name.clone()).collect();
+    Json(json!({
+        "ok": true,
+        "rev": brain.rev,
+        "content": brain.effective_source,
+        "custom": brain.custom_source,
+        "tools": tools,
+        "memories": brain.program.memories,
+    }))
+}
+
+async fn handle_scm_write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScmWriteRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match save_mayphus_scm(&state.config.data_dir, &req.content) {
+        Ok(path) => {
+            let rev = reload_brain(&state).await;
+            broadcast_brain_updated(&state, &rev).await;
+            (StatusCode::OK, Json(json!({ "ok": true, "path": path, "rev": rev }))).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_scm_eval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScmEvalRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let ctx = scm_ctx(&state, state.config.allow_eval_shell);
+    let prog = state.brain.read().await.program.clone();
+    match eval_scm_string_with_prog(&prog, &req.code, &ctx).await {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_memory_read(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "content": state.store.read_memory() }))
+}
+
+async fn handle_memory_write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MemoryWriteRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state
+        .store
+        .append_message("memory", "system", &req.note)
+        .and_then(|_| state.store.add_memory(&req.note, "api"))
+    {
+        Ok(inserted) => (StatusCode::OK, Json(json!({ "ok": true, "inserted": inserted }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
+    let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
+    Json(json!({
+        "ok": true,
+        "self": {
+            "nodeId": state.config.node_id,
+            "features": state.config.features,
+            "engine": "mayphus"
+        },
+        "peers": peers
+    }))
+}
+
+async fn handle_enroll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EnrollRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let name = req.name.as_deref().unwrap_or(&req.node_id);
+    let kind = req.device_kind.as_deref().unwrap_or("device");
+    match state.store.enroll_device(&req.node_id, name, kind) {
+        Ok(token) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "token": token,
+                "device": { "id": req.node_id, "name": name, "deviceKind": kind }
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let device_id = extract_bearer(&headers).and_then(|tok| state.store.verify_token(tok));
+    Json(json!({
+        "authenticated": device_id.is_some(),
+        "role": if device_id.is_some() { "device" } else { "public" },
+        "deviceId": device_id,
+    }))
+}
+
+async fn handle_bus_publish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BusPublishRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let sender = req.sender.as_deref().unwrap_or(&state.config.node_id);
+    let payload_str = req.payload.to_string();
+    match state.store.publish_bus(&req.kind, sender, &payload_str) {
+        Ok(id) => {
+            let state_bg = state.clone();
+            let event_name = format!("bus:{}", req.kind);
+            let payload_val = req.payload.clone();
+            tokio::spawn(async move {
+                trigger_scm_hooks(&state_bg, &event_name, payload_val).await;
+            });
+            (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn trigger_scm_hooks(state: &AppState, event_name: &str, payload: Value) {
+    let prog = state.brain.read().await.program.clone();
+    let ctx = scm_ctx(state, state.config.allow_eval_shell);
+    for hook in &prog.hooks {
+        if hook.event == event_name || hook.event == "*" {
+            let ev_val = Val::from_json(&payload);
+            if let Err(err) =
+                eval_scm_block_with_prog(&prog, &hook.body, &[("event", ev_val)], &ctx).await
+            {
+                warn!("scm hook '{}' failed: {err}", hook.event);
+            }
+        }
+    }
+}
+
+fn schedule_key(interval_secs: u64, body: &[Sexp]) -> String {
+    scm_rev_hash(&format!("{interval_secs}:{body:?}"))
+}
+
+pub fn spawn_scm_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let mut last_run: HashMap<String, u64> = HashMap::new();
+        let mut tick_secs: u64 = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            tick_secs += 10;
+            let prog = state.brain.read().await.program.clone();
+            if prog.schedules.is_empty() {
+                continue;
+            }
+            let ctx = scm_ctx(&state, state.config.allow_eval_shell);
+            for sched in &prog.schedules {
+                let key = schedule_key(sched.interval_secs, &sched.body);
+                let prev = last_run.get(&key).copied().unwrap_or(0);
+                if tick_secs.saturating_sub(prev) >= sched.interval_secs {
+                    last_run.insert(key, tick_secs);
+                    if let Err(err) = eval_scm_block_with_prog(&prog, &sched.body, &[], &ctx).await
+                    {
+                        warn!("scm schedule ({}s) failed: {err}", sched.interval_secs);
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn handle_bus_tail(State(state): State<AppState>) -> Json<Value> {
+    let frames = state.store.tail_bus(40).unwrap_or_default();
+    Json(json!({ "ok": true, "frames": frames }))
+}
+
+async fn handle_ha_states(State(state): State<AppState>) -> impl IntoResponse {
+    match ha_get_states(&state.http, &state.config.ha_url, &state.config.ha_token, None).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_ha_service(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<HaServiceRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match ha_call_service(
+        &state.http,
+        &state.config.ha_url,
+        &state.config.ha_token,
+        &req.domain,
+        &req.service,
+        req.entity_id.as_deref(),
+        req.data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_local_speak(
+    State(state): State<AppState>,
+    Json(req): Json<SpeakRequest>,
+) -> impl IntoResponse {
+    match play_tts_locally_with_client(&state.http, &state.config, &req.text, req.voice.as_deref())
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_audio_stop() -> Json<Value> {
+    stop_local_audio().await;
+    Json(json!({ "ok": true }))
+}
+
+async fn handle_media_play(Json(req): Json<MediaPlayRequest>) -> impl IntoResponse {
+    match play_media_url(&req.url).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_media_stop() -> Json<Value> {
+    stop_local_media().await;
+    Json(json!({ "ok": true }))
+}
+
+async fn handle_tts(
+    State(state): State<AppState>,
+    Json(req): Json<TtsRequest>,
+) -> impl IntoResponse {
+    let voice = req.voice.as_deref().unwrap_or(&state.config.voice);
+    match synthesize_gemini_tts_wav(
+        &state.http,
+        &state.config.gemini_api_key,
+        &state.config.gemini_tts_model,
+        voice,
+        &req.text,
+    )
+    .await
+    {
+        Ok(wav) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, "audio/wav".parse().unwrap());
+            headers.insert("x-mayphus-tts-provider", "gemini".parse().unwrap());
+            (StatusCode::OK, headers, wav).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}

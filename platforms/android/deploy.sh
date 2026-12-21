@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/adb.sh
+source "$ROOT_DIR/scripts/adb.sh"
+
+load_device_env
+
+echo "[android] running preflight config tests..."
+(cd "$ROOT_DIR" && python3 -m unittest discover -s test -p "test_*.py")
+
+echo "[android] building mayphus-hw and mayphus-node.apk..."
+bash "$ROOT_DIR/scripts/build.sh"
+
+echo "[android] connecting to ${DEVICE_NAME} (${DEVICE_SERIAL} via ${ADB_HOST:-local})..."
+ensure_adb_root
+
+ACTUAL_CODENAME="$(adb_cmd shell getprop ro.product.device | tr -d '\r\n')"
+if [ "${FORCE:-0}" != "1" ] && [ "$ACTUAL_CODENAME" != "$DEVICE_CODENAME" ]; then
+  echo "[android] ERROR: expected ro.product.device=$DEVICE_CODENAME, got '$ACTUAL_CODENAME' (set FORCE=1 to override)" >&2
+  exit 1
+fi
+
+echo "[android] converging packages and settings on ${ACTUAL_CODENAME}..."
+python3 - "$ROOT_DIR" <<'PY' | adb_shell_stdin
+import pathlib
+import shlex
+import sys
+
+root = pathlib.Path(sys.argv[1])
+
+def read_list(path: pathlib.Path) -> list[str]:
+    out = []
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            out.append(line)
+    return out
+
+uninstall_pkgs = read_list(root / "config/packages.uninstall")
+disable_pkgs = read_list(root / "config/packages.disable")
+keep_pkgs = read_list(root / "config/packages.keep")
+settings = [line.split(None, 2) for line in read_list(root / "config/settings.conf")]
+
+print("set -e")
+print('installed_all=$(pm list packages | cut -d: -f2)')
+print('enabled_all=$(pm list packages -e | cut -d: -f2)')
+print('disabled_all=$(pm list packages -d | cut -d: -f2)')
+
+print("uninstall_count=0")
+for pkg in uninstall_pkgs:
+    q = shlex.quote(pkg)
+    print(f'''if printf '%s\\n' "$installed_all" | grep -Fxq {q}; then
+  if ! out=$(pm uninstall {q} 2>&1); then
+    echo "[android] ERROR: failed to uninstall {pkg}: $out" >&2
+    echo "[android] hint: if {pkg} is Device Owner, back up & remove /data/system/device_owner_2.xml, device_policies.xml, device_policy_state.xml and reboot first." >&2
+    exit 1
+  fi
+  echo "[android] uninstalled {pkg}"
+  uninstall_count=$((uninstall_count + 1))
+fi''')
+
+print("disabled_count=0")
+for pkg in disable_pkgs:
+    q = shlex.quote(pkg)
+    print(f'''if printf '%s\\n' "$enabled_all" | grep -Fxq {q}; then
+  pm disable-user --user 0 {q} >/dev/null
+  echo "[android] disabled {pkg}"
+  disabled_count=$((disabled_count + 1))
+fi''')
+
+print("restored_count=0")
+for pkg in keep_pkgs:
+    q = shlex.quote(pkg)
+    print(f'''if printf '%s\\n' "$disabled_all" | grep -Fxq {q}; then
+  pm enable {q} >/dev/null
+  echo "[android] re-enabled keep package {pkg}"
+  restored_count=$((restored_count + 1))
+fi''')
+
+if any(ns == "device_config" for ns, _, _ in settings):
+    print("device_config set_sync_disabled_for_tests persistent")
+
+for ns, key, val in settings:
+    qv = shlex.quote(val)
+    if ns == "device_config":
+        dc_ns, dc_key = key.split("/", 1)
+        print(f"device_config put {shlex.quote(dc_ns)} {shlex.quote(dc_key)} {qv}")
+    elif ns in ("global", "system", "secure"):
+        print(f"settings put {ns} {shlex.quote(key)} {qv}")
+    elif ns == "lineage_system":
+        print(
+            f"content insert --uri content://lineagesettings/system "
+            f"--bind name:s:{shlex.quote(key)} --bind value:i:{qv} >/dev/null"
+        )
+    elif ns == "lockscreen" and key == "disabled":
+        print(f"locksettings set-disabled {qv} >/dev/null")
+
+print('echo "[android] converged: uninstalled=$uninstall_count disabled=$disabled_count restored=$restored_count"')
+PY
+
+echo "[android] installing org.mayphus.node APK..."
+adb_install_apk "$ROOT_DIR/build/mayphus-node.apk"
+
+echo "[android] configuring permissions, black HOME, and enrollment..."
+EXISTING_TOKEN="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^TOKEN=//p' | tr -d '\r\n')"
+EXISTING_AMAP_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^AMAP_KEY=//p' | tr -d '\r\n')"
+AMAP_VAL="${MAYPHUS_AMAP_KEY:-${AMAP_KEY:-$EXISTING_AMAP_KEY}}"
+if [ -z "$EXISTING_TOKEN" ]; then
+  if [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
+    ENROLL_JSON="$(ssh "$ADB_HOST" 'curl -fsS -X POST http://127.0.0.1:9123/api/auth/enroll -H "content-type: application/json" -d "{\"nodeId\":\"mi8\",\"name\":\"Mi 8\",\"deviceKind\":\"android\"}"')"
+  else
+    ENROLL_JSON="$(curl -fsS -X POST http://127.0.0.1:9123/api/auth/enroll -H "content-type: application/json" -d '{"nodeId":"mi8","name":"Mi 8","deviceKind":"android"}')"
+  fi
+  EXISTING_TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$ENROLL_JSON")"
+fi
+
+CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-http://localhost:9123}"
+GEMINI_KEY="${GEMINI_API_KEY:-}"
+if [ -z "$GEMINI_KEY" ] && [ -f "$HOME/.mayphus/auth.json" ]; then
+  GEMINI_KEY="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("google") or d.get("gemini") or {}).get("key",""))' "$HOME/.mayphus/auth.json" 2>/dev/null || true)"
+fi
+if [ -z "$GEMINI_KEY" ] && [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
+  GEMINI_KEY="$(ssh "$ADB_HOST" 'python3 -c "import json,os; d=json.load(open(os.path.expanduser(\"~/.mayphus/auth.json\"))); print((d.get(\"google\") or d.get(\"gemini\") or {}).get(\"key\",\"\"))" 2>/dev/null || true')"
+fi
+CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nAMAP_KEY=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$AMAP_VAL" | base64 | tr -d '\r\n')"
+
+adb_shell_stdin <<EOF
+set -e
+pm grant org.mayphus.node android.permission.RECORD_AUDIO 2>/dev/null || true
+pm grant org.mayphus.node android.permission.POST_NOTIFICATIONS 2>/dev/null || true
+pm grant org.mayphus.node android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
+pm grant org.mayphus.node android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
+dumpsys deviceidle whitelist +org.mayphus.node >/dev/null 2>&1 || true
+appops set org.mayphus.node RUN_IN_BACKGROUND allow 2>/dev/null || true
+appops set org.mayphus.node RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
+appops set org.mayphus.node SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow 2>/dev/null || true
+appops set org.mayphus.node SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION allow 2>/dev/null || true
+
+cmd role add-role-holder android.app.role.HOME org.mayphus.node >/dev/null 2>&1 || true
+cmd package set-home-activity org.mayphus.node/.BlackHomeActivity >/dev/null 2>&1 || true
+
+APP_UID=\$(stat -c '%u' /data/user/0/org.mayphus.node 2>/dev/null || dumpsys package org.mayphus.node | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -n 1)
+for dir in /data/user/0/org.mayphus.node/files /data/user_de/0/org.mayphus.node/files; do
+  mkdir -p "\$dir"
+  printf '%s' '$CFG_B64' | base64 -d > "\$dir/config.properties"
+  if [ -n "\$APP_UID" ]; then
+    chown -R "\$APP_UID:\$APP_UID" "\$(dirname "\$dir")"
+  fi
+  chmod 600 "\$dir/config.properties"
+done
+EOF
+
+echo "[android] deploying native mayphus-hw daemon..."
+adb_push "$ROOT_DIR/build/mayphus-hw" "/data/local/tmp/mayphus-hw.new"
+adb_shell_stdin <<'EOF'
+set -e
+chmod 755 /data/local/tmp/mayphus-hw.new
+mv -f /data/local/tmp/mayphus-hw.new /data/local/tmp/mayphus-hw
+for p in $(pidof mayphus-hw 2>/dev/null || true); do
+  kill -TERM "$p" 2>/dev/null || true
+done
+sleep 0.3
+for p in $(pidof mayphus-hw 2>/dev/null || true); do
+  kill -KILL "$p" 2>/dev/null || true
+done
+nohup /data/local/tmp/mayphus-hw >/data/local/tmp/mayphus-hw.log 2>&1 </dev/null &
+sleep 0.3
+
+am force-stop com.android.settings >/dev/null 2>&1 || true
+am force-stop org.mayphus.node >/dev/null 2>&1 || true
+am start -W -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+am start-foreground-service -n org.mayphus.node/.MayphusVoiceService >/dev/null 2>&1 || true
+cmd media_session volume --stream 3 --set 21 >/dev/null 2>&1 || true
+input keyevent KEYCODE_SLEEP
+EOF
+
+echo "[android] running post-deploy status verification..."
+bash "$ROOT_DIR/scripts/status.sh"

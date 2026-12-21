@@ -1,0 +1,989 @@
+mod init;
+mod led;
+mod tools;
+
+use futures_util::{SinkExt, StreamExt};
+use led::{
+    init_led, led_ring_volume_frame, parse_doa_beam, set_led, spawn_led_animator, update_led_state,
+    write_led_ring_frame,
+};
+use mayphus_core::{config::NodeConfig, node::ToolExecutor, run_node_with_tools};
+use serde_json::{json, Value};
+use std::{
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tools::{
+    edge_tool_decls, edge_tool_executor, mac_tool_decls, mac_tool_executor, tv_tool_decls,
+    tv_tool_executor,
+};
+use tracing::{info, warn};
+
+#[tokio::main]
+async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("init") {
+        if let Err(err) = init::run_init_wizard() {
+            eprintln!("mayphus-node init error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let mut config = NodeConfig::from_env();
+    let mode = std::env::var("MAYPHUS_MODE").unwrap_or_default();
+    let is_mac = std::env::args().any(|a| a == "--mac") || mode == "mac";
+    let is_tv = std::env::args().any(|a| a == "--tv") || mode == "tv";
+    let edge_mode = std::env::args().any(|a| a == "--edge")
+        || std::env::var("MAYPHUS_EDGE_AUDIO").as_deref() == Ok("1");
+
+    if edge_mode {
+        let local_addr = config.listen_addr.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            watch_edge_io(&local_addr).await;
+        });
+    }
+
+    let (tools, exec): (Vec<Value>, Option<ToolExecutor>) = if is_mac {
+        if config.node_id == "mayphus-node" {
+            config.node_id = "macbook".into();
+        }
+        (mac_tool_decls(), Some(mac_tool_executor()))
+    } else if is_tv {
+        if config.node_id == "mayphus-node" {
+            config.node_id = "pi-tv".into();
+        }
+        let cfg_clone = config.clone();
+        (tv_tool_decls(), Some(tv_tool_executor(cfg_clone)))
+    } else if edge_mode
+        && std::env::var("MAYPHUS_LED_RING_PATH")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    {
+        if config.node_id == "mayphus-node" {
+            config.node_id = "echo-dot".into();
+        }
+        (edge_tool_decls(), Some(edge_tool_executor()))
+    } else {
+        (vec![], None)
+    };
+
+    if let Err(err) = run_node_with_tools(config, tools, exec).await {
+        eprintln!("mayphus-node fatal error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn split_cmd_line(cmd: &str) -> Vec<String> {
+    cmd.split_ascii_whitespace().map(String::from).collect()
+}
+
+fn spawn_cmd_line(cmd: &str, stdout_piped: bool, stdin_piped: bool) -> Option<tokio::process::Child> {
+    spawn_cmd_line_ex(cmd, stdout_piped, stdin_piped, false)
+}
+
+fn spawn_cmd_line_ex(
+    cmd: &str,
+    stdout_piped: bool,
+    stdin_piped: bool,
+    stderr_piped: bool,
+) -> Option<tokio::process::Child> {
+    let parts = split_cmd_line(cmd);
+    let (prog, args) = parts.split_first()?;
+    let mut c = Command::new(prog);
+    c.args(args);
+    if stdout_piped {
+        c.stdout(Stdio::piped());
+    }
+    if stdin_piped {
+        c.stdin(Stdio::piped());
+    }
+    if stderr_piped {
+        c.stderr(Stdio::piped());
+    }
+    c.spawn().ok()
+}
+
+fn is_privacy_muted() -> bool {
+    let Ok(path) = std::env::var("MAYPHUS_PRIVACY_PATH") else { return false };
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+#[derive(Debug)]
+enum EdgeTrigger {
+    ToggleButton,
+    WakeWord(Option<u8>),
+    MuteChanged(bool),
+    SessionEnded,
+}
+
+#[derive(Debug)]
+enum SessionCmd {
+    ActionPressed,
+    ForceStop,
+}
+
+fn read_volume_file(path: &str, fallback: u8) -> u8 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v.clamp(5, 100))
+        .unwrap_or(fallback)
+}
+
+async fn play_earcon(freq: u32, ms: u32, vol: u32) {
+    let Ok(bin) = std::env::var("MAYPHUS_AUDIO_BIN") else { return };
+    let bin = bin.trim().to_string();
+    if bin.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        Command::new(&bin)
+            .args(["tone", &freq.to_string(), &ms.to_string(), &vol.to_string()])
+            .status(),
+    )
+    .await;
+}
+
+async fn stop_wake_child(child: &mut Option<tokio::process::Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
+    }
+}
+
+async fn spawn_wake_watcher(
+    wake_cmd: &str,
+    tx: tokio::sync::mpsc::UnboundedSender<EdgeTrigger>,
+) -> Option<tokio::process::Child> {
+    let mut child = spawn_cmd_line(wake_cmd, true, false)?;
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim_start().starts_with("WAKE") {
+                    info!("wake word detected: {}", line.trim());
+                    let _ = tx.send(EdgeTrigger::WakeWord(parse_doa_beam(&line)));
+                    break;
+                }
+            }
+        });
+    }
+    Some(child)
+}
+
+fn spawn_volume_watcher(
+    current_led: Arc<Mutex<String>>,
+    overlay_seq: Arc<AtomicU8>,
+    overlay_until: Arc<Mutex<Option<tokio::time::Instant>>>,
+) {
+    let vol_evdev = std::env::var("MAYPHUS_VOL_EVDEV_PATH").unwrap_or_default();
+    if vol_evdev.trim().is_empty() {
+        return;
+    }
+    let vol_file = std::env::var("MAYPHUS_VOLUME_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/data/local/mayphus/volume".into());
+
+    tokio::spawn(async move {
+        let Ok(mut file) = tokio::fs::File::open(vol_evdev.trim()).await else {
+            warn!("failed to open volume evdev {vol_evdev}");
+            return;
+        };
+        let ev_size = if cfg!(target_pointer_width = "32") { 16 } else { 24 };
+        let mut buf = vec![0u8; ev_size];
+        info!("watching volume evdev {vol_evdev} -> {vol_file}");
+        loop {
+            if file.read_exact(&mut buf).await.is_err() {
+                break;
+            }
+            let off = ev_size - 8;
+            let ev_type = u16::from_le_bytes([buf[off], buf[off + 1]]);
+            let ev_code = u16::from_le_bytes([buf[off + 2], buf[off + 3]]);
+            let ev_val = i32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+            if ev_type != 1 || ev_val != 1 {
+                continue;
+            }
+            let cur = read_volume_file(&vol_file, 70);
+            let next = match ev_code {
+                115 => {
+                    if cur < 20 {
+                        cur.saturating_add(5).min(20)
+                    } else {
+                        cur.saturating_add(10).min(100)
+                    }
+                }
+                114 => {
+                    if cur <= 20 {
+                        cur.saturating_sub(5).max(5)
+                    } else {
+                        cur.saturating_sub(10).max(20)
+                    }
+                }
+                _ => continue,
+            };
+            let _ = std::fs::write(&vol_file, format!("{next}\n"));
+            info!("volume set to {next}%");
+            if let Ok(mut g) = overlay_until.lock() {
+                *g = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(1200));
+            }
+            write_led_ring_frame(&led_ring_volume_frame(next));
+            let seq = overlay_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            let led_clone = current_led.clone();
+            let seq_clone = overlay_seq.clone();
+            let until_clone = overlay_until.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                if seq_clone.load(Ordering::SeqCst) == seq {
+                    if let Ok(mut g) = until_clone.lock() {
+                        *g = None;
+                    }
+                    let st = led_clone.lock().map(|g| g.clone()).unwrap_or_else(|_| "idle".into());
+                    set_led(&st);
+                }
+            });
+        }
+    });
+}
+
+async fn watch_edge_io(listen_addr: &str) {
+    init_led();
+    let current_led = Arc::new(Mutex::new("idle".to_string()));
+    let overlay_seq = Arc::new(AtomicU8::new(0));
+    let overlay_until = Arc::new(Mutex::new(None));
+    let doa_beam = Arc::new(Mutex::new(None));
+    spawn_led_animator(current_led.clone(), overlay_until.clone(), doa_beam.clone());
+    spawn_volume_watcher(current_led.clone(), overlay_seq, overlay_until);
+
+    let port = listen_addr.rsplit(':').next().unwrap_or("9123");
+    let ws_url = std::env::var("MAYPHUS_VOICE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("ws://127.0.0.1:{port}/voice/stream"));
+    let evdev_path = std::env::var("MAYPHUS_EVDEV_PATH").unwrap_or_default();
+    let wake_cmd = std::env::var("MAYPHUS_WAKE_CMD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if evdev_path.trim().is_empty() && wake_cmd.is_none() {
+        info!("mayphus-node --edge active (no evdev/wake configured; voice endpoint at {ws_url})");
+        return;
+    }
+
+    let (trig_tx, mut trig_rx) = tokio::sync::mpsc::unbounded_channel::<EdgeTrigger>();
+
+    if !evdev_path.trim().is_empty() {
+        let key_filter: Option<u16> = std::env::var("MAYPHUS_EVDEV_KEY_CODE")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok());
+        let tx_ev = trig_tx.clone();
+        let ev_path = evdev_path.trim().to_string();
+        tokio::spawn(async move {
+            let Ok(mut file) = tokio::fs::File::open(&ev_path).await else {
+                warn!("failed to open evdev {ev_path}");
+                return;
+            };
+            let ev_size = if cfg!(target_pointer_width = "32") { 16 } else { 24 };
+            let mut buf = vec![0u8; ev_size];
+            info!("watching evdev {ev_path} (key_filter={key_filter:?}) for voice/mute");
+            loop {
+                if file.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                let off = ev_size - 8;
+                let ev_type = u16::from_le_bytes([buf[off], buf[off + 1]]);
+                let ev_code = u16::from_le_bytes([buf[off + 2], buf[off + 3]]);
+                let ev_val = i32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+                if ev_type != 1 || ev_val != 1 {
+                    continue;
+                }
+                if ev_code == 113 {
+                    // KEY_MUTE: wait briefly for amz_privacy/state latch to update
+                    let tx_m = tx_ev.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let _ = tx_m.send(EdgeTrigger::MuteChanged(is_privacy_muted()));
+                    });
+                    continue;
+                }
+                if let Some(expected) = key_filter {
+                    if ev_code != expected {
+                        continue;
+                    }
+                }
+                let _ = tx_ev.send(EdgeTrigger::ToggleButton);
+            }
+        });
+    }
+
+    let mut active = false;
+    let mut stop_tx: Option<tokio::sync::mpsc::UnboundedSender<SessionCmd>> = None;
+    let mut wake_child: Option<tokio::process::Child> = None;
+
+    if is_privacy_muted() {
+        update_led_state(&current_led, "muted");
+    } else if let Some(cmd) = wake_cmd.as_deref() {
+        info!("starting local wake word listener: {cmd}");
+        wake_child = spawn_wake_watcher(cmd, trig_tx.clone()).await;
+    }
+
+    while let Some(ev) = trig_rx.recv().await {
+        match ev {
+            EdgeTrigger::MuteChanged(is_muted) => {
+                if is_muted {
+                    if let Some(tx) = stop_tx.take() {
+                        let _ = tx.send(SessionCmd::ForceStop);
+                    }
+                    stop_wake_child(&mut wake_child).await;
+                    update_led_state(&current_led, "muted");
+                } else if !active {
+                    update_led_state(&current_led, "idle");
+                    if let Some(cmd) = wake_cmd.as_deref() {
+                        stop_wake_child(&mut wake_child).await;
+                        wake_child = spawn_wake_watcher(cmd, trig_tx.clone()).await;
+                    }
+                }
+            }
+            EdgeTrigger::ToggleButton => {
+                if active {
+                    if let Some(ref tx) = stop_tx {
+                        let _ = tx.send(SessionCmd::ActionPressed);
+                    }
+                } else if is_privacy_muted() {
+                    stop_wake_child(&mut wake_child).await;
+                    update_led_state(&current_led, "muted");
+                } else {
+                    stop_wake_child(&mut wake_child).await;
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    stop_tx = Some(tx);
+                    active = true;
+                    let url = ws_url.clone();
+                    let led_c = current_led.clone();
+                    let doa_c = doa_beam.clone();
+                    let done_tx = trig_tx.clone();
+                    let has_wake = wake_cmd.is_some();
+                    tokio::spawn(async move {
+                        run_edge_voice_session(&url, rx, led_c, doa_c, has_wake).await;
+                        let _ = done_tx.send(EdgeTrigger::SessionEnded);
+                    });
+                }
+            }
+            EdgeTrigger::WakeWord(beam) => {
+                if let Some(mut c) = wake_child.take() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
+                }
+                if active || is_privacy_muted() {
+                    if is_privacy_muted() {
+                        update_led_state(&current_led, "muted");
+                    }
+                    continue;
+                }
+                if let Ok(mut g) = doa_beam.lock() {
+                    *g = beam;
+                }
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                stop_tx = Some(tx);
+                active = true;
+                let url = ws_url.clone();
+                let led_c = current_led.clone();
+                let doa_c = doa_beam.clone();
+                let done_tx = trig_tx.clone();
+                tokio::spawn(async move {
+                    run_edge_voice_session(&url, rx, led_c, doa_c, true).await;
+                    let _ = done_tx.send(EdgeTrigger::SessionEnded);
+                });
+            }
+            EdgeTrigger::SessionEnded => {
+                active = false;
+                stop_tx = None;
+                if let Ok(mut g) = doa_beam.lock() {
+                    *g = None;
+                }
+                if is_privacy_muted() {
+                    update_led_state(&current_led, "muted");
+                } else {
+                    update_led_state(&current_led, "idle");
+                    if let Some(cmd) = wake_cmd.as_deref() {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        if !active && !is_privacy_muted() {
+                            stop_wake_child(&mut wake_child).await;
+                            wake_child = spawn_wake_watcher(cmd, trig_tx.clone()).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn echo_guard_duration() -> std::time::Duration {
+    if let Ok(raw) = std::env::var("MAYPHUS_ECHO_GUARD_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    let has_ring = std::env::var("MAYPHUS_LED_RING_PATH")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    std::time::Duration::from_millis(if has_ring { 700 } else { 0 })
+}
+
+fn pcm16_rms(bytes: &[u8]) -> u32 {
+    let mut sum_sq: u64 = 0;
+    let mut count: u64 = 0;
+    for chunk in bytes.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
+        sum_sq += (s * s) as u64;
+        count += 1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    ((sum_sq / count) as f64).sqrt() as u32
+}
+
+fn is_speech_rms(rms: u32, noise_floor: &mut f32) -> bool {
+    let r = rms as f32;
+    if r < *noise_floor {
+        *noise_floor = *noise_floor * 0.90 + r * 0.10;
+    } else {
+        *noise_floor = (*noise_floor * 0.998 + r * 0.002).min(1500.0);
+    }
+    r >= (*noise_floor * 2.6).max(900.0)
+}
+
+fn tts_pcm_duration(bytes_len: usize) -> std::time::Duration {
+    // 24 kHz S16_LE mono = 48,000 bytes/sec
+    std::time::Duration::from_micros((bytes_len as u64).saturating_mul(1_000_000) / 48_000)
+}
+
+fn voice_idle_timeout(has_wake: bool) -> Option<std::time::Duration> {
+    if let Ok(raw) = std::env::var("MAYPHUS_VOICE_IDLE_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return if secs == 0 { None } else { Some(std::time::Duration::from_secs(secs)) };
+        }
+    }
+    if has_wake {
+        Some(std::time::Duration::from_secs(20))
+    } else {
+        None
+    }
+}
+
+fn duplex_aec_enabled() -> bool {
+    matches!(
+        std::env::var("MAYPHUS_DUPLEX_AEC")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+async fn reset_playback_pipeline(
+    play: &mut Option<tokio::process::Child>,
+    play_tx: &mut tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    play_task: &mut tokio::task::JoinHandle<()>,
+    play_cmd: Option<&str>,
+) {
+    let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let old_tx = std::mem::replace(play_tx, dummy_tx);
+    drop(old_tx);
+    play_task.abort();
+    if let Some(mut c) = play.take() {
+        let _ = c.kill().await;
+    }
+    let (np, ntx, ntask) = spawn_playback_pipeline(play_cmd);
+    *play = np;
+    *play_tx = ntx;
+    *play_task = ntask;
+}
+
+fn spawn_playback_pipeline(
+    play_cmd: Option<&str>,
+) -> (
+    Option<tokio::process::Child>,
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut play = if let Some(cmd) = play_cmd {
+        spawn_cmd_line(cmd, false, true)
+    } else {
+        let play_dev = std::env::var("MAYPHUS_ALSA_PLAYBACK").unwrap_or_else(|_| "default".into());
+        Command::new("aplay")
+            .args(["-D", &play_dev, "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw", "-q"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .ok()
+    };
+    let play_in = play.as_mut().and_then(|c| c.stdin.take());
+    let (play_tx, mut play_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let play_task = tokio::spawn(async move {
+        let Some(mut p) = play_in else { return };
+        while let Some(chunk) = play_rx.recv().await {
+            if p.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    (play, play_tx, play_task)
+}
+
+async fn run_edge_voice_session(
+    ws_url: &str,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SessionCmd>,
+    current_led: Arc<Mutex<String>>,
+    doa_beam: Arc<Mutex<Option<u8>>>,
+    has_wake: bool,
+) {
+    let session_start = tokio::time::Instant::now();
+    update_led_state(&current_led, "connecting");
+    tokio::spawn(async move {
+        play_earcon(784, 75, 44).await;
+    });
+
+    let cap_cmd = std::env::var("MAYPHUS_CAPTURE_CMD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let play_cmd = std::env::var("MAYPHUS_PLAYBACK_CMD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Start mic capture immediately so one-breath speech after wake word is pre-buffered.
+    let mut rec = if let Some(ref cmd) = cap_cmd {
+        spawn_cmd_line_ex(cmd, true, false, true)
+    } else {
+        let cap_dev = std::env::var("MAYPHUS_ALSA_CAPTURE").unwrap_or_else(|_| "default".into());
+        Command::new("arecord")
+            .args(["-D", &cap_dev, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-q"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()
+    };
+    let rec_out = rec.as_mut().and_then(|c| c.stdout.take());
+    let rec_err = rec.as_mut().and_then(|c| c.stderr.take());
+    let doa_err_clone = doa_beam.clone();
+    let rec_err_task = tokio::spawn(async move {
+        let Some(e) = rec_err else { return };
+        let mut lines = BufReader::new(e).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim_start().starts_with("DOA ") {
+                if let Some(b) = parse_doa_beam(&line) {
+                    if let Ok(mut g) = doa_err_clone.lock() {
+                        *g = Some(b);
+                    }
+                }
+            } else {
+                eprintln!("{line}");
+            }
+        }
+    });
+    let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let rec_task = tokio::spawn(async move {
+        let Some(mut r) = rec_out else { return };
+        let mut buf = [0u8; 1280];
+        loop {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(sz) => {
+                    if rec_tx.send(buf[..sz].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let Ok((ws, _)) = connect_async(ws_url).await else {
+        rec_task.abort();
+        rec_err_task.abort();
+        if let Some(mut c) = rec {
+            let _ = c.kill().await;
+        }
+        update_led_state(&current_led, "error");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        update_led_state(&current_led, "idle");
+        return;
+    };
+    let (mut tx, mut rx) = ws.split();
+    let _ = tx
+        .send(Message::Text(
+            json!({ "type": "start", "mode": "duplex", "sampleRate": 16000, "ttsSampleRate": 24000 })
+                .to_string()
+                .into(),
+        ))
+        .await;
+
+    let (mut play, mut play_tx, mut play_task) = spawn_playback_pipeline(play_cmd.as_deref());
+
+    let echo_guard = echo_guard_duration();
+    let duplex_aec = duplex_aec_enabled();
+    let idle_timeout = voice_idle_timeout(has_wake);
+    let mut ready = false;
+    let mut prebuf: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut prebuf_bytes: usize = 0;
+    const PREBUF_MAX_BYTES: usize = 80_000;
+    let earcon_skip_until = session_start + std::time::Duration::from_millis(150);
+
+    let mut speaking = false;
+    let mut had_turn = false;
+    let mut led_is_speaking = false;
+    let mut end_session_pending = false;
+    let mut end_session_turn_done = false;
+    let mut end_session_deadline = tokio::time::Instant::now();
+    let mut playback_end_at = tokio::time::Instant::now();
+    let mut tts_started_at = tokio::time::Instant::now();
+    let mut last_activity = tokio::time::Instant::now();
+    let mut mute_mic_until = tokio::time::Instant::now();
+    let mut noise_floor_rms: f32 = 300.0;
+    let mut speech_streak: u8 = 0;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let exit_reason: &str;
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::ActionPressed) => {
+                        let now = tokio::time::Instant::now();
+                        if speaking || now < playback_end_at {
+                            info!("voice playback interrupted by button; returning to listening");
+                            reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
+                            speaking = false;
+                            led_is_speaking = false;
+                            playback_end_at = now;
+                            mute_mic_until = now + std::time::Duration::from_millis(200);
+                            last_activity = now;
+                            update_led_state(&current_led, "listening");
+                        } else {
+                            exit_reason = "button_stop";
+                            break;
+                        }
+                    }
+                    Some(SessionCmd::ForceStop) | None => {
+                        exit_reason = "mute_stop";
+                        break;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let now = tokio::time::Instant::now();
+                let still_playing = speaking || now < playback_end_at;
+                if !still_playing && led_is_speaking {
+                    led_is_speaking = false;
+                    update_led_state(&current_led, "listening");
+                }
+                if end_session_pending && !still_playing && (end_session_turn_done || now >= end_session_deadline) {
+                    exit_reason = "assistant_end_session";
+                    info!("voice session closed by assistant (end_session); returning to wake mode");
+                    break;
+                }
+                if let Some(limit) = idle_timeout {
+                    let eff_limit = if had_turn { limit } else { std::time::Duration::from_secs(30) };
+                    if !still_playing
+                        && now >= mute_mic_until
+                        && now.saturating_duration_since(last_activity) >= eff_limit
+                    {
+                        exit_reason = "idle_timeout";
+                        info!("voice session idle timeout ({:?}); returning to wake mode", eff_limit);
+                        break;
+                    }
+                }
+            }
+            chunk = rec_rx.recv() => {
+                match chunk {
+                    None => {
+                        exit_reason = "rec_eof";
+                        break;
+                    }
+                    Some(pcm) => {
+                        let now = tokio::time::Instant::now();
+                        if !ready {
+                            if now < earcon_skip_until {
+                                continue;
+                            }
+                            while prebuf_bytes + pcm.len() > PREBUF_MAX_BYTES {
+                                if let Some(old) = prebuf.pop_front() {
+                                    prebuf_bytes = prebuf_bytes.saturating_sub(old.len());
+                                } else {
+                                    break;
+                                }
+                            }
+                            prebuf_bytes += pcm.len();
+                            prebuf.push_back(pcm);
+                            continue;
+                        }
+                        let still_playing = speaking || now < playback_end_at;
+                        if duplex_aec {
+                            if !still_playing && is_speech_rms(pcm16_rms(&pcm), &mut noise_floor_rms) {
+                                speech_streak = speech_streak.saturating_add(1);
+                                if speech_streak >= 12 {
+                                    last_activity = now;
+                                }
+                            } else {
+                                speech_streak = 0;
+                            }
+                            if tx.send(Message::Binary(pcm.into())).await.is_err() {
+                                exit_reason = "ws_send_err";
+                                break;
+                            }
+                        } else if !still_playing && now >= mute_mic_until {
+                            if is_speech_rms(pcm16_rms(&pcm), &mut noise_floor_rms) {
+                                speech_streak = speech_streak.saturating_add(1);
+                                if speech_streak >= 8 {
+                                    last_activity = now;
+                                }
+                            } else {
+                                speech_streak = 0;
+                            }
+                            if tx.send(Message::Binary(pcm.into())).await.is_err() {
+                                exit_reason = "ws_send_err";
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            msg = rx.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(b))) => {
+                        let now = tokio::time::Instant::now();
+                        playback_end_at = playback_end_at.max(now) + tts_pcm_duration(b.len());
+                        let _ = play_tx.send(b.to_vec());
+                        if !speaking || !led_is_speaking {
+                            if !speaking {
+                                tts_started_at = now;
+                            }
+                            speaking = true;
+                            led_is_speaking = true;
+                            update_led_state(&current_led, "speaking");
+                        }
+                        last_activity = playback_end_at;
+                        mute_mic_until = playback_end_at + echo_guard;
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            let now = tokio::time::Instant::now();
+                            match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                                "ready" => {
+                                    ready = true;
+                                    last_activity = now;
+                                    let mut send_failed = false;
+                                    while let Some(chunk) = prebuf.pop_front() {
+                                        prebuf_bytes = prebuf_bytes.saturating_sub(chunk.len());
+                                        if tx.send(Message::Binary(chunk.into())).await.is_err() {
+                                            send_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if send_failed {
+                                        exit_reason = "ws_send_err";
+                                        break;
+                                    }
+                                    if !speaking && now >= playback_end_at {
+                                        led_is_speaking = false;
+                                        update_led_state(&current_led, "listening");
+                                    }
+                                }
+                                "tool_call" => {
+                                    last_activity = now;
+                                    if !speaking && now >= playback_end_at {
+                                        update_led_state(&current_led, "thinking");
+                                    }
+                                }
+                                "transcript_interim" => {
+                                    last_activity = now;
+                                    let non_empty = v
+                                        .get("text")
+                                        .and_then(|x| x.as_str())
+                                        .map(|s| !s.trim().is_empty())
+                                        .unwrap_or(false);
+                                    if non_empty
+                                        && !speaking
+                                        && now < playback_end_at
+                                        && now.saturating_duration_since(tts_started_at)
+                                            >= std::time::Duration::from_millis(800)
+                                    {
+                                        info!("voice playback interrupted by barge-in (post_turn_transcript); returning to listening");
+                                        reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
+                                        speaking = false;
+                                        led_is_speaking = false;
+                                        playback_end_at = now;
+                                        mute_mic_until = now;
+                                        update_led_state(&current_led, "listening");
+                                    }
+                                }
+                                "speech_started" | "transcript_final" => {
+                                    last_activity = now;
+                                }
+                                "end_session" => {
+                                    let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("user_goodbye");
+                                    end_session_pending = true;
+                                    end_session_turn_done = false;
+                                    end_session_deadline = now + std::time::Duration::from_secs(8);
+                                    info!("voice session close requested by assistant (reason={reason})");
+                                }
+                                "tts_start" => {
+                                    speaking = true;
+                                    led_is_speaking = true;
+                                    tts_started_at = now;
+                                    last_activity = now;
+                                    update_led_state(&current_led, "speaking");
+                                }
+                                "tts_end" => {
+                                    let interrupted = v.get("interrupted").and_then(|x| x.as_bool()) == Some(true);
+                                    if interrupted {
+                                        info!("voice playback interrupted by barge-in (gemini_interrupted); returning to listening");
+                                        reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
+                                        speaking = false;
+                                        led_is_speaking = false;
+                                        had_turn = true;
+                                        end_session_pending = false;
+                                        end_session_turn_done = false;
+                                        playback_end_at = now;
+                                        mute_mic_until = now;
+                                        last_activity = now;
+                                        update_led_state(&current_led, "listening");
+                                    } else {
+                                        speaking = false;
+                                        had_turn = true;
+                                        let done_at = now.max(playback_end_at);
+                                        last_activity = done_at;
+                                        mute_mic_until = done_at + echo_guard;
+                                        if now >= playback_end_at {
+                                            led_is_speaking = false;
+                                            update_led_state(&current_led, "listening");
+                                        }
+                                    }
+                                }
+                                "turn_done" => {
+                                    speaking = false;
+                                    had_turn = true;
+                                    let done_at = now.max(playback_end_at);
+                                    last_activity = done_at;
+                                    mute_mic_until = done_at + echo_guard;
+                                    if end_session_pending {
+                                        end_session_turn_done = true;
+                                        if now >= playback_end_at {
+                                            exit_reason = "assistant_end_session";
+                                            info!("voice session closed by assistant (end_session); returning to wake mode");
+                                            break;
+                                        }
+                                    }
+                                    if now >= playback_end_at {
+                                        led_is_speaking = false;
+                                        update_led_state(&current_led, "listening");
+                                    }
+                                }
+                                "error" => {
+                                    exit_reason = "ws_error";
+                                    warn!("voice session error frame: {v}");
+                                    update_led_state(&current_led, "error");
+                                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {
+                        exit_reason = "ws_closed";
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    info!("voice session ended: reason={exit_reason}");
+    rec_task.abort();
+    rec_err_task.abort();
+    drop(play_tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), play_task).await;
+    if let Some(mut c) = play {
+        if tokio::time::timeout(std::time::Duration::from_millis(800), c.wait()).await.is_err() {
+            let _ = c.kill().await;
+        }
+    }
+    if let Some(mut c) = rec {
+        let _ = c.kill().await;
+    }
+    play_earcon(440, 75, 36).await;
+    update_led_state(&current_led, "idle");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_cmd_line_splits_ascii_whitespace() {
+        assert_eq!(
+            split_cmd_line("/data/local/mayphus/mayphus-echo-audio   capture  6"),
+            vec!["/data/local/mayphus/mayphus-echo-audio", "capture", "6"]
+        );
+        assert!(split_cmd_line("   ").is_empty());
+    }
+
+    #[test]
+    fn pcm16_rms_and_tts_duration_are_accurate() {
+        assert_eq!(pcm16_rms(&[]), 0);
+        assert_eq!(pcm16_rms(&[0, 0, 0, 0]), 0);
+        let samples = [1000i16, -1000, 1000, -1000];
+        let mut bytes = Vec::new();
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(pcm16_rms(&bytes), 1000);
+        assert_eq!(tts_pcm_duration(48_000), std::time::Duration::from_secs(1));
+        assert_eq!(tts_pcm_duration(24_000), std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn adaptive_vad_tracks_noise_floor_and_detects_speech() {
+        let mut floor = 300.0f32;
+        for _ in 0..40 {
+            assert!(!is_speech_rms(300, &mut floor));
+        }
+        assert!((floor - 300.0).abs() < 20.0);
+        assert!(!is_speech_rms(600, &mut floor));
+        assert!(is_speech_rms(1000, &mut floor));
+
+        let mut loud_floor = 600.0f32;
+        for _ in 0..40 {
+            assert!(!is_speech_rms(600, &mut loud_floor));
+        }
+        assert!(!is_speech_rms(600, &mut loud_floor));
+        assert!(is_speech_rms(1700, &mut loud_floor));
+    }
+
+}

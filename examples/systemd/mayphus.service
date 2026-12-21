@@ -1,0 +1,20 @@
+[Unit]
+Description=Mayphus Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/mayphus
+ExecStart=%h/workspace/mayphus/target/release/mayphus-node
+Environment=MAYPHUS_DATA_DIR=%h/.mayphus
+EnvironmentFile=-%h/.mayphus/node.env
+NoNewPrivileges=yes
+UMask=0077
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,44 @@
+# Core boot & Android 15 required
+android
+# Required by Android 15 PackageManagerService at boot (disabling causes system_server crash loop)
+com.android.sdksandbox
+com.android.systemui
+com.android.settings
+com.android.providers.settings
+com.android.shell
+com.android.webview
+com.android.packageinstaller
+com.android.permissioncontroller
+com.android.intentresolver
+com.android.modulemetadata
+com.android.externalstorage
+com.android.providers.media
+com.android.providers.media.module
+
+# Network / Wi-Fi / Bluetooth
+com.android.networkstack
+com.android.networkstack.tethering
+com.android.bluetooth
+com.android.wifi.resources
+com.android.wifi.resources.dipper
+
+# Telephony / SIM / IMS / SMS
+com.android.phone
+com.android.server.telecom
+com.android.providers.telephony
+com.android.providers.contacts
+com.android.mms.service
+com.android.carrierconfig
+com.android.carrierdefaultapp
+org.codeaurora.ims
+com.qualcomm.qti.telephonyservice
+com.qualcomm.qcrilmsgtunnel
+
+# LineageOS platform & Charging Control
+lineageos.platform
+org.lineageos.lineagesettings
+org.lineageos.lineageparts
+org.lineageos.settings
+
+# Mayphus headless node
+org.mayphus.node
