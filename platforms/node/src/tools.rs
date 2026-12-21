@@ -380,7 +380,7 @@ pub fn browser_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "browser_open",
-            "description": "Open a URL in the isolated persistent Chromium session (supports logged-in sites) and return a compact text + interactive element snapshot.",
+            "description": "Open a URL via agent-browser using the persistent Mayphus profile (supports logged-in sites) and return a compact accessibility tree snapshot with @eN refs.",
             "parameters": {
                 "url": { "type": "string" },
                 "waitMs": { "type": "integer" }
@@ -388,20 +388,22 @@ pub fn browser_tool_decls() -> Vec<Value> {
         }),
         json!({
             "name": "browser_snapshot",
-            "description": "Read a compact text + numbered interactive element snapshot (e1, e2...) of the current browser page.",
+            "description": "Capture a compact accessibility tree snapshot (with [ref=e1], [ref=e2]...) of the current browser page.",
             "parameters": {
                 "maxChars": { "type": "integer" }
             }
         }),
         json!({
             "name": "browser_act",
-            "description": "Interact with the current browser page: click, type, press, scroll, back, or reload. Sensitive actions (pay/order/delete) require confirmed=true after human approval.",
+            "description": "Interact with the current browser page via agent-browser: click, type/fill, select, hover, press, scroll, back, reload, or tab. Sensitive actions (pay/order/delete) require confirmed=true after human approval.",
             "parameters": {
                 "action": { "type": "string" },
                 "ref": { "type": "string" },
                 "selector": { "type": "string" },
                 "text": { "type": "string" },
+                "value": { "type": "string" },
                 "key": { "type": "string" },
+                "index": { "type": "string" },
                 "submit": { "type": "boolean" },
                 "scrollY": { "type": "integer" },
                 "confirmed": { "type": "boolean" }
@@ -409,7 +411,7 @@ pub fn browser_tool_decls() -> Vec<Value> {
         }),
         json!({
             "name": "browser_close",
-            "description": "Close the idle headless browser process to free RAM (persistent login cookies stay saved).",
+            "description": "Close the idle agent-browser session to free RAM (persistent login cookies stay saved).",
             "parameters": {}
         }),
     ]

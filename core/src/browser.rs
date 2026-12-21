@@ -1,34 +1,51 @@
 use crate::web::{is_private_or_local_host, truncate_chars_utf8};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
+use tokio::process::Command;
 use tokio::sync::Mutex;
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
-type CdpWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const DEFAULT_SESSION: &str = "mayphus";
+const CMD_TIMEOUT_SECS: u64 = 35;
 
-struct BrowserSession {
-    child: Child,
-    ws: CdpWs,
-    next_id: u64,
-    last_used: Instant,
-    profile_dir: PathBuf,
+#[derive(Default)]
+struct BrowserState {
+    last_used: Option<Instant>,
+    last_snapshot: String,
+    profile_dir: Option<PathBuf>,
 }
 
-static MANAGER: OnceLock<Mutex<Option<BrowserSession>>> = OnceLock::new();
+static STATE: OnceLock<Mutex<BrowserState>> = OnceLock::new();
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
-fn session_mutex() -> &'static Mutex<Option<BrowserSession>> {
-    MANAGER.get_or_init(|| Mutex::new(None))
+fn state_mutex() -> &'static Mutex<BrowserState> {
+    STATE.get_or_init(|| Mutex::new(BrowserState::default()))
+}
+
+fn session_name() -> String {
+    std::env::var("MAYPHUS_BROWSER_SESSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_SESSION.to_string())
 }
 
 fn allow_local_browser_urls() -> bool {
     matches!(
         std::env::var("MAYPHUS_BROWSER_ALLOW_LOCAL")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn headed_mode() -> bool {
+    matches!(
+        std::env::var("MAYPHUS_BROWSER_HEADED")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -55,10 +72,6 @@ pub fn browser_profile_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("browser-profile")
 }
 
-fn pid_file_path(profile_dir: &Path) -> PathBuf {
-    profile_dir.join(".cdp-pid")
-}
-
 fn find_in_path(bin: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -70,8 +83,8 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
-pub fn find_browser_binary() -> Result<String, String> {
-    if let Ok(raw) = std::env::var("MAYPHUS_BROWSER_BIN") {
+pub fn find_agent_browser_binary() -> Result<String, String> {
+    if let Ok(raw) = std::env::var("MAYPHUS_AGENT_BROWSER_BIN") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             if Path::new(trimmed).is_file() {
@@ -80,7 +93,30 @@ pub fn find_browser_binary() -> Result<String, String> {
             if let Some(found) = find_in_path(trimmed) {
                 return Ok(found);
             }
-            return Err(format!("MAYPHUS_BROWSER_BIN not found: {trimmed}"));
+            return Err(format!("MAYPHUS_AGENT_BROWSER_BIN not found: {trimmed}"));
+        }
+    }
+    if let Some(found) = find_in_path("agent-browser") {
+        return Ok(found);
+    }
+    for path in ["/opt/homebrew/bin/agent-browser", "/usr/local/bin/agent-browser"] {
+        if Path::new(path).is_file() {
+            return Ok(path.to_string());
+        }
+    }
+    Err("agent-browser CLI not found. Install via `brew install agent-browser` or set MAYPHUS_AGENT_BROWSER_BIN.".into())
+}
+
+pub fn find_chrome_binary() -> Option<String> {
+    if let Ok(raw) = std::env::var("MAYPHUS_BROWSER_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if Path::new(trimmed).is_file() {
+                return Some(trimmed.to_string());
+            }
+            if let Some(found) = find_in_path(trimmed) {
+                return Some(found);
+            }
         }
     }
 
@@ -91,17 +127,16 @@ pub fn find_browser_binary() -> Result<String, String> {
         "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     ] {
         if Path::new(mac_path).is_file() {
-            return Ok(mac_path.to_string());
+            return Some(mac_path.to_string());
         }
     }
 
     for candidate in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"] {
         if let Some(found) = find_in_path(candidate) {
-            return Ok(found);
+            return Some(found);
         }
     }
-
-    Err("No Chromium/Chrome binary found. Install Chrome/Chromium or set MAYPHUS_BROWSER_BIN.".into())
+    None
 }
 
 pub fn validate_browser_url(url: &str) -> Result<String, String> {
@@ -118,7 +153,9 @@ pub fn validate_browser_url(url: &str) -> Result<String, String> {
         return Err("url is missing host".into());
     };
     if !allow_local_browser_urls() && is_private_or_local_host(host) {
-        return Err(format!("blocked private or local host '{host}' (set MAYPHUS_BROWSER_ALLOW_LOCAL=1 to override)"));
+        return Err(format!(
+            "blocked private or local host '{host}' (set MAYPHUS_BROWSER_ALLOW_LOCAL=1 to override)"
+        ));
     }
     Ok(parsed.to_string())
 }
@@ -178,7 +215,11 @@ pub fn detect_login_or_captcha(
 ) -> (bool, Option<String>) {
     let url_l = url.to_ascii_lowercase();
     let title_l = title.to_ascii_lowercase();
-    let text_l = text_snippet.chars().take(1200).collect::<String>().to_ascii_lowercase();
+    let text_l = text_snippet
+        .chars()
+        .take(1600)
+        .collect::<String>()
+        .to_ascii_lowercase();
 
     for marker in ["verify you are human", "recaptcha", "hcaptcha", "turnstile", "captcha"] {
         if title_l.contains(marker) || text_l.contains(marker) {
@@ -201,6 +242,58 @@ pub fn detect_login_or_captcha(
     (false, None)
 }
 
+fn snapshot_has_password_hint(snapshot: &str) -> bool {
+    snapshot.lines().any(|line| {
+        let l = line.to_ascii_lowercase();
+        (l.contains("textbox") || l.contains("input"))
+            && (l.contains("password") || line.contains("密码"))
+    })
+}
+
+pub fn extract_ref_label_from_snapshot(snapshot: &str, target_ref: &str) -> Option<String> {
+    let norm = target_ref.trim().trim_start_matches('@');
+    if norm.is_empty() {
+        return None;
+    }
+    let needle = format!("[ref={norm}]");
+    let line = snapshot.lines().find(|l| l.contains(&needle))?;
+    let trimmed = line.trim().trim_start_matches('-').trim();
+    if let Some(first_q) = trimmed.find('"') {
+        let rest = &trimmed[first_q + 1..];
+        if let Some(end_q) = rest.find('"') {
+            let label = rest[..end_q].trim();
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn normalize_target(args: &Value) -> Result<String, String> {
+    if let Some(r) = args
+        .get("ref")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(if r.starts_with('@') {
+            r.to_string()
+        } else {
+            format!("@{r}")
+        });
+    }
+    if let Some(s) = args
+        .get("selector")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(s.to_string());
+    }
+    Err("ref or selector is required".into())
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     #[cfg(unix)]
@@ -211,20 +304,6 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn pick_free_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("bind ephemeral port: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    drop(listener);
-    Ok(port)
-}
-
-fn stop_session(mut session: BrowserSession) {
-    let _ = session.child.kill();
-    let _ = session.child.wait();
-    let _ = std::fs::remove_file(pid_file_path(&session.profile_dir));
-}
-
 fn spawn_idle_reaper() {
     if REAPER_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -233,292 +312,111 @@ fn spawn_idle_reaper() {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            let mut guard = session_mutex().lock().await;
-            let expired = guard
-                .as_ref()
-                .map(|s| s.last_used.elapsed() > Duration::from_secs(browser_idle_secs()))
-                .unwrap_or(false);
-            if expired {
-                if let Some(session) = guard.take() {
-                    tracing::info!("closing idle headless browser");
-                    stop_session(session);
+            let should_close = {
+                let st = state_mutex().lock().await;
+                st.last_used
+                    .map(|t| t.elapsed() > Duration::from_secs(browser_idle_secs()))
+                    .unwrap_or(false)
+            };
+            if should_close {
+                tracing::info!("closing idle agent-browser session");
+                if let Ok(bin) = find_agent_browser_binary() {
+                    let _ = Command::new(&bin)
+                        .args(["--session", &session_name(), "close"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
                 }
+                let mut st = state_mutex().lock().await;
+                st.last_used = None;
+                st.last_snapshot.clear();
             }
         }
     });
 }
 
-async fn ensure_session<'a>(
-    guard: &'a mut Option<BrowserSession>,
-    data_dir: &Path,
-) -> Result<&'a mut BrowserSession, String> {
-    let alive = guard
-        .as_mut()
-        .map(|s| matches!(s.child.try_wait(), Ok(None)))
-        .unwrap_or(false);
-    if !alive {
-        if let Some(dead) = guard.take() {
-            stop_session(dead);
-        }
-    }
-    if guard.is_none() {
-        spawn_idle_reaper();
-        let bin = find_browser_binary()?;
-        let profile_dir = browser_profile_dir(data_dir);
+async fn run_ab(data_dir: &Path, subargs: &[&str], with_profile: bool) -> Result<String, String> {
+    let bin = find_agent_browser_binary()?;
+    let profile_dir = browser_profile_dir(data_dir);
+    if with_profile {
         ensure_private_dir(&profile_dir)?;
-        let port = pick_free_port()?;
-        let headed = matches!(
-            std::env::var("MAYPHUS_BROWSER_HEADED")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        );
-        let mut cmd = Command::new(&bin);
-        cmd.arg(format!("--remote-debugging-port={port}"))
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--window-size=1280,900")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if !headed {
-            cmd.arg("--headless=new");
-        }
-        cmd.arg("about:blank");
-
-        let mut child = cmd.spawn().map_err(|e| format!("spawn browser '{bin}': {e}"))?;
-        let pid = child.id();
-        let _ = std::fs::write(pid_file_path(&profile_dir), format!("{pid}\n"));
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let list_url = format!("http://127.0.0.1:{port}/json/list");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut ws_url = None;
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                let _ = std::fs::remove_file(pid_file_path(&profile_dir));
-                return Err(format!("browser exited prematurely ({status})"));
-            }
-            if let Ok(res) = http.get(&list_url).send().await {
-                if let Ok(items) = res.json::<Value>().await {
-                    if let Some(arr) = items.as_array() {
-                        ws_url = arr.iter().find_map(|item| {
-                            if item.get("type").and_then(|v| v.as_str()) == Some("page") {
-                                item.get("webSocketDebuggerUrl")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from)
-                            } else {
-                                None
-                            }
-                        });
-                        if ws_url.is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        let Some(ws_url) = ws_url else {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(pid_file_path(&profile_dir));
-            return Err("timed out waiting for CDP /json/list".into());
-        };
-        let (ws, _) = connect_async(&ws_url)
-            .await
-            .map_err(|e| format!("CDP websocket connect failed: {e}"))?;
-        *guard = Some(BrowserSession {
-            child,
-            ws,
-            next_id: 1,
-            last_used: Instant::now(),
-            profile_dir,
-        });
     }
-    let session = guard.as_mut().unwrap();
-    session.last_used = Instant::now();
-    Ok(session)
+
+    let mut cmd = Command::new(&bin);
+    cmd.kill_on_drop(true);
+    cmd.arg("--session").arg(session_name());
+    if with_profile {
+        cmd.arg("--profile").arg(&profile_dir);
+        if headed_mode() {
+            cmd.arg("--headed");
+        }
+    }
+    if let Some(chrome) = find_chrome_binary() {
+        cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome);
+    }
+    cmd.args(subargs);
+
+    let out = tokio::time::timeout(Duration::from_secs(CMD_TIMEOUT_SECS), cmd.output())
+        .await
+        .map_err(|_| format!("agent-browser timed out after {CMD_TIMEOUT_SECS}s"))?
+        .map_err(|e| format!("failed to run agent-browser '{bin}': {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("agent-browser failed: {detail}"));
+    }
+    Ok(stdout)
 }
 
-async fn cdp_call(
-    guard: &mut Option<BrowserSession>,
-    data_dir: &Path,
-    method: &str,
-    params: Value,
-) -> Result<Value, String> {
-    let session = ensure_session(guard, data_dir).await?;
-    let id = session.next_id;
-    session.next_id += 1;
-    let msg = json!({ "id": id, "method": method, "params": params });
-    if let Err(e) = session.ws.send(Message::Text(msg.to_string().into())).await {
-        if let Some(dead) = guard.take() {
-            stop_session(dead);
-        }
-        return Err(format!("CDP send failed: {e}"));
-    }
-
-    let wait = async {
-        while let Some(frame) = session.ws.next().await {
-            let frame = frame.map_err(|e| format!("CDP recv failed: {e}"))?;
-            let text = match frame {
-                Message::Text(t) => t.to_string(),
-                Message::Close(_) => return Err("CDP connection closed".into()),
-                _ => continue,
-            };
-            let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
-                if let Some(err) = parsed.get("error") {
-                    return Err(format!("CDP error: {err}"));
-                }
-                return Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})));
-            }
-        }
-        Err("CDP socket ended".into())
-    };
-
-    match tokio::time::timeout(Duration::from_secs(20), wait).await {
-        Ok(Ok(val)) => {
-            if let Some(s) = guard.as_mut() {
-                s.last_used = Instant::now();
-            }
-            Ok(val)
-        }
-        Ok(Err(e)) => {
-            if let Some(dead) = guard.take() {
-                stop_session(dead);
-            }
-            Err(e)
-        }
-        Err(_) => {
-            if let Some(dead) = guard.take() {
-                stop_session(dead);
-            }
-            Err(format!("CDP call '{method}' timed out"))
-        }
+async fn touch_state(profile_dir: &Path, snapshot: Option<String>) {
+    spawn_idle_reaper();
+    let mut st = state_mutex().lock().await;
+    st.last_used = Some(Instant::now());
+    st.profile_dir = Some(profile_dir.to_path_buf());
+    if let Some(s) = snapshot {
+        st.last_snapshot = s;
     }
 }
 
-async fn eval_js(
-    guard: &mut Option<BrowserSession>,
-    data_dir: &Path,
-    expression: &str,
-) -> Result<Value, String> {
-    let res = cdp_call(
-        guard,
-        data_dir,
-        "Runtime.evaluate",
-        json!({
-            "expression": expression,
-            "returnByValue": true,
-            "awaitPromise": true
-        }),
-    )
-    .await?;
-    if let Some(exc) = res.get("exceptionDetails") {
-        return Err(format!("JS exception: {exc}"));
+pub async fn browser_open(data_dir: &Path, url: &str, wait_ms: u64) -> Result<Value, String> {
+    let valid = validate_browser_url(url)?;
+    let _ = run_ab(data_dir, &["open", &valid], true).await?;
+    if wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(wait_ms.min(5_000))).await;
     }
-    Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    browser_snapshot(data_dir, 6_000).await
 }
 
-async fn snapshot_locked(
-    guard: &mut Option<BrowserSession>,
-    data_dir: &Path,
-    max_chars: usize,
-) -> Result<Value, String> {
+pub async fn browser_snapshot(data_dir: &Path, max_chars: usize) -> Result<Value, String> {
     let cap = max_chars.clamp(500, 16_000);
-    let js = format!(
-        r#"(() => {{
-  const isVis = (el) => {{
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-  }};
-  document.querySelectorAll('[data-mayphus-ref]').forEach(el => el.removeAttribute('data-mayphus-ref'));
-  const els = [];
-  let idx = 1;
-  for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')) {{
-    if (els.length >= 40) break;
-    if (!isVis(el)) continue;
-    const ref = 'e' + idx++;
-    el.setAttribute('data-mayphus-ref', ref);
-    const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    els.push({{
-      ref,
-      tag: el.tagName.toLowerCase(),
-      role: el.getAttribute('role') || '',
-      text: label,
-      href: el.tagName.toLowerCase() === 'a' ? (el.href || '') : '',
-      inputType: (el.getAttribute('type') || '').toLowerCase(),
-      placeholder: (el.getAttribute('placeholder') || '').slice(0, 60)
-    }});
-  }}
-  const hasPasswordInput = Array.from(document.querySelectorAll('input[type="password"]')).some(isVis);
-  const bodyText = ((document.body && document.body.innerText) || '').replace(/\n{{3,}}/g, '\n\n').trim();
-  return {{
-    url: location.href || '',
-    title: document.title || '',
-    hasPasswordInput,
-    text: bodyText.slice(0, {cap}),
-    totalChars: bodyText.length,
-    elements: els
-  }};
-}})()"#
-    );
-    let raw = eval_js(guard, data_dir, &js).await?;
-    let url = raw.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let title = raw.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let has_pw = raw.get("hasPasswordInput").and_then(|v| v.as_bool()).unwrap_or(false);
-    let text_raw = raw.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let total_chars = raw.get("totalChars").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let (text, truncated_flag) = truncate_chars_utf8(text_raw, cap);
-    let (needs_login, auth_hint) = detect_login_or_captcha(&url, &title, has_pw, &text);
+    let url = run_ab(data_dir, &["get", "url"], true).await.unwrap_or_default();
+    let title = run_ab(data_dir, &["get", "title"], true).await.unwrap_or_default();
+    let mut raw_snap = run_ab(data_dir, &["snapshot", "-c"], true)
+        .await
+        .unwrap_or_default();
+    if raw_snap.trim().is_empty() {
+        raw_snap = run_ab(data_dir, &["snapshot"], true).await?;
+    }
+    let profile_dir = browser_profile_dir(data_dir);
+    touch_state(&profile_dir, Some(raw_snap.clone())).await;
+
+    let has_pw = snapshot_has_password_hint(&raw_snap);
+    let (needs_login, auth_hint) = detect_login_or_captcha(&url, &title, has_pw, &raw_snap);
+    let (snapshot, truncated) = truncate_chars_utf8(&raw_snap, cap);
+
     Ok(json!({
         "ok": true,
         "url": url,
         "title": title,
         "needsLogin": needs_login,
         "authHint": auth_hint,
-        "text": text,
-        "truncated": truncated_flag || total_chars > cap,
-        "elements": raw.get("elements").cloned().unwrap_or_else(|| json!([]))
+        "snapshot": snapshot,
+        "truncated": truncated
     }))
-}
-
-pub async fn browser_open(data_dir: &Path, url: &str, wait_ms: u64) -> Result<Value, String> {
-    let valid = validate_browser_url(url)?;
-    let wait = Duration::from_millis(wait_ms.clamp(200, 10_000));
-    let mut guard = session_mutex().lock().await;
-    let _ = cdp_call(&mut guard, data_dir, "Page.navigate", json!({ "url": valid })).await?;
-    drop(guard);
-    tokio::time::sleep(wait).await;
-    let mut guard = session_mutex().lock().await;
-    snapshot_locked(&mut guard, data_dir, 4_000).await
-}
-
-pub async fn browser_snapshot(data_dir: &Path, max_chars: usize) -> Result<Value, String> {
-    let mut guard = session_mutex().lock().await;
-    snapshot_locked(&mut guard, data_dir, max_chars).await
-}
-
-fn target_selector(args: &Value) -> Result<String, String> {
-    if let Some(r) = args.get("ref").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        let escaped = r.replace('"', "");
-        return Ok(format!(r#"[data-mayphus-ref="{escaped}"]"#));
-    }
-    if let Some(s) = args.get("selector").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(s.to_string());
-    }
-    Err("ref or selector is required".into())
 }
 
 pub async fn browser_act(data_dir: &Path, args: &Value) -> Result<Value, String> {
@@ -532,202 +430,117 @@ pub async fn browser_act(data_dir: &Path, args: &Value) -> Result<Value, String>
 
     match action.as_str() {
         "click" => {
-            let sel = target_selector(args)?;
-            let sel_json = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".into());
-            let mut guard = session_mutex().lock().await;
-            let inspect_js = format!(
-                r#"(() => {{
-  const el = document.querySelector({sel_json});
-  if (!el) return null;
-  const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
-  return {{ label }};
-}})()"#
-            );
-            let info = eval_js(&mut guard, data_dir, &inspect_js).await?;
-            if info.is_null() {
-                return Err(format!("element not found for {sel}"));
-            }
-            let label = info.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if is_sensitive_action_label(&label) && !confirmed {
-                return Ok(json!({
-                    "ok": false,
-                    "requiresApproval": true,
-                    "action": "click",
-                    "target": label,
-                    "reason": format!("Sensitive browser action requires human approval: {label}")
-                }));
-            }
-            let click_js = format!(
-                r#"(() => {{
-  const el = document.querySelector({sel_json});
-  if (!el) return false;
-  el.scrollIntoView({{ block: 'center' }});
-  el.click();
-  return true;
-}})()"#
-            );
-            let _ = eval_js(&mut guard, data_dir, &click_js).await?;
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let mut guard = session_mutex().lock().await;
-            snapshot_locked(&mut guard, data_dir, 4_000).await
-        }
-        "type" => {
-            let sel = target_selector(args)?;
-            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-            let sel_json = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".into());
-            let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-            let mut guard = session_mutex().lock().await;
-            if submit && !confirmed {
-                let form_js = format!(
-                    r#"(() => {{
-  const el = document.querySelector({sel_json});
-  if (!el) return '';
-  const form = el.closest('form');
-  if (!form) return '';
-  const btn = form.querySelector('button[type="submit"],input[type="submit"]');
-  return btn ? (btn.innerText || btn.value || '').trim() : '';
-}})()"#
-                );
-                let btn_label = eval_js(&mut guard, data_dir, &form_js)
-                    .await?
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                if is_sensitive_action_label(&btn_label) {
-                    return Ok(json!({
-                        "ok": false,
-                        "requiresApproval": true,
-                        "action": "type_submit",
-                        "target": btn_label,
-                        "reason": format!("Sensitive form submit requires human approval: {btn_label}")
-                    }));
+            let target = normalize_target(args)?;
+            if !confirmed {
+                let last = state_mutex().lock().await.last_snapshot.clone();
+                if let Some(label) = extract_ref_label_from_snapshot(&last, &target) {
+                    if is_sensitive_action_label(&label) {
+                        return Ok(json!({
+                            "ok": false,
+                            "requiresApproval": true,
+                            "action": "click",
+                            "target": label,
+                            "reason": format!("Sensitive browser action requires human approval: {label}")
+                        }));
+                    }
                 }
             }
-            let type_js = format!(
-                r#"(() => {{
-  const el = document.querySelector({sel_json});
-  if (!el) return false;
-  el.scrollIntoView({{ block: 'center' }});
-  el.focus();
-  const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, 'value');
-  if (setter && setter.set) {{ setter.set.call(el, {text_json}); }} else {{ el.value = {text_json}; }}
-  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return true;
-}})()"#
-            );
-            let ok = eval_js(&mut guard, data_dir, &type_js).await?.as_bool().unwrap_or(false);
-            if !ok {
-                return Err(format!("element not found for {sel}"));
-            }
+            let _ = run_ab(data_dir, &["click", &target], true).await?;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            browser_snapshot(data_dir, 6_000).await
+        }
+        "type" | "fill" => {
+            let target = normalize_target(args)?;
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let _ = run_ab(data_dir, &["fill", &target, "--", text], true).await?;
             if submit {
-                let _ = cdp_call(
-                    &mut guard,
-                    data_dir,
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
-                )
-                .await;
-                let _ = cdp_call(
-                    &mut guard,
-                    data_dir,
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
-                )
-                .await;
+                let _ = run_ab(data_dir, &["press", "Enter"], true).await?;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(if submit { 800 } else { 400 })).await;
-            let mut guard = session_mutex().lock().await;
-            snapshot_locked(&mut guard, data_dir, 4_000).await
+            browser_snapshot(data_dir, 6_000).await
+        }
+        "select" => {
+            let target = normalize_target(args)?;
+            let value = args
+                .get("value")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let _ = run_ab(data_dir, &["select", &target, value], true).await?;
+            browser_snapshot(data_dir, 6_000).await
+        }
+        "hover" => {
+            let target = normalize_target(args)?;
+            let _ = run_ab(data_dir, &["hover", &target], true).await?;
+            browser_snapshot(data_dir, 6_000).await
         }
         "press" => {
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("Enter").trim();
-            let vk = match key {
-                "Enter" => 13,
-                "Escape" => 27,
-                "Tab" => 9,
-                "Backspace" => 8,
-                "ArrowDown" => 40,
-                "ArrowUp" => 38,
-                _ => 0,
-            };
-            let mut guard = session_mutex().lock().await;
-            let _ = cdp_call(
-                &mut guard,
-                data_dir,
-                "Input.dispatchKeyEvent",
-                json!({ "type": "rawKeyDown", "key": key, "code": key, "windowsVirtualKeyCode": vk }),
-            )
-            .await?;
-            let _ = cdp_call(
-                &mut guard,
-                data_dir,
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyUp", "key": key, "code": key, "windowsVirtualKeyCode": vk }),
-            )
-            .await?;
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let mut guard = session_mutex().lock().await;
-            snapshot_locked(&mut guard, data_dir, 4_000).await
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Enter")
+                .trim();
+            let _ = run_ab(data_dir, &["press", key], true).await?;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            browser_snapshot(data_dir, 6_000).await
         }
         "scroll" => {
             let dy = args.get("scrollY").and_then(|v| v.as_i64()).unwrap_or(600);
-            let mut guard = session_mutex().lock().await;
-            let _ = eval_js(&mut guard, data_dir, &format!("window.scrollBy(0, {dy})")).await?;
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let mut guard = session_mutex().lock().await;
-            snapshot_locked(&mut guard, data_dir, 4_000).await
+            let dir = if dy < 0 { "up" } else { "down" };
+            let px = dy.unsigned_abs().clamp(100, 4000).to_string();
+            let _ = run_ab(data_dir, &["scroll", dir, &px], true).await?;
+            browser_snapshot(data_dir, 6_000).await
         }
         "back" => {
-            let mut guard = session_mutex().lock().await;
-            let _ = eval_js(&mut guard, data_dir, "history.back()").await?;
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            let mut guard = session_mutex().lock().await;
-            snapshot_locked(&mut guard, data_dir, 4_000).await
+            let _ = run_ab(data_dir, &["back"], true).await?;
+            browser_snapshot(data_dir, 6_000).await
         }
         "reload" => {
-            let mut guard = session_mutex().lock().await;
-            let _ = cdp_call(&mut guard, data_dir, "Page.reload", json!({})).await?;
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            let mut guard = session_mutex().lock().await;
-            snapshot_locked(&mut guard, data_dir, 4_000).await
+            let _ = run_ab(data_dir, &["reload"], true).await?;
+            browser_snapshot(data_dir, 6_000).await
+        }
+        "tab" => {
+            if let Some(idx) = args.get("index").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = run_ab(data_dir, &["tab", idx], true).await?;
+                return browser_snapshot(data_dir, 6_000).await;
+            }
+            if let Some(num) = args.get("index").and_then(|v| v.as_u64()) {
+                let id = format!("t{num}");
+                let _ = run_ab(data_dir, &["tab", &id], true).await?;
+                return browser_snapshot(data_dir, 6_000).await;
+            }
+            let out = run_ab(data_dir, &["tab"], true).await?;
+            Ok(json!({ "ok": true, "tabs": out }))
         }
         other => Err(format!("Unsupported browser action: {other}")),
     }
 }
 
-pub async fn browser_close(_data_dir: &Path) -> Result<Value, String> {
-    let mut guard = session_mutex().lock().await;
-    if let Some(session) = guard.take() {
-        stop_session(session);
-        Ok(json!({ "ok": true, "closed": true }))
-    } else {
-        Ok(json!({ "ok": true, "closed": false, "note": "no active browser session" }))
+pub async fn browser_close(data_dir: &Path) -> Result<Value, String> {
+    let res = run_ab(data_dir, &["close"], false).await;
+    let mut st = state_mutex().lock().await;
+    st.last_used = None;
+    st.last_snapshot.clear();
+    match res {
+        Ok(_) => Ok(json!({ "ok": true, "closed": true })),
+        Err(e) => Ok(json!({ "ok": true, "closed": false, "note": e })),
     }
 }
 
 pub fn run_browser_login(data_dir: &Path, url: Option<&str>) -> Result<(), String> {
-    let bin = find_browser_binary()?;
     let profile_dir = browser_profile_dir(data_dir);
     ensure_private_dir(&profile_dir)?;
 
-    let pid_path = pid_file_path(&profile_dir);
-    if let Ok(raw) = std::fs::read_to_string(&pid_path) {
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let _ = std::fs::remove_file(&pid_path);
+    // Stop any headless agent-browser session so the profile lock is released.
+    if let Ok(ab) = find_agent_browser_binary() {
+        let _ = StdCommand::new(&ab)
+            .args(["--session", &session_name(), "close"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(400));
     }
 
     let start_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -735,22 +548,48 @@ pub fn run_browser_login(data_dir: &Path, url: Option<&str>) -> Result<(), Strin
         None => "about:blank".to_string(),
     };
 
-    println!("Opening dedicated Mayphus browser profile: {}", profile_dir.display());
-    println!("Sign in to your sites in the browser window, then close it to save the session for Mayphus.");
+    println!(
+        "Opening dedicated Mayphus browser profile: {}",
+        profile_dir.display()
+    );
+    println!(
+        "Sign in to your sites in the browser window, then close it to save the session for Mayphus."
+    );
 
-    let mut child = Command::new(&bin)
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-sync")
-        .arg(&start_url)
-        .spawn()
-        .map_err(|e| format!("failed to launch '{bin}': {e}"))?;
-
-    let status = child.wait().map_err(|e| format!("browser wait failed: {e}"))?;
-    if !status.success() {
-        return Err(format!("browser exited with status {status}"));
+    if let Some(chrome) = find_chrome_binary() {
+        let mut child = StdCommand::new(&chrome)
+            .arg(format!("--user-data-dir={}", profile_dir.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-sync")
+            .arg(&start_url)
+            .spawn()
+            .map_err(|e| format!("failed to launch '{chrome}': {e}"))?;
+        let status = child
+            .wait()
+            .map_err(|e| format!("browser wait failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("browser exited with status {status}"));
+        }
+    } else {
+        let ab = find_agent_browser_binary()?;
+        let status = StdCommand::new(&ab)
+            .args([
+                "--session",
+                &session_name(),
+                "--profile",
+                &profile_dir.to_string_lossy(),
+                "--headed",
+                "open",
+                &start_url,
+            ])
+            .status()
+            .map_err(|e| format!("failed to launch agent-browser '{ab}': {e}"))?;
+        if !status.success() {
+            return Err(format!("agent-browser login exited with status {status}"));
+        }
     }
+
     println!("Session saved in {}.", profile_dir.display());
     Ok(())
 }
@@ -792,8 +631,12 @@ mod tests {
             detect_login_or_captcha("https://example.com/login", "Welcome", false, "").0,
             true
         );
-        let (cap, hint) =
-            detect_login_or_captcha("https://example.com", "Checking", false, "Please verify you are human");
+        let (cap, hint) = detect_login_or_captcha(
+            "https://example.com",
+            "Checking",
+            false,
+            "Please verify you are human",
+        );
         assert!(cap);
         assert!(hint.unwrap_or_default().contains("captcha"));
         assert_eq!(
@@ -802,12 +645,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn extracts_ref_labels_from_accessibility_snapshot() {
+        let snap = "\
+- link \"Learn more\" [ref=e1]
+- textbox \"Email\" [ref=e2]
+- button \"Place Order\" [ref=e3]
+- button \"提交订单\" [ref=e4]";
+        assert_eq!(
+            extract_ref_label_from_snapshot(snap, "e1").as_deref(),
+            Some("Learn more")
+        );
+        assert_eq!(
+            extract_ref_label_from_snapshot(snap, "@e3").as_deref(),
+            Some("Place Order")
+        );
+        assert_eq!(
+            extract_ref_label_from_snapshot(snap, "e4").as_deref(),
+            Some("提交订单")
+        );
+        assert_eq!(extract_ref_label_from_snapshot(snap, "e99"), None);
+    }
+
     #[tokio::test]
     #[ignore]
-    async fn live_chrome_cdp_smoke_test() {
-        let dir = std::env::temp_dir().join(format!("mayphus-cdp-smoke-{}", std::process::id()));
+    async fn live_agent_browser_smoke_test() {
+        let dir = std::env::temp_dir().join(format!("mayphus-ab-smoke-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let snap = browser_open(&dir, "https://example.com", 1500)
+        let snap = browser_open(&dir, "https://example.com", 0)
             .await
             .expect("browser_open should succeed");
         assert_eq!(snap["ok"], true);
@@ -815,8 +680,14 @@ mod tests {
             snap["title"].as_str().unwrap_or("").contains("Example"),
             "unexpected title: {snap}"
         );
+        assert!(
+            snap["snapshot"].as_str().unwrap_or("").contains("[ref=e1]"),
+            "expected [ref=e1] in snapshot: {snap}"
+        );
         assert_eq!(snap["needsLogin"], false);
-        let closed = browser_close(&dir).await.expect("browser_close should succeed");
+        let closed = browser_close(&dir)
+            .await
+            .expect("browser_close should succeed");
         assert_eq!(closed["closed"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
