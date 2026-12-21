@@ -47,4 +47,4 @@ make deploy-tv        # cross-build & deploy Pi TV
 
 ---
 
-MIT License · [github.com/mayphus/mayphus](https://github.com/mayphus/mayphus)
+MIT License · [github.com/mayphus/os](https://github.com/mayphus/os)
