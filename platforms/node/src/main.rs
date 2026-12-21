@@ -30,21 +30,21 @@ use tracing::{info, warn};
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("init") {
         if let Err(err) = init::run_init_wizard() {
-            eprintln!("mayphus-node init error: {err}");
+            eprintln!("mayphus init error: {err}");
             std::process::exit(1);
         }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("status") {
         if let Err(err) = status::run_status_cli(std::env::args().nth(2).as_deref()).await {
-            eprintln!("mayphus-node status error: {err}");
+            eprintln!("mayphus status error: {err}");
             std::process::exit(1);
         }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("eval") {
         if let Err(err) = status::run_eval_cli(std::env::args().nth(2).as_deref()) {
-            eprintln!("mayphus-node eval error: {err}");
+            eprintln!("mayphus eval error: {err}");
             std::process::exit(1);
         }
         return;
@@ -86,7 +86,7 @@ async fn main() {
         tools_for_features(&config.features, config.clone());
 
     if let Err(err) = run_node_with_tools(config, tools, exec).await {
-        eprintln!("mayphus-node fatal error: {err}");
+        eprintln!("mayphus fatal error: {err}");
         std::process::exit(1);
     }
 }
@@ -327,7 +327,7 @@ async fn watch_edge_io(listen_addr: &str) {
         .filter(|s| !s.is_empty());
 
     if evdev_path.trim().is_empty() && wake_cmd.is_none() {
-        info!("mayphus-node edge I/O active (no evdev/wake configured; voice endpoint at {ws_url})");
+        info!("mayphus edge I/O active (no evdev/wake configured; voice endpoint at {ws_url})");
         return;
     }
 

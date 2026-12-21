@@ -54,7 +54,7 @@ echo "[echo-dot/build] cross-compiling mayphus-node (armv7-linux-androideabi)...
   cargo build -p mayphus-node --target armv7-linux-androideabi --release
 )
 
-cp "$RUST_DIR/target/armv7-linux-androideabi/release/mayphus-node" "$BUILD_DIR/mayphus-node"
+cp "$RUST_DIR/target/armv7-linux-androideabi/release/mayphus" "$BUILD_DIR/mayphus-node"
 
 # Clear DF_1_PIE (0x08000000) in DT_FLAGS_1 (0x6ffffffb) so Fire OS 5 linker stays quiet.
 strip_df1_pie() {

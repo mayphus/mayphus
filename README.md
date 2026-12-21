@@ -7,13 +7,13 @@ Building a calm, personal, ambient AI OS — **one small Rust core + a living Sc
 ## What lives here
 - **Tiny Rust core (`core/`):** Gemini Live duplex voice, HTTP/WS mesh, SQLite memory, Home Assistant automations, and Cargo feature flags so each device only compiles what it uses.
 - **Living `.scm` brain (`core/life.scm`, `~/.mayphus/mayphus.scm`):** rules, memory, prompts, and tools hot-reloaded across nodes without recompiling.
-- **Thin hardware shells (`platforms/`):** plain C DSP/ALSA on Echo Dot 2, raw `javac` + `d8` headless APK on Android, and a single `mayphus-node` binary everywhere else.
+- **Thin hardware shells (`platforms/`):** plain C DSP/ALSA on Echo Dot 2, raw `javac` + `d8` headless APK on Android, and a single `mayphus` binary everywhere else.
 
 ## Layout
 ```
 core/                 mayphus-core + embedded life.scm ([features: copilot, jobs])
 platforms/
-  node/               mayphus-node binary (hub, macbook, pi-tv, echo-dot)
+  node/               mayphus binary (hub, macbook, pi-tv, echo-dot)
   android/            Mi 8: jni/ (.so) + headless Java shell + OLED cards + GPS
   echo-dot/           Echo Dot 2: ARMv7 ALSA/AEC/wake C + Fire OS scripts
 examples/             generic env & systemd templates

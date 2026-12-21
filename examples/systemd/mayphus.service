@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/workspace/mayphus
-ExecStart=%h/workspace/mayphus/target/release/mayphus-node
+ExecStart=%h/workspace/mayphus/target/release/mayphus
 Environment=MAYPHUS_DATA_DIR=%h/.mayphus
 EnvironmentFile=-%h/.mayphus/node.env
 NoNewPrivileges=yes

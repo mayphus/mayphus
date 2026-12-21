@@ -131,6 +131,6 @@ pub fn run_init_wizard() -> Result<(), String> {
         println!("  {} (chmod 600)", data_dir.join("auth.json").display());
     }
     println!("  {}", scm_path.display());
-    println!("\nStart with: set -a && . {} && set +a && mayphus-node", env_path.display());
+    println!("\nStart with: set -a && . {} && set +a && mayphus", env_path.display());
     Ok(())
 }
