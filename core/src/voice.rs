@@ -243,6 +243,30 @@ async fn build_live_tools(
             }
         }),
         json!({
+            "name": "web_search",
+            "description": "Search the live web for current facts, news, documentation, or URLs. Returns concise results with URLs.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Search query" },
+                    "maxResults": { "type": "INTEGER", "description": "Max results (1-10, default 5)" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "web_fetch",
+            "description": "Fetch a public HTTP/HTTPS web page and extract clean readable text (no JS execution). Use for articles, docs, and simple pages.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "url": { "type": "STRING", "description": "Public http:// or https:// URL" },
+                    "maxChars": { "type": "INTEGER", "description": "Max extracted chars (500-24000, default 8000)" }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
             "name": "end_session",
             "description": "Close the current voice conversation and return to wake-word standby mode. Call this whenever the user intends to end the conversation (e.g. goodbye, bye, see you, good night, stop listening, never mind, that's all). Give a brief farewell reply right after calling this tool.",
             "parameters": {
@@ -279,16 +303,18 @@ async fn build_live_tools(
     {
         decls.push(json!({
             "name": "job_enqueue",
-            "description": "Queue a long-running background job (e.g. shell_exec or scm_eval) so voice stays responsive. Completion is announced automatically.",
+            "description": "Queue a long-running background job (e.g. shell_exec, scm_eval, or browser_task) so voice stays responsive. Completion is announced automatically.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "title": { "type": "STRING", "description": "Short human-readable job title" },
-                    "kind": { "type": "STRING", "description": "Job kind: 'peer_tool' or 'scm_eval'" },
+                    "kind": { "type": "STRING", "description": "Job kind: 'peer_tool', 'scm_eval', or 'browser_task'" },
                     "tool": { "type": "STRING", "description": "For peer_tool: tool name to run (e.g. shell_exec)" },
                     "node": { "type": "STRING", "description": "Optional target node id (leave empty to auto-resolve)" },
                     "args": { "type": "STRING", "description": "Optional JSON object string of tool arguments" },
-                    "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" }
+                    "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" },
+                    "goal": { "type": "STRING", "description": "For browser_task: what to look up or accomplish on the web" },
+                    "url": { "type": "STRING", "description": "For browser_task: optional starting URL" }
                 },
                 "required": ["title", "kind"]
             }
@@ -497,6 +523,36 @@ async fn execute_live_tool(
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         }
+        "web_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max_results = args
+                .get("maxResults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5) as usize;
+            match crate::web::web_search(
+                &state.http,
+                &state.config.gemini_api_key,
+                &state.config.gemini_memory_model,
+                query,
+                max_results,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "web_fetch" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(8_000) as usize;
+            match crate::web::web_fetch(&state.http, url, max_chars).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
         "end_session" => {
             let reason = args
                 .get("reason")
@@ -536,6 +592,23 @@ async fn execute_live_tool(
                         return json!({ "ok": false, "error": "code is required for scm_eval jobs" });
                     }
                     json!({ "code": code })
+                }
+                "browser_task" => {
+                    let goal = args
+                        .get("goal")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(title)
+                        .trim();
+                    if goal.is_empty() {
+                        return json!({ "ok": false, "error": "goal is required for browser_task jobs" });
+                    }
+                    let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    json!({
+                        "goal": goal,
+                        "url": if url.is_empty() { Value::Null } else { json!(url) },
+                        "maxSteps": 6,
+                        "announce": true
+                    })
                 }
                 other => return json!({ "ok": false, "error": format!("unsupported job kind: {other}") }),
             };

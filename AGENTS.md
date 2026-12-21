@@ -2,9 +2,9 @@
 
 Mayphus is a unified **Rust + `.scm`** personal assistant monorepo:
 
-- `core/` (`mayphus-core`) — Shared immutable peer core (server + client, Gemini Live `models/gemini-live-1`, `gemini-3.8-flash-tts`, `/voice/stream`, `/mesh/ws`, `/ws`, SQLite, Home Assistant/TV, `.scm` evaluator + async memory synthesis, and optional feature-gated `copilot` & `jobs`).
+- `core/` (`mayphus-core`) — Shared immutable peer core (server + client, Gemini Live `models/gemini-live-1`, `gemini-3.8-flash-tts`, `/voice/stream`, `/mesh/ws`, `/ws`, SQLite, Home Assistant/TV, lightweight `web_search`/`web_fetch`, `.scm` evaluator + async memory synthesis, and optional feature-gated `copilot`, `jobs`, & `browser` CDP engine).
 - `core/life.scm` — Default Scheme brain/rules embedded into `mayphus-core`.
-- `platforms/node/` (`mayphus-node` package, `mayphus` CLI/daemon binary) — Uniform CLI/daemon binary configured by `MAYPHUS_FEATURES` (`display`, `media`, `speaker`, `led`, `shell`, etc.; plus `init` wizard and edge ALSA/`evdev`/LED I/O).
+- `platforms/node/` (`mayphus-node` package, `mayphus` CLI/daemon binary) — Uniform CLI/daemon binary configured by `MAYPHUS_FEATURES` (`display`, `media`, `speaker`, `led`, `shell`, `browser`, etc.; plus `init` wizard, `browser-login [URL]` for persistent sign-in profiles, and edge ALSA/`evdev`/LED I/O).
 - `platforms/android/` — `jni/` (`mayphus-android` → `libmayphus_core.so`, `arm64-v8a` JNI) + `org.mayphus.node` headless Java APK + `native/mayphus-hw.c`.
 - `platforms/echo-dot/` — ARMv7 cross-build, `native/mayphus-echo-audio.c` (ALSA/AEC/beamforming/wake word), `native/ntp.c`, models, and Fire OS runtime scripts.
 - `~/.mayphus/mayphus.scm` — Living brain (prompts, rules, memory, and executable tools), synced across nodes and hot-reloaded without recompiling.

@@ -15,7 +15,7 @@ status:
 	@cargo run -q -p mayphus-node -- status $(STATUS_URL)
 
 install:
-	@cargo build -p mayphus-node --release
+	@cargo build -p mayphus-node --release $(if $(FEATURES),--features $(FEATURES),)
 	@mkdir -p "$(PREFIX)/bin"
 	@ln -sf "$(CURDIR)/target/release/mayphus" "$(PREFIX)/bin/mayphus"
 	@echo "installed $(PREFIX)/bin/mayphus -> $(CURDIR)/target/release/mayphus"

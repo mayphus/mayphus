@@ -305,6 +305,20 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
                 .map_err(|e| e.to_string())?;
             Ok(Val::Str(body))
         }
+        "web-fetch" => {
+            let url = args.first().map(Val::as_str).unwrap_or_default();
+            let max_chars = args.get(1).map(|v| v.as_num() as usize).unwrap_or(8_000);
+            let res = crate::web::web_fetch(&ctx.http, &url, max_chars).await?;
+            Ok(Val::Str(
+                res.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ))
+        }
+        "web-search" => {
+            let query = args.first().map(Val::as_str).unwrap_or_default();
+            let max_results = args.get(1).map(|v| v.as_num() as usize).unwrap_or(5);
+            let res = crate::web::web_search(&ctx.http, "", "", &query, max_results).await?;
+            Ok(Val::Str(res.to_string()))
+        }
         "http-post" => {
             let url = args.first().map(Val::as_str).unwrap_or_default();
             let body = args.get(1).map(Val::as_str).unwrap_or_else(|| "{}".into());

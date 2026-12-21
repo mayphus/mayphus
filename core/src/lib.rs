@@ -1,5 +1,7 @@
 pub mod audio;
 pub mod automation;
+#[cfg(feature = "browser")]
+pub mod browser;
 pub mod config;
 #[cfg(feature = "copilot")]
 pub mod copilot;
@@ -14,6 +16,7 @@ pub mod rsi;
 pub mod scm;
 pub mod store;
 pub mod voice;
+pub mod web;
 
 use config::NodeConfig;
 use node::{build_router, run_peer_connectors, spawn_scm_scheduler, AppState, NodeDiagnostics, ToolExecutor};

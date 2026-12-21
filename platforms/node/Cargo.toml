@@ -12,6 +12,7 @@ path = "src/main.rs"
 default = []
 jobs = ["mayphus-core/jobs"]
 copilot = ["mayphus-core/copilot"]
+browser = ["mayphus-core/browser"]
 
 [dependencies]
 futures-util = { workspace = true }

@@ -32,6 +32,9 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(75);
 pub fn peer_tool_timeout(tool_name: &str) -> Duration {
     match tool_name {
         "shell_exec" => Duration::from_secs(185),
+        "browser_open" | "browser_snapshot" | "browser_act" | "browser_close" => {
+            Duration::from_secs(45)
+        }
         "file_read" | "file_write" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
@@ -850,6 +853,8 @@ mod tests {
     #[test]
     fn assigns_realistic_timeouts_per_tool() {
         assert_eq!(peer_tool_timeout("shell_exec"), Duration::from_secs(185));
+        assert_eq!(peer_tool_timeout("browser_open"), Duration::from_secs(45));
+        assert_eq!(peer_tool_timeout("browser_act"), Duration::from_secs(45));
         assert_eq!(peer_tool_timeout("file_read"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("file_write"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("tv_speak"), Duration::from_secs(15));

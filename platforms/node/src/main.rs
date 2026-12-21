@@ -37,6 +37,7 @@ Commands:
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [URL]               Check local config, brain syntax, and daemon health
   eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
+  browser-login [URL]        Open dedicated browser profile to sign in to sites
   help, -h, --help           Show this help message
   version, -V, --version     Show version
 ";
@@ -88,6 +89,33 @@ async fn main() {
             }
             return;
         }
+        Some("browser-login") => {
+            #[cfg(feature = "browser")]
+            {
+                let data_dir = std::env::var("MAYPHUS_DATA_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                        std::path::PathBuf::from(home).join(".mayphus")
+                    });
+                if let Err(err) = mayphus_core::browser::run_browser_login(
+                    &data_dir,
+                    args.get(1).map(String::as_str),
+                ) {
+                    eprintln!("mayphus browser-login error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            #[cfg(not(feature = "browser"))]
+            {
+                eprintln!("mayphus browser-login error: browser feature not compiled in; rebuild with --features browser");
+                std::process::exit(1);
+            }
+        }
         Some("help") | Some("-h") | Some("--help") => {
             print!("{USAGE}");
             return;
@@ -98,6 +126,8 @@ async fn main() {
                 "jobs",
                 #[cfg(feature = "copilot")]
                 "copilot",
+                #[cfg(feature = "browser")]
+                "browser",
             ];
             if features.is_empty() {
                 println!("mayphus {}", env!("CARGO_PKG_VERSION"));
