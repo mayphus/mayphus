@@ -177,24 +177,88 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
         }
         "tv-speak" => {
             let text = args.first().map(Val::as_str).unwrap_or_default();
-            let res = tv_post(
-                &ctx.http,
-                &ctx.tv_url,
-                &ctx.admin_token,
-                "/speak",
-                json!({ "text": text }),
-            )
-            .await?;
-            Ok(Val::from_json(&res))
+            let urgency = args
+                .get(1)
+                .map(Val::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "normal".into());
+            if let Some(ref check) = ctx.gate_checker {
+                let decision = check("speaker", &urgency);
+                if !decision.allowed {
+                    if decision.redirect.as_deref() == Some("ui_mosaic") {
+                        if let Some(ref caller) = ctx.peer_caller {
+                            let card = json!({
+                                "kind": "notice",
+                                "state": "calm",
+                                "title": "Mayphus",
+                                "body": text,
+                                "ttlSecs": 15
+                            });
+                            let _ = caller(None, "tv_show_card".into(), card).await;
+                        }
+                    }
+                    return Ok(Val::from_json(&json!({
+                        "ok": true,
+                        "gated": true,
+                        "reason": decision.reason,
+                        "redirect": decision.redirect,
+                    })));
+                }
+            }
+            if !ctx.tv_url.trim().is_empty() {
+                let res = tv_post(
+                    &ctx.http,
+                    &ctx.tv_url,
+                    &ctx.admin_token,
+                    "/speak",
+                    json!({ "text": text, "urgency": urgency }),
+                )
+                .await?;
+                Ok(Val::from_json(&res))
+            } else if let Some(ref caller) = ctx.peer_caller {
+                let res = caller(None, "tv_speak".into(), json!({ "text": text })).await?;
+                Ok(Val::from_json(&res))
+            } else {
+                Err("neither MAYPHUS_TV_URL nor a speaker peer is available".into())
+            }
         }
         "tv-calm" => {
-            let res = tv_post(&ctx.http, &ctx.tv_url, &ctx.admin_token, "/audio/stop", json!({}))
-                .await?;
+            if !ctx.tv_url.trim().is_empty() {
+                let res = tv_post(&ctx.http, &ctx.tv_url, &ctx.admin_token, "/audio/stop", json!({}))
+                    .await?;
+                Ok(Val::from_json(&res))
+            } else if let Some(ref caller) = ctx.peer_caller {
+                let res = caller(None, "tv_calm".into(), json!({})).await?;
+                Ok(Val::from_json(&res))
+            } else {
+                Err("neither MAYPHUS_TV_URL nor a speaker/display peer is available".into())
+            }
+        }
+        "peer-call" => {
+            let Some(ref caller) = ctx.peer_caller else {
+                return Err("peer-call is not available in this context".into());
+            };
+            let (node, tool, raw_args) = match args.len() {
+                0 => return Err("peer-call requires tool name".into()),
+                1 => (None, args[0].as_str(), json!({})),
+                2 => (None, args[0].as_str(), val_to_tool_args(&args[1])),
+                _ => {
+                    let n = args[0].as_str();
+                    let node_opt = if n.trim().is_empty() { None } else { Some(n) };
+                    (node_opt, args[1].as_str(), val_to_tool_args(&args[2]))
+                }
+            };
+            let res = caller(node, tool, raw_args).await?;
             Ok(Val::from_json(&res))
         }
         "remember" => {
             let note = args.first().map(Val::as_str).unwrap_or_default();
             let inserted = ctx.store.add_memory(&note, "scm")?;
+            if inserted {
+                if let Some(ref notify) = ctx.memory_notifier {
+                    notify();
+                }
+            }
             Ok(Val::Bool(inserted))
         }
         "search-memory" => {
@@ -276,6 +340,15 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
             }))
         }
         other => Err(format!("unknown scm function: {other}")),
+    }
+}
+
+fn val_to_tool_args(v: &Val) -> Value {
+    match v {
+        Val::Dict(_) => v.to_json(),
+        Val::Str(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        Val::Null => json!({}),
+        other => other.to_json(),
     }
 }
 

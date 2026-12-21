@@ -15,7 +15,7 @@ pub mod store;
 pub mod voice;
 
 use config::NodeConfig;
-use node::{build_router, run_peer_connectors, spawn_scm_scheduler, AppState, ToolExecutor};
+use node::{build_router, run_peer_connectors, spawn_scm_scheduler, AppState, NodeDiagnostics, ToolExecutor};
 use scm::CompiledBrain;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -54,11 +54,16 @@ pub async fn run_node_with_tools(
         peers: Arc::new(RwLock::new(HashMap::new())),
         peer_senders: Arc::new(RwLock::new(HashMap::new())),
         pending_calls: Arc::new(RwLock::new(HashMap::new())),
+        diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+        local_tools: Arc::new(local_tools),
+        tool_executor,
     };
 
-    run_peer_connectors(config.clone(), state.http.clone(), state.brain.clone(), local_tools, tool_executor).await;
+    run_peer_connectors(state.clone()).await;
     spawn_scm_scheduler(state.clone());
     automation::spawn_automation_engine(state.clone());
+    #[cfg(feature = "jobs")]
+    jobs::spawn_job_worker(state.clone());
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&config.listen_addr)

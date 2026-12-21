@@ -1,5 +1,5 @@
 use crate::config::{civil_date_time, tz_offset_secs};
-use crate::node::{scm_ctx, AppState};
+use crate::node::{now_unix_ms, record_automation_run, scm_ctx, AppState};
 use crate::scm::{eval_scm_block_with_prog, RuleTrigger, ScmRule};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -67,6 +67,7 @@ async fn fire_rule_once(state: &AppState, rule: &ScmRule, dedup_key: &str, reaso
                 &state.config.node_id,
                 &json!({ "rule": rule.id, "reason": reason, "ok": true }).to_string(),
             );
+            record_automation_run(state, &rule.id, reason, true, None).await;
             info!("automation rule '{}' fired ({reason})", rule.id);
         }
         Err(err) => {
@@ -75,6 +76,7 @@ async fn fire_rule_once(state: &AppState, rule: &ScmRule, dedup_key: &str, reaso
                 &state.config.node_id,
                 &json!({ "rule": rule.id, "reason": reason, "ok": false, "error": err }).to_string(),
             );
+            record_automation_run(state, &rule.id, reason, false, Some(err.clone())).await;
             warn!("automation rule '{}' failed ({reason}): {err}", rule.id);
         }
     }
@@ -129,10 +131,15 @@ async fn handle_state_changed(
                                 })
                                 .to_string(),
                             );
-                            info!("automation rule '{}' fired ({entity_id}: {old_state} -> {new_state})", rule.id);
+                            let reason = format!("{entity_id}: {old_state} -> {new_state}");
+                            record_automation_run(state, &rule.id, &reason, true, None).await;
+                            info!("automation rule '{}' fired ({reason})", rule.id);
                         }
                         Err(err) => {
-                            warn!("automation rule '{}' failed ({entity_id} -> {new_state}): {err}", rule.id);
+                            let reason = format!("{entity_id}: {old_state} -> {new_state}");
+                            record_automation_run(state, &rule.id, &reason, false, Some(err.clone()))
+                                .await;
+                            warn!("automation rule '{}' failed ({reason}): {err}", rule.id);
                         }
                     }
                 }
@@ -151,64 +158,151 @@ async fn run_ha_ws_loop(state: AppState) {
                 info!("ha ws connected: {ws_url}");
                 let (mut tx, mut rx) = ws.split();
                 let mut authed = false;
-                while let Some(Ok(msg)) = rx.next().await {
-                    let Message::Text(text) = msg else { continue };
-                    let Ok(val) = serde_json::from_str::<Value>(&text) else { continue };
-                    match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                        "auth_required" => {
-                            let auth = json!({
-                                "type": "auth",
-                                "access_token": state.config.ha_token,
-                            });
-                            if tx.send(Message::Text(auth.to_string().into())).await.is_err() {
+                let mut ping_id: u64 = 100;
+                let mut ping_iv = tokio::time::interval(Duration::from_secs(30));
+                ping_iv.tick().await;
+                let mut last_rx = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = ping_iv.tick() => {
+                            if last_rx.elapsed() > Duration::from_secs(75) {
+                                warn!("ha ws silent >75s; forcing reconnect");
+                                let mut diag = state.diagnostics.write().await;
+                                diag.ha_ws_connected = false;
+                                diag.ha_ws_last_error = Some("heartbeat timeout (>75s)".into());
                                 break;
                             }
-                        }
-                        "auth_ok" => {
-                            authed = true;
-                            let sub = json!({
-                                "id": 1,
-                                "type": "subscribe_events",
-                                "event_type": "state_changed",
-                            });
-                            if tx.send(Message::Text(sub.to_string().into())).await.is_err() {
-                                break;
-                            }
-                            info!("ha ws subscribed to state_changed");
-                        }
-                        "auth_invalid" => {
-                            warn!("ha ws auth_invalid; check MAYPHUS_HA_TOKEN (retrying in 60s)");
-                            backoff_secs = 60;
-                            break;
-                        }
-                        "event" if authed => {
-                            let Some(data) = val.pointer("/event/data") else { continue };
-                            let entity_id = data.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
-                            let old_state = data.pointer("/old_state/state").and_then(|v| v.as_str()).unwrap_or("");
-                            let new_state = data.pointer("/new_state/state").and_then(|v| v.as_str()).unwrap_or("");
-                            if !entity_id.is_empty() && old_state != new_state {
-                                let state_bg = state.clone();
-                                let entity_owned = entity_id.to_string();
-                                let old_owned = old_state.to_string();
-                                let new_owned = new_state.to_string();
-                                tokio::spawn(async move {
-                                    handle_state_changed(
-                                        &state_bg,
-                                        &entity_owned,
-                                        &old_owned,
-                                        &new_owned,
-                                    )
-                                    .await;
-                                });
+                            if authed {
+                                ping_id += 1;
+                                let ping = json!({ "id": ping_id, "type": "ping" });
+                                if tx.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                    break;
+                                }
                             }
                         }
-                        _ => {}
+                        next = rx.next() => {
+                            let Some(Ok(msg)) = next else { break };
+                            last_rx = tokio::time::Instant::now();
+                            let Message::Text(text) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&text) else { continue };
+                            match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                                "auth_required" => {
+                                    let auth = json!({
+                                        "type": "auth",
+                                        "access_token": state.config.ha_token,
+                                    });
+                                    if tx.send(Message::Text(auth.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "auth_ok" => {
+                                    authed = true;
+                                    {
+                                        let mut diag = state.diagnostics.write().await;
+                                        diag.ha_ws_connected = true;
+                                        diag.ha_ws_last_error = None;
+                                    }
+                                    let http_seed = state.http.clone();
+                                    let ha_url_seed = state.config.ha_url.clone();
+                                    let ha_tok_seed = state.config.ha_token.clone();
+                                    tokio::spawn(async move {
+                                        let url = format!(
+                                            "{}/api/states",
+                                            ha_url_seed.trim().trim_end_matches('/')
+                                        );
+                                        if let Ok(res) = http_seed
+                                            .get(&url)
+                                            .bearer_auth(&ha_tok_seed)
+                                            .send()
+                                            .await
+                                        {
+                                            if res.status().is_success() {
+                                                if let Ok(all) = res.json::<Vec<Value>>().await {
+                                                    crate::devices::seed_ha_state_cache(
+                                                        &ha_url_seed,
+                                                        &all,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let sub = json!({
+                                        "id": 1,
+                                        "type": "subscribe_events",
+                                        "event_type": "state_changed",
+                                    });
+                                    if tx.send(Message::Text(sub.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                    info!("ha ws subscribed to state_changed");
+                                }
+                                "auth_invalid" => {
+                                    warn!("ha ws auth_invalid; check MAYPHUS_HA_TOKEN (retrying in 60s)");
+                                    crate::devices::mark_ha_ws_disconnected(&state.config.ha_url);
+                                    {
+                                        let mut diag = state.diagnostics.write().await;
+                                        diag.ha_ws_connected = false;
+                                        diag.ha_ws_last_error = Some("auth_invalid".into());
+                                    }
+                                    backoff_secs = 60;
+                                    break;
+                                }
+                                "pong" => {}
+                                "event" if authed => {
+                                    state.diagnostics.write().await.ha_ws_last_event_ms = Some(now_unix_ms());
+                                    let Some(data) = val.pointer("/event/data") else { continue };
+                                    let entity_id = data.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let old_state = data.pointer("/old_state/state").and_then(|v| v.as_str()).unwrap_or("");
+                                    let new_state = data.pointer("/new_state/state").and_then(|v| v.as_str()).unwrap_or("");
+                                    if !entity_id.is_empty() {
+                                        if let Some(new_obj) = data.get("new_state") {
+                                            crate::devices::update_ha_state_cache(
+                                                &state.config.ha_url,
+                                                entity_id,
+                                                new_obj,
+                                            );
+                                        }
+                                    }
+                                    if !entity_id.is_empty() && old_state != new_state {
+                                        let state_bg = state.clone();
+                                        let entity_owned = entity_id.to_string();
+                                        let old_owned = old_state.to_string();
+                                        let new_owned = new_state.to_string();
+                                        tokio::spawn(async move {
+                                            handle_state_changed(
+                                                &state_bg,
+                                                &entity_owned,
+                                                &old_owned,
+                                                &new_owned,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                crate::devices::mark_ha_ws_disconnected(&state.config.ha_url);
+                {
+                    let mut diag = state.diagnostics.write().await;
+                    diag.ha_ws_connected = false;
+                    if diag.ha_ws_last_error.is_none() {
+                        diag.ha_ws_last_error = Some("disconnected".into());
                     }
                 }
                 warn!("ha ws disconnected; reconnecting in {backoff_secs}s");
             }
             Err(err) => {
                 backoff_secs = 10;
+                crate::devices::mark_ha_ws_disconnected(&state.config.ha_url);
+                {
+                    let mut diag = state.diagnostics.write().await;
+                    diag.ha_ws_connected = false;
+                    diag.ha_ws_last_error = Some(err.to_string());
+                }
                 warn!("ha ws connect failed ({ws_url}): {err}; retrying in {backoff_secs}s");
             }
         }

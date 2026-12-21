@@ -1,20 +1,22 @@
 use crate::audio::{
-    mpv_control, mpv_status, play_media_url, play_tts_locally_with_client, stop_local_audio,
-    stop_local_media,
+    cached_tts_wav, mpv_control, mpv_status, play_media_url, play_tts_locally_with_client,
+    stop_local_audio, stop_local_media,
 };
 use crate::devices::{ha_call_service, ha_get_states};
-use crate::gemini::synthesize_gemini_tts_wav;
-use crate::mesh::{broadcast_brain_updated, handle_mesh_ws};
+use crate::mesh::{
+    broadcast_and_sync_memories, broadcast_brain_updated, broadcast_memory_updated, handle_mesh_ws,
+};
 use crate::node::{
-    constant_time_eq, extract_bearer, is_authorized, reload_brain, scm_ctx, unauthorized_response,
-    AppState,
+    check_node_gate, constant_time_eq, extract_bearer, is_authorized, reload_brain, scm_ctx,
+    unauthorized_response, AppState,
 };
 use crate::scm::{
     eval_scm_block_with_prog, eval_scm_string_with_prog, save_mayphus_scm, scm_rev_hash, Sexp, Val,
 };
-use crate::voice::handle_voice_ws;
+use crate::store::MemoryRecord;
+use crate::voice::{handle_voice_ws, spawn_display_forward};
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -37,6 +39,20 @@ pub struct TtsRequest {
 #[derive(Deserialize)]
 pub struct MemoryWriteRequest {
     pub note: String,
+}
+
+#[derive(Deserialize)]
+pub struct MemoryQuery {
+    pub since: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySyncRequest {
+    #[serde(default)]
+    pub records: Vec<MemoryRecord>,
+    #[serde(default)]
+    pub since_ms: i64,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +94,8 @@ pub struct ScmEvalRequest {
 pub struct SpeakRequest {
     pub text: String,
     pub voice: Option<String>,
+    #[serde(default)]
+    pub urgency: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +117,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/scm", get(handle_scm_read).post(handle_scm_write))
         .route("/api/scm/eval", post(handle_scm_eval))
         .route("/api/memory", get(handle_memory_read).post(handle_memory_write))
+        .route("/api/memory/sync", post(handle_memory_sync))
         .route("/api/nodes", get(handle_nodes))
         .route("/api/bus/publish", post(handle_bus_publish))
         .route("/api/bus/tail", get(handle_bus_tail))
@@ -221,8 +240,18 @@ async fn handle_decision_resolve(
 
 async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     let peer_count = state.peers.read().await.len();
-    let brain_rev = state.brain.read().await.rev.clone();
-    Json(json!({
+    let (brain_rev, auto_rules_count, gates_count) = {
+        let brain = state.brain.read().await;
+        (
+            brain.rev.clone(),
+            brain.program.auto_rules.len(),
+            brain.program.gates.len(),
+        )
+    };
+    let diag = state.diagnostics.read().await.clone();
+    let memories_count = state.store.count_memories().unwrap_or(0);
+    #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
+    let mut payload = json!({
         "ok": true,
         "engine": "mayphus",
         "nodeId": state.config.node_id,
@@ -232,7 +261,21 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "volume": state.config.volume,
         "peers": peer_count,
         "brainRev": brain_rev,
-    }))
+        "haWsConnected": diag.ha_ws_connected,
+        "haWsLastEventMs": diag.ha_ws_last_event_ms,
+        "haWsLastError": diag.ha_ws_last_error,
+        "activeVoiceSessions": diag.active_voice_sessions,
+        "phoneCallActive": diag.phone_call_active,
+        "autoRulesCount": auto_rules_count,
+        "gatesCount": gates_count,
+        "memoriesCount": memories_count,
+        "lastAutomationRuns": diag.last_automation_runs,
+    });
+    #[cfg(feature = "jobs")]
+    if let Ok(pending) = state.jobs.count_pending_decisions() {
+        payload["pendingDecisions"] = json!(pending);
+    }
+    Json(payload)
 }
 
 async fn handle_rules(State(state): State<AppState>) -> Json<Value> {
@@ -300,13 +343,20 @@ async fn handle_scm_eval(
 async fn handle_memory_read(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<MemoryQuery>,
 ) -> impl IntoResponse {
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
+    let since_ms = query.since.unwrap_or(0);
+    let records = state.store.list_memory_records(since_ms, 500).unwrap_or_default();
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "content": state.store.read_memory() })),
+        Json(json!({
+            "ok": true,
+            "content": state.store.read_memory(),
+            "records": records
+        })),
     )
         .into_response()
 }
@@ -324,7 +374,49 @@ async fn handle_memory_write(
         .append_message("memory", "system", &req.note)
         .and_then(|_| state.store.add_memory(&req.note, "api"))
     {
-        Ok(inserted) => (StatusCode::OK, Json(json!({ "ok": true, "inserted": inserted }))).into_response(),
+        Ok(inserted) => {
+            if inserted {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_and_sync_memories(st_bg).await;
+                });
+            }
+            (StatusCode::OK, Json(json!({ "ok": true, "inserted": inserted }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_memory_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MemorySyncRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.merge_memories(&req.records) {
+        Ok(merged) => {
+            if merged > 0 {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_memory_updated(&st_bg).await;
+                });
+            }
+            let local_records = state
+                .store
+                .list_memory_records(req.since_ms, 500)
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "merged": merged, "records": local_records })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": err })),
@@ -335,12 +427,18 @@ async fn handle_memory_write(
 
 async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
     let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
+    let brain_rev = state.brain.read().await.rev.clone();
+    let diag = state.diagnostics.read().await.clone();
     Json(json!({
         "ok": true,
         "self": {
             "nodeId": state.config.node_id,
             "features": state.config.features,
-            "engine": "mayphus"
+            "engine": "mayphus",
+            "brainRev": brain_rev,
+            "listenAddr": state.config.listen_addr,
+            "haWsConnected": diag.ha_ws_connected,
+            "activeVoiceSessions": diag.active_voice_sessions,
         },
         "peers": peers
     }))
@@ -407,6 +505,21 @@ async fn handle_bus_publish(
     let payload_str = req.payload.to_string();
     match state.store.publish_bus(&req.kind, sender, &payload_str) {
         Ok(id) => {
+            if req.kind == "phone_call" {
+                let active = match req.payload.get("value") {
+                    Some(Value::String(s)) => s.eq_ignore_ascii_case("active"),
+                    Some(Value::Bool(b)) => *b,
+                    _ => false,
+                };
+                state.diagnostics.write().await.phone_call_active = active;
+            } else if let Some(pc) = req.payload.get("phone_call") {
+                let active = match pc {
+                    Value::String(s) => s.eq_ignore_ascii_case("active"),
+                    Value::Bool(b) => *b,
+                    _ => false,
+                };
+                state.diagnostics.write().await.phone_call_active = active;
+            }
             let state_bg = state.clone();
             let event_name = format!("bus:{}", req.kind);
             let payload_val = req.payload.clone();
@@ -529,6 +642,33 @@ async fn handle_local_speak(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
+    let urgency = req.urgency.as_deref().unwrap_or("normal");
+    let gate = check_node_gate(&state, "speaker", urgency).await;
+    if !gate.allowed {
+        if gate.redirect.as_deref() == Some("ui_mosaic") {
+            spawn_display_forward(
+                &state,
+                "tv_show_card",
+                json!({
+                    "kind": "notice",
+                    "state": "calm",
+                    "title": "Mayphus",
+                    "body": req.text,
+                    "ttlSecs": 15
+                }),
+            );
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "gated": true,
+                "reason": gate.reason,
+                "redirect": gate.redirect,
+            })),
+        )
+            .into_response();
+    }
     match play_tts_locally_with_client(&state.http, &state.config, &req.text, req.voice.as_deref())
         .await
     {
@@ -605,20 +745,15 @@ async fn handle_tts(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    let voice = req.voice.as_deref().unwrap_or(&state.config.voice);
-    match synthesize_gemini_tts_wav(
-        &state.http,
-        &state.config.gemini_api_key,
-        &state.config.gemini_tts_model,
-        voice,
-        &req.text,
-    )
-    .await
-    {
-        Ok(wav) => {
+    match cached_tts_wav(&state.http, &state.config, &req.text, req.voice.as_deref()).await {
+        Ok((wav, hit)) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, "audio/wav".parse().unwrap());
             headers.insert("x-mayphus-tts-provider", "gemini".parse().unwrap());
+            headers.insert(
+                "x-mayphus-tts-cache",
+                if hit { "hit" } else { "miss" }.parse().unwrap(),
+            );
             (StatusCode::OK, headers, wav).into_response()
         }
         Err(err) => (

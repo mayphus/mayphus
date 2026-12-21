@@ -5,6 +5,15 @@ public final class NativeCore {
         System.loadLibrary("mayphus_core");
     }
 
-    public static native void start(String dataDir, String apiKey, String peerUrl, String amapKey);
+    public static native void start(
+            String dataDir,
+            String apiKey,
+            String peerUrl,
+            String amapKey,
+            String token,
+            String nodeId);
+
     public static native String setLocation(String lonLat);
+
+    public static native boolean hasActiveTrip();
 }

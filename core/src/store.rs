@@ -12,6 +12,15 @@ pub struct ThreadMessage {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRecord {
+    pub note: String,
+    pub norm_key: String,
+    pub source: String,
+    pub created_at_ms: i64,
+}
+
 pub struct NodeStore {
     conn: Mutex<Connection>,
     memory_path: PathBuf,
@@ -263,6 +272,81 @@ impl NodeStore {
         Ok(out)
     }
 
+    pub fn list_memory_records(&self, since_ms: i64, limit: usize) -> Result<Vec<MemoryRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT note, norm_key, source, created_at_ms
+                 FROM memories
+                 WHERE created_at_ms >= ?1
+                 ORDER BY created_at_ms ASC, id ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms, limit.min(1000) as i64], |row| {
+                Ok(MemoryRecord {
+                    note: row.get(0)?,
+                    norm_key: row.get(1)?,
+                    source: row.get(2)?,
+                    created_at_ms: row.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn merge_memories(&self, records: &[MemoryRecord]) -> Result<usize, String> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut inserted_total = 0usize;
+        let fallback_now = now_ms();
+        for rec in records {
+            let clean = rec.note.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let norm_key = if rec.norm_key.trim().is_empty() {
+                clean.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+            } else {
+                rec.norm_key.trim().to_lowercase()
+            };
+            let source = if rec.source.trim().is_empty() {
+                "sync"
+            } else {
+                rec.source.trim()
+            };
+            let ts = if rec.created_at_ms > 0 {
+                rec.created_at_ms
+            } else {
+                fallback_now
+            };
+            let n = conn
+                .execute(
+                    "INSERT OR IGNORE INTO memories (note, norm_key, source, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![clean, norm_key, source, ts],
+                )
+                .map_err(|e| e.to_string())?;
+            inserted_total += n;
+        }
+        Ok(inserted_total)
+    }
+
+    pub fn count_memories(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn enroll_device(&self, node_id: &str, name: &str, device_kind: &str) -> Result<String, String> {
         let now = now_ms();
         let token = generate_device_token();
@@ -451,6 +535,23 @@ mod tests {
         assert_eq!(store.search_memories("dark", 10).expect("search mem"), vec!["User prefers dark mode".to_string()]);
         assert_eq!(store.search_memories("100%", 10).expect("search pct"), vec!["Battery charge limit 100%".to_string()]);
         assert!(store.search_messages("100%", 10).expect("search msg pct").is_empty());
+
+        // Memory sync records & dedup merge across nodes.
+        assert_eq!(store.count_memories().expect("mem count"), 2);
+        let recs = store.list_memory_records(0, 10).expect("mem records");
+        assert_eq!(recs.len(), 2);
+        let incoming = vec![
+            recs[0].clone(),
+            MemoryRecord {
+                note: "Likes oolong tea".into(),
+                norm_key: String::new(),
+                source: "peer:mi8".into(),
+                created_at_ms: 1_700_000_000_000,
+            },
+        ];
+        assert_eq!(store.merge_memories(&incoming).expect("merge"), 1);
+        assert_eq!(store.count_memories().expect("mem count after"), 3);
+        assert_eq!(store.merge_memories(&incoming).expect("merge dup"), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

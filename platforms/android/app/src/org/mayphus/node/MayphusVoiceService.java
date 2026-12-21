@@ -60,9 +60,12 @@ public final class MayphusVoiceService extends Service {
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
+    private final Object locationLock = new Object();
     private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
 
     private volatile boolean running = false;
+    private volatile boolean localCoreStarted = false;
+    private volatile boolean highAccuracyGps = false;
     private volatile String baseUrl = "http://127.0.0.1:9123";
     private volatile String token = "";
     private volatile String nodeId = "mi8";
@@ -109,9 +112,17 @@ public final class MayphusVoiceService extends Service {
         startHeartbeatLoop();
         startVoiceWatchdogLoop();
         try {
-            NativeCore.start(getFilesDir().getAbsolutePath(), geminiApiKey, baseUrl, amapKey);
+            NativeCore.start(
+                    getFilesDir().getAbsolutePath(),
+                    geminiApiKey,
+                    baseUrl,
+                    amapKey,
+                    token,
+                    nodeId);
+            localCoreStarted = true;
             Log.i(TAG, "Started embedded Rust core on 127.0.0.1:9123");
         } catch (Throwable err) {
+            localCoreStarted = false;
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
         startLocationUpdates();
@@ -209,8 +220,84 @@ public final class MayphusVoiceService extends Service {
         try {
             LocationManager lm = getSystemService(LocationManager.class);
             if (lm == null) return;
+            locationListener = new LocationListener() {
+                @Override
+                public void onLocationChanged(Location loc) {
+                    if (loc != null) pushLocation(loc);
+                }
+            };
+            refreshSingleLocation();
+            applyLocationMode(false);
+        } catch (Throwable err) {
+            Log.w(TAG, "startLocationUpdates failed: " + err.getMessage());
+        }
+    }
+
+    private void applyLocationMode(boolean activeTrip) {
+        synchronized (locationLock) {
+            if (locationListener == null) return;
+            if (activeTrip == highAccuracyGps && activeTrip) return;
+            try {
+                LocationManager lm = getSystemService(LocationManager.class);
+                if (lm == null) return;
+                try {
+                    lm.removeUpdates(locationListener);
+                } catch (Throwable ignored) {
+                }
+                if (activeTrip) {
+                    for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+                        try {
+                            if (lm.isProviderEnabled(p)) {
+                                lm.requestLocationUpdates(p, 5_000L, 5f, locationListener, getMainLooper());
+                            }
+                        } catch (SecurityException ignored) {
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    highAccuracyGps = true;
+                    Log.i(TAG, "GPS mode: active navigation (5s)");
+                } else {
+                    try {
+                        lm.requestLocationUpdates(
+                                LocationManager.PASSIVE_PROVIDER,
+                                60_000L,
+                                50f,
+                                locationListener,
+                                getMainLooper());
+                    } catch (SecurityException ignored) {
+                    } catch (Throwable ignored) {
+                    }
+                    highAccuracyGps = false;
+                    Log.i(TAG, "GPS mode: passive idle");
+                }
+            } catch (Throwable err) {
+                Log.w(TAG, "applyLocationMode failed: " + err.getMessage());
+            }
+        }
+    }
+
+    private void syncLocationModeWithTrip() {
+        boolean active = false;
+        if (localCoreStarted) {
+            try {
+                active = NativeCore.hasActiveTrip();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (active != highAccuracyGps) {
+            applyLocationMode(active);
+        }
+    }
+
+    private void refreshSingleLocation() {
+        try {
+            LocationManager lm = getSystemService(LocationManager.class);
+            if (lm == null) return;
             Location best = null;
-            for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER}) {
+            for (String p : new String[]{
+                    LocationManager.GPS_PROVIDER,
+                    LocationManager.NETWORK_PROVIDER,
+                    LocationManager.PASSIVE_PROVIDER}) {
                 try {
                     Location loc = lm.getLastKnownLocation(p);
                     if (loc != null && (best == null || loc.getTime() > best.getTime())) {
@@ -223,23 +310,20 @@ public final class MayphusVoiceService extends Service {
             if (best != null) {
                 pushLocation(best);
             }
-            locationListener = new LocationListener() {
-                @Override
-                public void onLocationChanged(Location loc) {
-                    if (loc != null) pushLocation(loc);
-                }
-            };
-            for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+            if (locationListener != null && !highAccuracyGps) {
                 try {
-                    if (lm.isProviderEnabled(p)) {
-                        lm.requestLocationUpdates(p, 5_000L, 5f, locationListener, getMainLooper());
+                    if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                        lm.requestSingleUpdate(
+                                LocationManager.NETWORK_PROVIDER,
+                                locationListener,
+                                getMainLooper());
                     }
                 } catch (SecurityException ignored) {
                 } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable err) {
-            Log.w(TAG, "startLocationUpdates failed: " + err.getMessage());
+            Log.w(TAG, "refreshSingleLocation failed: " + err.getMessage());
         }
     }
 
@@ -260,6 +344,7 @@ public final class MayphusVoiceService extends Service {
                     executor.execute(() -> speakTts(cue));
                 }
             }
+            syncLocationModeWithTrip();
         } catch (Throwable err) {
             Log.w(TAG, "pushLocation failed: " + err.getMessage());
         }
@@ -405,7 +490,9 @@ public final class MayphusVoiceService extends Service {
         }
         loadConfig();
         try {
-            URI uri = toWsUri("/ws");
+            URI uri = localCoreStarted
+                    ? URI.create("ws://127.0.0.1:9123/mesh/ws")
+                    : toWsUri("/ws");
             SimpleWebSocket ws = new SimpleWebSocket(uri, authHeaders(), new SimpleWebSocket.Listener() {
                 @Override
                 public void onOpen() {
@@ -507,25 +594,16 @@ public final class MayphusVoiceService extends Service {
                     new String[]{},
                     new JSONObject()));
 
+            String regNodeId = localCoreStarted ? (nodeId + "-hw") : nodeId;
             JSONObject reg = new JSONObject();
             reg.put("type", "node.register");
-            reg.put("nodeId", nodeId);
+            reg.put("nodeId", regNodeId);
             reg.put("displayName", "Mi 8");
             reg.put("kind", "android");
+            reg.put("features", caps);
             reg.put("capabilities", caps);
             reg.put("tools", tools);
             ws.sendText(reg.toString());
-
-            JSONArray helloCaps = new JSONArray();
-            helloCaps.put("speaker");
-            helloCaps.put("mic");
-            JSONObject hello = new JSONObject();
-            hello.put("type", "device.hello");
-            hello.put("clientId", nodeId);
-            hello.put("deviceKind", "android");
-            hello.put("label", "Mi 8");
-            hello.put("capabilities", helloCaps);
-            ws.sendText(hello.toString());
         } catch (Throwable err) {
             Log.w(TAG, "Failed sending registration: " + err.getMessage());
         }
@@ -653,7 +731,10 @@ public final class MayphusVoiceService extends Service {
     private void speakTts(String text) {
         sendLed("speaking");
         try {
-            HttpURLConnection conn = (HttpURLConnection) URI.create(baseUrl + "/api/voice/tts").toURL().openConnection();
+            String ttsUrl = (localCoreStarted && !geminiApiKey.isEmpty())
+                    ? "http://127.0.0.1:9123/api/voice/tts"
+                    : (baseUrl + "/api/voice/tts");
+            HttpURLConnection conn = (HttpURLConnection) URI.create(ttsUrl).toURL().openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(15000);
@@ -810,12 +891,13 @@ public final class MayphusVoiceService extends Service {
         voiceEndSessionPending = false;
         voiceLastActivityMs = System.currentTimeMillis();
         ttsSampleRate = 24000;
+        refreshSingleLocation();
 
         try {
             URI uri = !geminiApiKey.isEmpty()
                     ? URI.create("ws://127.0.0.1:9123/voice/stream")
                     : toWsUri("/voice/stream");
-            Map<String, String> headers = !geminiApiKey.isEmpty() ? new HashMap<>() : authHeaders();
+            Map<String, String> headers = authHeaders();
             SimpleWebSocket ws = new SimpleWebSocket(uri, headers, new SimpleWebSocket.Listener() {
                 @Override
                 public void onOpen() {
@@ -908,6 +990,7 @@ public final class MayphusVoiceService extends Service {
                 voiceEndSessionPending = true;
             } else if ("turn_done".equals(type)) {
                 voiceSpeaking = false;
+                syncLocationModeWithTrip();
                 if (voiceEndSessionPending) {
                     voiceEndSessionPending = false;
                     Log.i(TAG, "Voice session closed by assistant (end_session)");
@@ -919,8 +1002,10 @@ public final class MayphusVoiceService extends Service {
                 else if (voiceWs != null) sendLed("listening");
             } else if ("show_card".equals(type)) {
                 dispatchShowCard(frame);
+                syncLocationModeWithTrip();
             } else if ("clear_card".equals(type)) {
                 dispatchClearCard();
+                syncLocationModeWithTrip();
             } else if ("error".equals(type)) {
                 sendLed("error");
                 stopVoiceSession();
@@ -981,6 +1066,7 @@ public final class MayphusVoiceService extends Service {
 
     private void dispatchClearCard() {
         releaseScreenWakeLock();
+        syncLocationModeWithTrip();
         try {
             Intent b = new Intent(BlackHomeActivity.ACTION_CLEAR_CARD);
             b.setPackage(getPackageName());

@@ -1,10 +1,16 @@
 use jni::objects::{JClass, JString};
+use jni::sys::jboolean;
 use jni::JNIEnv;
 use mayphus_core::{config::NodeConfig, run_node};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 static STARTED: OnceLock<()> = OnceLock::new();
+
+fn is_self_loop_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.contains("127.0.0.1:9123") || u.contains("localhost:9123")
+}
 
 #[no_mangle]
 pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
@@ -14,6 +20,8 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
     api_key: JString,
     peer_url: JString,
     amap_key: JString,
+    token: JString,
+    node_id: JString,
 ) {
     if STARTED.set(()).is_err() {
         return;
@@ -35,6 +43,14 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .get_string(&amap_key)
         .map(|s| s.into())
         .unwrap_or_default();
+    let token: String = env
+        .get_string(&token)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    let node_id: String = env
+        .get_string(&node_id)
+        .map(|s| s.into())
+        .unwrap_or_default();
     if !amap_key.trim().is_empty() {
         mayphus_core::copilot::set_amap_key(amap_key.trim());
     }
@@ -46,14 +62,25 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
             .expect("tokio runtime");
 
         let mut cfg = NodeConfig::from_env();
-        cfg.node_id = "android".into();
+        let clean_node_id = node_id.trim();
+        cfg.node_id = if clean_node_id.is_empty() {
+            "android".into()
+        } else {
+            clean_node_id.into()
+        };
         cfg.listen_addr = "127.0.0.1:9123".into();
         cfg.data_dir = PathBuf::from(data_dir);
         if !api_key.trim().is_empty() {
             cfg.gemini_api_key = api_key;
         }
-        if !peer_url.trim().is_empty() {
-            cfg.peers = vec![peer_url];
+        if !token.trim().is_empty() {
+            cfg.admin_token = token.trim().into();
+        }
+        let clean_peer = peer_url.trim();
+        if !clean_peer.is_empty() && !is_self_loop_url(clean_peer) {
+            cfg.peers = vec![clean_peer.into()];
+        } else {
+            cfg.peers.clear();
         }
 
         rt.block_on(async move {
@@ -89,4 +116,16 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_setLocation<'local>(
     env.new_string("")
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mayphus_node_NativeCore_hasActiveTrip(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if mayphus_core::copilot::has_active_trip() {
+        1
+    } else {
+        0
+    }
 }

@@ -1,12 +1,16 @@
 use crate::gemini::{
-    build_gemini_live_setup, propose_scm_evolution, summarize_session_memory, TextLlmConfig,
-    DEFAULT_GEMINI_LIVE_WS,
+    build_gemini_live_setup_with_resumption, propose_scm_evolution, summarize_session_memory,
+    TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
 };
-use crate::mesh::{broadcast_brain_updated, call_peer_tool};
-use crate::node::{is_authorized, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json, AppState};
+use crate::mesh::{broadcast_and_sync_memories, broadcast_brain_updated, call_peer_tool};
+use crate::node::{
+    is_authorized, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json, AppState,
+    NodeDiagnostics,
+};
 use crate::scm::{
     build_voice_instructions_with_context, eval_scm_string_with_prog, eval_scm_tool_with_prog,
-    format_local_time, push_scm_to_peer, save_mayphus_scm, scm_rev_hash, ScmTool,
+    format_local_time, merge_scm_evolution, push_scm_to_peer, remove_top_level_form,
+    save_mayphus_scm, scm_rev_hash, upsert_top_level_form, ScmTool,
 };
 use axum::{
     extract::{
@@ -20,12 +24,14 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::{mpsc, RwLock};
-use tokio_tungstenite::{connect_async, tungstenite::Message as TgMessage};
+use tokio_tungstenite::{
+    connect_async, tungstenite::Message as TgMessage, MaybeTlsStream, WebSocketStream,
+};
 
 pub async fn handle_voice_ws(
     ws: WebSocketUpgrade,
@@ -39,10 +45,33 @@ pub async fn handle_voice_ws(
         .into_response()
 }
 
-async fn sync_brain_to_peers(state: &AppState, rev: &str) {
+pub(crate) async fn sync_brain_to_peers(state: &AppState, rev: &str) {
     broadcast_brain_updated(state, rev).await;
     for peer in &state.config.peers {
         let _ = push_scm_to_peer(&state.http, &state.config.data_dir, peer, &state.config.admin_token).await;
+    }
+}
+
+struct VoiceSessionGuard(Arc<RwLock<NodeDiagnostics>>);
+
+impl VoiceSessionGuard {
+    async fn enter(diag: Arc<RwLock<NodeDiagnostics>>) -> Self {
+        diag.write().await.active_voice_sessions += 1;
+        Self(diag)
+    }
+}
+
+impl Drop for VoiceSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.try_write() {
+            g.active_voice_sessions = g.active_voice_sessions.saturating_sub(1);
+        } else {
+            let diag = self.0.clone();
+            tokio::spawn(async move {
+                let mut g = diag.write().await;
+                g.active_voice_sessions = g.active_voice_sessions.saturating_sub(1);
+            });
+        }
     }
 }
 
@@ -143,7 +172,7 @@ fn pick_display_peer_from_map(peers: &HashMap<String, Value>, preferred: Option<
     None
 }
 
-fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
+pub(crate) fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
     let state = state.clone();
     tokio::spawn(async move {
         let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
@@ -241,6 +270,44 @@ async fn build_live_tools(
                 "type": "OBJECT",
                 "properties": { "code": { "type": "STRING", "description": "Scheme S-expression to evaluate" } },
                 "required": ["code"]
+            }
+        }));
+    }
+
+    #[cfg(feature = "jobs")]
+    {
+        decls.push(json!({
+            "name": "job_enqueue",
+            "description": "Queue a long-running background job (e.g. mac_agy, mac_pi, slow mac_bash, or scm_eval) so voice stays responsive. Completion is announced automatically.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": { "type": "STRING", "description": "Short human-readable job title" },
+                    "kind": { "type": "STRING", "description": "Job kind: 'peer_tool' or 'scm_eval'" },
+                    "tool": { "type": "STRING", "description": "For peer_tool: tool name to run (e.g. mac_agy, mac_pi, mac_bash)" },
+                    "node": { "type": "STRING", "description": "Optional target node id (leave empty to auto-resolve)" },
+                    "args": { "type": "STRING", "description": "Optional JSON object string of tool arguments" },
+                    "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" }
+                },
+                "required": ["title", "kind"]
+            }
+        }));
+        decls.push(json!({
+            "name": "job_list",
+            "description": "List recent background jobs and pending human decisions.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "decision_resolve",
+            "description": "Approve or reject a pending decision by id.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": { "type": "INTEGER", "description": "Pending decision id" },
+                    "approved": { "type": "BOOLEAN", "description": "true to approve, false to reject" },
+                    "answer": { "type": "STRING", "description": "Optional short note or answer" }
+                },
+                "required": ["id", "approved"]
             }
         }));
     }
@@ -436,6 +503,71 @@ async fn execute_live_tool(
                 .unwrap_or("user_goodbye");
             json!({ "ok": true, "closing": true, "reason": reason })
         }
+        #[cfg(feature = "jobs")]
+        "job_enqueue" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("peer_tool").trim();
+            if title.is_empty() {
+                return json!({ "ok": false, "error": "title is required" });
+            }
+            let payload = match kind {
+                "peer_tool" => {
+                    let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if tool.is_empty() {
+                        return json!({ "ok": false, "error": "tool is required for peer_tool jobs" });
+                    }
+                    let node = args.get("node").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let tool_args = args
+                        .get("args")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or_else(|| json!({}));
+                    json!({
+                        "tool": tool,
+                        "node": if node.is_empty() { Value::Null } else { json!(node) },
+                        "args": tool_args,
+                        "announce": true
+                    })
+                }
+                "scm_eval" => {
+                    let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if code.is_empty() {
+                        return json!({ "ok": false, "error": "code is required for scm_eval jobs" });
+                    }
+                    json!({ "code": code })
+                }
+                other => return json!({ "ok": false, "error": format!("unsupported job kind: {other}") }),
+            };
+            match state.jobs.enqueue_job(title, kind, &payload.to_string(), 2) {
+                Ok(id) => json!({ "ok": true, "id": id, "status": "queued" }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        #[cfg(feature = "jobs")]
+        "job_list" => {
+            let jobs = state.jobs.list_jobs(15).unwrap_or_default();
+            let decisions = state.jobs.list_pending_decisions(15).unwrap_or_default();
+            json!({ "ok": true, "jobs": jobs, "pendingDecisions": decisions })
+        }
+        #[cfg(feature = "jobs")]
+        "decision_resolve" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let approved = args
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let answer = args.get("answer").and_then(|v| v.as_str()).unwrap_or("");
+            if id <= 0 {
+                return json!({ "ok": false, "error": "valid decision id is required" });
+            }
+            match state.jobs.resolve_decision(id, approved, answer) {
+                Ok(job_id) => json!({ "ok": true, "jobId": job_id, "approved": approved }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
         #[cfg(feature = "copilot")]
         "copilot_trip" => {
             let dest = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
@@ -497,6 +629,173 @@ async fn execute_live_tool(
     }
 }
 
+type GeminiWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+const MAX_RESUMES: u8 = 3;
+const RESUME_PCM_MAX_BYTES: usize = 64 * 1024;
+
+enum ClientInput {
+    Pcm(Vec<u8>),
+    Stop,
+}
+
+enum SessionLoopExit {
+    ClientClosed,
+    Resume { reason: String, is_go_away: bool },
+    Fatal { code: &'static str, message: String },
+    CleanClose,
+}
+
+fn push_bounded_pcm(
+    buf: &mut VecDeque<Vec<u8>>,
+    total_bytes: &mut usize,
+    chunk: Vec<u8>,
+    max_bytes: usize,
+) {
+    if chunk.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        buf.clear();
+        let keep_start = chunk.len() - max_bytes;
+        buf.push_back(chunk[keep_start..].to_vec());
+        *total_bytes = max_bytes;
+        return;
+    }
+    while *total_bytes + chunk.len() > max_bytes {
+        if let Some(old) = buf.pop_front() {
+            *total_bytes = total_bytes.saturating_sub(old.len());
+        } else {
+            break;
+        }
+    }
+    *total_bytes += chunk.len();
+    buf.push_back(chunk);
+}
+
+fn encode_realtime_pcm_frame(pcm: &[u8]) -> String {
+    let b64 = B64.encode(pcm);
+    let mut payload = String::with_capacity(b64.len() + 80);
+    payload.push_str(r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#);
+    payload.push_str(&b64);
+    payload.push_str(r#""}}}"#);
+    payload
+}
+
+async fn finish_gemini_setup(
+    mut ws: GeminiWs,
+    model: &str,
+    voice: &str,
+    instructions: &str,
+    tool_decls: &[Value],
+    resumption_handle: Option<&str>,
+) -> Result<GeminiWs, (&'static str, String)> {
+    let setup = build_gemini_live_setup_with_resumption(
+        model,
+        voice,
+        instructions,
+        tool_decls,
+        resumption_handle,
+    );
+    ws.send(TgMessage::Text(setup.to_string().into()))
+        .await
+        .map_err(|e| ("gemini_ws_error", format!("Failed to send setup: {e}")))?;
+
+    let setup_res = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(TgMessage::Close(frame)) => {
+                    let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                    return Err((
+                        "gemini_closed",
+                        format!("Gemini closed during setup: {reason}"),
+                    ));
+                }
+                Ok(other) => {
+                    if let Some(ev) = ws_msg_to_json(&other) {
+                        if ev.get("setupComplete").is_some() {
+                            return Ok(());
+                        }
+                        if let Some(err) = ev.get("error") {
+                            return Err(("gemini_setup_error", err.to_string()));
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(("gemini_ws_error", err.to_string()));
+                }
+            }
+        }
+        Err(("gemini_closed", "Gemini closed before setupComplete".into()))
+    })
+    .await;
+
+    match setup_res {
+        Ok(Ok(())) => Ok(ws),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err((
+            "gemini_setup_timeout",
+            "Timed out waiting for Gemini Live setupComplete".into(),
+        )),
+    }
+}
+
+async fn connect_and_setup_gemini(
+    url: &str,
+    model: &str,
+    voice: &str,
+    instructions: &str,
+    tool_decls: &[Value],
+    resumption_handle: Option<&str>,
+) -> Result<GeminiWs, (&'static str, String)> {
+    let ws = match tokio::time::timeout(Duration::from_secs(15), connect_async(url)).await {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(err)) => {
+            return Err((
+                "gemini_connect_failed",
+                format!("Failed to connect to Gemini Live: {err}"),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                "gemini_connect_timeout",
+                "Timed out connecting to Gemini Live".into(),
+            ));
+        }
+    };
+    finish_gemini_setup(ws, model, voice, instructions, tool_decls, resumption_handle).await
+}
+
+async fn build_initial_voice_context(
+    state: &AppState,
+) -> (String, Arc<Vec<ScmTool>>, Vec<Value>, Arc<HashMap<String, String>>) {
+    let prog = state.brain.read().await.program.clone();
+    let store_mems = state.store.list_memories(30).unwrap_or_default();
+    let recent_msgs = state
+        .store
+        .list_recent_messages("general", 8, 4 * 3600 * 1000)
+        .unwrap_or_default();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let tz_offset_secs = crate::config::tz_offset_secs();
+    let local_time = format_local_time(now_secs, tz_offset_secs);
+    let legacy_mem =
+        std::fs::read_to_string(state.config.data_dir.join("MEMORY.md")).unwrap_or_default();
+    let instructions = build_voice_instructions_with_context(
+        &prog,
+        &store_mems,
+        &recent_msgs,
+        &legacy_mem,
+        &state.config.node_id,
+        &local_time,
+    );
+    let scm_tools = Arc::new(prog.tools);
+    let (tool_decls, tool_owners_map) = build_live_tools(state, &scm_tools).await;
+    (instructions, scm_tools, tool_decls, Arc::new(tool_owners_map))
+}
+
 async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     let mut started = false;
     while let Some(Ok(msg)) = client_ws.next().await {
@@ -532,7 +831,14 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         "{DEFAULT_GEMINI_LIVE_WS}?key={}",
         state.config.gemini_api_key.trim()
     );
-    let gemini_ws = match tokio::time::timeout(Duration::from_secs(15), connect_async(&url)).await {
+
+    // Overlap TLS/WebSocket handshake with local brain/SQLite/tools assembly.
+    let (conn_res, (instructions, scm_tools, tool_decls, tool_owners)) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
+        build_initial_voice_context(&state),
+    );
+
+    let initial_ws = match conn_res {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(err)) => {
             let _ = client_ws
@@ -564,122 +870,31 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
     };
 
-    let (mut g_tx, mut g_rx) = gemini_ws.split();
-    let prog = state.brain.read().await.program.clone();
-    let store_mems = state.store.list_memories(30).unwrap_or_default();
-    let recent_msgs = state
-        .store
-        .list_recent_messages("general", 8, 4 * 3600 * 1000)
-        .unwrap_or_default();
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let tz_offset_secs = crate::config::tz_offset_secs();
-    let local_time = format_local_time(now_secs, tz_offset_secs);
-    let legacy_mem = std::fs::read_to_string(state.config.data_dir.join("MEMORY.md")).unwrap_or_default();
-    let instructions = build_voice_instructions_with_context(
-        &prog,
-        &store_mems,
-        &recent_msgs,
-        &legacy_mem,
-        &state.config.node_id,
-        &local_time,
-    );
-    let scm_tools = prog.tools;
-    let (tool_decls, tool_owners) = build_live_tools(&state, &scm_tools).await;
-    let setup = build_gemini_live_setup(
+    let mut active_gemini = match finish_gemini_setup(
+        initial_ws,
         &state.config.gemini_live_model,
         &state.config.voice,
         &instructions,
         &tool_decls,
-    );
-    if g_tx
-        .send(TgMessage::Text(setup.to_string().into()))
-        .await
-        .is_err()
+        None,
+    )
+    .await
     {
-        return;
-    }
-
-    let mut setup_ok = false;
-    let setup_wait = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Some(msg) = g_rx.next().await {
-            match msg {
-                Ok(TgMessage::Close(frame)) => {
-                    let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
-                    let _ = client_ws
-                        .send(Message::Text(
-                            json!({
-                                "type": "error",
-                                "code": "gemini_closed",
-                                "message": format!("Gemini closed during setup: {reason}")
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await;
-                    return;
-                }
-                Ok(other) => {
-                    if let Some(ev) = ws_msg_to_json(&other) {
-                        if ev.get("setupComplete").is_some() {
-                            setup_ok = true;
-                            break;
-                        }
-                        if let Some(err) = ev.get("error") {
-                            let _ = client_ws
-                                .send(Message::Text(
-                                    json!({
-                                        "type": "error",
-                                        "code": "gemini_setup_error",
-                                        "message": err.to_string()
-                                    })
-                                    .to_string()
-                                    .into(),
-                                ))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = client_ws
-                        .send(Message::Text(
-                            json!({
-                                "type": "error",
-                                "code": "gemini_ws_error",
-                                "message": err.to_string()
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await;
-                    return;
-                }
-            }
+        Ok(ws) => ws,
+        Err((code, message)) => {
+            let _ = client_ws
+                .send(Message::Text(
+                    json!({ "type": "error", "code": code, "message": message })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
         }
-    })
-    .await;
-    if setup_wait.is_err() {
-        let _ = client_ws
-            .send(Message::Text(
-                json!({
-                    "type": "error",
-                    "code": "gemini_setup_timeout",
-                    "message": "Timed out waiting for Gemini Live setupComplete"
-                })
-                .to_string()
-                .into(),
-            ))
-            .await;
-        return;
-    }
-    if !setup_ok {
-        return;
-    }
+    };
 
-    let _ = client_ws
+    let (mut c_tx, mut c_rx) = client_ws.split();
+    let _ = c_tx
         .send(Message::Text(
             json!({
                 "type": "ready",
@@ -696,91 +911,107 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         ))
         .await;
     tracing::info!("voice session ready (tools={})", tool_decls.len());
+    let _session_guard = VoiceSessionGuard::enter(state.diagnostics.clone()).await;
 
-    let (g_out_tx, mut g_out_rx) = mpsc::unbounded_channel::<String>();
-    let g_writer = tokio::spawn(async move {
-        while let Some(txt) = g_out_rx.recv().await {
-            if g_tx.send(TgMessage::Text(txt.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let (mut c_tx, mut c_rx) = client_ws.split();
-    let g_in_tx = g_out_tx.clone();
-    let mut to_gemini = tokio::spawn(async move {
+    let (c_in_tx, mut c_in_rx) = mpsc::unbounded_channel::<ClientInput>();
+    let client_reader = tokio::spawn(async move {
         while let Some(Ok(msg)) = c_rx.next().await {
             match msg {
                 Message::Binary(pcm) => {
-                    let b64 = B64.encode(&pcm);
-                    let mut payload = String::with_capacity(b64.len() + 80);
-                    payload.push_str(
-                        r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#,
-                    );
-                    payload.push_str(&b64);
-                    payload.push_str(r#""}}}"#);
-                    if g_in_tx.send(payload).is_err() {
+                    if c_in_tx.send(ClientInput::Pcm(pcm.to_vec())).is_err() {
                         break;
                     }
                 }
                 Message::Text(txt) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                         if v.get("type").and_then(|t| t.as_str()) == Some("stop") {
+                            let _ = c_in_tx.send(ClientInput::Stop);
                             break;
                         }
                     }
                 }
-                Message::Close(_) => break,
+                Message::Close(_) => {
+                    let _ = c_in_tx.send(ClientInput::Stop);
+                    break;
+                }
                 _ => {}
             }
         }
+        let _ = c_in_tx.send(ClientInput::Stop);
     });
 
-    let state_clone = state.clone();
-    let g_tool_tx = g_out_tx.clone();
     let session_turns = Arc::new(RwLock::new(Vec::<String>::new()));
-    let turns_clone = session_turns.clone();
-    let mut from_gemini = tokio::spawn(async move {
+    let mut last_resumption_handle: Option<String> = None;
+    let mut resume_attempts: u8 = 0;
+    let mut pending_resume_pcm: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending_resume_bytes: usize = 0;
+
+    loop {
+        let (mut g_tx, mut g_rx) = active_gemini.split();
+        while let Some(pcm) = pending_resume_pcm.pop_front() {
+            pending_resume_bytes = pending_resume_bytes.saturating_sub(pcm.len());
+            let payload = encode_realtime_pcm_frame(&pcm);
+            if g_tx.send(TgMessage::Text(payload.into())).await.is_err() {
+                break;
+            }
+        }
+
+        let (g_out_tx, mut g_out_rx) = mpsc::unbounded_channel::<String>();
+        let g_writer = tokio::spawn(async move {
+            while let Some(txt) = g_out_rx.recv().await {
+                if g_tx.send(TgMessage::Text(txt.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut tts_started = false;
         let mut showed_tool_card_this_turn = false;
+        let mut pending_go_away_resume = false;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
+        let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut cancelled_ids: HashSet<String> = HashSet::new();
+        let (tool_done_tx, mut tool_done_rx) =
+            mpsc::unbounded_channel::<(String, String, Value)>();
 
-        while let Some(res) = g_rx.next().await {
-            let msg = match res {
-                Ok(TgMessage::Close(frame)) => {
-                    tracing::warn!("gemini ws closed: {frame:?}");
-                    break;
+        let exit = 'session: loop {
+            tokio::select! {
+                cin = c_in_rx.recv() => {
+                    match cin {
+                        Some(ClientInput::Pcm(pcm)) => {
+                            let payload = encode_realtime_pcm_frame(&pcm);
+                            if g_out_tx.send(payload).is_err() {
+                                push_bounded_pcm(
+                                    &mut pending_resume_pcm,
+                                    &mut pending_resume_bytes,
+                                    pcm,
+                                    RESUME_PCM_MAX_BYTES,
+                                );
+                                if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
+                                    break SessionLoopExit::Resume {
+                                        reason: "upstream send closed".into(),
+                                        is_go_away: false,
+                                    };
+                                }
+                                break SessionLoopExit::Fatal {
+                                    code: "gemini_disconnected",
+                                    message: "Gemini upstream closed".into(),
+                                };
+                            }
+                        }
+                        Some(ClientInput::Stop) | None => {
+                            break SessionLoopExit::ClientClosed;
+                        }
+                    }
                 }
-                Ok(m) => m,
-                Err(err) => {
-                    tracing::warn!("gemini ws error: {err}");
-                    break;
-                }
-            };
-            let Some(ev) = ws_msg_to_json(&msg) else {
-                continue;
-            };
-
-            if let Some(calls) = ev
-                .pointer("/toolCall/functionCalls")
-                .and_then(|v| v.as_array())
-            {
-                let mut responses = Vec::new();
-                for call in calls {
-                    let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let _ = c_tx
-                        .send(Message::Text(
-                            json!({ "type": "tool_call", "name": name })
-                                .to_string()
-                                .into(),
-                        ))
-                        .await;
-                    let res =
-                        execute_live_tool(&state_clone, &scm_tools, &tool_owners, name, &args)
-                            .await;
+                done = tool_done_rx.recv() => {
+                    let Some((call_id, name, res)) = done else { continue };
+                    in_flight_tools.remove(&call_id);
+                    if cancelled_ids.remove(&call_id) {
+                        tracing::info!("ignored cancelled voice tool call: {name} ({call_id})");
+                        continue;
+                    }
                     if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                         tracing::info!("voice tool call: {name} -> ok");
                         #[cfg(feature = "copilot")]
@@ -790,14 +1021,14 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     json!({ "type": "clear_card" }).to_string().into(),
                                 ))
                                 .await;
-                            spawn_display_forward(&state_clone, "tv_clear_card", json!({}));
+                            spawn_display_forward(&state, "tv_clear_card", json!({}));
                         }
-                        if let Some(card) = build_tool_card(name, &res) {
+                        if let Some(card) = build_tool_card(&name, &res) {
                             showed_tool_card_this_turn = true;
                             let _ = c_tx
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
-                            spawn_display_forward(&state_clone, "tv_show_card", card);
+                            spawn_display_forward(&state, "tv_show_card", card);
                         }
                         if name == "end_session" {
                             let reason = res
@@ -815,135 +1046,352 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     } else {
                         tracing::warn!("voice tool call failed: {name} -> {res}");
                     }
-                    responses.push(json!({
-                        "id": call_id,
-                        "name": name,
-                        "response": res,
-                    }));
+                    let resp = json!({
+                        "toolResponse": {
+                            "functionResponses": [{
+                                "id": call_id,
+                                "name": name,
+                                "response": res,
+                            }]
+                        }
+                    });
+                    let _ = g_out_tx.send(resp.to_string());
                 }
-                if !responses.is_empty() {
-                    let _ = g_tool_tx.send(
-                        json!({ "toolResponse": { "functionResponses": responses } }).to_string(),
-                    );
-                }
-            }
+                next = g_rx.next() => {
+                    let Some(res) = next else {
+                        if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
+                            break SessionLoopExit::Resume {
+                                reason: "stream ended".into(),
+                                is_go_away: false,
+                            };
+                        }
+                        break SessionLoopExit::CleanClose;
+                    };
+                    let msg = match res {
+                        Ok(TgMessage::Close(frame)) => {
+                            tracing::warn!("gemini ws closed: {frame:?}");
+                            let is_normal = frame
+                                .as_ref()
+                                .map(|f| f.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal)
+                                .unwrap_or(false);
+                            if is_normal {
+                                break SessionLoopExit::CleanClose;
+                            }
+                            let reason = frame
+                                .map(|f| f.reason.to_string())
+                                .unwrap_or_else(|| "connection closed".into());
+                            if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
+                                break SessionLoopExit::Resume { reason, is_go_away: false };
+                            }
+                            break SessionLoopExit::Fatal {
+                                code: "gemini_disconnected",
+                                message: reason,
+                            };
+                        }
+                        Ok(m) => m,
+                        Err(err) => {
+                            tracing::warn!("gemini ws error: {err}");
+                            if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
+                                break SessionLoopExit::Resume {
+                                    reason: err.to_string(),
+                                    is_go_away: false,
+                                };
+                            }
+                            break SessionLoopExit::Fatal {
+                                code: "gemini_disconnected",
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let Some(ev) = ws_msg_to_json(&msg) else {
+                        continue;
+                    };
 
-            let Some(sc) = ev.get("serverContent") else {
-                continue;
-            };
-            if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
-                assistant_buf.clear();
-                tts_started = false;
-                let _ = c_tx
-                    .send(Message::Text(
-                        json!({ "type": "tts_end", "interrupted": true })
-                            .to_string()
-                            .into(),
-                    ))
-                    .await;
-                let _ = c_tx
-                    .send(Message::Text(
-                        json!({ "type": "speech_started" }).to_string().into(),
-                    ))
-                    .await;
-            }
-            if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
-                user_buf.push_str(txt);
-                if !txt.trim().is_empty() {
-                    let _ = c_tx
-                        .send(Message::Text(
-                            json!({ "type": "transcript_interim", "text": txt })
-                                .to_string()
-                                .into(),
-                        ))
-                        .await;
-                }
-            }
-            if let Some(txt) = sc
-                .pointer("/outputTranscription/text")
-                .and_then(|v| v.as_str())
-            {
-                assistant_buf.push_str(txt);
-            }
-            if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
-                for p in parts {
-                    if let Some(data) = p.pointer("/inlineData/data").and_then(|v| v.as_str()) {
-                        if let Ok(pcm) = B64.decode(data) {
+                    if let Some(new_handle) = ev
+                        .pointer("/sessionResumptionUpdate/newHandle")
+                        .and_then(|v| v.as_str())
+                    {
+                        if !new_handle.trim().is_empty() {
+                            last_resumption_handle = Some(new_handle.to_string());
+                            tracing::debug!("gemini session resumption handle updated");
+                        }
+                    }
+
+                    if ev.get("goAway").is_some() {
+                        tracing::warn!(
+                            "gemini live goAway received (has_handle={}, tts_started={tts_started})",
+                            last_resumption_handle.is_some()
+                        );
+                        if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
                             if !tts_started {
-                                tts_started = true;
-                                let _ = c_tx
-                                    .send(Message::Text(
-                                        json!({ "type": "tts_start", "sampleRate": 24000 })
-                                            .to_string()
-                                            .into(),
-                                    ))
-                                    .await;
+                                break SessionLoopExit::Resume {
+                                    reason: "goAway".into(),
+                                    is_go_away: true,
+                                };
                             }
-                            if c_tx.send(Message::Binary(pcm.into())).await.is_err() {
-                                return;
+                            pending_go_away_resume = true;
+                        } else {
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({
+                                        "type": "notice",
+                                        "code": "gemini_go_away",
+                                        "message": "Voice session expiring soon"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                    }
+
+                    if let Some(ids) = ev
+                        .pointer("/toolCallCancellation/ids")
+                        .and_then(|v| v.as_array())
+                    {
+                        for id_val in ids {
+                            if let Some(cid) = id_val.as_str() {
+                                cancelled_ids.insert(cid.to_string());
+                                if let Some(handle) = in_flight_tools.remove(cid) {
+                                    handle.abort();
+                                }
                             }
+                        }
+                    }
+
+                    if let Some(calls) = ev
+                        .pointer("/toolCall/functionCalls")
+                        .and_then(|v| v.as_array())
+                    {
+                        for call in calls {
+                            let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({ "type": "tool_call", "name": name })
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                            let st = state.clone();
+                            let tools_arc = scm_tools.clone();
+                            let owners_arc = tool_owners.clone();
+                            let done_tx = tool_done_tx.clone();
+                            let cid = call_id.clone();
+                            let name_bg = name.clone();
+                            let handle = tokio::spawn(async move {
+                                let res = execute_live_tool(&st, &tools_arc, &owners_arc, &name_bg, &args).await;
+                                let _ = done_tx.send((cid, name_bg, res));
+                            });
+                            if !call_id.is_empty() {
+                                in_flight_tools.insert(call_id, handle);
+                            }
+                        }
+                    }
+
+                    let Some(sc) = ev.get("serverContent") else {
+                        continue;
+                    };
+                    if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
+                        assistant_buf.clear();
+                        tts_started = false;
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({ "type": "tts_end", "interrupted": true })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({ "type": "speech_started" }).to_string().into(),
+                            ))
+                            .await;
+                    }
+                    if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
+                        user_buf.push_str(txt);
+                        if !txt.trim().is_empty() {
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({ "type": "transcript_interim", "text": txt })
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                    if let Some(txt) = sc
+                        .pointer("/outputTranscription/text")
+                        .and_then(|v| v.as_str())
+                    {
+                        assistant_buf.push_str(txt);
+                    }
+                    if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
+                        for p in parts {
+                            if let Some(data) = p.pointer("/inlineData/data").and_then(|v| v.as_str()) {
+                                if let Ok(pcm) = B64.decode(data) {
+                                    if !tts_started {
+                                        tts_started = true;
+                                        let _ = c_tx
+                                            .send(Message::Text(
+                                                json!({ "type": "tts_start", "sampleRate": 24000 })
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                    if c_tx.send(Message::Binary(pcm.into())).await.is_err() {
+                                        break 'session SessionLoopExit::ClientClosed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
+                        let u = user_buf.trim().to_string();
+                        let a = assistant_buf.trim().to_string();
+                        user_buf.clear();
+                        assistant_buf.clear();
+                        if !u.is_empty() {
+                            let _ = state.store.append_message("general", "user", &u);
+                        }
+                        if !a.is_empty() {
+                            let _ = state.store.append_message("general", "assistant", &a);
+                        }
+                        if !u.is_empty() || !a.is_empty() {
+                            tracing::info!("voice turn: user={u:?} assistant={a:?}");
+                            session_turns
+                                .write()
+                                .await
+                                .push(format!("User: {u}\nMayphus: {a}"));
+                            if !a.is_empty() && !showed_tool_card_this_turn {
+                                spawn_display_forward(
+                                    &state,
+                                    "tv_show_card",
+                                    json!({
+                                        "kind": "voice",
+                                        "state": "calm",
+                                        "title": if u.is_empty() { "Mayphus" } else { &u },
+                                        "body": a,
+                                        "ttlSecs": 12
+                                    }),
+                                );
+                            }
+                        }
+                        showed_tool_card_this_turn = false;
+                        if tts_started {
+                            tts_started = false;
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({ "type": "tts_end" }).to_string().into(),
+                                ))
+                                .await;
+                        }
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({ "type": "turn_done", "ok": true })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        if pending_go_away_resume
+                            && last_resumption_handle.is_some()
+                            && resume_attempts < MAX_RESUMES
+                        {
+                            break SessionLoopExit::Resume {
+                                reason: "goAway after turnComplete".into(),
+                                is_go_away: true,
+                            };
                         }
                     }
                 }
             }
-            if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
-                let u = user_buf.trim().to_string();
-                let a = assistant_buf.trim().to_string();
-                user_buf.clear();
-                assistant_buf.clear();
-                if !u.is_empty() {
-                    let _ = state_clone.store.append_message("general", "user", &u);
-                }
-                if !a.is_empty() {
-                    let _ = state_clone.store.append_message("general", "assistant", &a);
-                }
-                if !u.is_empty() || !a.is_empty() {
-                    tracing::info!("voice turn: user={u:?} assistant={a:?}");
-                    turns_clone
-                        .write()
-                        .await
-                        .push(format!("User: {u}\nMayphus: {a}"));
-                    if !a.is_empty() && !showed_tool_card_this_turn {
-                        spawn_display_forward(
-                            &state_clone,
-                            "tv_show_card",
-                            json!({
-                                "kind": "voice",
-                                "state": "calm",
-                                "title": if u.is_empty() { "Mayphus" } else { &u },
-                                "body": a,
-                                "ttlSecs": 12
-                            }),
-                        );
-                    }
-                }
-                showed_tool_card_this_turn = false;
-                if tts_started {
-                    tts_started = false;
-                    let _ = c_tx
-                        .send(Message::Text(
-                            json!({ "type": "tts_end" }).to_string().into(),
-                        ))
-                        .await;
-                }
+        };
+
+        for (_, h) in in_flight_tools.drain() {
+            h.abort();
+        }
+        g_writer.abort();
+
+        match exit {
+            SessionLoopExit::ClientClosed | SessionLoopExit::CleanClose => break,
+            SessionLoopExit::Fatal { code, message } => {
                 let _ = c_tx
                     .send(Message::Text(
-                        json!({ "type": "turn_done", "ok": true })
+                        json!({ "type": "error", "code": code, "message": message })
                             .to_string()
                             .into(),
                     ))
                     .await;
+                break;
+            }
+            SessionLoopExit::Resume { reason, is_go_away } => {
+                let Some(handle) = last_resumption_handle.clone() else {
+                    break;
+                };
+                if !is_go_away {
+                    resume_attempts = resume_attempts.saturating_add(1);
+                }
+                tracing::info!(
+                    "resuming gemini live session (attempt {resume_attempts}/{MAX_RESUMES}, reason={reason})"
+                );
+                let mut reconnect_fut = Box::pin(connect_and_setup_gemini(
+                    &url,
+                    &state.config.gemini_live_model,
+                    &state.config.voice,
+                    &instructions,
+                    &tool_decls,
+                    Some(&handle),
+                ));
+                let mut client_stopped = false;
+                let reconnected = loop {
+                    tokio::select! {
+                        res = &mut reconnect_fut => break Some(res),
+                        cin = c_in_rx.recv() => {
+                            match cin {
+                                Some(ClientInput::Pcm(pcm)) => {
+                                    push_bounded_pcm(
+                                        &mut pending_resume_pcm,
+                                        &mut pending_resume_bytes,
+                                        pcm,
+                                        RESUME_PCM_MAX_BYTES,
+                                    );
+                                }
+                                Some(ClientInput::Stop) | None => {
+                                    client_stopped = true;
+                                    break None;
+                                }
+                            }
+                        }
+                    }
+                };
+                if client_stopped {
+                    break;
+                }
+                match reconnected {
+                    Some(Ok(ws)) => {
+                        active_gemini = ws;
+                        tracing::info!("gemini live session resumed cleanly");
+                    }
+                    Some(Err((code, msg))) => {
+                        tracing::warn!("gemini live resume failed ({code}): {msg}");
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({ "type": "error", "code": code, "message": msg })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                    None => break,
+                }
             }
         }
-    });
-
-    tokio::select! {
-        _ = &mut to_gemini => {}
-        _ = &mut from_gemini => {}
     }
-    to_gemini.abort();
-    from_gemini.abort();
-    g_writer.abort();
+
+    client_reader.abort();
 
     let _ = state.store.prune_old_messages("general", 2000);
 
@@ -979,8 +1427,17 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             )
             .await
             {
+                let mut added_any = false;
                 for f in &facts {
-                    let _ = state_bg.store.add_memory(f, "voice_synthesis");
+                    if state_bg.store.add_memory(f, "voice_synthesis").unwrap_or(false) {
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    let st_sync = state_bg.clone();
+                    tokio::spawn(async move {
+                        broadcast_and_sync_memories(st_sync).await;
+                    });
                 }
                 existing.extend(facts);
             }
@@ -998,13 +1455,15 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             .await
             {
                 Ok(Some(candidate)) => {
-                    let next_rev = scm_rev_hash(&candidate);
+                    let merged = match merge_scm_evolution(&current_custom, &candidate) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            tracing::warn!("rejected invalid self-evolved mayphus.scm proposal: {err}");
+                            return;
+                        }
+                    };
+                    let next_rev = scm_rev_hash(&merged);
                     if next_rev == current_rev {
-                        return;
-                    }
-                    // Reject suspicious wipes when a substantial custom brain already exists.
-                    if current_custom.len() > 80 && candidate.trim().len() < 16 {
-                        tracing::warn!("rejected self-evolution: candidate shrank too drastically");
                         return;
                     }
                     // Guard against concurrent edits made while the LLM was running.
@@ -1012,11 +1471,30 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         tracing::warn!("skipped self-evolution: mayphus.scm changed concurrently");
                         return;
                     }
-                    match save_mayphus_scm(&state_bg.config.data_dir, &candidate) {
+                    #[cfg(feature = "jobs")]
+                    if std::env::var("MAYPHUS_SELF_EVOLVE_MODE")
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("review")
+                    {
+                        let payload = json!({
+                            "proposal": candidate,
+                            "summary": format!("Apply proposed mayphus.scm update?\n{candidate}")
+                        });
+                        let _ = state_bg.jobs.enqueue_job(
+                            "Review mayphus.scm evolution",
+                            "scm_evolution",
+                            &payload.to_string(),
+                            1,
+                        );
+                        tracing::info!("staged self-evolution proposal for human review");
+                        return;
+                    }
+                    match save_mayphus_scm(&state_bg.config.data_dir, &merged) {
                         Ok(_) => {
                             let rev = reload_brain(&state_bg).await;
                             sync_brain_to_peers(&state_bg, &rev).await;
-                            tracing::info!("self-evolved mayphus.scm (rev={rev})");
+                            tracing::info!("self-evolved mayphus.scm (merged rev={rev})");
                         }
                         Err(err) => {
                             tracing::warn!("rejected invalid self-evolved mayphus.scm: {err}");
@@ -1066,105 +1544,11 @@ fn normalize_tool_parameters_schema(mut raw: Value) -> Value {
 }
 
 fn remove_rule_from_scm(source: &str, rule_id: &str) -> String {
-    let prefix = format!("(rule {rule_id}");
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut in_comment = false;
-    while i < bytes.len() {
-        let ch = source[i..].chars().next().unwrap();
-        if in_comment {
-            out.push(ch);
-            if ch == '\n' {
-                in_comment = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if in_str {
-            out.push(ch);
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if ch == ';' {
-            in_comment = true;
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if ch == '"' {
-            in_str = true;
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if source[i..].starts_with(&prefix) {
-            let next = source[i + prefix.len()..].chars().next();
-            if matches!(next, None | Some(' ' | '\t' | '\n' | '\r' | '(')) {
-                let mut depth = 0i32;
-                let mut r_str = false;
-                let mut r_esc = false;
-                let mut r_comment = false;
-                let mut j = i;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if r_comment {
-                        if b == b'\n' {
-                            r_comment = false;
-                        }
-                    } else if r_str {
-                        if r_esc {
-                            r_esc = false;
-                        } else if b == b'\\' {
-                            r_esc = true;
-                        } else if b == b'"' {
-                            r_str = false;
-                        }
-                    } else if b == b';' {
-                        r_comment = true;
-                    } else if b == b'"' {
-                        r_str = true;
-                    } else if b == b'(' {
-                        depth += 1;
-                    } else if b == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            j += 1;
-                            while j < bytes.len() && (bytes[j] == b'\r' || bytes[j] == b'\n') {
-                                j += 1;
-                            }
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    remove_top_level_form(source, "rule", rule_id)
 }
 
 fn upsert_rule_in_scm(source: &str, rule_id: &str, rule_sexp: &str) -> String {
-    let cleaned = remove_rule_from_scm(source, rule_id);
-    let trimmed = cleaned.trim_end();
-    if trimmed.is_empty() {
-        format!("{rule_sexp}\n")
-    } else {
-        format!("{trimmed}\n\n{rule_sexp}\n")
-    }
+    upsert_top_level_form(source, "rule", rule_id, rule_sexp)
 }
 
 #[cfg(test)]
@@ -1245,5 +1629,25 @@ mod tests {
         assert_eq!(full["properties"]["state"]["type"], "string");
         assert_eq!(full["properties"]["items"]["items"]["type"], "string");
         assert!(full["properties"].get("properties").is_none());
+    }
+
+    #[test]
+    fn bounded_pcm_buffer_drops_oldest_and_caps_size() {
+        let mut buf = VecDeque::new();
+        let mut total = 0usize;
+        push_bounded_pcm(&mut buf, &mut total, vec![1; 4], 10);
+        push_bounded_pcm(&mut buf, &mut total, vec![2; 4], 10);
+        assert_eq!(total, 8);
+        assert_eq!(buf.len(), 2);
+
+        push_bounded_pcm(&mut buf, &mut total, vec![3; 4], 10);
+        assert_eq!(total, 8);
+        assert_eq!(buf[0], vec![2; 4]);
+        assert_eq!(buf[1], vec![3; 4]);
+
+        push_bounded_pcm(&mut buf, &mut total, (0u8..16).collect(), 10);
+        assert_eq!(total, 10);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0], (6u8..16).collect::<Vec<_>>());
     }
 }

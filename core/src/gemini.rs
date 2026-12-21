@@ -100,6 +100,20 @@ pub fn build_gemini_live_setup(
     instructions: &str,
     tools: &[Value],
 ) -> Value {
+    build_gemini_live_setup_with_resumption(model, voice, instructions, tools, None)
+}
+
+pub fn build_gemini_live_setup_with_resumption(
+    model: &str,
+    voice: &str,
+    instructions: &str,
+    tools: &[Value],
+    resumption_handle: Option<&str>,
+) -> Value {
+    let session_resumption = match resumption_handle.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => json!({ "handle": h }),
+        None => json!({}),
+    };
     let mut setup = json!({
         "model": normalize_gemini_model(model),
         "generationConfig": {
@@ -113,6 +127,7 @@ pub fn build_gemini_live_setup(
         "systemInstruction": {
             "parts": [{ "text": instructions }]
         },
+        "sessionResumption": session_resumption,
         "inputAudioTranscription": {},
         "outputAudioTranscription": {}
     });
@@ -289,19 +304,24 @@ pub async fn propose_scm_evolution(
         .join("\n- ");
     let prompt = format!(
         "You maintain Mayphus's living Scheme brain (`mayphus.scm`).\n\
-         Decide whether this recent voice conversation warrants updating `mayphus.scm`.\n\
-         Only update when there is a durable behavioral improvement, preference rule, voice prompt refinement, \
-         useful `(tool ...)`, `(on \"bus:...\" ...)`, or `(every \"...\" ...)` automation.\n\
+         Decide whether this recent voice conversation warrants adding or updating a top-level Scheme form in `mayphus.scm`.\n\
+         Only propose changes when there is a durable behavioral improvement, preference rule, voice prompt refinement, \
+         useful `(tool ...)`, `(rule id (at/on ...) (do ...))`, `(on \"bus:...\" ...)`, `(every \"...\" ...)`, `(gate ...)`, or `(quiet-hours \"HH:MM\" \"HH:MM\")`.\n\
          Do NOT add one-off facts/memories here (those are stored separately in SQLite).\n\
          If no update is needed, reply with exactly: NO_CHANGE\n\
-         If an update IS needed, reply with ONLY the complete updated valid Scheme source (no prose, no markdown fences). \
-         Preserve existing valid definitions unless the conversation explicitly changed them.\n\n\
+         If an update IS needed, reply with ONLY the new or updated top-level Scheme form(s) to merge (no prose, no markdown fences). \
+         Do NOT repeat unchanged existing forms — they are preserved automatically.\n\n\
          Supported top-level forms:\n\
          - (prompt voice \"...\")\n\
          - (rule id \"description\")\n\
+         - (principle id \"description\")\n\
+         - (rule id (at sunrise|sunset|\"HH:MM\") (do ...)) or (rule id (on \"entity_id\" \"state\") (do ...))\n\
+         - (fact key value)\n\
          - (tool name \"desc\" (params (arg \"desc\")) body...)\n\
          - (on \"bus:event\" body...)\n\
-         - (every \"5m\" body...)\n\n\
+         - (every \"5m\" body...)\n\
+         - (gate id (priority N) (when ...) (redirect target) (reason \"...\"))\n\
+         - (quiet-hours \"HH:MM\" \"HH:MM\")\n\n\
          Current custom mayphus.scm:\n{current_scm}\n\n\
          Recent memories:\n- {mem_text}\n\n\
          Conversation:\n{transcript}"
@@ -323,10 +343,20 @@ mod tests {
 
         let setup = build_gemini_live_setup("gemini-live-1", "Charon", "Be concise.", &[]);
         assert_eq!(setup["setup"]["model"], "models/gemini-live-1");
+        assert_eq!(setup["setup"]["sessionResumption"], json!({}));
         assert_eq!(
             setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
             "Charon"
         );
+
+        let resumed = build_gemini_live_setup_with_resumption(
+            "gemini-live-1",
+            "Charon",
+            "Be concise.",
+            &[],
+            Some("tok-123"),
+        );
+        assert_eq!(resumed["setup"]["sessionResumption"]["handle"], "tok-123");
     }
 
     #[test]

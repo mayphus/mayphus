@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::store::NodeStore;
 
 pub const DEFAULT_MAYPHUS_SCM: &str = include_str!("../../life.scm");
 
 pub const DEFAULT_TOOLS_SCM: &str = r#"
-(tool memory_write "Save a durable fact or preference into mayphus.scm." (params (note "Concise fact to remember"))
+(tool memory_write "Save a durable fact or preference into synced Mayphus memory." (params (note "Concise fact to remember"))
   (remember note))
 
 (tool memory_search "Search past conversations and saved memories by keyword." (params (query "Keyword to search"))
@@ -79,6 +80,25 @@ pub struct ScmRule {
     pub body: Vec<Sexp>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScmGate {
+    pub id: String,
+    pub priority: i32,
+    pub organ: String,
+    pub require_quiet_hours: bool,
+    pub require_phone_call: bool,
+    pub allow_urgent: bool,
+    pub redirect: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateDecision {
+    pub allowed: bool,
+    pub reason: Option<String>,
+    pub redirect: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScmProgram {
     pub rules: Vec<LifeRule>,
@@ -89,6 +109,8 @@ pub struct ScmProgram {
     pub hooks: Vec<ScmHook>,
     pub schedules: Vec<ScmSchedule>,
     pub auto_rules: Vec<ScmRule>,
+    pub gates: Vec<ScmGate>,
+    pub quiet_hours: Option<(u16, u16)>,
     pub defs: Vec<Sexp>,
     pub raw_source: String,
 }
@@ -151,6 +173,14 @@ pub fn scm_rev_hash(content: &str) -> String {
     format!("{hash:016x}")
 }
 
+pub type PeerToolCaller = Arc<
+    dyn Fn(Option<String>, String, Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
+        + Send
+        + Sync,
+>;
+pub type GateChecker = Arc<dyn Fn(&str, &str) -> GateDecision + Send + Sync>;
+pub type MemorySyncNotifier = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ScmRuntimeCtx {
     pub data_dir: PathBuf,
@@ -166,7 +196,10 @@ pub struct ScmRuntimeCtx {
     pub admin_token: String,
     pub allow_shell: bool,
     pub http: reqwest::Client,
-    pub store: std::sync::Arc<NodeStore>,
+    pub store: Arc<NodeStore>,
+    pub peer_caller: Option<PeerToolCaller>,
+    pub gate_checker: Option<GateChecker>,
+    pub memory_notifier: Option<MemorySyncNotifier>,
 }
 
 const DEFAULT_MAX_EVAL_STEPS: usize = 100_000;
@@ -345,6 +378,95 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
         "define" | "defmacro" | "import" => {
             prog.defs.push(expr.clone());
         }
+        "principle" => {
+            if let [_, Sexp::Atom(id) | Sexp::Str(id), Sexp::Str(desc)] = items.as_slice() {
+                rules.insert(
+                    id.clone(),
+                    LifeRule {
+                        id: id.clone(),
+                        description: desc.clone(),
+                    },
+                );
+            }
+        }
+        "quiet-hours" => {
+            if let [_, Sexp::Atom(start) | Sexp::Str(start), Sexp::Atom(end) | Sexp::Str(end)] =
+                items.as_slice()
+            {
+                if let (Some(s), Some(e)) = (parse_hhmm_mins(start), parse_hhmm_mins(end)) {
+                    prog.quiet_hours = Some((s, e));
+                }
+            }
+        }
+        "gate" if items.len() >= 3 => {
+            if let Sexp::Atom(id) | Sexp::Str(id) = &items[1] {
+                let mut priority = 0i32;
+                let mut organ = String::new();
+                let mut require_quiet_hours = false;
+                let mut require_phone_call = false;
+                let mut allow_urgent = false;
+                let mut redirect = None;
+                let mut reason = String::new();
+
+                for clause in &items[2..] {
+                    let Sexp::List(sub) = clause else {
+                        continue;
+                    };
+                    let Some(Sexp::Atom(k)) = sub.first() else {
+                        continue;
+                    };
+                    match k.as_str() {
+                        "priority" => {
+                            if let Some(Sexp::Atom(n) | Sexp::Str(n)) = sub.get(1) {
+                                if let Ok(p) = n.parse::<i32>() {
+                                    priority = p;
+                                }
+                            }
+                        }
+                        "when" => {
+                            for cond in &sub[1..] {
+                                extract_gate_when(
+                                    cond,
+                                    &mut organ,
+                                    &mut require_quiet_hours,
+                                    &mut require_phone_call,
+                                    &mut allow_urgent,
+                                );
+                            }
+                        }
+                        "redirect" => {
+                            if let Some(Sexp::Atom(r) | Sexp::Str(r)) = sub.get(1) {
+                                redirect = Some(r.clone());
+                            }
+                        }
+                        "reason" => {
+                            if let Some(Sexp::Str(r) | Sexp::Atom(r)) = sub.get(1) {
+                                reason = r.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !organ.is_empty() {
+                    if reason.is_empty() {
+                        reason = id.clone();
+                    }
+                    prog.gates.retain(|g| g.id != *id);
+                    prog.gates.push(ScmGate {
+                        id: id.clone(),
+                        priority,
+                        organ,
+                        require_quiet_hours,
+                        require_phone_call,
+                        allow_urgent,
+                        redirect,
+                        reason,
+                    });
+                    prog.gates.sort_by(|a, b| b.priority.cmp(&a.priority));
+                }
+            }
+        }
         "rule" => {
             if let [_, Sexp::Atom(id), Sexp::Str(desc)] = items.as_slice() {
                 rules.insert(
@@ -503,10 +625,305 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
     }
 }
 
+pub fn parse_hhmm_mins(raw: &str) -> Option<u16> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let hh = h.trim().parse::<u16>().ok()?;
+    let mm = m.trim().parse::<u16>().ok()?;
+    if hh < 24 && mm < 60 {
+        Some(hh * 60 + mm)
+    } else {
+        None
+    }
+}
+
+fn extract_gate_when(
+    expr: &Sexp,
+    organ: &mut String,
+    require_quiet_hours: &mut bool,
+    require_phone_call: &mut bool,
+    allow_urgent: &mut bool,
+) {
+    let Sexp::List(items) = expr else {
+        return;
+    };
+    let Some(Sexp::Atom(head)) = items.first() else {
+        return;
+    };
+    match head.as_str() {
+        "and" => {
+            for sub in &items[1..] {
+                extract_gate_when(
+                    sub,
+                    organ,
+                    require_quiet_hours,
+                    require_phone_call,
+                    allow_urgent,
+                );
+            }
+        }
+        "quiet-hours?" => {
+            *require_quiet_hours = true;
+        }
+        "get" => {
+            if let Some(Sexp::Atom(k) | Sexp::Str(k)) = items.get(1) {
+                if k == "phone.call" {
+                    *require_phone_call = true;
+                }
+            }
+        }
+        "=" => {
+            if items.len() == 3 {
+                if let (Sexp::List(lhs), Sexp::Atom(rhs) | Sexp::Str(rhs)) = (&items[1], &items[2])
+                {
+                    if matches!(lhs.as_slice(), [Sexp::Atom(g), Sexp::Atom(k) | Sexp::Str(k)] if g == "get" && k == "organ")
+                    {
+                        *organ = rhs.clone();
+                    }
+                }
+            }
+        }
+        "!=" => {
+            if items.len() == 3 {
+                if let (Sexp::List(lhs), Sexp::Atom(rhs) | Sexp::Str(rhs)) = (&items[1], &items[2])
+                {
+                    if matches!(lhs.as_slice(), [Sexp::Atom(g), Sexp::Atom(k) | Sexp::Str(k)] if g == "get" && k == "urgency")
+                        && rhs == "urgent"
+                    {
+                        *allow_urgent = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn is_in_quiet_hours(now_mins: u16, quiet_hours: Option<(u16, u16)>) -> bool {
+    let Some((start, end)) = quiet_hours else {
+        return false;
+    };
+    if start == end {
+        return false;
+    }
+    if start < end {
+        now_mins >= start && now_mins < end
+    } else {
+        // Wraps across midnight (e.g. 23:00 -> 06:00).
+        now_mins >= start || now_mins < end
+    }
+}
+
+pub fn check_output_gate(
+    prog: &ScmProgram,
+    organ: &str,
+    urgency: &str,
+    now_mins: u16,
+    phone_call_active: bool,
+) -> GateDecision {
+    let in_quiet = is_in_quiet_hours(now_mins, prog.quiet_hours);
+    let is_urgent = urgency.eq_ignore_ascii_case("urgent");
+    for gate in &prog.gates {
+        if gate.organ != organ {
+            continue;
+        }
+        if gate.require_phone_call && !phone_call_active {
+            continue;
+        }
+        if gate.require_quiet_hours && !in_quiet {
+            continue;
+        }
+        if gate.allow_urgent && is_urgent {
+            continue;
+        }
+        return GateDecision {
+            allowed: false,
+            reason: Some(gate.reason.clone()),
+            redirect: gate.redirect.clone(),
+        };
+    }
+    GateDecision {
+        allowed: true,
+        reason: None,
+        redirect: None,
+    }
+}
+
+const ALLOWED_EVOLUTION_HEADS: &[&str] = &[
+    "prompt",
+    "rule",
+    "principle",
+    "fact",
+    "tool",
+    "on",
+    "every",
+    "gate",
+    "quiet-hours",
+    "define",
+    "defmacro",
+];
+
+fn extract_top_level_spans(source: &str) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut in_comment = false;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0i32;
+    let mut start = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if depth == 0 {
+                start = i;
+            }
+            depth += 1;
+        } else if b == b')' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                spans.push((start, i + 1));
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn form_head_and_key(sexp: &Sexp) -> Option<(&str, Option<&str>)> {
+    let Sexp::List(items) = sexp else {
+        return None;
+    };
+    let Sexp::Atom(head) = items.first()? else {
+        return None;
+    };
+    let key = match items.get(1) {
+        Some(Sexp::Atom(k) | Sexp::Str(k)) => Some(k.as_str()),
+        _ => None,
+    };
+    Some((head.as_str(), key))
+}
+
+pub fn remove_top_level_form(source: &str, head: &str, key: &str) -> String {
+    let spans = extract_top_level_spans(source);
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    let bytes = source.as_bytes();
+
+    for (start, end) in spans {
+        let slice = &source[start..end];
+        let should_remove = parse_sexp(slice)
+            .ok()
+            .and_then(|exprs| {
+                let first = exprs.first()?;
+                let (h, k) = form_head_and_key(first)?;
+                Some(h == head && (key.is_empty() || k == Some(key)))
+            })
+            .unwrap_or(false);
+        if should_remove {
+            out.push_str(&source[cursor..start]);
+            let mut next = end;
+            while next < bytes.len() && (bytes[next] == b'\r' || bytes[next] == b'\n') {
+                next += 1;
+            }
+            cursor = next;
+        }
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+pub fn upsert_top_level_form(source: &str, head: &str, key: &str, sexp: &str) -> String {
+    let cleaned = remove_top_level_form(source, head, key);
+    let trimmed = cleaned.trim_end();
+    if trimmed.is_empty() {
+        format!("{}\n", sexp.trim())
+    } else {
+        format!("{trimmed}\n\n{}\n", sexp.trim())
+    }
+}
+
+pub fn merge_scm_evolution(current_custom: &str, proposal: &str) -> Result<String, String> {
+    let trimmed = proposal.trim();
+    if trimmed.is_empty() {
+        return Ok(current_custom.to_string());
+    }
+    let exprs = parse_sexp(trimmed)?;
+    let spans = extract_top_level_spans(trimmed);
+    if exprs.is_empty() || exprs.len() != spans.len() {
+        return Err("proposal must contain only top-level parenthesized Scheme forms".into());
+    }
+
+    let mut merged = current_custom.to_string();
+    for (expr, (start, end)) in exprs.iter().zip(spans.iter()) {
+        let (head, key) = form_head_and_key(expr)
+            .ok_or_else(|| "evolution form must be a list starting with a symbol".to_string())?;
+        if !ALLOWED_EVOLUTION_HEADS.contains(&head) {
+            return Err(format!("disallowed evolution form: ({head} ...)"));
+        }
+        let raw_form = trimmed[*start..*end].trim();
+        match head {
+            "rule" | "principle" | "prompt" | "fact" | "tool" | "gate" => {
+                let k = key.ok_or_else(|| format!("({head} ...) requires a name/key"))?;
+                merged = upsert_top_level_form(&merged, head, k, raw_form);
+            }
+            "quiet-hours" => {
+                merged = upsert_top_level_form(&merged, "quiet-hours", "", raw_form);
+            }
+            _ => {
+                let already_present = merged.contains(raw_form);
+                if !already_present {
+                    let t = merged.trim_end();
+                    if t.is_empty() {
+                        merged = format!("{raw_form}\n");
+                    } else {
+                        merged = format!("{t}\n\n{raw_form}\n");
+                    }
+                }
+            }
+        }
+    }
+
+    parse_sexp(&merged)?;
+    Ok(merged)
+}
+
 pub fn save_mayphus_scm(data_dir: &Path, content: &str) -> Result<PathBuf, String> {
     parse_sexp(content)?;
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let path = data_dir.join("mayphus.scm");
+    if path.exists() {
+        let bak = data_dir.join("mayphus.scm.bak");
+        let _ = std::fs::copy(&path, &bak);
+    }
     let tmp = data_dir.join("mayphus.scm.tmp");
     std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
@@ -1493,6 +1910,9 @@ mod tests {
             allow_shell: false,
             http: reqwest::Client::new(),
             store,
+            peer_caller: None,
+            gate_checker: None,
+            memory_notifier: None,
         };
         let code = r#"
         (define (fact n) (if (<= n 1) 1 (* n (fact (- n 1)))))
@@ -1609,5 +2029,74 @@ mod tests {
         assert!(out.contains("User prefers concise answers."));
         assert!(out.contains("Recent conversation (last few hours):"));
         assert!(out.contains("Turn off the desk lamp."));
+        // Living principles from core/life.scm must flow into the voice system prompt.
+        assert!(out.contains("Living principles:"));
+        assert!(out.contains("quiet-default-ui"));
+        assert!(out.contains("edge-autonomy"));
+    }
+
+    #[test]
+    fn parses_life_scm_principles_quiet_hours_and_gates() {
+        let prog = parse_program(DEFAULT_MAYPHUS_SCM);
+        assert_eq!(prog.rules.len(), 7);
+        assert_eq!(prog.quiet_hours, Some((23 * 60, 6 * 60)));
+        assert_eq!(prog.gates.len(), 2);
+        assert_eq!(prog.gates[0].id, "mute-speaker-on-call");
+        assert_eq!(prog.gates[1].id, "quiet-night-speaker");
+        assert!(prog.hooks.iter().any(|h| h.event == "bus:phone_call"));
+
+        // Quiet hours wrap-around (23:00 -> 06:00).
+        assert!(is_in_quiet_hours(23 * 60 + 30, prog.quiet_hours));
+        assert!(is_in_quiet_hours(2 * 60, prog.quiet_hours));
+        assert!(!is_in_quiet_hours(14 * 60, prog.quiet_hours));
+
+        // Normal speech blocked during quiet hours, allowed during daytime.
+        let night_normal = check_output_gate(&prog, "speaker", "normal", 23 * 60 + 30, false);
+        assert!(!night_normal.allowed);
+        assert_eq!(night_normal.reason.as_deref(), Some("quiet_hours"));
+        assert_eq!(night_normal.redirect.as_deref(), Some("ui_mosaic"));
+
+        let day_normal = check_output_gate(&prog, "speaker", "normal", 14 * 60, false);
+        assert!(day_normal.allowed);
+
+        // Urgent speech allowed during quiet hours when not on a call.
+        let night_urgent = check_output_gate(&prog, "speaker", "urgent", 2 * 60, false);
+        assert!(night_urgent.allowed);
+
+        // Active phone call blocks even urgent speech and redirects to ui_mosaic.
+        let on_call_urgent = check_output_gate(&prog, "speaker", "urgent", 14 * 60, true);
+        assert!(!on_call_urgent.allowed);
+        assert_eq!(on_call_urgent.reason.as_deref(), Some("phone_call_active"));
+        assert_eq!(on_call_urgent.redirect.as_deref(), Some("ui_mosaic"));
+    }
+
+    #[test]
+    fn merges_scm_evolution_without_clobbering_existing_rules() {
+        let existing = r#"(fact city "Hangzhou")
+
+(rule morning-lights
+  (at sunrise)
+  (do (ha-call "light" "turn_off" "light.desk")))
+"#;
+        let proposal = r#"(fact owner "Mayphus")
+(rule evening-dim
+  (at "19:00")
+  (do (ha-call "light" "turn_on" "light.living")))
+(rule morning-lights
+  (at "07:00")
+  (do (ha-call "light" "turn_off" "light.desk")))
+"#;
+        let merged = merge_scm_evolution(existing, proposal).expect("valid merge");
+        assert!(merged.contains("(fact city \"Hangzhou\")"));
+        assert!(merged.contains("(fact owner \"Mayphus\")"));
+        assert!(merged.contains("(rule evening-dim"));
+        assert_eq!(merged.matches("(rule morning-lights").count(), 1);
+        assert!(merged.contains("(at \"07:00\")"));
+        assert!(!merged.contains("(at sunrise)"));
+
+        // Invalid syntax or disallowed forms must be rejected without mutating existing content.
+        assert!(merge_scm_evolution(existing, "(rule broken").is_err());
+        assert!(merge_scm_evolution(existing, "(sh \"rm -rf /\")").is_err());
+        assert!(merge_scm_evolution(existing, "plain text").is_err());
     }
 }

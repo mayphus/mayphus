@@ -328,6 +328,281 @@ impl JobStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("read decisions: {e}"))
     }
+
+    pub fn has_approved_decision(&self, job_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM decisions WHERE job_id = ?1 AND status = 'approved'",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check approved decision: {e}"))?;
+        Ok(count > 0)
+    }
+
+    pub fn count_pending_decisions(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM decisions WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count pending decisions: {e}"))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn list_steps(&self, job_id: i64) -> Result<Vec<JobStep>, String> {
+        let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, job_id, step_name, status, output, created_at_ms
+                 FROM job_steps WHERE job_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(|e| format!("prepare list_steps: {e}"))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| {
+                Ok(JobStep {
+                    id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    step_name: r.get(2)?,
+                    status: r.get(3)?,
+                    output: r.get(4)?,
+                    created_at_ms: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("query list_steps: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read list_steps: {e}"))
+    }
+}
+
+pub fn spawn_job_worker(state: crate::node::AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            let job = match state.jobs.claim_next_due(now_ms()) {
+                Ok(Some(j)) => j,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!("job worker claim failed: {err}");
+                    continue;
+                }
+            };
+            execute_claimed_job(&state, job).await;
+        }
+    });
+}
+
+async fn execute_claimed_job(state: &crate::node::AppState, job: JobRecord) {
+    let payload: serde_json::Value =
+        serde_json::from_str(&job.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+    match job.kind.as_str() {
+        "peer_tool" => {
+            let tool = payload
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let node_opt = payload
+                .get("node")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let args = payload
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let announce = payload
+                .get("announce")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            if tool.is_empty() {
+                let _ = state.jobs.record_step(job.id, "validate", "error", "missing tool");
+                let _ = state.jobs.mark_retry_or_failed(job.id, "missing tool", 0);
+                return;
+            }
+            let target = match node_opt {
+                Some(n) => Some(n),
+                None => crate::mesh::find_tool_owner(state, &tool).await,
+            };
+            let result = if let Some(ref owner) = target {
+                if owner == &state.config.node_id {
+                    if let Some(ref exec) = state.tool_executor {
+                        match exec(tool.clone(), args).await {
+                            Ok(v) => serde_json::json!({ "ok": true, "output": v }),
+                            Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                        }
+                    } else {
+                        serde_json::json!({ "ok": false, "error": "local tool executor unavailable" })
+                    }
+                } else {
+                    crate::mesh::call_peer_tool_with_timeout(
+                        state,
+                        owner,
+                        &tool,
+                        &args,
+                        std::time::Duration::from_secs(185),
+                    )
+                    .await
+                }
+            } else {
+                serde_json::json!({ "ok": false, "error": format!("no peer advertising tool '{tool}'") })
+            };
+
+            let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let summary = result.to_string();
+            let _ = state
+                .jobs
+                .record_step(job.id, "peer_tool", if ok { "ok" } else { "error" }, &summary);
+            let _ = state.store.publish_bus(
+                "action",
+                &state.config.node_id,
+                &serde_json::json!({
+                    "jobId": job.id,
+                    "title": job.title,
+                    "tool": tool,
+                    "ok": ok
+                })
+                .to_string(),
+            );
+            if ok {
+                let _ = state.jobs.mark_done(job.id);
+                if announce {
+                    announce_job_completion(state, &job.title, "Done").await;
+                }
+            } else {
+                let err = result
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("peer_tool failed");
+                let backoff_ms = 15_000i64 * (job.attempts.max(1) as i64);
+                let _ = state.jobs.mark_retry_or_failed(job.id, err, backoff_ms);
+            }
+        }
+        "scm_eval" => {
+            let code = payload
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if code.is_empty() {
+                let _ = state.jobs.record_step(job.id, "validate", "error", "missing code");
+                let _ = state.jobs.mark_retry_or_failed(job.id, "missing code", 0);
+                return;
+            }
+            let prog = state.brain.read().await.program.clone();
+            let ctx = crate::node::scm_ctx(state, state.config.allow_eval_shell);
+            match crate::scm::eval_scm_string_with_prog(&prog, code, &ctx).await {
+                Ok(val) => {
+                    let _ = state
+                        .jobs
+                        .record_step(job.id, "scm_eval", "ok", &val.to_string());
+                    let _ = state.jobs.mark_done(job.id);
+                }
+                Err(err) => {
+                    let _ = state.jobs.record_step(job.id, "scm_eval", "error", &err);
+                    let backoff_ms = 15_000i64 * (job.attempts.max(1) as i64);
+                    let _ = state.jobs.mark_retry_or_failed(job.id, &err, backoff_ms);
+                }
+            }
+        }
+        "scm_evolution" => {
+            let proposal = payload
+                .get("proposal")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let summary = payload
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Approve proposed mayphus.scm evolution?");
+            match state.jobs.has_approved_decision(job.id) {
+                Ok(false) => {
+                    let _ = state.jobs.request_decision(job.id, summary);
+                    return;
+                }
+                Err(err) => {
+                    let _ = state.jobs.mark_retry_or_failed(job.id, &err, 15_000);
+                    return;
+                }
+                Ok(true) => {}
+            }
+            let current_custom = state.brain.read().await.custom_source.clone();
+            match crate::scm::merge_scm_evolution(&current_custom, proposal) {
+                Ok(merged) => match crate::scm::save_mayphus_scm(&state.config.data_dir, &merged) {
+                    Ok(_) => {
+                        let rev = crate::node::reload_brain(state).await;
+                        crate::voice::sync_brain_to_peers(state, &rev).await;
+                        let _ = state
+                            .jobs
+                            .record_step(job.id, "scm_evolution", "ok", &format!("applied rev={rev}"));
+                        let _ = state.jobs.mark_done(job.id);
+                    }
+                    Err(err) => {
+                        let _ = state.jobs.record_step(job.id, "scm_evolution", "error", &err);
+                        let _ = state.jobs.mark_retry_or_failed(job.id, &err, 0);
+                    }
+                },
+                Err(err) => {
+                    let _ = state.jobs.record_step(job.id, "scm_evolution", "error", &err);
+                    let _ = state.jobs.mark_retry_or_failed(job.id, &err, 0);
+                }
+            }
+        }
+        other => {
+            let msg = format!("unhandled job kind: {other}");
+            let _ = state.jobs.record_step(job.id, "unhandled_kind", "error", &msg);
+            // Exhaust attempts immediately to avoid retrying an unknown kind.
+            let _ = state.jobs.mark_retry_or_failed(job.id, &msg, 0);
+            let _ = state.jobs.mark_failed_now(job.id, &msg);
+        }
+    }
+}
+
+impl JobStore {
+    fn mark_failed_now(&self, job_id: i64, error: &str) -> Result<(), String> {
+        let ts = now_ms();
+        let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', last_error = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![error, ts, job_id],
+        )
+        .map_err(|e| format!("mark failed: {e}"))?;
+        Ok(())
+    }
+}
+
+async fn announce_job_completion(state: &crate::node::AppState, title: &str, status: &str) {
+    let text = format!("{title}: {status}");
+    crate::voice::spawn_display_forward(
+        state,
+        "tv_show_card",
+        serde_json::json!({
+            "kind": "job",
+            "state": "calm",
+            "title": "Job Complete",
+            "body": text,
+            "ttlSecs": 12
+        }),
+    );
+    let gate = crate::node::check_node_gate(state, "speaker", "normal").await;
+    if !gate.allowed {
+        return;
+    }
+    if let Some(speaker) = crate::mesh::find_tool_owner(state, "tv_speak").await {
+        let _ = crate::mesh::call_peer_tool(
+            state,
+            &speaker,
+            "tv_speak",
+            &serde_json::json!({ "text": text }),
+        )
+        .await;
+    }
 }
 
 fn finish_tx<T>(conn: &Connection, res: Result<T, String>) -> Result<T, String> {
@@ -403,11 +678,15 @@ mod tests {
 
         let did = store.request_decision(jid, "Proceed with flash?").unwrap();
         assert_eq!(store.list_pending_decisions(10).unwrap().len(), 1);
+        assert_eq!(store.count_pending_decisions().unwrap(), 1);
+        assert!(!store.has_approved_decision(jid).unwrap());
         assert_eq!(store.list_jobs(10).unwrap()[0].status, "waiting_decision");
 
         let resumed = store.resolve_decision(did, true, "yes").unwrap();
         assert_eq!(resumed, jid);
         assert!(store.list_pending_decisions(10).unwrap().is_empty());
+        assert_eq!(store.count_pending_decisions().unwrap(), 0);
+        assert!(store.has_approved_decision(jid).unwrap());
         assert_eq!(store.list_jobs(10).unwrap()[0].status, "queued");
 
         let _ = std::fs::remove_dir_all(&dir);
