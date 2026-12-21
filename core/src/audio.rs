@@ -100,13 +100,39 @@ pub async fn stop_local_audio() {
     }
 }
 
+pub fn mpv_watch_later_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("MAYPHUS_MPV_WATCH_LATER_DIR") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim();
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".mayphus").join("mpv-watch-later");
+        }
+    }
+    PathBuf::from("/tmp/mayphus-mpv-watch-later")
+}
+
 pub async fn play_media_url(url: &str) -> Result<(), String> {
     stop_local_media().await;
     let sock = mpv_socket_path();
     let _ = tokio::fs::remove_file(&sock).await;
+    let watch_dir = mpv_watch_later_dir();
+    let _ = tokio::fs::create_dir_all(&watch_dir).await;
     let ipc_arg = format!("--input-ipc-server={}", sock.display());
+    let watch_arg = format!("--watch-later-directory={}", watch_dir.display());
     let child = tokio::process::Command::new("mpv")
-        .args(["--fs", "--no-terminal", &ipc_arg, url])
+        .args([
+            "--fs",
+            "--no-terminal",
+            "--save-position-on-quit",
+            &watch_arg,
+            &ipc_arg,
+            url,
+        ])
         .spawn()
         .map_err(|e| e.to_string())?;
     *ACTIVE_MEDIA_PID.lock().await = child.id();
@@ -115,7 +141,14 @@ pub async fn play_media_url(url: &str) -> Result<(), String> {
 }
 
 pub async fn stop_local_media() {
-    if let Some(pid) = ACTIVE_MEDIA_PID.lock().await.take() {
+    let pid = ACTIVE_MEDIA_PID.lock().await.take();
+    if pid.is_some() {
+        // Ask mpv to persist watch-later position cleanly before falling back to SIGTERM.
+        if mpv_ipc(json!(["quit-watch-later"])).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    if let Some(pid) = pid {
         let _ = tokio::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status()
