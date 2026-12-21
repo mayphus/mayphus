@@ -71,21 +71,25 @@ fn env_or_fallback(key: &str, file_env: &HashMap<String, String>) -> Option<Stri
         .filter(|s| !s.is_empty())
 }
 
-fn parse_status_args(args: &[String]) -> Result<(Option<String>, bool), String> {
+fn parse_url_json_args(args: &[String], usage: &str) -> Result<(Option<String>, bool), String> {
     let mut url: Option<String> = None;
     let mut json_mode = false;
     for arg in args {
         if arg == "--json" {
             json_mode = true;
         } else if arg.starts_with('-') {
-            return Err(format!("unknown flag: {arg} (usage: mayphus status [--json] [URL])"));
+            return Err(format!("unknown flag: {arg} (usage: {usage})"));
         } else if url.is_none() {
             url = Some(arg.clone());
         } else {
-            return Err(format!("unexpected argument: {arg} (usage: mayphus status [--json] [URL])"));
+            return Err(format!("unexpected argument: {arg} (usage: {usage})"));
         }
     }
     Ok((url, json_mode))
+}
+
+fn parse_status_args(args: &[String]) -> Result<(Option<String>, bool), String> {
+    parse_url_json_args(args, "mayphus status [--json] [URL]")
 }
 
 fn resolve_status_url(arg_url: Option<&str>, file_env: &HashMap<String, String>) -> String {
@@ -257,6 +261,116 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
     }
 
     out
+}
+
+pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
+    let mut out = String::new();
+    let self_node = nodes.get("self");
+    let hub_rev = self_node
+        .and_then(|s| s.get("brainRev"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let features_str = |v: &Value| -> String {
+        v.get("features")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|i| i.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    };
+
+    out.push_str(&format!(
+        "{:<18} {:<16} {:<10} {:<24} {}\n",
+        "NODE", "BRAIN", "SEEN", "ROUTE", "FEATURES"
+    ));
+
+    if let Some(s) = self_node {
+        let nid = s.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
+        let brain = if hub_rev.is_empty() {
+            "-".to_string()
+        } else {
+            short_rev(hub_rev).to_string()
+        };
+        out.push_str(&format!(
+            "{nid:<18} {brain:<16} {:<10} {:<24} {}\n",
+            "self",
+            "local",
+            features_str(s)
+        ));
+    }
+
+    let mut peers = nodes
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    peers.sort_by(|a, b| {
+        let ka = a.get("nodeId").and_then(|v| v.as_str()).unwrap_or("");
+        let kb = b.get("nodeId").and_then(|v| v.as_str()).unwrap_or("");
+        ka.cmp(kb)
+    });
+
+    for p in peers {
+        let pid = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
+        let prev = p.get("brainRev").and_then(|v| v.as_str()).unwrap_or("");
+        let brain_badge = if prev.is_empty() {
+            "-".to_string()
+        } else if !hub_rev.is_empty() && prev == hub_rev {
+            "sync".to_string()
+        } else {
+            format!("drift({})", short_rev(prev))
+        };
+        let seen = format_age(p.get("lastSeenMs").and_then(|v| v.as_i64()), now_ms);
+        let route = match p.get("via").and_then(|v| v.as_str()) {
+            Some(via) if !via.is_empty() => format!("via {via}"),
+            _ => "direct".to_string(),
+        };
+        out.push_str(&format!(
+            "{pid:<18} {brain_badge:<16} {seen:<10} {route:<24} {}\n",
+            features_str(&p)
+        ));
+    }
+
+    out
+}
+
+pub async fn run_nodes_cli(args: &[String]) -> Result<(), String> {
+    let (arg_url, json_mode) = parse_url_json_args(args, "mayphus nodes [--json] [URL]")?;
+    let data_dir = default_data_dir();
+    let file_env = load_node_env_fallbacks(&data_dir);
+    let base = resolve_status_url(arg_url.as_deref(), &file_env);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
+
+    let mut req = client.get(format!("{base}/api/nodes"));
+    if !tok.is_empty() {
+        req = req.bearer_auth(&tok);
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {base}/api/nodes failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("GET {base}/api/nodes HTTP {}", res.status()));
+    }
+    let nodes: Value = res
+        .json()
+        .await
+        .map_err(|e| format!("invalid /api/nodes JSON: {e}"))?;
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&nodes).unwrap_or_default());
+    } else {
+        print!("{}", format_nodes_list(&nodes, now_ms()));
+    }
+    Ok(())
 }
 
 pub async fn run_status_cli(args: &[String]) -> Result<(), String> {
@@ -520,5 +634,40 @@ mod tests {
         );
         assert!(parse_status_args(&["--bogus".to_string()]).is_err());
         assert!(parse_status_args(&["a".to_string(), "b".to_string()]).is_err());
+    }
+
+    #[test]
+    fn formats_nodes_list_including_self_and_sorted_peers() {
+        let now = 1_700_000_060_000i64;
+        let nodes = json!({
+            "self": {
+                "nodeId": "pb62",
+                "brainRev": "abcdef1234567890",
+                "features": ["voice", "mesh"]
+            },
+            "peers": [
+                {
+                    "nodeId": "pi-tv",
+                    "brainRev": "abcdef1234567890",
+                    "lastSeenMs": now - 5_000,
+                    "features": ["display", "media"]
+                },
+                {
+                    "nodeId": "echo-dot",
+                    "brainRev": "1111222233334444",
+                    "lastSeenMs": now - 10_000,
+                    "via": "http://pb62:9123",
+                    "features": ["speaker", "led"]
+                }
+            ]
+        });
+        let rendered = format_nodes_list(&nodes, now);
+        assert!(rendered.contains("pb62"));
+        assert!(rendered.contains("self"));
+        assert!(rendered.contains("local"));
+        assert!(rendered.contains("abcdef12"));
+        assert!(rendered.contains("echo-dot"));
+        assert!(rendered.contains("pi-tv"));
+        assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi-tv").unwrap());
     }
 }

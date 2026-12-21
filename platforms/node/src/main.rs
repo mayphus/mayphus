@@ -33,6 +33,7 @@ Commands:
   serve, run                 Start the Mayphus node daemon (default)
   init                       Interactive setup wizard for ~/.mayphus/
   status [--json] [URL]      Show live fleet status
+  nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [URL]               Check local config, brain syntax, and daemon health
   eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
   help, -h, --help           Show this help message
@@ -54,6 +55,13 @@ async fn main() {
         Some("status") => {
             if let Err(err) = status::run_status_cli(&args[1..]).await {
                 eprintln!("mayphus status error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("nodes") => {
+            if let Err(err) = status::run_nodes_cli(&args[1..]).await {
+                eprintln!("mayphus nodes error: {err}");
                 std::process::exit(1);
             }
             return;
