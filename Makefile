@@ -1,6 +1,7 @@
-.PHONY: build test status deploy deploy-android deploy-tv deploy-echo-dot
+.PHONY: build test status install deploy deploy-android deploy-tv deploy-echo-dot
 
 MAYPHUS_HOME ?= ../mayphus-home
+PREFIX ?= $(HOME)/.local
 
 build:
 	@cargo build --workspace --exclude mayphus-android
@@ -12,6 +13,12 @@ test:
 
 status:
 	@cargo run -q -p mayphus-node -- status $(STATUS_URL)
+
+install:
+	@cargo build -p mayphus-node --release
+	@mkdir -p "$(PREFIX)/bin"
+	@ln -sf "$(CURDIR)/target/release/mayphus" "$(PREFIX)/bin/mayphus"
+	@echo "installed $(PREFIX)/bin/mayphus -> $(CURDIR)/target/release/mayphus"
 
 deploy:
 	@test -f "$(MAYPHUS_HOME)/ops/deploy.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy.sh not found (set MAYPHUS_HOME)"; exit 1; }

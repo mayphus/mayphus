@@ -1,4 +1,6 @@
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> i64 {
@@ -8,22 +10,98 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn resolve_status_url(arg_url: Option<&str>) -> String {
+fn default_data_dir() -> PathBuf {
+    std::env::var("MAYPHUS_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            PathBuf::from(home).join(".mayphus")
+        })
+}
+
+fn parse_env_file(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw in content.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim();
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        map.insert(key.to_string(), val.to_string());
+    }
+    map
+}
+
+fn load_node_env_fallbacks(data_dir: &Path) -> HashMap<String, String> {
+    let path = data_dir.join("node.env");
+    std::fs::read_to_string(path)
+        .map(|s| parse_env_file(&s))
+        .unwrap_or_default()
+}
+
+fn env_or_fallback(key: &str, file_env: &HashMap<String, String>) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    file_env
+        .get(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_status_args(args: &[String]) -> Result<(Option<String>, bool), String> {
+    let mut url: Option<String> = None;
+    let mut json_mode = false;
+    for arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag: {arg} (usage: mayphus status [--json] [URL])"));
+        } else if url.is_none() {
+            url = Some(arg.clone());
+        } else {
+            return Err(format!("unexpected argument: {arg} (usage: mayphus status [--json] [URL])"));
+        }
+    }
+    Ok((url, json_mode))
+}
+
+fn resolve_status_url(arg_url: Option<&str>, file_env: &HashMap<String, String>) -> String {
     if let Some(u) = arg_url.map(str::trim).filter(|s| !s.is_empty()) {
         return u.trim_end_matches('/').to_string();
     }
-    if let Ok(u) = std::env::var("MAYPHUS_STATUS_URL") {
-        let t = u.trim();
-        if !t.is_empty() {
-            return t.trim_end_matches('/').to_string();
-        }
+    if let Some(u) = env_or_fallback("MAYPHUS_STATUS_URL", file_env) {
+        return u.trim_end_matches('/').to_string();
     }
-    if let Ok(peers) = std::env::var("MAYPHUS_PEERS") {
+    if let Some(peers) = env_or_fallback("MAYPHUS_PEERS", file_env) {
         if let Some(first) = peers.split(',').map(str::trim).find(|s| !s.is_empty()) {
             return first.trim_end_matches('/').to_string();
         }
     }
-    let listen = std::env::var("MAYPHUS_LISTEN").unwrap_or_else(|_| "127.0.0.1:9123".into());
+    let listen =
+        env_or_fallback("MAYPHUS_LISTEN", file_env).unwrap_or_else(|| "127.0.0.1:9123".into());
     let port = listen.rsplit(':').next().unwrap_or("9123").trim();
     format!("http://127.0.0.1:{port}")
 }
@@ -181,16 +259,16 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
     out
 }
 
-pub async fn run_status_cli(arg_url: Option<&str>) -> Result<(), String> {
-    let base = resolve_status_url(arg_url);
+pub async fn run_status_cli(args: &[String]) -> Result<(), String> {
+    let (arg_url, json_mode) = parse_status_args(args)?;
+    let data_dir = default_data_dir();
+    let file_env = load_node_env_fallbacks(&data_dir);
+    let base = resolve_status_url(arg_url.as_deref(), &file_env);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
-    let tok = std::env::var("MAYPHUS_ADMIN_TOKEN")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
 
     let mut health_req = client.get(format!("{base}/health"));
     let mut nodes_req = client.get(format!("{base}/api/nodes"));
@@ -221,7 +299,126 @@ pub async fn run_status_cli(arg_url: Option<&str>) -> Result<(), String> {
         Value::Null
     };
 
-    print!("{}", format_fleet_status(&health, &nodes, &base, now_ms()));
+    if json_mode {
+        let payload = json!({
+            "url": base,
+            "health": health,
+            "nodes": nodes,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        print!("{}", format_fleet_status(&health, &nodes, &base, now_ms()));
+    }
+    Ok(())
+}
+
+pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
+    if args.len() > 1 || args.first().map(|s| s.starts_with('-')).unwrap_or(false) {
+        return Err("usage: mayphus doctor [URL]".into());
+    }
+    let arg_url = args.first().map(String::as_str);
+    let data_dir = default_data_dir();
+    let file_env = load_node_env_fallbacks(&data_dir);
+    let base = resolve_status_url(arg_url, &file_env);
+    let mut failed = false;
+
+    println!("Mayphus Doctor");
+    println!(
+        "  [{}] data_dir: {}",
+        if data_dir.exists() { "ok" } else { "warn" },
+        data_dir.display()
+    );
+
+    let env_path = data_dir.join("node.env");
+    if env_path.exists() {
+        let node_id = env_or_fallback("MAYPHUS_NODE_ID", &file_env).unwrap_or_else(|| "-".into());
+        let has_tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).is_some();
+        println!(
+            "  [ok] node.env: {} (node_id={node_id}, admin_token={})",
+            env_path.display(),
+            if has_tok { "set" } else { "unset" }
+        );
+    } else {
+        println!(
+            "  [warn] node.env: missing at {} (run `mayphus init`)",
+            env_path.display()
+        );
+    }
+
+    let auth_path = data_dir.join("auth.json");
+    if auth_path.exists() {
+        match std::fs::read_to_string(&auth_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        {
+            Some(val) => {
+                let providers: Vec<&str> = val
+                    .as_object()
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let summary = if providers.is_empty() {
+                    "no providers".to_string()
+                } else {
+                    providers.join(", ")
+                };
+                println!("  [ok] auth.json: valid JSON ({summary})");
+            }
+            None => {
+                failed = true;
+                println!("  [fail] auth.json: invalid or unreadable JSON");
+            }
+        }
+    } else {
+        println!("  [warn] auth.json: missing at {}", auth_path.display());
+    }
+
+    let scm_path = mayphus_core::scm::resolve_scm_path(&data_dir);
+    let custom_scm = mayphus_core::scm::read_custom_scm_source(&data_dir);
+    let effective_scm = mayphus_core::scm::read_effective_scm_source(&data_dir);
+    let rev = mayphus_core::scm::scm_rev_hash(&effective_scm);
+    match mayphus_core::scm::parse_top_level_heads(&custom_scm) {
+        Ok(_) => {
+            let label = if scm_path.exists() {
+                format!("{}", scm_path.display())
+            } else {
+                format!("built-in defaults ({} missing)", scm_path.display())
+            };
+            println!("  [ok] brain: {label} (rev {})", short_rev(&rev));
+        }
+        Err(e) => {
+            failed = true;
+            println!("  [fail] brain: parse error in {}: {e}", scm_path.display());
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let mut req = client.get(format!("{base}/health"));
+    if let Some(tok) = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env) {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(res) if res.status().is_success() => match res.json::<Value>().await {
+            Ok(h) => {
+                let nid = h.get("nodeId").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let hrev = h.get("brainRev").and_then(|v| v.as_str()).unwrap_or("");
+                let ha = h.get("haWsConnected").and_then(|v| v.as_bool()).unwrap_or(false);
+                println!(
+                    "  [ok] daemon: {base} (node={nid}, brain={}, ha_ws={ha})",
+                    if hrev.is_empty() { "-" } else { short_rev(hrev) }
+                );
+            }
+            Err(e) => println!("  [warn] daemon: {base} returned invalid JSON ({e})"),
+        },
+        Ok(res) => println!("  [warn] daemon: {base}/health HTTP {}", res.status()),
+        Err(e) => println!("  [warn] daemon: unreachable at {base} ({e})"),
+    }
+
+    if failed {
+        return Err("one or more checks failed".into());
+    }
     Ok(())
 }
 
@@ -301,5 +498,27 @@ mod tests {
 
         let empty = format_fleet_status(&health, &json!({ "peers": [] }), "http://pb62:9123", now);
         assert!(empty.contains("Peers: (none connected)"));
+    }
+
+    #[test]
+    fn parses_env_file_and_status_args() {
+        let env = parse_env_file(
+            "# comment\nexport MAYPHUS_ADMIN_TOKEN=\"mnd_secret\"\nMAYPHUS_LISTEN='0.0.0.0:9200'\n\nINVALID\n",
+        );
+        assert_eq!(env.get("MAYPHUS_ADMIN_TOKEN").map(String::as_str), Some("mnd_secret"));
+        assert_eq!(env.get("MAYPHUS_LISTEN").map(String::as_str), Some("0.0.0.0:9200"));
+        assert_eq!(resolve_status_url(None, &env), "http://127.0.0.1:9200");
+        assert_eq!(
+            resolve_status_url(Some("http://pb62:9123/"), &env),
+            "http://pb62:9123"
+        );
+
+        let args = vec!["--json".to_string(), "http://pb62:9123".to_string()];
+        assert_eq!(
+            parse_status_args(&args).unwrap(),
+            (Some("http://pb62:9123".to_string()), true)
+        );
+        assert!(parse_status_args(&["--bogus".to_string()]).is_err());
+        assert!(parse_status_args(&["a".to_string(), "b".to_string()]).is_err());
     }
 }

@@ -26,28 +26,64 @@ use tokio_tungstenite::{
 use tools::tools_for_features;
 use tracing::{info, warn};
 
+const USAGE: &str = "\
+Usage: mayphus [COMMAND]
+
+Commands:
+  serve, run                 Start the Mayphus node daemon (default)
+  init                       Interactive setup wizard for ~/.mayphus/
+  status [--json] [URL]      Show live fleet status
+  doctor [URL]               Check local config, brain syntax, and daemon health
+  eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
+  help, -h, --help           Show this help message
+  version, -V, --version     Show version
+";
+
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("init") {
-        if let Err(err) = init::run_init_wizard() {
-            eprintln!("mayphus init error: {err}");
-            std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("serve") | Some("run") => {}
+        Some("init") => {
+            if let Err(err) = init::run_init_wizard() {
+                eprintln!("mayphus init error: {err}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
-    }
-    if std::env::args().nth(1).as_deref() == Some("status") {
-        if let Err(err) = status::run_status_cli(std::env::args().nth(2).as_deref()).await {
-            eprintln!("mayphus status error: {err}");
-            std::process::exit(1);
+        Some("status") => {
+            if let Err(err) = status::run_status_cli(&args[1..]).await {
+                eprintln!("mayphus status error: {err}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
-    }
-    if std::env::args().nth(1).as_deref() == Some("eval") {
-        if let Err(err) = status::run_eval_cli(std::env::args().nth(2).as_deref()) {
-            eprintln!("mayphus eval error: {err}");
-            std::process::exit(1);
+        Some("doctor") => {
+            if let Err(err) = status::run_doctor_cli(&args[1..]).await {
+                eprintln!("mayphus doctor error: {err}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        Some("eval") => {
+            if let Err(err) = status::run_eval_cli(args.get(1).map(String::as_str)) {
+                eprintln!("mayphus eval error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("help") | Some("-h") | Some("--help") => {
+            print!("{USAGE}");
+            return;
+        }
+        Some("version") | Some("-V") | Some("--version") => {
+            println!("mayphus {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some(other) => {
+            eprintln!("mayphus: unknown command '{other}'\n\n{USAGE}");
+            std::process::exit(2);
+        }
     }
 
     tracing_subscriber::fmt()
