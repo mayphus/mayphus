@@ -1,5 +1,7 @@
 .PHONY: build test deploy deploy-android deploy-tv deploy-echo-dot
 
+MAYPHUS_HOME ?= ../mayphus-home
+
 build:
 	@cargo build --workspace --exclude mayphus-android
 
@@ -9,13 +11,15 @@ test:
 	@cd platforms/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
 
 deploy:
-	@bash ops/deploy.sh
+	@test -f "$(MAYPHUS_HOME)/ops/deploy.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy.sh not found (set MAYPHUS_HOME)"; exit 1; }
+	@MAYPHUS_REPO_DIR="$(CURDIR)" bash "$(MAYPHUS_HOME)/ops/deploy.sh"
 
 deploy-android:
 	@cd platforms/android && make deploy
 
 deploy-tv:
-	@bash ops/deploy-tv.sh
+	@test -f "$(MAYPHUS_HOME)/ops/deploy-tv.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy-tv.sh not found (set MAYPHUS_HOME)"; exit 1; }
+	@MAYPHUS_REPO_DIR="$(CURDIR)" bash "$(MAYPHUS_HOME)/ops/deploy-tv.sh"
 
 deploy-echo-dot:
 	@cd platforms/echo-dot && make deploy

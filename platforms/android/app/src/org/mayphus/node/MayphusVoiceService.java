@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -58,6 +59,8 @@ public final class MayphusVoiceService extends Service {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object voiceLock = new Object();
+    private final Object screenWlLock = new Object();
+    private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
 
     private volatile boolean running = false;
     private volatile String baseUrl = "http://127.0.0.1:9123";
@@ -70,13 +73,16 @@ public final class MayphusVoiceService extends Service {
     private volatile float playbackSpeed = DEFAULT_PLAYBACK_SPEED;
 
     private PowerManager.WakeLock wakeLock;
+    private PowerManager.WakeLock screenWakeLock;
+    private LocationListener locationListener;
     private ServerSocket tcpServer;
     private SimpleWebSocket meshWs;
-    private long meshBackoffMs = 3_000L;
+    private volatile long meshBackoffMs = 3_000L;
 
     private volatile SimpleWebSocket voiceWs;
     private volatile boolean voiceReady = false;
     private volatile boolean voiceSpeaking = false;
+    private volatile boolean voiceEndSessionPending = false;
     private volatile long voiceLastActivityMs = 0L;
     private volatile AudioRecord audioRecord;
     private volatile AudioTrack audioTrack;
@@ -143,6 +149,15 @@ public final class MayphusVoiceService extends Service {
             } catch (Throwable ignored) {
             }
         }
+        if (locationListener != null) {
+            try {
+                LocationManager lm = getSystemService(LocationManager.class);
+                if (lm != null) lm.removeUpdates(locationListener);
+            } catch (Throwable ignored) {
+            }
+            locationListener = null;
+        }
+        releaseScreenWakeLock();
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
@@ -208,7 +223,7 @@ public final class MayphusVoiceService extends Service {
             if (best != null) {
                 pushLocation(best);
             }
-            LocationListener listener = new LocationListener() {
+            locationListener = new LocationListener() {
                 @Override
                 public void onLocationChanged(Location loc) {
                     if (loc != null) pushLocation(loc);
@@ -217,7 +232,7 @@ public final class MayphusVoiceService extends Service {
             for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
                 try {
                     if (lm.isProviderEnabled(p)) {
-                        lm.requestLocationUpdates(p, 5_000L, 5f, listener, getMainLooper());
+                        lm.requestLocationUpdates(p, 5_000L, 5f, locationListener, getMainLooper());
                     }
                 } catch (SecurityException ignored) {
                 } catch (Throwable ignored) {
@@ -382,6 +397,12 @@ public final class MayphusVoiceService extends Service {
 
     private void connectMesh() {
         if (!running) return;
+        meshReconnectScheduled.set(false);
+        SimpleWebSocket old = meshWs;
+        if (old != null) {
+            meshWs = null;
+            old.close();
+        }
         loadConfig();
         try {
             URI uri = toWsUri("/ws");
@@ -424,6 +445,7 @@ public final class MayphusVoiceService extends Service {
 
     private void scheduleMeshReconnect() {
         if (!running) return;
+        if (!meshReconnectScheduled.compareAndSet(false, true)) return;
         long waitMs = meshBackoffMs;
         meshBackoffMs = Math.min(15_000L, Math.round(meshBackoffMs * 1.5));
         executor.execute(() -> {
@@ -431,6 +453,7 @@ public final class MayphusVoiceService extends Service {
                 Thread.sleep(waitMs);
                 if (running) connectMesh();
             } catch (InterruptedException ignored) {
+                meshReconnectScheduled.set(false);
             }
         });
     }
@@ -784,6 +807,7 @@ public final class MayphusVoiceService extends Service {
         sendLed("connecting");
         voiceReady = false;
         voiceSpeaking = false;
+        voiceEndSessionPending = false;
         voiceLastActivityMs = System.currentTimeMillis();
         ttsSampleRate = 24000;
 
@@ -876,11 +900,20 @@ public final class MayphusVoiceService extends Service {
             } else if ("tts_end".equals(type)) {
                 voiceSpeaking = false;
                 if (frame.optBoolean("interrupted", false)) {
+                    voiceEndSessionPending = false;
                     resetAudioTrack();
                 }
                 if (voiceWs != null) sendLed("listening");
+            } else if ("end_session".equals(type)) {
+                voiceEndSessionPending = true;
             } else if ("turn_done".equals(type)) {
                 voiceSpeaking = false;
+                if (voiceEndSessionPending) {
+                    voiceEndSessionPending = false;
+                    Log.i(TAG, "Voice session closed by assistant (end_session)");
+                    stopVoiceSession();
+                    return;
+                }
                 String err = frame.optString("error", "").trim();
                 if (!err.isEmpty()) sendLed("error");
                 else if (voiceWs != null) sendLed("listening");
@@ -896,6 +929,17 @@ public final class MayphusVoiceService extends Service {
         }
     }
 
+    private void releaseScreenWakeLock() {
+        synchronized (screenWlLock) {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                try {
+                    screenWakeLock.release();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void dispatchShowCard(JSONObject card) {
         try {
@@ -903,11 +947,20 @@ public final class MayphusVoiceService extends Service {
             int ttlSecs = sticky ? 0 : Math.max(3, Math.min(120, card.optInt("ttlSecs", 20)));
             PowerManager pm = getSystemService(PowerManager.class);
             if (pm != null) {
-                PowerManager.WakeLock screenWl = pm.newWakeLock(
-                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                        "mayphus:card");
-                screenWl.setReferenceCounted(false);
-                screenWl.acquire(sticky ? 30 * 60 * 1000L : ttlSecs * 1000L);
+                synchronized (screenWlLock) {
+                    if (screenWakeLock == null) {
+                        screenWakeLock = pm.newWakeLock(
+                                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                                "mayphus:card");
+                        screenWakeLock.setReferenceCounted(false);
+                    } else if (screenWakeLock.isHeld()) {
+                        try {
+                            screenWakeLock.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    screenWakeLock.acquire(sticky ? 30 * 60 * 1000L : ttlSecs * 1000L);
+                }
             }
             String raw = card.toString();
             Log.i(TAG, "dispatchShowCard: " + raw);
@@ -927,6 +980,7 @@ public final class MayphusVoiceService extends Service {
     }
 
     private void dispatchClearCard() {
+        releaseScreenWakeLock();
         try {
             Intent b = new Intent(BlackHomeActivity.ACTION_CLEAR_CARD);
             b.setPackage(getPackageName());
@@ -1050,6 +1104,7 @@ public final class MayphusVoiceService extends Service {
         synchronized (voiceLock) {
             voiceReady = false;
             voiceSpeaking = false;
+            voiceEndSessionPending = false;
             SimpleWebSocket ws = voiceWs;
             voiceWs = null;
             if (ws != null) {

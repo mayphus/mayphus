@@ -105,12 +105,34 @@ impl CompiledBrain {
     pub fn load(data_dir: &Path) -> Self {
         let custom_source = read_custom_scm_source(data_dir);
         let rev = scm_rev_hash(&custom_source);
+        let defaults = format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}");
+        let mut program = parse_program(&defaults);
         let effective_source = if !custom_source.trim().is_empty() {
-            format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}\n\n{custom_source}")
+            match parse_sexp(&custom_source) {
+                Ok(exprs) => {
+                    let mut rules_map: BTreeMap<String, LifeRule> = program
+                        .rules
+                        .iter()
+                        .map(|r| (r.id.clone(), r.clone()))
+                        .collect();
+                    for expr in &exprs {
+                        collect_program(expr, &mut rules_map, &mut program);
+                    }
+                    program.rules = rules_map.into_values().collect();
+                    let full = format!("{defaults}\n\n{custom_source}");
+                    program.raw_source = full.clone();
+                    full
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "custom mayphus.scm has syntax error; falling back to defaults: {err}"
+                    );
+                    defaults
+                }
+            }
         } else {
-            format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}")
+            defaults
         };
-        let program = parse_program(&effective_source);
         Self {
             rev,
             custom_source,
@@ -141,9 +163,36 @@ pub struct ScmRuntimeCtx {
     pub ha_url: String,
     pub ha_token: String,
     pub tv_url: String,
+    pub admin_token: String,
     pub allow_shell: bool,
     pub http: reqwest::Client,
     pub store: std::sync::Arc<NodeStore>,
+}
+
+const DEFAULT_MAX_EVAL_STEPS: usize = 100_000;
+const DEFAULT_MAX_EVAL_DEPTH: usize = 256;
+
+#[derive(Debug, Clone)]
+struct EvalBudget {
+    steps: usize,
+    max_steps: usize,
+}
+
+impl EvalBudget {
+    fn new() -> Self {
+        Self {
+            steps: 0,
+            max_steps: DEFAULT_MAX_EVAL_STEPS,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > self.max_steps {
+            return Err("scm evaluation step limit exceeded".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -508,15 +557,16 @@ pub async fn eval_scm_block_with_prog(
     ctx: &ScmRuntimeCtx,
 ) -> Result<Value, String> {
     let mut env = HashMap::new();
+    let mut budget = EvalBudget::new();
     for def in &prog.defs {
-        let _ = eval_expr(def, &mut env, ctx).await?;
+        let _ = eval_expr(def, &mut env, ctx, &mut budget, 0).await?;
     }
     for (k, v) in bindings {
         env.insert((*k).to_string(), v.clone());
     }
     let mut last = Val::Null;
     for expr in body {
-        last = eval_expr(expr, &mut env, ctx).await?;
+        last = eval_expr(expr, &mut env, ctx, &mut budget, 0).await?;
     }
     Ok(last.to_json())
 }
@@ -525,17 +575,20 @@ pub async fn sync_scm_from_peer(
     client: &reqwest::Client,
     data_dir: &Path,
     peer_url: &str,
+    admin_token: &str,
 ) -> Result<Option<String>, String> {
     let base = peer_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Ok(None);
     }
-    let res = client
+    let mut req = client
         .get(format!("{base}/api/scm"))
-        .timeout(std::time::Duration::from_millis(1500))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .timeout(std::time::Duration::from_millis(1500));
+    let tok = admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
     if !res.status().is_success() {
         return Err(format!("peer /api/scm HTTP {}", res.status()));
     }
@@ -559,19 +612,22 @@ pub async fn push_scm_to_peer(
     client: &reqwest::Client,
     data_dir: &Path,
     peer_url: &str,
+    admin_token: &str,
 ) -> Result<(), String> {
     let base = peer_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Ok(());
     }
     let custom = read_custom_scm_source(data_dir);
-    let res = client
+    let mut req = client
         .post(format!("{base}/api/scm"))
         .timeout(std::time::Duration::from_millis(2000))
-        .json(&json!({ "content": custom }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .json(&json!({ "content": custom }));
+    let tok = admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
     if !res.status().is_success() {
         return Err(format!("peer POST /api/scm HTTP {}", res.status()));
     }
@@ -585,38 +641,25 @@ pub fn append_scm_memory(data_dir: &Path, note: &str) -> Result<(), String> {
     }
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let path = data_dir.join("mayphus.scm");
-    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = clean
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
     let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
     }
     existing.push_str(&format!("(memory (fact \"{escaped}\"))\n"));
-    std::fs::write(&path, existing).map_err(|e| e.to_string())
+    let tmp = data_dir.join("mayphus.scm.tmp");
+    std::fs::write(&tmp, existing).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 pub fn format_local_time(unix_secs: i64, tz_offset_secs: i64) -> String {
-    let local = unix_secs + tz_offset_secs;
-    let days = local.div_euclid(86_400);
-    let secs_of_day = local.rem_euclid(86_400);
-    let hour = secs_of_day / 3600;
-    let min = (secs_of_day % 3600) / 60;
-
-    // 1970-01-01 was Thursday (index 4 with Sun=0)
     const DOW: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let dow = DOW[(days + 4).rem_euclid(7) as usize];
-
-    // Howard Hinnant civil-from-days algorithm
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-
+    let (year, m, d, hour, min, dow_idx) = crate::config::civil_date_time(unix_secs, tz_offset_secs);
+    let dow = DOW[dow_idx];
     let off_h = tz_offset_secs / 3600;
     let off_sign = if off_h >= 0 { "+" } else { "" };
     format!("{dow} {year:04}-{m:02}-{d:02} {hour:02}:{min:02} (UTC{off_sign}{off_h})")
@@ -742,8 +785,9 @@ pub async fn eval_scm_tool_with_prog(
     ctx: &ScmRuntimeCtx,
 ) -> Result<Value, String> {
     let mut env = HashMap::new();
+    let mut budget = EvalBudget::new();
     for def in &prog.defs {
-        let _ = eval_expr(def, &mut env, ctx).await?;
+        let _ = eval_expr(def, &mut env, ctx, &mut budget, 0).await?;
     }
     for p in &tool.params {
         let v = args.get(&p.name).map(Val::from_json).unwrap_or(Val::Null);
@@ -751,7 +795,7 @@ pub async fn eval_scm_tool_with_prog(
     }
     let mut last = Val::Null;
     for expr in &tool.body {
-        last = eval_expr(expr, &mut env, ctx).await?;
+        last = eval_expr(expr, &mut env, ctx, &mut budget, 0).await?;
     }
     Ok(last.to_json())
 }
@@ -767,13 +811,14 @@ pub async fn eval_scm_string_with_prog(
     ctx: &ScmRuntimeCtx,
 ) -> Result<Value, String> {
     let mut env = HashMap::new();
+    let mut budget = EvalBudget::new();
     for def in &prog.defs {
-        let _ = eval_expr(def, &mut env, ctx).await?;
+        let _ = eval_expr(def, &mut env, ctx, &mut budget, 0).await?;
     }
     let exprs = parse_sexp(code)?;
     let mut last = Val::Null;
     for expr in &exprs {
-        last = eval_expr(expr, &mut env, ctx).await?;
+        last = eval_expr(expr, &mut env, ctx, &mut budget, 0).await?;
     }
     Ok(last.to_json())
 }
@@ -782,18 +827,24 @@ fn eval_expr<'a>(
     expr: &'a Sexp,
     env: &'a mut HashMap<String, Val>,
     ctx: &'a ScmRuntimeCtx,
+    budget: &'a mut EvalBudget,
+    depth: usize,
 ) -> Pin<Box<dyn Future<Output = Result<Val, String>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > DEFAULT_MAX_EVAL_DEPTH {
+            return Err("scm recursion depth limit exceeded".into());
+        }
         let mut owned_expr = expr.clone();
         let mut owned_env: Option<HashMap<String, Val>> = None;
 
         loop {
+            budget.tick()?;
             let cur_env: &mut HashMap<String, Val> = match owned_env.as_mut() {
                 Some(e) => e,
                 None => env,
             };
 
-            match owned_expr.clone() {
+            match owned_expr {
                 Sexp::Str(s) => return Ok(Val::Str(s)),
                 Sexp::Atom(a) => {
                     return if a == "true" || a == "#t" {
@@ -813,10 +864,10 @@ fn eval_expr<'a>(
                         return Ok(Val::List(vec![]));
                     }
                     let Sexp::Atom(ref head) = items[0] else {
-                        let callable = eval_expr(&items[0], cur_env, ctx).await?;
+                        let callable = eval_expr(&items[0], cur_env, ctx, budget, depth + 1).await?;
                         let mut args = Vec::with_capacity(items.len() - 1);
                         for sub in &items[1..] {
-                            args.push(eval_expr(sub, cur_env, ctx).await?);
+                            args.push(eval_expr(sub, cur_env, ctx, budget, depth + 1).await?);
                         }
                         if let Val::Lambda {
                             name,
@@ -844,13 +895,13 @@ fn eval_expr<'a>(
                             }
                             let last = body.pop().unwrap();
                             for e in &body {
-                                let _ = eval_expr(e, &mut clos_env, ctx).await?;
+                                let _ = eval_expr(e, &mut clos_env, ctx, budget, depth + 1).await?;
                             }
                             owned_expr = last;
                             owned_env = Some(clos_env);
                             continue;
                         }
-                        return apply_callable(callable, args, ctx).await;
+                        return apply_callable(callable, args, ctx, budget, depth + 1).await;
                     };
                     match head.as_str() {
                         "do" | "begin" => {
@@ -858,9 +909,9 @@ fn eval_expr<'a>(
                                 return Ok(Val::Null);
                             }
                             for sub in &items[1..items.len() - 1] {
-                                let _ = eval_expr(sub, cur_env, ctx).await?;
+                                let _ = eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
                             }
-                            owned_expr = items.last().unwrap().clone();
+                            owned_expr = items.into_iter().last().unwrap();
                             continue;
                         }
                         "lambda" | "fn" => {
@@ -912,7 +963,7 @@ fn eval_expr<'a>(
                         }
                         "quasiquote" => {
                             let target = items.get(1).ok_or_else(|| "quasiquote requires arg".to_string())?;
-                            return eval_quasiquote(target, cur_env, ctx).await;
+                            return eval_quasiquote(target, cur_env, ctx, budget, depth + 1).await;
                         }
                         "try" => {
                             if items.len() < 2 {
@@ -932,7 +983,7 @@ fn eval_expr<'a>(
                             }
                             let mut try_res: Result<Val, String> = Ok(Val::Null);
                             for sub in &items[1..try_end] {
-                                match eval_expr(sub, cur_env, ctx).await {
+                                match eval_expr(sub, cur_env, ctx, budget, depth + 1).await {
                                     Ok(v) => try_res = Ok(v),
                                     Err(e) => {
                                         try_res = Err(e);
@@ -948,7 +999,8 @@ fn eval_expr<'a>(
                                         child.insert(err_var, Val::Str(err_msg));
                                         let mut last = Val::Null;
                                         for h in &handler {
-                                            last = eval_expr(h, &mut child, ctx).await?;
+                                            last = eval_expr(h, &mut child, ctx, budget, depth + 1)
+                                                .await?;
                                         }
                                         Ok(last)
                                     } else {
@@ -961,17 +1013,27 @@ fn eval_expr<'a>(
                             let Some(arg) = items.get(1) else {
                                 return Err("import requires filename".into());
                             };
-                            let fname = eval_expr(arg, cur_env, ctx).await?.as_str();
+                            let fname = eval_expr(arg, cur_env, ctx, budget, depth + 1)
+                                .await?
+                                .as_str();
                             if fname.is_empty() || fname.contains("..") || Path::new(&fname).is_absolute() {
                                 return Err(format!("invalid import path: {fname}"));
                             }
+                            let base_canon = std::fs::canonicalize(&ctx.data_dir)
+                                .map_err(|e| format!("import base dir: {e}"))?;
                             let full = ctx.data_dir.join(&fname);
-                            let raw = std::fs::read_to_string(&full)
+                            let full_canon = std::fs::canonicalize(&full)
+                                .map_err(|e| format!("import {fname}: {e}"))?;
+                            if !full_canon.starts_with(&base_canon) {
+                                return Err(format!("import path escapes data dir: {fname}"));
+                            }
+                            let raw = tokio::fs::read_to_string(&full_canon)
+                                .await
                                 .map_err(|e| format!("import {fname}: {e}"))?;
                             let mod_exprs = parse_sexp(&raw)?;
                             let mut last = Val::Null;
                             for me in &mod_exprs {
-                                last = eval_expr(me, cur_env, ctx).await?;
+                                last = eval_expr(me, cur_env, ctx, budget, depth + 1).await?;
                             }
                             return Ok(last);
                         }
@@ -981,7 +1043,8 @@ fn eval_expr<'a>(
                             }
                             match &items[1] {
                                 Sexp::Atom(var) => {
-                                    let val = eval_expr(&items[2], cur_env, ctx).await?;
+                                    let val = eval_expr(&items[2], cur_env, ctx, budget, depth + 1)
+                                        .await?;
                                     cur_env.insert(var.clone(), val.clone());
                                     return Ok(val);
                                 }
@@ -1012,7 +1075,8 @@ fn eval_expr<'a>(
                             if items.len() < 3 {
                                 return Err("if requires condition and then-branch".into());
                             }
-                            let cond = eval_expr(&items[1], cur_env, ctx).await?;
+                            let cond =
+                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
                             if cond.is_truthy() {
                                 owned_expr = items[2].clone();
                                 continue;
@@ -1036,14 +1100,17 @@ fn eval_expr<'a>(
                                 let matched = if is_else {
                                     true
                                 } else {
-                                    eval_expr(&pair[0], cur_env, ctx).await?.is_truthy()
+                                    eval_expr(&pair[0], cur_env, ctx, budget, depth + 1)
+                                        .await?
+                                        .is_truthy()
                                 };
                                 if matched {
                                     if pair.len() <= 1 {
                                         return Ok(Val::Bool(true));
                                     }
                                     for sub in &pair[1..pair.len() - 1] {
-                                        let _ = eval_expr(sub, cur_env, ctx).await?;
+                                        let _ = eval_expr(sub, cur_env, ctx, budget, depth + 1)
+                                            .await?;
                                     }
                                     next_expr = Some(pair.last().unwrap().clone());
                                     break;
@@ -1060,12 +1127,12 @@ fn eval_expr<'a>(
                                 return Ok(Val::Bool(true));
                             }
                             for sub in &items[1..items.len() - 1] {
-                                let v = eval_expr(sub, cur_env, ctx).await?;
+                                let v = eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
                                 if !v.is_truthy() {
                                     return Ok(Val::Bool(false));
                                 }
                             }
-                            owned_expr = items.last().unwrap().clone();
+                            owned_expr = items.into_iter().last().unwrap();
                             continue;
                         }
                         "or" => {
@@ -1073,24 +1140,26 @@ fn eval_expr<'a>(
                                 return Ok(Val::Bool(false));
                             }
                             for sub in &items[1..items.len() - 1] {
-                                let v = eval_expr(sub, cur_env, ctx).await?;
+                                let v = eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
                                 if v.is_truthy() {
                                     return Ok(v);
                                 }
                             }
-                            owned_expr = items.last().unwrap().clone();
+                            owned_expr = items.into_iter().last().unwrap();
                             continue;
                         }
                         "when" => {
                             if items.len() < 3 {
                                 return Err("when requires condition and body".into());
                             }
-                            let cond = eval_expr(&items[1], cur_env, ctx).await?;
+                            let cond =
+                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
                             if cond.is_truthy() {
                                 for sub in &items[2..items.len() - 1] {
-                                    let _ = eval_expr(sub, cur_env, ctx).await?;
+                                    let _ =
+                                        eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
                                 }
-                                owned_expr = items.last().unwrap().clone();
+                                owned_expr = items.into_iter().last().unwrap();
                                 continue;
                             } else {
                                 return Ok(Val::Null);
@@ -1114,13 +1183,15 @@ fn eval_expr<'a>(
                                 let Sexp::Atom(var) = &pair[0] else {
                                     return Err("let var must be symbol".into());
                                 };
-                                let val = eval_expr(&pair[1], &mut child, ctx).await?;
+                                let val = eval_expr(&pair[1], &mut child, ctx, budget, depth + 1)
+                                    .await?;
                                 child.insert(var.clone(), val);
                             }
                             for sub in &items[2..items.len() - 1] {
-                                let _ = eval_expr(sub, &mut child, ctx).await?;
+                                let _ =
+                                    eval_expr(sub, &mut child, ctx, budget, depth + 1).await?;
                             }
-                            owned_expr = items.last().unwrap().clone();
+                            owned_expr = items.into_iter().last().unwrap();
                             owned_env = Some(child);
                             continue;
                         }
@@ -1129,14 +1200,19 @@ fn eval_expr<'a>(
                             if items.len() < 3 {
                                 return Err("map requires fn and list".into());
                             }
-                            let func = eval_expr(&items[1], cur_env, ctx).await?;
-                            let list = eval_expr(&items[2], cur_env, ctx).await?;
+                            let func =
+                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
+                            let list =
+                                eval_expr(&items[2], cur_env, ctx, budget, depth + 1).await?;
                             let Val::List(arr) = list else {
                                 return Err("map second argument must be a list".into());
                             };
                             let mut out = Vec::with_capacity(arr.len());
                             for item in arr {
-                                out.push(apply_callable(func.clone(), vec![item], ctx).await?);
+                                out.push(
+                                    apply_callable(func.clone(), vec![item], ctx, budget, depth + 1)
+                                        .await?,
+                                );
                             }
                             return Ok(Val::List(out));
                         }
@@ -1144,14 +1220,23 @@ fn eval_expr<'a>(
                             if items.len() < 3 {
                                 return Err("filter requires fn and list".into());
                             }
-                            let func = eval_expr(&items[1], cur_env, ctx).await?;
-                            let list = eval_expr(&items[2], cur_env, ctx).await?;
+                            let func =
+                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
+                            let list =
+                                eval_expr(&items[2], cur_env, ctx, budget, depth + 1).await?;
                             let Val::List(arr) = list else {
                                 return Err("filter second argument must be a list".into());
                             };
                             let mut out = Vec::new();
                             for item in arr {
-                                let keep = apply_callable(func.clone(), vec![item.clone()], ctx).await?;
+                                let keep = apply_callable(
+                                    func.clone(),
+                                    vec![item.clone()],
+                                    ctx,
+                                    budget,
+                                    depth + 1,
+                                )
+                                .await?;
                                 if keep.is_truthy() {
                                     out.push(item);
                                 }
@@ -1172,7 +1257,8 @@ fn eval_expr<'a>(
                                 }
                                 let mut expanded = Val::Null;
                                 for me in &body {
-                                    expanded = eval_expr(me, &mut mac_env, ctx).await?;
+                                    expanded =
+                                        eval_expr(me, &mut mac_env, ctx, budget, depth + 1).await?;
                                 }
                                 owned_expr = val_to_sexp(&expanded);
                                 continue;
@@ -1180,7 +1266,9 @@ fn eval_expr<'a>(
 
                             let mut args = Vec::with_capacity(items.len() - 1);
                             for sub in &items[1..] {
-                                args.push(eval_expr(sub, cur_env, ctx).await?);
+                                args.push(
+                                    eval_expr(sub, cur_env, ctx, budget, depth + 1).await?,
+                                );
                             }
                             if let Some(callable) = cur_env.get(head).cloned() {
                                 if let Val::Lambda {
@@ -1209,13 +1297,16 @@ fn eval_expr<'a>(
                                     }
                                     let last = body.pop().unwrap();
                                     for e in &body {
-                                        let _ = eval_expr(e, &mut clos_env, ctx).await?;
+                                        let _ =
+                                            eval_expr(e, &mut clos_env, ctx, budget, depth + 1)
+                                                .await?;
                                     }
                                     owned_expr = last;
                                     owned_env = Some(clos_env);
                                     continue;
                                 }
-                                return apply_callable(callable, args, ctx).await;
+                                return apply_callable(callable, args, ctx, budget, depth + 1)
+                                    .await;
                             } else {
                                 return eval_builtin(head, &args, ctx).await;
                             }
@@ -1231,8 +1322,14 @@ fn eval_quasiquote<'a>(
     expr: &'a Sexp,
     env: &'a mut HashMap<String, Val>,
     ctx: &'a ScmRuntimeCtx,
+    budget: &'a mut EvalBudget,
+    depth: usize,
 ) -> Pin<Box<dyn Future<Output = Result<Val, String>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > DEFAULT_MAX_EVAL_DEPTH {
+            return Err("scm recursion depth limit exceeded".into());
+        }
+        budget.tick()?;
         match expr {
             Sexp::Atom(a) => {
                 if let Ok(n) = a.parse::<f64>() {
@@ -1245,7 +1342,7 @@ fn eval_quasiquote<'a>(
             Sexp::List(items) => {
                 if let [Sexp::Atom(head), inner] = items.as_slice() {
                     if head == "unquote" {
-                        return eval_expr(inner, env, ctx).await;
+                        return eval_expr(inner, env, ctx, budget, depth + 1).await;
                     }
                 }
                 let mut out = Vec::new();
@@ -1253,7 +1350,8 @@ fn eval_quasiquote<'a>(
                     if let Sexp::List(sub) = item {
                         if let [Sexp::Atom(head), inner] = sub.as_slice() {
                             if head == "unquote-splicing" {
-                                let spliced = eval_expr(inner, env, ctx).await?;
+                                let spliced =
+                                    eval_expr(inner, env, ctx, budget, depth + 1).await?;
                                 match spliced {
                                     Val::List(l) => out.extend(l),
                                     other => out.push(other),
@@ -1262,7 +1360,7 @@ fn eval_quasiquote<'a>(
                             }
                         }
                     }
-                    out.push(eval_quasiquote(item, env, ctx).await?);
+                    out.push(eval_quasiquote(item, env, ctx, budget, depth + 1).await?);
                 }
                 Ok(Val::List(out))
             }
@@ -1300,8 +1398,14 @@ fn apply_callable<'a>(
     callable: Val,
     args: Vec<Val>,
     ctx: &'a ScmRuntimeCtx,
+    budget: &'a mut EvalBudget,
+    depth: usize,
 ) -> Pin<Box<dyn Future<Output = Result<Val, String>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > DEFAULT_MAX_EVAL_DEPTH {
+            return Err("scm recursion depth limit exceeded".into());
+        }
+        budget.tick()?;
         match callable {
             Val::Lambda {
                 name,
@@ -1325,7 +1429,7 @@ fn apply_callable<'a>(
                 }
                 let mut last = Val::Null;
                 for expr in &body {
-                    last = eval_expr(expr, &mut env, ctx).await?;
+                    last = eval_expr(expr, &mut env, ctx, budget, depth + 1).await?;
                 }
                 Ok(last)
             }
@@ -1385,6 +1489,7 @@ mod tests {
             ha_url: String::new(),
             ha_token: String::new(),
             tv_url: String::new(),
+            admin_token: String::new(),
             allow_shell: false,
             http: reqwest::Client::new(),
             store,
@@ -1441,6 +1546,22 @@ mod tests {
             vec!["likes green tea".to_string()]
         );
 
+        // Verify search-memory finds facts written via remember
+        let mem_found = eval_scm_string(r#"(len (search-memory "green tea"))"#, &ctx)
+            .await
+            .expect("search-memory");
+        assert_eq!(mem_found, json!(1.0));
+
+        // Verify step limit stops runaway loops
+        let loop_res = eval_scm_string(r#"(define (loop) (loop)) (loop)"#, &ctx).await;
+        assert!(loop_res.is_err());
+
+        // Verify broken custom mayphus.scm falls back to built-in tools
+        std::fs::write(dir.join("mayphus.scm"), "(rule broken").expect("write broken");
+        let fallback_brain = CompiledBrain::load(&dir);
+        assert!(fallback_brain.program.tools.iter().any(|t| t.name == "weather"));
+        assert!(fallback_brain.program.tools.iter().any(|t| t.name == "memory_search"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1448,10 +1569,6 @@ mod tests {
     fn blueprint_life_and_default_tools_parse_cleanly() {
         parse_sexp(DEFAULT_MAYPHUS_SCM).expect("life.scm must parse");
         let prog = parse_program(&format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}"));
-        assert!(prog.tools.iter().any(|t| t.name == "ha_states"));
-        assert!(prog.tools.iter().any(|t| t.name == "ha_service"));
-        assert!(prog.tools.iter().any(|t| t.name == "memory_write"));
-        assert!(prog.tools.iter().any(|t| t.name == "memory_search"));
         assert!(prog.tools.iter().any(|t| t.name == "memory_write"));
         assert!(prog.tools.iter().any(|t| t.name == "memory_search"));
         assert!(prog.tools.iter().any(|t| t.name == "ha_states"));

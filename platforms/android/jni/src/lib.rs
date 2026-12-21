@@ -36,7 +36,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .map(|s| s.into())
         .unwrap_or_default();
     if !amap_key.trim().is_empty() {
-        std::env::set_var("MAYPHUS_AMAP_KEY", amap_key.trim());
+        mayphus_core::copilot::set_amap_key(amap_key.trim());
     }
 
     std::thread::spawn(move || {
@@ -74,7 +74,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_setLocation<'local>(
         .unwrap_or_default();
     let trimmed = val.trim();
     if !trimmed.is_empty() {
-        std::env::set_var("MAYPHUS_ORIGIN_LONLAT", trimmed);
+        mayphus_core::copilot::set_origin_lonlat(trimmed);
         if mayphus_core::copilot::has_active_trip() {
             if let Ok(status) = mayphus_core::copilot::check_active_trip_status(trimmed) {
                 let card = mayphus_core::copilot::build_nav_card(&status);

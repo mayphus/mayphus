@@ -74,6 +74,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                     match chars[i] {
                         'n' => s.push('\n'),
+                        'r' => s.push('\r'),
                         't' => s.push('\t'),
                         other => s.push(other),
                     }
@@ -91,7 +92,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
             let start = i;
             while i < chars.len()
                 && !chars[i].is_whitespace()
-                && !matches!(chars[i], '(' | ')' | ';' | '\'' | '`' | ',')
+                && !matches!(chars[i], '(' | ')' | ';' | '\'' | '`' | ',' | '"')
             {
                 i += 1;
             }

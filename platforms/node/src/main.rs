@@ -18,7 +18,10 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+};
 use tools::tools_for_features;
 use tracing::{info, warn};
 
@@ -118,6 +121,8 @@ fn is_privacy_muted() -> bool {
 enum EdgeTrigger {
     ToggleButton,
     WakeWord(Option<u8>),
+    WakeExited(u64),
+    RestartWake(u64),
     MuteChanged(bool),
     SessionEnded,
 }
@@ -161,17 +166,23 @@ async fn stop_wake_child(child: &mut Option<tokio::process::Child>) {
 async fn spawn_wake_watcher(
     wake_cmd: &str,
     tx: tokio::sync::mpsc::UnboundedSender<EdgeTrigger>,
+    wake_gen: u64,
 ) -> Option<tokio::process::Child> {
     let mut child = spawn_cmd_line(wake_cmd, true, false)?;
     if let Some(stdout) = child.stdout.take() {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut woke = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim_start().starts_with("WAKE") {
                     info!("wake word detected: {}", line.trim());
+                    woke = true;
                     let _ = tx.send(EdgeTrigger::WakeWord(parse_doa_beam(&line)));
                     break;
                 }
+            }
+            if !woke {
+                let _ = tx.send(EdgeTrigger::WakeExited(wake_gen));
             }
         });
     }
@@ -329,18 +340,21 @@ async fn watch_edge_io(listen_addr: &str) {
     let mut active = false;
     let mut stop_tx: Option<tokio::sync::mpsc::UnboundedSender<SessionCmd>> = None;
     let mut wake_child: Option<tokio::process::Child> = None;
+    let mut wake_gen: u64 = 0;
 
     if is_privacy_muted() {
         update_led_state(&current_led, "muted");
     } else if let Some(cmd) = wake_cmd.as_deref() {
         info!("starting local wake word listener: {cmd}");
-        wake_child = spawn_wake_watcher(cmd, trig_tx.clone()).await;
+        wake_gen = wake_gen.wrapping_add(1);
+        wake_child = spawn_wake_watcher(cmd, trig_tx.clone(), wake_gen).await;
     }
 
     while let Some(ev) = trig_rx.recv().await {
         match ev {
             EdgeTrigger::MuteChanged(is_muted) => {
                 if is_muted {
+                    wake_gen = wake_gen.wrapping_add(1);
                     if let Some(tx) = stop_tx.take() {
                         let _ = tx.send(SessionCmd::ForceStop);
                     }
@@ -350,7 +364,34 @@ async fn watch_edge_io(listen_addr: &str) {
                     update_led_state(&current_led, "idle");
                     if let Some(cmd) = wake_cmd.as_deref() {
                         stop_wake_child(&mut wake_child).await;
-                        wake_child = spawn_wake_watcher(cmd, trig_tx.clone()).await;
+                        wake_gen = wake_gen.wrapping_add(1);
+                        wake_child = spawn_wake_watcher(cmd, trig_tx.clone(), wake_gen).await;
+                    }
+                }
+            }
+            EdgeTrigger::WakeExited(gen) => {
+                if gen == wake_gen && !active && !is_privacy_muted() {
+                    if let Some(mut c) = wake_child.take() {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            c.wait(),
+                        )
+                        .await;
+                    }
+                    warn!("wake word listener exited unexpectedly; restarting in 2s");
+                    let tx_restart = trig_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let _ = tx_restart.send(EdgeTrigger::RestartWake(gen));
+                    });
+                }
+            }
+            EdgeTrigger::RestartWake(gen) => {
+                if gen == wake_gen && !active && !is_privacy_muted() {
+                    if let Some(cmd) = wake_cmd.as_deref() {
+                        stop_wake_child(&mut wake_child).await;
+                        wake_gen = wake_gen.wrapping_add(1);
+                        wake_child = spawn_wake_watcher(cmd, trig_tx.clone(), wake_gen).await;
                     }
                 }
             }
@@ -360,9 +401,11 @@ async fn watch_edge_io(listen_addr: &str) {
                         let _ = tx.send(SessionCmd::ActionPressed);
                     }
                 } else if is_privacy_muted() {
+                    wake_gen = wake_gen.wrapping_add(1);
                     stop_wake_child(&mut wake_child).await;
                     update_led_state(&current_led, "muted");
                 } else {
+                    wake_gen = wake_gen.wrapping_add(1);
                     stop_wake_child(&mut wake_child).await;
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     stop_tx = Some(tx);
@@ -379,6 +422,7 @@ async fn watch_edge_io(listen_addr: &str) {
                 }
             }
             EdgeTrigger::WakeWord(beam) => {
+                wake_gen = wake_gen.wrapping_add(1);
                 if let Some(mut c) = wake_child.take() {
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
                 }
@@ -417,7 +461,8 @@ async fn watch_edge_io(listen_addr: &str) {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                         if !active && !is_privacy_muted() {
                             stop_wake_child(&mut wake_child).await;
-                            wake_child = spawn_wake_watcher(cmd, trig_tx.clone()).await;
+                            wake_gen = wake_gen.wrapping_add(1);
+                            wake_child = spawn_wake_watcher(cmd, trig_tx.clone(), wake_gen).await;
                         }
                     }
                 }
@@ -502,7 +547,12 @@ async fn reset_playback_pipeline(
     drop(old_tx);
     play_task.abort();
     if let Some(mut c) = play.take() {
-        let _ = c.kill().await;
+        if tokio::time::timeout(std::time::Duration::from_millis(150), c.wait())
+            .await
+            .is_err()
+        {
+            let _ = c.kill().await;
+        }
     }
     let (np, ntx, ntask) = spawn_playback_pipeline(play_cmd);
     *play = np;
@@ -608,7 +658,23 @@ async fn run_edge_voice_session(
         }
     });
 
-    let Ok((ws, _)) = connect_async(ws_url).await else {
+    let admin_tok = std::env::var("MAYPHUS_ADMIN_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let ws_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        if admin_tok.is_empty() {
+            connect_async(ws_url).await
+        } else {
+            let mut req = ws_url.into_client_request()?;
+            if let Ok(val) = format!("Bearer {admin_tok}").parse() {
+                req.headers_mut().insert("authorization", val);
+            }
+            connect_async(req).await
+        }
+    })
+    .await;
+    let Ok(Ok((ws, _))) = ws_res else {
         rec_task.abort();
         rec_err_task.abort();
         if let Some(mut c) = rec {
@@ -900,6 +966,10 @@ async fn run_edge_voice_session(
                             }
                         }
                     }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
                     _ => {
                         exit_reason = "ws_closed";
                         break;

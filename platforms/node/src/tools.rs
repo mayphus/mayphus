@@ -1,8 +1,8 @@
 use crate::led::{set_led, write_led_ring_frame};
 use mayphus_core::{
-    audio::{mpv_control, mpv_status},
+    audio::{mpv_control, mpv_status, play_tts_locally_with_client},
     config::NodeConfig,
-    node::{play_media_url, play_tts_locally, stop_local_audio, stop_local_media, ToolExecutor},
+    node::{play_media_url, stop_local_audio, stop_local_media, ToolExecutor},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -22,23 +22,45 @@ pub fn mac_tool_decls() -> Vec<Value> {
     ]
 }
 
+const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn truncate_utf8(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return text.into_owned();
+    }
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &text[..end])
+}
+
+async fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(res) => res.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("command timed out after {timeout_secs}s")),
+    }
+}
+
 pub fn mac_tool_executor() -> ToolExecutor {
     Arc::new(|name, args| {
         Box::pin(async move {
             match name.as_str() {
                 "mac_bash" => {
-                    let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
-                    let out = Command::new("bash")
-                        .args(["-lc", cmd])
-                        .current_dir(cwd)
-                        .output()
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let mut cmd = Command::new("bash");
+                    cmd.args(["-lc", cmd_str]).current_dir(cwd);
+                    let out = run_command_with_timeout(cmd, 60).await?;
                     Ok(json!({
                         "code": out.status.code(),
-                        "stdout": String::from_utf8_lossy(&out.stdout),
-                        "stderr": String::from_utf8_lossy(&out.stderr),
+                        "stdout": truncate_utf8(&out.stdout),
+                        "stderr": truncate_utf8(&out.stderr),
                     }))
                 }
                 "mac_read" => {
@@ -64,39 +86,33 @@ pub fn mac_tool_executor() -> ToolExecutor {
                 "mac_agy" | "mac_pi" => {
                     let bin = if name == "mac_agy" { "agy" } else { "pi" };
                     let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                    let out = Command::new(bin)
-                        .args(["-p", prompt])
-                        .output()
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let mut cmd = Command::new(bin);
+                    cmd.args(["-p", prompt]);
+                    let out = run_command_with_timeout(cmd, 180).await?;
                     Ok(json!({
                         "code": out.status.code(),
-                        "stdout": String::from_utf8_lossy(&out.stdout),
-                        "stderr": String::from_utf8_lossy(&out.stderr),
+                        "stdout": truncate_utf8(&out.stdout),
+                        "stderr": truncate_utf8(&out.stderr),
                     }))
                 }
                 "mac_xcode" => {
                     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("-list");
-                    let out = Command::new("xcodebuild")
-                        .arg(action)
-                        .output()
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let mut cmd = Command::new("xcodebuild");
+                    cmd.arg(action);
+                    let out = run_command_with_timeout(cmd, 60).await?;
                     Ok(json!({
                         "code": out.status.code(),
-                        "stdout": String::from_utf8_lossy(&out.stdout),
+                        "stdout": truncate_utf8(&out.stdout),
                     }))
                 }
                 "mac_simctl" => {
                     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
-                    let out = Command::new("xcrun")
-                        .args(["simctl", action])
-                        .output()
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let mut cmd = Command::new("xcrun");
+                    cmd.args(["simctl", action]);
+                    let out = run_command_with_timeout(cmd, 60).await?;
                     Ok(json!({
                         "code": out.status.code(),
-                        "stdout": String::from_utf8_lossy(&out.stdout),
+                        "stdout": truncate_utf8(&out.stdout),
                     }))
                 }
                 other => Err(format!("Unknown Mac tool: {other}")),
@@ -220,14 +236,19 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let tts_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     Arc::new(move |name, args| {
         let cfg = cfg.clone();
         let http = http.clone();
+        let tts_http = tts_http.clone();
         Box::pin(async move {
             match name.as_str() {
                 "tv_speak" => {
                     let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    play_tts_locally(&cfg, text, None).await?;
+                    play_tts_locally_with_client(&tts_http, &cfg, text, None).await?;
                     Ok(json!({ "spoken": true }))
                 }
                 "tv_calm" => {

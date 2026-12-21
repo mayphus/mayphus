@@ -61,6 +61,8 @@ impl JobStore {
         let conn = Connection::open(db_path).map_err(|e| format!("open jobs.db: {e}"))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 3000;
              CREATE TABLE IF NOT EXISTS jobs (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                title TEXT NOT NULL,
@@ -74,6 +76,7 @@ impl JobStore {
                updated_at_ms INTEGER NOT NULL,
                run_after_ms INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_jobs_status_run_after ON jobs(status, run_after_ms, id);
              CREATE TABLE IF NOT EXISTS job_steps (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                job_id INTEGER NOT NULL,
@@ -90,7 +93,8 @@ impl JobStore {
                answer TEXT,
                created_at_ms INTEGER NOT NULL,
                resolved_at_ms INTEGER
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status, id);",
         )
         .map_err(|e| format!("init jobs schema: {e}"))?;
         Ok(Self {
@@ -129,35 +133,40 @@ impl JobStore {
 
     pub fn claim_next_due(&self, at_ms: i64) -> Result<Option<JobRecord>, String> {
         let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, title, kind, payload_json, status, attempts, max_attempts, last_error, created_at_ms, updated_at_ms, run_after_ms
-                 FROM jobs
-                 WHERE status = 'queued' AND run_after_ms <= ?1
-                 ORDER BY id ASC
-                 LIMIT 1",
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("begin claim: {e}"))?;
+        let res = (|| -> Result<Option<JobRecord>, String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, kind, payload_json, status, attempts, max_attempts, last_error, created_at_ms, updated_at_ms, run_after_ms
+                     FROM jobs
+                     WHERE status = 'queued' AND run_after_ms <= ?1
+                     ORDER BY id ASC
+                     LIMIT 1",
+                )
+                .map_err(|e| format!("prepare claim: {e}"))?;
+            let mut rows = stmt
+                .query_map(params![at_ms], row_to_job)
+                .map_err(|e| format!("query claim: {e}"))?;
+            let Some(job) = rows.next().transpose().map_err(|e| format!("read job: {e}"))? else {
+                return Ok(None);
+            };
+            drop(rows);
+            drop(stmt);
+            let new_attempts = job.attempts + 1;
+            conn.execute(
+                "UPDATE jobs SET status = 'running', attempts = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![new_attempts, at_ms, job.id],
             )
-            .map_err(|e| format!("prepare claim: {e}"))?;
-        let mut rows = stmt
-            .query_map(params![at_ms], row_to_job)
-            .map_err(|e| format!("query claim: {e}"))?;
-        let Some(job) = rows.next().transpose().map_err(|e| format!("read job: {e}"))? else {
-            return Ok(None);
-        };
-        drop(rows);
-        drop(stmt);
-        let new_attempts = job.attempts + 1;
-        conn.execute(
-            "UPDATE jobs SET status = 'running', attempts = ?1, updated_at_ms = ?2 WHERE id = ?3",
-            params![new_attempts, at_ms, job.id],
-        )
-        .map_err(|e| format!("mark running: {e}"))?;
-        Ok(Some(JobRecord {
-            status: "running".into(),
-            attempts: new_attempts,
-            updated_at_ms: at_ms,
-            ..job
-        }))
+            .map_err(|e| format!("mark running: {e}"))?;
+            Ok(Some(JobRecord {
+                status: "running".into(),
+                attempts: new_attempts,
+                updated_at_ms: at_ms,
+                ..job
+            }))
+        })();
+        finish_tx(&conn, res)
     }
 
     pub fn record_step(
@@ -225,19 +234,24 @@ impl JobStore {
     pub fn request_decision(&self, job_id: i64, question: &str) -> Result<i64, String> {
         let ts = now_ms();
         let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
-        conn.execute(
-            "INSERT INTO decisions (job_id, question, status, created_at_ms)
-             VALUES (?1, ?2, 'pending', ?3)",
-            params![job_id, question, ts],
-        )
-        .map_err(|e| format!("insert decision: {e}"))?;
-        let did = conn.last_insert_rowid();
-        conn.execute(
-            "UPDATE jobs SET status = 'waiting_decision', updated_at_ms = ?1 WHERE id = ?2",
-            params![ts, job_id],
-        )
-        .map_err(|e| format!("pause job for decision: {e}"))?;
-        Ok(did)
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("begin decision: {e}"))?;
+        let res = (|| -> Result<i64, String> {
+            conn.execute(
+                "INSERT INTO decisions (job_id, question, status, created_at_ms)
+                 VALUES (?1, ?2, 'pending', ?3)",
+                params![job_id, question, ts],
+            )
+            .map_err(|e| format!("insert decision: {e}"))?;
+            let did = conn.last_insert_rowid();
+            conn.execute(
+                "UPDATE jobs SET status = 'waiting_decision', updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, job_id],
+            )
+            .map_err(|e| format!("pause job for decision: {e}"))?;
+            Ok(did)
+        })();
+        finish_tx(&conn, res)
     }
 
     pub fn resolve_decision(
@@ -248,26 +262,31 @@ impl JobStore {
     ) -> Result<i64, String> {
         let ts = now_ms();
         let conn = self.conn.lock().map_err(|_| "jobs lock poisoned")?;
-        let job_id: i64 = conn
-            .query_row(
-                "SELECT job_id FROM decisions WHERE id = ?1",
-                params![decision_id],
-                |r| r.get(0),
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("begin resolve: {e}"))?;
+        let res = (|| -> Result<i64, String> {
+            let job_id: i64 = conn
+                .query_row(
+                    "SELECT job_id FROM decisions WHERE id = ?1",
+                    params![decision_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("decision not found: {e}"))?;
+            let d_status = if approved { "approved" } else { "rejected" };
+            let j_status = if approved { "queued" } else { "cancelled" };
+            conn.execute(
+                "UPDATE decisions SET status = ?1, answer = ?2, resolved_at_ms = ?3 WHERE id = ?4",
+                params![d_status, answer, ts, decision_id],
             )
-            .map_err(|e| format!("decision not found: {e}"))?;
-        let d_status = if approved { "approved" } else { "rejected" };
-        let j_status = if approved { "queued" } else { "cancelled" };
-        conn.execute(
-            "UPDATE decisions SET status = ?1, answer = ?2, resolved_at_ms = ?3 WHERE id = ?4",
-            params![d_status, answer, ts, decision_id],
-        )
-        .map_err(|e| format!("resolve decision: {e}"))?;
-        conn.execute(
-            "UPDATE jobs SET status = ?1, updated_at_ms = ?2, run_after_ms = ?2 WHERE id = ?3",
-            params![j_status, ts, job_id],
-        )
-        .map_err(|e| format!("resume/cancel job: {e}"))?;
-        Ok(job_id)
+            .map_err(|e| format!("resolve decision: {e}"))?;
+            conn.execute(
+                "UPDATE jobs SET status = ?1, updated_at_ms = ?2, run_after_ms = ?2 WHERE id = ?3",
+                params![j_status, ts, job_id],
+            )
+            .map_err(|e| format!("resume/cancel job: {e}"))?;
+            Ok(job_id)
+        })();
+        finish_tx(&conn, res)
     }
 
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<JobRecord>, String> {
@@ -308,6 +327,20 @@ impl JobStore {
             .map_err(|e| format!("query decisions: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("read decisions: {e}"))
+    }
+}
+
+fn finish_tx<T>(conn: &Connection, res: Result<T, String>) -> Result<T, String> {
+    match res {
+        Ok(val) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("commit tx: {e}"))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
     }
 }
 

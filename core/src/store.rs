@@ -24,6 +24,7 @@ impl NodeStore {
         let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=3000;
              CREATE TABLE IF NOT EXISTS messages (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,12 +159,12 @@ impl NodeStore {
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<ThreadMessage>, String> {
-        let q = format!("%{}%", query.trim());
+        let q = format!("%{}%", escape_like(query.trim()));
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, thread_id, role, text, created_at_ms
-                 FROM messages WHERE text LIKE ?1
+                 FROM messages WHERE text LIKE ?1 ESCAPE '\\'
                  ORDER BY id DESC LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
@@ -177,6 +178,27 @@ impl NodeStore {
                     created_at_ms: row.get(4)?,
                 })
             })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<String>, String> {
+        let q = format!("%{}%", escape_like(query.trim()));
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT note FROM memories
+                 WHERE note LIKE ?1 ESCAPE '\\'
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![q, limit as i64], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for row in rows {
@@ -326,6 +348,17 @@ impl NodeStore {
     }
 }
 
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -413,6 +446,11 @@ mod tests {
         assert_eq!(store.kv_get("rule:test").expect("kv get").as_deref(), Some("2026-12-20"));
         store.kv_set("rule:test", "2026-12-21").expect("kv overwrite");
         assert_eq!(store.kv_get("rule:test").expect("kv get2").as_deref(), Some("2026-12-21"));
+
+        store.add_memory("Battery charge limit 100%", "voice").expect("mem pct");
+        assert_eq!(store.search_memories("dark", 10).expect("search mem"), vec!["User prefers dark mode".to_string()]);
+        assert_eq!(store.search_memories("100%", 10).expect("search pct"), vec!["Battery charge limit 100%".to_string()]);
+        assert!(store.search_messages("100%", 10).expect("search msg pct").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -272,13 +272,13 @@ struct bq_hpf {
     float z2;
 };
 
-/* 2nd-order Butterworth HPF, fc=200 Hz @ fs=16000 Hz (Direct Form II Transposed) */
+/* 2nd-order Butterworth HPF, fc=80 Hz @ fs=16000 Hz (Direct Form II Transposed) */
 static float bq_hpf_step(struct bq_hpf *f, float in) {
-    const float b0 = 0.9459767f;
-    const float b1 = -1.8919534f;
-    const float b2 = 0.9459767f;
-    const float a1 = -1.8890331f;
-    const float a2 = 0.8948743f;
+    const float b0 = 0.9780305f;
+    const float b1 = -1.9560610f;
+    const float b2 = 0.9780305f;
+    const float a1 = -1.9555782f;
+    const float a2 = 0.9565437f;
     float y = b0 * in + f->z1;
     f->z1 = b1 * in - a1 * y + f->z2;
     f->z2 = b2 * in - a2 * y;
@@ -417,6 +417,7 @@ static void multibeam_select_capture(struct multibeam *mb,
                                      const float ch6[CAPTURE_PERIOD],
                                      unsigned int n, int freeze_beam,
                                      float *out, int *out_doa_changed) {
+    if (n == 0) return;
     int prev_beam = mb->active_beam;
     if (out_doa_changed) *out_doa_changed = 0;
 
@@ -567,6 +568,10 @@ static void agc_init(struct agc_state *agc) {
 static void agc_process_period(struct agc_state *agc, const float *in,
                                int16_t *out, unsigned int n, float max_gain,
                                int enable_expander, double *out_sum_sq) {
+    if (n == 0) {
+        if (out_sum_sq) *out_sum_sq = 0.0;
+        return;
+    }
     const float min_gain = 0.5f;
     const float peak_limit = 26000.0f;
 
@@ -1283,9 +1288,14 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
         } else if (prc == 0 && pcm) {
             if (got_bytes >= sizeof(int16_t)) {
                 size_t got_samples = got_bytes / sizeof(int16_t);
+                size_t rem = got_bytes & 1u;
                 write_upsampled_period(api, pcm, in_buf, got_samples, in_samples, out_buf, hist, gain, target_gain);
                 gain = target_gain;
-                got_bytes = 0;
+                if (rem) {
+                    uint8_t *raw = (uint8_t *)in_buf;
+                    raw[0] = raw[got_bytes - 1u];
+                }
+                got_bytes = rem;
                 hist[0] = hist[1] = hist[2] = 0;
                 idle_ms = 0;
             } else {
@@ -1303,8 +1313,13 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
 
     if (pcm && got_bytes >= sizeof(int16_t)) {
         size_t got_samples = got_bytes / sizeof(int16_t);
+        size_t rem = got_bytes & 1u;
         write_upsampled_period(api, pcm, in_buf, got_samples, in_samples, out_buf, hist, gain, target_gain);
-        got_bytes = 0;
+        if (rem) {
+            uint8_t *raw = (uint8_t *)in_buf;
+            raw[0] = raw[got_bytes - 1u];
+        }
+        got_bytes = rem;
     }
     close_playback_muted(api, &pcm, out_buf, hist);
     return 0;
@@ -1384,31 +1399,19 @@ struct mww_runner {
     uint64_t samples;
 };
 
-static int mww_runner_open(struct mww_runner *r, const char *path, float cutoff, int window) {
+static int mww_runner_open_mem(struct mww_runner *r, const char *label,
+                               const uint8_t *buf, size_t n,
+                               float cutoff, int window) {
     memset(r, 0, sizeof(*r));
     if (window < MWW_WINDOW_MIN) window = MWW_WINDOW_MIN;
     if (window > MWW_WINDOW_MAX) window = MWW_WINDOW_MAX;
     if (cutoff < MWW_CUTOFF_MIN) cutoff = MWW_CUTOFF_MIN;
     if (cutoff > MWW_CUTOFF_MAX) cutoff = MWW_CUTOFF_MAX;
 
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "failed to open model %s: %s\n", path, strerror(errno));
-        return -1;
-    }
-    uint8_t *buf = malloc(MWW_MODEL_MAX);
-    if (!buf) {
-        fclose(f);
-        return -1;
-    }
-    size_t n = fread(buf, 1, MWW_MODEL_MAX, f);
-    fclose(f);
-
     char err[256];
     r->model = mww_model_load(buf, n, err, sizeof(err));
-    free(buf);
     if (!r->model) {
-        fprintf(stderr, "mww_model_load(%s) failed: %s\n", path, err);
+        fprintf(stderr, "mww_model_load(%s) failed: %s\n", label, err);
         return -1;
     }
     if (mww_features_init(&r->fe) != 0) {
@@ -1423,6 +1426,34 @@ static int mww_runner_open(struct mww_runner *r, const char *path, float cutoff,
     r->threshold = (int)(cutoff * 255.0f);
     r->hold = HOLD_INFERENCES;
     return 0;
+}
+
+static uint8_t *read_model_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "failed to open model %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    uint8_t *buf = malloc(MWW_MODEL_MAX);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, MWW_MODEL_MAX, f);
+    fclose(f);
+    *out_len = n;
+    return buf;
+}
+
+static int mww_runner_open(struct mww_runner *r, const char *path, float cutoff, int window) {
+    size_t n = 0;
+    uint8_t *buf = read_model_file(path, &n);
+    if (!buf) {
+        return -1;
+    }
+    int rc = mww_runner_open_mem(r, path, buf, n, cutoff, window);
+    free(buf);
+    return rc;
 }
 
 static void mww_runner_close(struct mww_runner *r) {
@@ -1474,8 +1505,15 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         return 1;
     }
 
+    size_t model_len = 0;
+    uint8_t *model_buf = read_model_file(model_path, &model_len);
+    if (!model_buf) {
+        return 1;
+    }
+
     struct mww_runner runner;
-    if (mww_runner_open(&runner, model_path, cutoff, window) != 0) {
+    if (mww_runner_open_mem(&runner, model_path, model_buf, model_len, cutoff, window) != 0) {
+        free(model_buf);
         return 1;
     }
 
@@ -1492,6 +1530,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         fprintf(stderr, "pcm_open wake failed: %s\n", pcm ? api->pcm_get_error(pcm) : "null");
         if (pcm) api->pcm_close(pcm);
         mww_runner_close(&runner);
+        free(model_buf);
         return 1;
     }
 
@@ -1500,6 +1539,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         fprintf(stderr, "unexpected frame_bytes=%u (expected %u)\n", frame_bytes, CAPTURE_CHANS * 3u);
         api->pcm_close(pcm);
         mww_runner_close(&runner);
+        free(model_buf);
         return 1;
     }
 
@@ -1509,6 +1549,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
     if (!in_buf) {
         api->pcm_close(pcm);
         mww_runner_close(&runner);
+        free(model_buf);
         return 1;
     }
 
@@ -1522,19 +1563,22 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
             free(in_buf);
             api->pcm_close(pcm);
             mww_runner_close(&runner);
+            free(model_buf);
             return 1;
         }
         for (int b = 0; b < 6; b++) {
-            if (mww_runner_open(&extra_runners[b], model_path, cutoff, window) != 0) {
+            if (mww_runner_open_mem(&extra_runners[b], model_path, model_buf, model_len, cutoff, window) != 0) {
                 for (int j = 0; j < b; j++) mww_runner_close(&extra_runners[j]);
                 free(extra_runners);
                 free(in_buf);
                 api->pcm_close(pcm);
                 mww_runner_close(&runner);
+                free(model_buf);
                 return 1;
             }
         }
     }
+    free(model_buf);
 
     struct multibeam *mb = multi ? calloc(1, sizeof(*mb)) : NULL;
     if (multi && !mb) {
@@ -1571,7 +1615,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         if (multi) {
             multibeam_compute_all(mb, in_buf, frame_bytes, CAPTURE_PERIOD, beams, ch6_buf);
             for (int b = 0; b < 6; b++) {
-                agc_process_period(&agcs[b], beams[b], s16_buf, CAPTURE_PERIOD, 28.0f, 1, &sum_sq[b]);
+                agc_process_period(&agcs[b], beams[b], s16_buf, CAPTURE_PERIOD, 28.0f, 0, &sum_sq[b]);
                 int mean = mww_runner_feed(&extra_runners[b], s16_buf, CAPTURE_PERIOD);
                 if (mean >= 0) {
                     printf("WAKE %d beam=%d deg=%d\n", mean, b, (330 + 60 * b) % 360);
@@ -1582,7 +1626,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
                 }
             }
             if (triggered) break;
-            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 28.0f, 1, &sum_sq[6]);
+            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 28.0f, 0, &sum_sq[6]);
             int mean6 = mww_runner_feed(&runner, mono_buf, CAPTURE_PERIOD);
             if (mean6 >= 0) {
                 printf("WAKE %d beam=6 deg=-1\n", mean6);
@@ -1595,7 +1639,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
                 const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
                 ch6_buf[i] = bq_hpf_step(&hpf, extract_s24_3le_f(frame + (size_t)ch * 3u));
             }
-            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 28.0f, 1, &sum_sq[6]);
+            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 28.0f, 0, &sum_sq[6]);
             int mean = mww_runner_feed(&runner, mono_buf, CAPTURE_PERIOD);
             if (mean >= 0) {
                 printf("WAKE %d beam=%d deg=-1\n", mean, ch);
@@ -1660,19 +1704,29 @@ static int cmd_wake_test(const char *model_path, float cutoff, int window) {
     }
 
     int16_t buf[CAPTURE_PERIOD];
+    size_t carry = 0;
     while (g_running) {
-        ssize_t n = read_some(STDIN_FILENO, buf, sizeof(buf));
+        uint8_t *dst = ((uint8_t *)buf) + carry;
+        ssize_t n = read_some(STDIN_FILENO, dst, sizeof(buf) - carry);
         if (n <= 0) break;
-        size_t samples = (size_t)n / sizeof(int16_t);
-        if (samples == 0) continue;
-        int mean = mww_runner_feed(&runner, buf, samples);
-        if (mean >= 0) {
-            unsigned long ms = (unsigned long)((runner.samples * 1000ULL) / CAPTURE_RATE);
-            printf("WAKE %d at_ms=%lu\n", mean, ms);
-            fflush(stdout);
-            mww_runner_close(&runner);
-            return 0;
+        size_t total = carry + (size_t)n;
+        size_t samples = total / sizeof(int16_t);
+        size_t rem = total & 1u;
+        if (samples > 0) {
+            int mean = mww_runner_feed(&runner, buf, samples);
+            if (mean >= 0) {
+                unsigned long ms = (unsigned long)((runner.samples * 1000ULL) / CAPTURE_RATE);
+                printf("WAKE %d at_ms=%lu\n", mean, ms);
+                fflush(stdout);
+                mww_runner_close(&runner);
+                return 0;
+            }
         }
+        if (rem) {
+            uint8_t *raw = (uint8_t *)buf;
+            raw[0] = raw[total - 1u];
+        }
+        carry = rem;
     }
 
     printf("NO_WAKE max_mean=%d\n", runner.max_mean);

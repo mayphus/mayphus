@@ -177,11 +177,19 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
         }
         "tv-speak" => {
             let text = args.first().map(Val::as_str).unwrap_or_default();
-            let res = tv_post(&ctx.http, &ctx.tv_url, "/speak", json!({ "text": text })).await?;
+            let res = tv_post(
+                &ctx.http,
+                &ctx.tv_url,
+                &ctx.admin_token,
+                "/speak",
+                json!({ "text": text }),
+            )
+            .await?;
             Ok(Val::from_json(&res))
         }
         "tv-calm" => {
-            let res = tv_post(&ctx.http, &ctx.tv_url, "/audio/stop", json!({})).await?;
+            let res = tv_post(&ctx.http, &ctx.tv_url, &ctx.admin_token, "/audio/stop", json!({}))
+                .await?;
             Ok(Val::from_json(&res))
         }
         "remember" => {
@@ -191,8 +199,16 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
         }
         "search-memory" => {
             let q = args.first().map(Val::as_str).unwrap_or_default();
-            let msgs = ctx.store.search_messages(&q, 10)?;
-            Ok(Val::from_json(&json!(msgs)))
+            let mut combined: Vec<Value> = ctx
+                .store
+                .search_memories(&q, 10)?
+                .into_iter()
+                .map(|note| json!({ "source": "memory", "text": note }))
+                .collect();
+            for m in ctx.store.search_messages(&q, 10)? {
+                combined.push(json!(m));
+            }
+            Ok(Val::from_json(&Value::Array(combined)))
         }
         "ask" => {
             let prompt = args.first().map(Val::as_str).unwrap_or_default();

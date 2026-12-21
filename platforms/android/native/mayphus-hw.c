@@ -128,7 +128,8 @@ static void *led_thread_fn(void *arg) {
     if (t < pulse_until) {
       brightness = 255;
     } else {
-      double elapsed = (double)(t - started) / 1000.0;
+      uint64_t diff = (t >= started) ? (t - started) : 0;
+      double elapsed = (double)diff / 1000.0;
       switch (mode) {
         case LED_IDLE:
           brightness = 0;
@@ -422,7 +423,6 @@ static void set_grab_all(struct input_dev *devs, int count, bool grab) {
 static void on_signal(int sig) {
   (void)sig;
   g_running = 0;
-  pthread_cond_broadcast(&g_led_cv);
 }
 
 int main(void) {
@@ -514,6 +514,10 @@ int main(void) {
   for (int i = 0; i < dev_count; i++) {
     close(devs[i].fd);
   }
+
+  pthread_mutex_lock(&g_led_mu);
+  pthread_cond_broadcast(&g_led_cv);
+  pthread_mutex_unlock(&g_led_mu);
 
   pthread_join(led_tid, NULL);
   pthread_join(udp_tid, NULL);

@@ -1,8 +1,39 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static LED_RING_PATH: OnceLock<Option<String>> = OnceLock::new();
+static LED_PATH: OnceLock<Option<String>> = OnceLock::new();
+static DOA_LED_OFFSET: OnceLock<usize> = OnceLock::new();
+static LED_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+
+fn led_ring_path() -> Option<&'static str> {
+    LED_RING_PATH
+        .get_or_init(|| {
+            std::env::var("MAYPHUS_LED_RING_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+fn led_path() -> Option<&'static str> {
+    LED_PATH
+        .get_or_init(|| {
+            std::env::var("MAYPHUS_LED_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+fn led_notify() -> &'static Arc<tokio::sync::Notify> {
+    LED_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
 
 pub fn led_ring_volume_frame(vol: u8) -> String {
     let clamped = vol.min(100) as usize;
-    let lit = if clamped == 0 { 0 } else { (clamped * 12 + 99) / 100 };
+    let lit = if clamped == 0 { 0 } else { (clamped * 12).div_ceil(100) };
     let mut s = String::with_capacity(72);
     for i in 0..12 {
         if i < lit {
@@ -43,10 +74,12 @@ pub fn parse_doa_beam(line: &str) -> Option<u8> {
 }
 
 fn doa_led_center(beam: u8) -> usize {
-    let offset = std::env::var("MAYPHUS_DOA_LED_OFFSET")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(11);
+    let offset = *DOA_LED_OFFSET.get_or_init(|| {
+        std::env::var("MAYPHUS_DOA_LED_OFFSET")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(11)
+    });
     (offset + (beam as usize) * 2) % 12
 }
 
@@ -128,16 +161,23 @@ pub fn spawn_led_animator(
     overlay_until: Arc<Mutex<Option<tokio::time::Instant>>>,
     doa_beam: Arc<Mutex<Option<u8>>>,
 ) {
-    let has_ring = std::env::var("MAYPHUS_LED_RING_PATH")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    if !has_ring {
+    if led_ring_path().is_none() {
         return;
     }
+    let notify = led_notify().clone();
     tokio::spawn(async move {
         let mut tick: usize = 0;
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(85));
         loop {
+            let st = current_led
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "idle".into());
+            let beam = doa_beam.lock().ok().and_then(|g| *g);
+            if led_ring_animated_frame(&st, tick, beam).is_none() {
+                notify.notified().await;
+                continue;
+            }
             interval.tick().await;
             let in_overlay = overlay_until
                 .lock()
@@ -162,46 +202,33 @@ pub fn spawn_led_animator(
 }
 
 pub fn write_led_ring_frame(frame: &str) {
-    let Ok(dir) = std::env::var("MAYPHUS_LED_RING_PATH") else { return };
-    let dir = dir.trim();
-    if dir.is_empty() {
-        return;
-    }
+    let Some(dir) = led_ring_path() else { return };
     let _ = std::fs::write(std::path::Path::new(dir).join("frame"), frame);
 }
 
 pub fn init_led() {
-    if let Ok(dir) = std::env::var("MAYPHUS_LED_RING_PATH") {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            let base = std::path::Path::new(dir);
-            let _ = std::fs::write(base.join("boot_animation"), "0");
-            let _ = std::fs::write(base.join("led_current"), "2");
-            let _ = std::fs::write(base.join("frame"), led_ring_frame("idle"));
-            return;
-        }
+    if let Some(dir) = led_ring_path() {
+        let base = std::path::Path::new(dir);
+        let _ = std::fs::write(base.join("boot_animation"), "0");
+        let _ = std::fs::write(base.join("led_current"), "2");
+        let _ = std::fs::write(base.join("frame"), led_ring_frame("idle"));
+        return;
     }
     set_led("idle");
 }
 
 pub fn set_led(state: &str) {
-    if let Ok(dir) = std::env::var("MAYPHUS_LED_RING_PATH") {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            let _ = std::fs::write(std::path::Path::new(dir).join("frame"), led_ring_frame(state));
-            return;
-        }
-    }
-    let Ok(led_dir) = std::env::var("MAYPHUS_LED_PATH") else { return };
-    if led_dir.trim().is_empty() {
+    if let Some(dir) = led_ring_path() {
+        let _ = std::fs::write(std::path::Path::new(dir).join("frame"), led_ring_frame(state));
         return;
     }
+    let Some(dir) = led_path() else { return };
     let val = match state {
         "idle" => "0",
         "listening" | "speaking" => "255",
         _ => "64",
     };
-    let _ = std::fs::write(std::path::Path::new(led_dir.trim()).join("brightness"), val);
+    let _ = std::fs::write(std::path::Path::new(dir).join("brightness"), val);
 }
 
 pub fn update_led_state(current_led: &Arc<Mutex<String>>, state: &str) {
@@ -209,6 +236,7 @@ pub fn update_led_state(current_led: &Arc<Mutex<String>>, state: &str) {
         *g = state.to_string();
     }
     set_led(state);
+    led_notify().notify_one();
 }
 
 #[cfg(test)]

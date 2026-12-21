@@ -6,7 +6,8 @@ use crate::devices::{ha_call_service, ha_get_states};
 use crate::gemini::synthesize_gemini_tts_wav;
 use crate::mesh::{broadcast_brain_updated, handle_mesh_ws};
 use crate::node::{
-    extract_bearer, is_authorized, reload_brain, scm_ctx, unauthorized_response, AppState,
+    constant_time_eq, extract_bearer, is_authorized, reload_brain, scm_ctx, unauthorized_response,
+    AppState,
 };
 use crate::scm::{
     eval_scm_block_with_prog, eval_scm_string_with_prog, save_mayphus_scm, scm_rev_hash, Sexp, Val,
@@ -21,7 +22,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tracing::warn;
 
 #[derive(Deserialize)]
@@ -112,15 +116,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voice/stream", get(handle_voice_ws));
 
     #[cfg(feature = "jobs")]
-    let router = {
-        if let Ok(js) = crate::jobs::JobStore::open(&state.config.data_dir) {
-            let _ = js.recover_interrupted();
-        }
-        router
-            .route("/api/jobs", get(handle_jobs_list).post(handle_jobs_enqueue))
-            .route("/api/decisions", get(handle_decisions_list))
-            .route("/api/decisions/{id}", post(handle_decision_resolve))
-    };
+    let router = router
+        .route("/api/jobs", get(handle_jobs_list).post(handle_jobs_enqueue))
+        .route("/api/decisions", get(handle_decisions_list))
+        .route("/api/decisions/{id}", post(handle_decision_resolve));
 
     router.with_state(state)
 }
@@ -164,7 +163,7 @@ async fn handle_jobs_list(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    match crate::jobs::JobStore::open(&state.config.data_dir).and_then(|s| s.list_jobs(50)) {
+    match state.jobs.list_jobs(50) {
         Ok(jobs) => (StatusCode::OK, Json(json!({ "ok": true, "jobs": jobs }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
@@ -180,9 +179,7 @@ async fn handle_jobs_enqueue(
         return unauthorized_response();
     }
     let payload_str = req.payload.to_string();
-    match crate::jobs::JobStore::open(&state.config.data_dir)
-        .and_then(|s| s.enqueue_job(&req.title, &req.kind, &payload_str, req.max_attempts))
-    {
+    match state.jobs.enqueue_job(&req.title, &req.kind, &payload_str, req.max_attempts) {
         Ok(id) => (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
@@ -196,9 +193,7 @@ async fn handle_decisions_list(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    match crate::jobs::JobStore::open(&state.config.data_dir)
-        .and_then(|s| s.list_pending_decisions(50))
-    {
+    match state.jobs.list_pending_decisions(50) {
         Ok(decisions) => {
             (StatusCode::OK, Json(json!({ "ok": true, "decisions": decisions }))).into_response()
         }
@@ -216,9 +211,7 @@ async fn handle_decision_resolve(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    match crate::jobs::JobStore::open(&state.config.data_dir)
-        .and_then(|s| s.resolve_decision(id, req.approved, &req.answer))
-    {
+    match state.jobs.resolve_decision(id, req.approved, &req.answer) {
         Ok(job_id) => {
             (StatusCode::OK, Json(json!({ "ok": true, "jobId": job_id }))).into_response()
         }
@@ -247,17 +240,27 @@ async fn handle_rules(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "rules": rules }))
 }
 
-async fn handle_scm_read(State(state): State<AppState>) -> Json<Value> {
+async fn handle_scm_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     let brain = state.brain.read().await;
     let tools: Vec<String> = brain.program.tools.iter().map(|t| t.name.clone()).collect();
-    Json(json!({
-        "ok": true,
-        "rev": brain.rev,
-        "content": brain.effective_source,
-        "custom": brain.custom_source,
-        "tools": tools,
-        "memories": brain.program.memories,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "rev": brain.rev,
+            "content": brain.effective_source,
+            "custom": brain.custom_source,
+            "tools": tools,
+            "memories": brain.program.memories,
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_scm_write(
@@ -294,8 +297,18 @@ async fn handle_scm_eval(
     }
 }
 
-async fn handle_memory_read(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "content": state.store.read_memory() }))
+async fn handle_memory_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "content": state.store.read_memory() })),
+    )
+        .into_response()
 }
 
 async fn handle_memory_write(
@@ -362,7 +375,19 @@ async fn handle_enroll(
 }
 
 async fn handle_auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    let device_id = extract_bearer(&headers).and_then(|tok| state.store.verify_token(tok));
+    let token = extract_bearer(&headers);
+    if !state.config.admin_token.is_empty() {
+        if let Some(tok) = token {
+            if constant_time_eq(tok, &state.config.admin_token) {
+                return Json(json!({
+                    "authenticated": true,
+                    "role": "admin",
+                    "deviceId": Value::Null,
+                }));
+            }
+        }
+    }
+    let device_id = token.and_then(|tok| state.store.verify_token(tok));
     Json(json!({
         "authenticated": device_id.is_some(),
         "role": if device_id.is_some() { "device" } else { "public" },
@@ -419,37 +444,53 @@ fn schedule_key(interval_secs: u64, body: &[Sexp]) -> String {
 
 pub fn spawn_scm_scheduler(state: AppState) {
     tokio::spawn(async move {
-        let mut last_run: HashMap<String, u64> = HashMap::new();
-        let mut tick_secs: u64 = 0;
+        let mut last_run: HashMap<String, tokio::time::Instant> = HashMap::new();
+        let started_at = tokio::time::Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            tick_secs += 10;
             let prog = state.brain.read().await.program.clone();
             if prog.schedules.is_empty() {
+                last_run.clear();
                 continue;
             }
+            let now = tokio::time::Instant::now();
+            let mut active_keys = HashSet::with_capacity(prog.schedules.len());
             let ctx = scm_ctx(&state, state.config.allow_eval_shell);
             for sched in &prog.schedules {
                 let key = schedule_key(sched.interval_secs, &sched.body);
-                let prev = last_run.get(&key).copied().unwrap_or(0);
-                if tick_secs.saturating_sub(prev) >= sched.interval_secs {
-                    last_run.insert(key, tick_secs);
+                active_keys.insert(key.clone());
+                let prev = last_run.get(&key).copied().unwrap_or(started_at);
+                if now.saturating_duration_since(prev) >= Duration::from_secs(sched.interval_secs) {
+                    last_run.insert(key, now);
                     if let Err(err) = eval_scm_block_with_prog(&prog, &sched.body, &[], &ctx).await
                     {
                         warn!("scm schedule ({}s) failed: {err}", sched.interval_secs);
                     }
                 }
             }
+            last_run.retain(|k, _| active_keys.contains(k));
         }
     });
 }
 
-async fn handle_bus_tail(State(state): State<AppState>) -> Json<Value> {
+async fn handle_bus_tail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     let frames = state.store.tail_bus(40).unwrap_or_default();
-    Json(json!({ "ok": true, "frames": frames }))
+    (StatusCode::OK, Json(json!({ "ok": true, "frames": frames }))).into_response()
 }
 
-async fn handle_ha_states(State(state): State<AppState>) -> impl IntoResponse {
+async fn handle_ha_states(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     match ha_get_states(&state.http, &state.config.ha_url, &state.config.ha_token, None).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -482,8 +523,12 @@ async fn handle_ha_service(
 
 async fn handle_local_speak(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SpeakRequest>,
 ) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     match play_tts_locally_with_client(&state.http, &state.config, &req.text, req.voice.as_deref())
         .await
     {
@@ -492,38 +537,74 @@ async fn handle_local_speak(
     }
 }
 
-async fn handle_audio_stop() -> Json<Value> {
+async fn handle_audio_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     stop_local_audio().await;
-    Json(json!({ "ok": true }))
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
-async fn handle_media_play(Json(req): Json<MediaPlayRequest>) -> impl IntoResponse {
+async fn handle_media_play(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MediaPlayRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     match play_media_url(&req.url).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
-async fn handle_media_stop() -> Json<Value> {
+async fn handle_media_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     stop_local_media().await;
-    Json(json!({ "ok": true }))
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
-async fn handle_media_control(Json(req): Json<MediaControlRequest>) -> impl IntoResponse {
+async fn handle_media_control(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MediaControlRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     match mpv_control(&req.action).await {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
-async fn handle_media_status() -> Json<Value> {
-    Json(mpv_status().await)
+async fn handle_media_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    (StatusCode::OK, Json(mpv_status().await)).into_response()
 }
 
 async fn handle_tts(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<TtsRequest>,
 ) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     let voice = req.voice.as_deref().unwrap_or(&state.config.voice);
     match synthesize_gemini_tts_wav(
         &state.http,

@@ -55,12 +55,14 @@ pub async fn play_tts_locally_with_client(
         .await?
     } else if let Some(peer) = config.peers.first() {
         let base = peer.trim().trim_end_matches('/');
-        let res = client
+        let mut req = client
             .post(format!("{base}/api/voice/tts"))
-            .json(&json!({ "text": text }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+            .json(&json!({ "text": text }));
+        let tok = config.admin_token.trim();
+        if !tok.is_empty() {
+            req = req.bearer_auth(tok);
+        }
+        let res = req.send().await.map_err(|e| e.to_string())?;
         if !res.status().is_success() {
             return Err(format!("peer TTS HTTP {}", res.status()));
         }
@@ -84,9 +86,14 @@ pub async fn play_tts_locally_with_client(
     }
     .map_err(|e| e.to_string())?;
 
-    *ACTIVE_AUDIO_PID.lock().await = child.id();
+    let child_id = child.id();
+    *ACTIVE_AUDIO_PID.lock().await = child_id;
     let _ = child.wait().await;
-    *ACTIVE_AUDIO_PID.lock().await = None;
+    let mut guard = ACTIVE_AUDIO_PID.lock().await;
+    if *guard == child_id {
+        *guard = None;
+    }
+    drop(guard);
     let _ = tokio::fs::remove_file(&tmp).await;
     Ok(())
 }
@@ -124,7 +131,7 @@ pub async fn play_media_url(url: &str) -> Result<(), String> {
     let _ = tokio::fs::create_dir_all(&watch_dir).await;
     let ipc_arg = format!("--input-ipc-server={}", sock.display());
     let watch_arg = format!("--watch-later-directory={}", watch_dir.display());
-    let child = tokio::process::Command::new("mpv")
+    let mut child = tokio::process::Command::new("mpv")
         .args([
             "--fs",
             "--no-terminal",
@@ -135,8 +142,18 @@ pub async fn play_media_url(url: &str) -> Result<(), String> {
         ])
         .spawn()
         .map_err(|e| e.to_string())?;
-    *ACTIVE_MEDIA_PID.lock().await = child.id();
+    let pid = child.id();
+    *ACTIVE_MEDIA_PID.lock().await = pid;
     *ACTIVE_MEDIA_TITLE.lock().await = Some(url.to_string());
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        let mut guard = ACTIVE_MEDIA_PID.lock().await;
+        if *guard == pid {
+            *guard = None;
+            drop(guard);
+            *ACTIVE_MEDIA_TITLE.lock().await = None;
+        }
+    });
     Ok(())
 }
 
@@ -227,32 +244,91 @@ pub async fn mpv_control(action: &str) -> Result<Value, String> {
     }
 }
 
+pub async fn mpv_ipc_batch(commands: &[Value]) -> Result<Vec<Option<Value>>, String> {
+    if commands.is_empty() {
+        return Ok(vec![]);
+    }
+    let sock = mpv_socket_path();
+    let stream = tokio::time::timeout(Duration::from_millis(800), UnixStream::connect(&sock))
+        .await
+        .map_err(|_| "mpv IPC connect timed out".to_string())?
+        .map_err(|e| format!("mpv IPC unavailable: {e}"))?;
+
+    let (reader, mut writer) = stream.into_split();
+    let mut payload = String::new();
+    for (idx, cmd) in commands.iter().enumerate() {
+        let req_id = idx + 1;
+        payload.push_str(&json!({ "command": cmd, "request_id": req_id }).to_string());
+        payload.push('\n');
+    }
+    writer
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| format!("mpv IPC write: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("mpv IPC flush: {e}"))?;
+
+    let mut results: Vec<Option<Value>> = vec![None; commands.len()];
+    let mut remaining_count = commands.len();
+    let mut lines = BufReader::new(reader).lines();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    while remaining_count > 0 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(Ok(Some(line))) = tokio::time::timeout(remaining, lines.next_line()).await else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if let Some(rid) = val.get("request_id").and_then(|v| v.as_u64()) {
+                let idx = rid.saturating_sub(1) as usize;
+                if idx < results.len() && results[idx].is_none() && val.get("error").is_some() {
+                    if val.get("error").and_then(|v| v.as_str()) == Some("success") {
+                        results[idx] = Some(val);
+                    }
+                    remaining_count -= 1;
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
 pub async fn mpv_status() -> Value {
     let fallback_title = ACTIVE_MEDIA_TITLE.lock().await.clone().unwrap_or_default();
     let has_pid = ACTIVE_MEDIA_PID.lock().await.is_some();
     if !has_pid {
         return json!({ "active": false });
     }
-    let paused = mpv_ipc(json!(["get_property", "pause"])).await.ok();
-    if paused.is_none() {
+    let cmds = [
+        json!(["get_property", "pause"]),
+        json!(["get_property", "time-pos"]),
+        json!(["get_property", "duration"]),
+        json!(["get_property", "media-title"]),
+    ];
+    let Ok(results) = mpv_ipc_batch(&cmds).await else {
         return json!({ "active": false });
-    }
+    };
+    let Some(ref paused) = results[0] else {
+        return json!({ "active": false });
+    };
     let is_paused = paused
-        .and_then(|v| v.get("data").and_then(|d| d.as_bool()))
+        .get("data")
+        .and_then(|d| d.as_bool())
         .unwrap_or(false);
-    let time_sec = mpv_ipc(json!(["get_property", "time-pos"]))
-        .await
-        .ok()
+    let time_sec = results[1]
+        .as_ref()
         .and_then(|v| v.get("data").and_then(|d| d.as_f64()))
         .unwrap_or(0.0);
-    let duration_sec = mpv_ipc(json!(["get_property", "duration"]))
-        .await
-        .ok()
+    let duration_sec = results[2]
+        .as_ref()
         .and_then(|v| v.get("data").and_then(|d| d.as_f64()))
         .unwrap_or(0.0);
-    let title = mpv_ipc(json!(["get_property", "media-title"]))
-        .await
-        .ok()
+    let title = results[3]
+        .as_ref()
         .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(String::from))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback_title);

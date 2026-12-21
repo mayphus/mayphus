@@ -65,11 +65,13 @@ public final class SimpleWebSocket {
     }
 
     public void close() {
-        if (closed) return;
-        closed = true;
-        try {
-            if (out != null) sendRawFrame(0x8, new byte[0]);
-        } catch (Throwable ignored) {
+        synchronized (writeLock) {
+            if (closed) return;
+            try {
+                if (out != null) sendRawFrameLocked(0x8, new byte[0]);
+            } catch (Throwable ignored) {
+            }
+            closed = true;
         }
         try {
             if (socket != null) socket.close();
@@ -105,6 +107,7 @@ public final class SimpleWebSocket {
                 socket = plain;
             }
             socket.setTcpNoDelay(true);
+            socket.setSoTimeout(10_000);
 
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 16384);
             out = socket.getOutputStream();
@@ -154,6 +157,7 @@ public final class SimpleWebSocket {
                 throw new IOException("Invalid Sec-WebSocket-Accept");
             }
 
+            socket.setSoTimeout(0);
             listener.onOpen();
             readFrames(in);
         } catch (Throwable err) {
@@ -199,7 +203,7 @@ public final class SimpleWebSocket {
                 readFully(in, mask);
             }
 
-            if (len > 16 * 1024 * 1024) {
+            if (len < 0 || len > 16 * 1024 * 1024) {
                 throw new IOException("Frame too large: " + len);
             }
             byte[] payload = new byte[(int) len];
@@ -276,43 +280,48 @@ public final class SimpleWebSocket {
 
     private void sendRawFrame(int opcode, byte[] payload) throws IOException {
         synchronized (writeLock) {
-            if (out == null) return;
-            int len = payload.length;
-            byte[] header;
-            int offset;
-            if (len < 126) {
-                header = new byte[6];
-                header[1] = (byte) (0x80 | len);
-                offset = 2;
-            } else if (len <= 65535) {
-                header = new byte[8];
-                header[1] = (byte) (0x80 | 126);
-                header[2] = (byte) ((len >> 8) & 0xFF);
-                header[3] = (byte) (len & 0xFF);
-                offset = 4;
-            } else {
-                header = new byte[14];
-                header[1] = (byte) (0x80 | 127);
-                long l = len;
-                for (int i = 0; i < 8; i++) {
-                    header[2 + i] = (byte) ((l >> ((7 - i) * 8)) & 0xFF);
-                }
-                offset = 10;
-            }
-            header[0] = (byte) (0x80 | (opcode & 0x0F));
-
-            byte[] mask = new byte[4];
-            rng.nextBytes(mask);
-            System.arraycopy(mask, 0, header, offset, 4);
-
-            byte[] maskedPayload = new byte[len];
-            for (int i = 0; i < len; i++) {
-                maskedPayload[i] = (byte) (payload[i] ^ mask[i & 3]);
-            }
-            out.write(header);
-            if (len > 0) out.write(maskedPayload);
-            out.flush();
+            if (closed || out == null) return;
+            sendRawFrameLocked(opcode, payload);
         }
+    }
+
+    private void sendRawFrameLocked(int opcode, byte[] payload) throws IOException {
+        if (out == null) return;
+        int len = payload.length;
+        byte[] header;
+        int offset;
+        if (len < 126) {
+            header = new byte[6];
+            header[1] = (byte) (0x80 | len);
+            offset = 2;
+        } else if (len <= 65535) {
+            header = new byte[8];
+            header[1] = (byte) (0x80 | 126);
+            header[2] = (byte) ((len >> 8) & 0xFF);
+            header[3] = (byte) (len & 0xFF);
+            offset = 4;
+        } else {
+            header = new byte[14];
+            header[1] = (byte) (0x80 | 127);
+            long l = len;
+            for (int i = 0; i < 8; i++) {
+                header[2 + i] = (byte) ((l >> ((7 - i) * 8)) & 0xFF);
+            }
+            offset = 10;
+        }
+        header[0] = (byte) (0x80 | (opcode & 0x0F));
+
+        byte[] mask = new byte[4];
+        rng.nextBytes(mask);
+        System.arraycopy(mask, 0, header, offset, 4);
+
+        byte[] maskedPayload = new byte[len];
+        for (int i = 0; i < len; i++) {
+            maskedPayload[i] = (byte) (payload[i] ^ mask[i & 3]);
+        }
+        out.write(header);
+        if (len > 0) out.write(maskedPayload);
+        out.flush();
     }
 
     private static int readByte(InputStream in) throws IOException {

@@ -66,6 +66,10 @@ pub async fn ha_call_service(
     if ha_url.is_empty() || ha_token.is_empty() {
         return Err("Home Assistant is not configured (set MAYPHUS_HA_URL and MAYPHUS_HA_TOKEN)".into());
     }
+    let is_valid_ident = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !is_valid_ident(domain) || !is_valid_ident(service) {
+        return Err(format!("invalid Home Assistant domain/service: {domain}.{service}"));
+    }
     let mut body = serde_json::Map::new();
     if let Some(Value::Object(extra)) = data {
         for (k, v) in extra {
@@ -102,7 +106,7 @@ fn weather_code_label(code: i64) -> &'static str {
         61 | 63 | 65 => "Rain",
         66 | 67 => "Freezing rain",
         71 | 73 | 75 | 77 => "Snow",
-        80 | 81 | 82 => "Rain showers",
+        80..=82 => "Rain showers",
         85 | 86 => "Snow showers",
         95 | 96 | 99 => "Thunderstorm",
         _ => "Unknown",
@@ -114,12 +118,16 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
     if q.is_empty() {
         return Err("city is required".into());
     }
-    let geo: Value = client
+    let geo_resp = client
         .get("https://geocoding-api.open-meteo.com/v1/search")
         .query(&[("name", q), ("count", "1"), ("language", "en"), ("format", "json")])
         .send()
         .await
-        .map_err(|e| format!("weather geocode: {e}"))?
+        .map_err(|e| format!("weather geocode: {e}"))?;
+    if !geo_resp.status().is_success() {
+        return Err(format!("weather geocode HTTP {}", geo_resp.status()));
+    }
+    let geo: Value = geo_resp
         .json()
         .await
         .map_err(|e| format!("weather geocode json: {e}"))?;
@@ -131,7 +139,7 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
     let name = place.get("name").and_then(|v| v.as_str()).unwrap_or(q);
     let country = place.get("country").and_then(|v| v.as_str()).unwrap_or("");
 
-    let forecast: Value = client
+    let forecast_resp = client
         .get("https://api.open-meteo.com/v1/forecast")
         .query(&[
             ("latitude", lat.to_string()),
@@ -143,7 +151,11 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
         ])
         .send()
         .await
-        .map_err(|e| format!("weather forecast: {e}"))?
+        .map_err(|e| format!("weather forecast: {e}"))?;
+    if !forecast_resp.status().is_success() {
+        return Err(format!("weather forecast HTTP {}", forecast_resp.status()));
+    }
+    let forecast: Value = forecast_resp
         .json()
         .await
         .map_err(|e| format!("weather forecast json: {e}"))?;
@@ -184,18 +196,19 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
 pub async fn tv_post(
     client: &reqwest::Client,
     tv_url: &str,
+    auth_token: &str,
     path: &str,
     body: Value,
 ) -> Result<Value, String> {
     if tv_url.is_empty() {
         return Err("MAYPHUS_TV_URL is not configured".into());
     }
-    let res = client
-        .post(format!("{tv_url}{path}"))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut req = client.post(format!("{tv_url}{path}")).json(&body);
+    let tok = auth_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
     if !res.status().is_success() {
         return Err(format!("TV HTTP {}", res.status()));
     }

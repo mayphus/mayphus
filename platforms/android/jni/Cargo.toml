@@ -13,4 +13,3 @@ jni = "0.21"
 mayphus-core = { path = "../../../core", features = ["copilot"] }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }

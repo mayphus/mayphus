@@ -3,7 +3,7 @@ use crate::gemini::{
     DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{broadcast_brain_updated, call_peer_tool};
-use crate::node::{reload_brain, scm_ctx, ws_msg_to_json, AppState};
+use crate::node::{is_authorized, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json, AppState};
 use crate::scm::{
     build_voice_instructions_with_context, eval_scm_string_with_prog, eval_scm_tool_with_prog,
     format_local_time, push_scm_to_peer, save_mayphus_scm, scm_rev_hash, ScmTool,
@@ -13,6 +13,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
+    http::HeaderMap,
     response::IntoResponse,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -21,12 +22,28 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message as TgMessage};
 
-pub async fn handle_voice_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+pub async fn handle_voice_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
     ws.on_upgrade(|socket| voice_ws_loop(socket, state))
+        .into_response()
+}
+
+async fn sync_brain_to_peers(state: &AppState, rev: &str) {
+    broadcast_brain_updated(state, rev).await;
+    for peer in &state.config.peers {
+        let _ = push_scm_to_peer(&state.http, &state.config.data_dir, peer, &state.config.admin_token).await;
+    }
 }
 
 fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
@@ -284,28 +301,12 @@ async fn build_live_tools(
             }
             let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
             tool_owners.insert(name.to_string(), node_id.clone());
-            let mut params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
-            if let Some(obj) = params.as_object_mut() {
-                for prop in obj.values_mut() {
-                    if let Some(p) = prop.as_object_mut() {
-                        let is_array = p
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.eq_ignore_ascii_case("array"))
-                            .unwrap_or(false);
-                        if is_array && !p.contains_key("items") {
-                            p.insert("items".to_string(), json!({ "type": "string" }));
-                        }
-                    }
-                }
-            }
+            let raw_params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
+            let schema = normalize_tool_parameters_schema(raw_params);
             decls.push(json!({
                 "name": name,
                 "description": desc,
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": params
-                }
+                "parameters": schema
             }));
         }
     }
@@ -356,10 +357,7 @@ async fn execute_live_tool(
             match save_mayphus_scm(&state.config.data_dir, content) {
                 Ok(path) => {
                     let rev = reload_brain(state).await;
-                    broadcast_brain_updated(state, &rev).await;
-                    if let Some(peer) = state.config.peers.first() {
-                        let _ = push_scm_to_peer(&state.http, &state.config.data_dir, peer).await;
-                    }
+                    sync_brain_to_peers(state, &rev).await;
                     json!({ "ok": true, "path": path, "rev": rev })
                 }
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -395,6 +393,9 @@ async fn execute_live_tool(
             if id.is_empty() || trigger.is_empty() || action.is_empty() {
                 return json!({ "ok": false, "error": "id, trigger, and action are required" });
             }
+            if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return json!({ "ok": false, "error": "rule id must contain only ASCII letters, digits, '-' or '_'" });
+            }
             let trig_form = if trigger.starts_with('(') {
                 trigger.to_string()
             } else {
@@ -406,10 +407,7 @@ async fn execute_live_tool(
             match save_mayphus_scm(&state.config.data_dir, &updated) {
                 Ok(path) => {
                     let rev = reload_brain(state).await;
-                    broadcast_brain_updated(state, &rev).await;
-                    if let Some(peer) = state.config.peers.first() {
-                        let _ = push_scm_to_peer(&state.http, &state.config.data_dir, peer).await;
-                    }
+                    sync_brain_to_peers(state, &rev).await;
                     json!({ "ok": true, "id": id, "path": path, "rev": rev, "rule": rule_sexp })
                 }
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -425,10 +423,7 @@ async fn execute_live_tool(
             match save_mayphus_scm(&state.config.data_dir, &updated) {
                 Ok(path) => {
                     let rev = reload_brain(state).await;
-                    broadcast_brain_updated(state, &rev).await;
-                    if let Some(peer) = state.config.peers.first() {
-                        let _ = push_scm_to_peer(&state.http, &state.config.data_dir, peer).await;
-                    }
+                    sync_brain_to_peers(state, &rev).await;
                     json!({ "ok": true, "id": id, "path": path, "rev": rev })
                 }
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -445,7 +440,7 @@ async fn execute_live_tool(
         "copilot_trip" => {
             let dest = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
             let origin_arg = args.get("origin").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let live_gps = std::env::var("MAYPHUS_ORIGIN_LONLAT").unwrap_or_default();
+            let live_gps = crate::copilot::get_origin_lonlat();
             let use_live = origin_arg.is_empty()
                 || matches!(
                     origin_arg.to_ascii_lowercase().as_str(),
@@ -457,7 +452,7 @@ async fn execute_live_tool(
             } else {
                 origin_arg.to_string()
             };
-            let amap_key = std::env::var("MAYPHUS_AMAP_KEY").unwrap_or_default();
+            let amap_key = crate::copilot::get_amap_key();
             match crate::copilot::plan_trip(&state.http, &origin, dest, &amap_key).await {
                 Ok(r) => json!({ "ok": true, "result": r }),
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -465,8 +460,8 @@ async fn execute_live_tool(
         }
         #[cfg(feature = "copilot")]
         "get_location" => {
-            let origin = std::env::var("MAYPHUS_ORIGIN_LONLAT").unwrap_or_default();
-            let amap_key = std::env::var("MAYPHUS_AMAP_KEY").unwrap_or_default();
+            let origin = crate::copilot::get_origin_lonlat();
+            let amap_key = crate::copilot::get_amap_key();
             match crate::copilot::describe_location(&state.http, &origin, &amap_key).await {
                 Ok(r) => json!({ "ok": true, "result": r }),
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -474,7 +469,7 @@ async fn execute_live_tool(
         }
         #[cfg(feature = "copilot")]
         "copilot_status" => {
-            let origin = std::env::var("MAYPHUS_ORIGIN_LONLAT").unwrap_or_default();
+            let origin = crate::copilot::get_origin_lonlat();
             match crate::copilot::check_active_trip_status(&origin) {
                 Ok(r) => json!({ "ok": true, "result": r }),
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -503,14 +498,19 @@ async fn execute_live_tool(
 }
 
 async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
+    let mut started = false;
     while let Some(Ok(msg)) = client_ws.next().await {
         let Message::Text(txt) = msg else { continue };
         let Ok(frame) = serde_json::from_str::<Value>(&txt) else {
             continue;
         };
         if frame.get("type").and_then(|v| v.as_str()) == Some("start") {
+            started = true;
             break;
         }
+    }
+    if !started {
+        return;
     }
 
     if state.config.gemini_api_key.trim().is_empty() {
@@ -532,15 +532,29 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         "{DEFAULT_GEMINI_LIVE_WS}?key={}",
         state.config.gemini_api_key.trim()
     );
-    let gemini_ws = match connect_async(&url).await {
-        Ok((ws, _)) => ws,
-        Err(err) => {
+    let gemini_ws = match tokio::time::timeout(Duration::from_secs(15), connect_async(&url)).await {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(err)) => {
             let _ = client_ws
                 .send(Message::Text(
                     json!({
                         "type": "error",
                         "code": "gemini_connect_failed",
                         "message": format!("Failed to connect to Gemini Live: {err}")
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            return;
+        }
+        Err(_) => {
+            let _ = client_ws
+                .send(Message::Text(
+                    json!({
+                        "type": "error",
+                        "code": "gemini_connect_timeout",
+                        "message": "Timed out connecting to Gemini Live"
                     })
                     .to_string()
                     .into(),
@@ -561,10 +575,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let tz_offset_secs = std::env::var("MAYPHUS_TZ_OFFSET_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(28_800);
+    let tz_offset_secs = crate::config::tz_offset_secs();
     let local_time = format_local_time(now_secs, tz_offset_secs);
     let legacy_mem = std::fs::read_to_string(state.config.data_dir.join("MEMORY.md")).unwrap_or_default();
     let instructions = build_voice_instructions_with_context(
@@ -592,60 +603,77 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     }
 
     let mut setup_ok = false;
-    while let Some(msg) = g_rx.next().await {
-        match msg {
-            Ok(TgMessage::Close(frame)) => {
-                let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
-                let _ = client_ws
-                    .send(Message::Text(
-                        json!({
-                            "type": "error",
-                            "code": "gemini_closed",
-                            "message": format!("Gemini closed during setup: {reason}")
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await;
-                return;
-            }
-            Ok(other) => {
-                if let Some(ev) = ws_msg_to_json(&other) {
-                    if ev.get("setupComplete").is_some() {
-                        setup_ok = true;
-                        break;
-                    }
-                    if let Some(err) = ev.get("error") {
-                        let _ = client_ws
-                            .send(Message::Text(
-                                json!({
-                                    "type": "error",
-                                    "code": "gemini_setup_error",
-                                    "message": err.to_string()
-                                })
-                                .to_string()
-                                .into(),
-                            ))
-                            .await;
-                        return;
+    let setup_wait = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = g_rx.next().await {
+            match msg {
+                Ok(TgMessage::Close(frame)) => {
+                    let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                    let _ = client_ws
+                        .send(Message::Text(
+                            json!({
+                                "type": "error",
+                                "code": "gemini_closed",
+                                "message": format!("Gemini closed during setup: {reason}")
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    return;
+                }
+                Ok(other) => {
+                    if let Some(ev) = ws_msg_to_json(&other) {
+                        if ev.get("setupComplete").is_some() {
+                            setup_ok = true;
+                            break;
+                        }
+                        if let Some(err) = ev.get("error") {
+                            let _ = client_ws
+                                .send(Message::Text(
+                                    json!({
+                                        "type": "error",
+                                        "code": "gemini_setup_error",
+                                        "message": err.to_string()
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            return;
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                let _ = client_ws
-                    .send(Message::Text(
-                        json!({
-                            "type": "error",
-                            "code": "gemini_ws_error",
-                            "message": err.to_string()
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await;
-                return;
+                Err(err) => {
+                    let _ = client_ws
+                        .send(Message::Text(
+                            json!({
+                                "type": "error",
+                                "code": "gemini_ws_error",
+                                "message": err.to_string()
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    return;
+                }
             }
         }
+    })
+    .await;
+    if setup_wait.is_err() {
+        let _ = client_ws
+            .send(Message::Text(
+                json!({
+                    "type": "error",
+                    "code": "gemini_setup_timeout",
+                    "message": "Timed out waiting for Gemini Live setupComplete"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        return;
     }
     if !setup_ok {
         return;
@@ -684,15 +712,14 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         while let Some(Ok(msg)) = c_rx.next().await {
             match msg {
                 Message::Binary(pcm) => {
-                    let payload = json!({
-                        "realtimeInput": {
-                            "audio": {
-                                "mimeType": "audio/pcm;rate=16000",
-                                "data": B64.encode(&pcm),
-                            }
-                        }
-                    });
-                    if g_in_tx.send(payload.to_string()).is_err() {
+                    let b64 = B64.encode(&pcm);
+                    let mut payload = String::with_capacity(b64.len() + 80);
+                    payload.push_str(
+                        r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#,
+                    );
+                    payload.push_str(&b64);
+                    payload.push_str(r#""}}}"#);
+                    if g_in_tx.send(payload).is_err() {
                         break;
                     }
                 }
@@ -980,13 +1007,15 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         tracing::warn!("rejected self-evolution: candidate shrank too drastically");
                         return;
                     }
+                    // Guard against concurrent edits made while the LLM was running.
+                    if state_bg.brain.read().await.rev != current_rev {
+                        tracing::warn!("skipped self-evolution: mayphus.scm changed concurrently");
+                        return;
+                    }
                     match save_mayphus_scm(&state_bg.config.data_dir, &candidate) {
                         Ok(_) => {
                             let rev = reload_brain(&state_bg).await;
-                            broadcast_brain_updated(&state_bg, &rev).await;
-                            if let Some(peer) = state_bg.config.peers.first() {
-                                let _ = push_scm_to_peer(&state_bg.http, &state_bg.config.data_dir, peer).await;
-                            }
+                            sync_brain_to_peers(&state_bg, &rev).await;
                             tracing::info!("self-evolved mayphus.scm (rev={rev})");
                         }
                         Err(err) => {
@@ -1003,34 +1032,110 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     }
 }
 
+fn normalize_tool_parameters_schema(mut raw: Value) -> Value {
+    let is_json_schema = raw
+        .get("properties")
+        .map(|p| p.is_object())
+        .unwrap_or(false);
+    let mut schema = if is_json_schema {
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("type".to_string(), json!("OBJECT"));
+        }
+        raw
+    } else {
+        json!({
+            "type": "OBJECT",
+            "properties": raw
+        })
+    };
+    if let Some(props) = schema.get_mut("properties").and_then(|v| v.as_object_mut()) {
+        for prop in props.values_mut() {
+            if let Some(p) = prop.as_object_mut() {
+                let is_array = p
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("array"))
+                    .unwrap_or(false);
+                if is_array && !p.contains_key("items") {
+                    p.insert("items".to_string(), json!({ "type": "string" }));
+                }
+            }
+        }
+    }
+    schema
+}
+
 fn remove_rule_from_scm(source: &str, rule_id: &str) -> String {
     let prefix = format!("(rule {rule_id}");
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut in_comment = false;
     while i < bytes.len() {
+        let ch = source[i..].chars().next().unwrap();
+        if in_comment {
+            out.push(ch);
+            if ch == '\n' {
+                in_comment = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_str {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == ';' {
+            in_comment = true;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
         if source[i..].starts_with(&prefix) {
             let next = source[i + prefix.len()..].chars().next();
             if matches!(next, None | Some(' ' | '\t' | '\n' | '\r' | '(')) {
                 let mut depth = 0i32;
-                let mut in_str = false;
-                let mut esc = false;
+                let mut r_str = false;
+                let mut r_esc = false;
+                let mut r_comment = false;
                 let mut j = i;
                 while j < bytes.len() {
-                    let ch = bytes[j] as char;
-                    if in_str {
-                        if esc {
-                            esc = false;
-                        } else if ch == '\\' {
-                            esc = true;
-                        } else if ch == '"' {
-                            in_str = false;
+                    let b = bytes[j];
+                    if r_comment {
+                        if b == b'\n' {
+                            r_comment = false;
                         }
-                    } else if ch == '"' {
-                        in_str = true;
-                    } else if ch == '(' {
+                    } else if r_str {
+                        if r_esc {
+                            r_esc = false;
+                        } else if b == b'\\' {
+                            r_esc = true;
+                        } else if b == b'"' {
+                            r_str = false;
+                        }
+                    } else if b == b';' {
+                        r_comment = true;
+                    } else if b == b'"' {
+                        r_str = true;
+                    } else if b == b'(' {
                         depth += 1;
-                    } else if ch == ')' {
+                    } else if b == b')' {
                         depth -= 1;
                         if depth == 0 {
                             j += 1;
@@ -1046,7 +1151,6 @@ fn remove_rule_from_scm(source: &str, rule_id: &str) -> String {
                 continue;
             }
         }
-        let ch = source[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1107,5 +1211,39 @@ mod tests {
         let removed = remove_rule_from_scm(&replaced, "desk-lamp-sunrise");
         assert!(!removed.contains("desk-lamp-sunrise"));
         assert!(removed.contains("(fact city \"Hangzhou\")"));
+
+        // Comments and string literals mentioning the rule must stay untouched,
+        // and parens inside comments within a rule body must not confuse depth tracking.
+        let tricky = "; keep (rule foo \"doc\")\n(fact note \"mention (rule foo)\")\n(rule foo\n  (at sunrise) ; extra )\n  (do (ha-call \"light\" \"turn_on\" \"light.b\")))\n(fact after \"ok\")\n";
+        let cleaned = remove_rule_from_scm(tricky, "foo");
+        assert!(cleaned.contains("; keep (rule foo \"doc\")"));
+        assert!(cleaned.contains("(fact note \"mention (rule foo)\")"));
+        assert!(cleaned.contains("(fact after \"ok\")"));
+        assert!(!cleaned.contains("(at sunrise)"));
+    }
+
+    #[test]
+    fn normalizes_both_flat_and_full_json_tool_schemas() {
+        let flat = normalize_tool_parameters_schema(json!({
+            "items": { "type": "array" },
+            "title": { "type": "string" }
+        }));
+        assert_eq!(flat["type"], "OBJECT");
+        assert_eq!(flat["properties"]["items"]["items"]["type"], "string");
+        assert_eq!(flat["properties"]["title"]["type"], "string");
+
+        let full = normalize_tool_parameters_schema(json!({
+            "type": "object",
+            "properties": {
+                "state": { "type": "string" },
+                "items": { "type": "array" }
+            },
+            "required": ["state"]
+        }));
+        assert_eq!(full["type"], "OBJECT");
+        assert_eq!(full["required"], json!(["state"]));
+        assert_eq!(full["properties"]["state"]["type"], "string");
+        assert_eq!(full["properties"]["items"]["items"]["type"], "string");
+        assert!(full["properties"].get("properties").is_none());
     }
 }

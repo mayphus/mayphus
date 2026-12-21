@@ -1,6 +1,48 @@
 use crate::devices::fetch_weather;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::sync::{OnceLock, RwLock};
+
+static ORIGIN_LONLAT: OnceLock<RwLock<String>> = OnceLock::new();
+static AMAP_KEY: OnceLock<RwLock<String>> = OnceLock::new();
+
+pub fn set_origin_lonlat(val: &str) {
+    let slot = ORIGIN_LONLAT.get_or_init(|| RwLock::new(String::new()));
+    if let Ok(mut g) = slot.write() {
+        *g = val.trim().to_string();
+    }
+}
+
+pub fn get_origin_lonlat() -> String {
+    let cached = ORIGIN_LONLAT
+        .get_or_init(|| RwLock::new(String::new()))
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !cached.is_empty() {
+        return cached;
+    }
+    std::env::var("MAYPHUS_ORIGIN_LONLAT").unwrap_or_default()
+}
+
+pub fn set_amap_key(val: &str) {
+    let slot = AMAP_KEY.get_or_init(|| RwLock::new(String::new()));
+    if let Ok(mut g) = slot.write() {
+        *g = val.trim().to_string();
+    }
+}
+
+pub fn get_amap_key() -> String {
+    let cached = AMAP_KEY
+        .get_or_init(|| RwLock::new(String::new()))
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !cached.is_empty() {
+        return cached;
+    }
+    std::env::var("MAYPHUS_AMAP_KEY").unwrap_or_default()
+}
 
 pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let r = 6_371_000.0_f64;
@@ -127,12 +169,16 @@ async fn amap_geocode(
     if let Some(c) = city_hint.filter(|s| !s.trim().is_empty()) {
         q.push(("city", c.trim()));
     }
-    let body: Value = client
+    let resp = client
         .get("https://restapi.amap.com/v3/geocode/geo")
         .query(&q)
         .send()
         .await
-        .map_err(|e| format!("amap geocode: {e}"))?
+        .map_err(|e| format!("amap geocode: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("amap geocode HTTP {}", resp.status()));
+    }
+    let body: Value = resp
         .json()
         .await
         .map_err(|e| format!("amap geocode json: {e}"))?;
@@ -165,7 +211,7 @@ pub async fn plan_trip(
         let city_hint = amap_regeo_city(client, key, &orig_param).await;
         let (dlon, dlat) = amap_geocode(client, key, dest, city_hint.as_deref()).await?;
         let dest_param = format!("{dlon:.6},{dlat:.6}");
-        let resp: Value = client
+        let dir_resp = client
             .get("https://restapi.amap.com/v3/direction/driving")
             .query(&[
                 ("key", key),
@@ -176,7 +222,11 @@ pub async fn plan_trip(
             ])
             .send()
             .await
-            .map_err(|e| format!("amap direction: {e}"))?
+            .map_err(|e| format!("amap direction: {e}"))?;
+        if !dir_resp.status().is_success() {
+            return Err(format!("amap direction HTTP {}", dir_resp.status()));
+        }
+        let resp: Value = dir_resp
             .json()
             .await
             .map_err(|e| format!("amap direction json: {e}"))?;

@@ -129,8 +129,16 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
 
     writer.abort();
     if let Some(id) = peer_id {
-        state.peers.write().await.remove(&id);
-        state.peer_senders.write().await.remove(&id);
+        let mut senders = state.peer_senders.write().await;
+        if senders
+            .get(&id)
+            .map(|existing| existing.same_channel(&tx))
+            .unwrap_or(false)
+        {
+            senders.remove(&id);
+            drop(senders);
+            state.peers.write().await.remove(&id);
+        }
     }
 }
 
@@ -171,7 +179,8 @@ pub async fn run_peer_connectors(
                     Ok((ws, _)) => {
                         info!("connected to peer {target}");
                         if let Ok(Some(_rev)) =
-                            sync_scm_from_peer(&http, &cfg.data_dir, &peer_url).await
+                            sync_scm_from_peer(&http, &cfg.data_dir, &peer_url, &cfg.admin_token)
+                                .await
                         {
                             *brain.write().await = CompiledBrain::load(&cfg.data_dir);
                         }
@@ -220,9 +229,13 @@ pub async fn run_peer_connectors(
                                         frame.get("rev").and_then(|v| v.as_str()).unwrap_or("");
                                     let local_rev = brain.read().await.rev.clone();
                                     if !remote_rev.is_empty() && remote_rev != local_rev {
-                                        if let Ok(Some(_)) =
-                                            sync_scm_from_peer(&http, &cfg.data_dir, &peer_url)
-                                                .await
+                                        if let Ok(Some(_)) = sync_scm_from_peer(
+                                            &http,
+                                            &cfg.data_dir,
+                                            &peer_url,
+                                            &cfg.admin_token,
+                                        )
+                                        .await
                                         {
                                             *brain.write().await =
                                                 CompiledBrain::load(&cfg.data_dir);
@@ -246,12 +259,16 @@ pub async fn run_peer_connectors(
                                         .cloned()
                                         .unwrap_or_else(|| json!({}));
                                     if let Some(ref handler) = exec {
-                                        let res = handler(tool_name, args).await;
-                                        let reply = match res {
-                                            Ok(output) => json!({ "type": "tool.result", "callId": call_id, "ok": true, "output": output }),
-                                            Err(err) => json!({ "type": "tool.result", "callId": call_id, "ok": false, "error": err }),
-                                        };
-                                        let _ = out_tx.send(reply.to_string());
+                                        let handler = handler.clone();
+                                        let reply_tx = out_tx.clone();
+                                        tokio::spawn(async move {
+                                            let res = handler(tool_name, args).await;
+                                            let reply = match res {
+                                                Ok(output) => json!({ "type": "tool.result", "callId": call_id, "ok": true, "output": output }),
+                                                Err(err) => json!({ "type": "tool.result", "callId": call_id, "ok": false, "error": err }),
+                                            };
+                                            let _ = reply_tx.send(reply.to_string());
+                                        });
                                     }
                                 }
                                 _ => {}

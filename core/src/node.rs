@@ -25,6 +25,8 @@ pub type ToolExecutor = Arc<
 pub struct AppState {
     pub config: NodeConfig,
     pub store: Arc<NodeStore>,
+    #[cfg(feature = "jobs")]
+    pub jobs: Arc<crate::jobs::JobStore>,
     pub brain: Arc<RwLock<CompiledBrain>>,
     pub http: reqwest::Client,
     pub peers: Arc<RwLock<HashMap<String, Value>>>,
@@ -44,10 +46,24 @@ pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
         ha_url: state.config.ha_url.clone(),
         ha_token: state.config.ha_token.clone(),
         tv_url: state.config.tv_url.clone(),
+        admin_token: state.config.admin_token.clone(),
         allow_shell,
         http: state.http.clone(),
         store: state.store.clone(),
     }
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = if ab.len() == bb.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -66,7 +82,7 @@ pub fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(tok) = extract_bearer(headers) else {
         return false;
     };
-    tok == state.config.admin_token || state.store.verify_token(tok).is_some()
+    constant_time_eq(tok, &state.config.admin_token) || state.store.verify_token(tok).is_some()
 }
 
 pub fn unauthorized_response() -> Response {
@@ -112,6 +128,8 @@ mod tests {
         let state = AppState {
             config: cfg.clone(),
             store: store.clone(),
+            #[cfg(feature = "jobs")]
+            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
             brain: Arc::new(RwLock::new(CompiledBrain::load(&dir))),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),

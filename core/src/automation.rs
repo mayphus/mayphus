@@ -1,10 +1,19 @@
+use crate::config::{civil_date_time, tz_offset_secs};
 use crate::node::{scm_ctx, AppState};
 use crate::scm::{eval_scm_block_with_prog, RuleTrigger, ScmRule};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
+
+static IN_FLIGHT_RULES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn in_flight_rules() -> &'static Mutex<HashSet<String>> {
+    IN_FLIGHT_RULES.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 fn is_automation_leader(state: &AppState) -> bool {
     if state.config.ha_url.trim().is_empty() || state.config.ha_token.trim().is_empty() {
@@ -27,41 +36,25 @@ fn ha_ws_url(ha_url: &str) -> String {
     }
 }
 
-fn tz_offset_secs() -> i64 {
-    std::env::var("MAYPHUS_TZ_OFFSET_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(8 * 3600)
-}
-
 fn local_date_and_hhmm(tz_offset_secs: i64) -> (String, String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-        + tz_offset_secs;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+        .unwrap_or(0);
+    let (year, m, d, hour, minute, _) = civil_date_time(secs, tz_offset_secs);
     (format!("{year:04}-{m:02}-{d:02}"), format!("{hour:02}:{minute:02}"))
 }
 
 async fn fire_rule_once(state: &AppState, rule: &ScmRule, dedup_key: &str, reason: &str) {
     let kv_key = format!("rule:last_fired:{}", rule.id);
+    {
+        let mut guard = in_flight_rules().lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(kv_key.clone()) {
+            return;
+        }
+    }
     if state.store.kv_get(&kv_key).ok().flatten().as_deref() == Some(dedup_key) {
+        in_flight_rules().lock().unwrap_or_else(|e| e.into_inner()).remove(&kv_key);
         return;
     }
     let prog = state.brain.read().await.program.clone();
@@ -85,6 +78,7 @@ async fn fire_rule_once(state: &AppState, rule: &ScmRule, dedup_key: &str, reaso
             warn!("automation rule '{}' failed ({reason}): {err}", rule.id);
         }
     }
+    in_flight_rules().lock().unwrap_or_else(|e| e.into_inner()).remove(&kv_key);
 }
 
 async fn handle_state_changed(
@@ -151,6 +145,7 @@ async fn handle_state_changed(
 async fn run_ha_ws_loop(state: AppState) {
     let ws_url = ha_ws_url(&state.config.ha_url);
     loop {
+        let mut backoff_secs = 5u64;
         match connect_async(&ws_url).await {
             Ok((ws, _)) => {
                 info!("ha ws connected: {ws_url}");
@@ -182,7 +177,8 @@ async fn run_ha_ws_loop(state: AppState) {
                             info!("ha ws subscribed to state_changed");
                         }
                         "auth_invalid" => {
-                            warn!("ha ws auth_invalid; check MAYPHUS_HA_TOKEN");
+                            warn!("ha ws auth_invalid; check MAYPHUS_HA_TOKEN (retrying in 60s)");
+                            backoff_secs = 60;
                             break;
                         }
                         "event" if authed => {
@@ -191,20 +187,32 @@ async fn run_ha_ws_loop(state: AppState) {
                             let old_state = data.pointer("/old_state/state").and_then(|v| v.as_str()).unwrap_or("");
                             let new_state = data.pointer("/new_state/state").and_then(|v| v.as_str()).unwrap_or("");
                             if !entity_id.is_empty() && old_state != new_state {
-                                handle_state_changed(&state, entity_id, old_state, new_state).await;
+                                let state_bg = state.clone();
+                                let entity_owned = entity_id.to_string();
+                                let old_owned = old_state.to_string();
+                                let new_owned = new_state.to_string();
+                                tokio::spawn(async move {
+                                    handle_state_changed(
+                                        &state_bg,
+                                        &entity_owned,
+                                        &old_owned,
+                                        &new_owned,
+                                    )
+                                    .await;
+                                });
                             }
                         }
                         _ => {}
                     }
                 }
-                warn!("ha ws disconnected; reconnecting in 5s");
+                warn!("ha ws disconnected; reconnecting in {backoff_secs}s");
             }
             Err(err) => {
-                warn!("ha ws connect failed ({ws_url}): {err}; retrying in 10s");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                backoff_secs = 10;
+                warn!("ha ws connect failed ({ws_url}): {err}; retrying in {backoff_secs}s");
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
     }
 }
 

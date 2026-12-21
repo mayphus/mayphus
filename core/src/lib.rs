@@ -38,9 +38,17 @@ pub async fn run_node_with_tools(
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
+    #[cfg(feature = "jobs")]
+    let jobs = {
+        let js = Arc::new(jobs::JobStore::open(&config.data_dir)?);
+        let _ = js.recover_interrupted();
+        js
+    };
     let state = AppState {
         config: config.clone(),
         store,
+        #[cfg(feature = "jobs")]
+        jobs,
         brain,
         http,
         peers: Arc::new(RwLock::new(HashMap::new())),
