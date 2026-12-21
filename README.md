@@ -1,29 +1,31 @@
 # Mayphus
 
-A personal, ambient AI OS — **one small Rust core + a living Scheme brain** running across your own hardware.
+Building a calm, personal, ambient AI OS — **one small Rust core + a living Scheme brain** running across real hardware.
 
-## Philosophy
-- **Tiny Rust core (`core/`):** Gemini Live duplex voice, HTTP/WS mesh, SQLite memory, Home Assistant automations, and Cargo feature flags so each device only compiles what it needs.
+> *Quiet by default. Voice-first. Edge-autonomous. Screens stay dark until something matters.*
+
+## What lives here
+- **Tiny Rust core (`core/`):** Gemini Live duplex voice, HTTP/WS mesh, SQLite memory, Home Assistant automations, and Cargo feature flags so each device only compiles what it uses.
 - **Living `.scm` brain (`core/life.scm`, `~/.mayphus/mayphus.scm`):** rules, memory, prompts, and tools hot-reloaded across nodes without recompiling.
-- **Quiet, voice-first hardware:** no dashboards or bloat; screens stay dark/calm until an ephemeral card (`weather`, `nav`, alerts) matters.
+- **Thin hardware shells (`platforms/`):** plain C DSP/ALSA on Echo Dot 2, raw `javac` + `d8` headless APK on Android, and a single `mayphus-node` binary everywhere else.
 
 ## Layout
 ```
 core/                 mayphus-core + embedded life.scm ([features: copilot, jobs])
 platforms/
   node/               mayphus-node binary (hub, macbook, pi-tv, echo-dot)
-  android/            Mi 8: jni/ (.so) + thin Java shell + OLED cards + GPS
+  android/            Mi 8: jni/ (.so) + headless Java shell + OLED cards + GPS
   echo-dot/           Echo Dot 2: ARMv7 ALSA/AEC/wake C + Fire OS scripts
-ops/                  deploy, backup, systemd/avahi/nginx
+examples/             generic env & systemd templates
 ```
 
 ## Fleet
 | Device | Role | Features |
 |---|---|---|
-| Hub server | HA automations, durable queue | `jobs` |
-| Echo Dot 2 | Standalone speaker (Amazon daemons disabled) | minimal |
-| Xiaomi Mi 8 | Handheld voice + car copilot (Amap + GCJ-02) | `copilot` |
-| Pi TV | Wayland display + media + `/card` overlay | minimal |
+| Hub server | HA automations, durable job queue & decisions | `jobs` |
+| Echo Dot 2 | Standalone speaker (Amazon daemons disabled, 7-mic wake/AEC) | minimal |
+| Xiaomi Mi 8 | Handheld voice + car copilot (Amap + GCJ-02 + sticky nav card) | `copilot` |
+| Pi TV | Native Wayland display + media + local `/card` overlay | minimal |
 | MacBook | Dev/tool host (`mac_*` tools) | minimal |
 
 ## Quickstart
@@ -38,7 +40,11 @@ cargo run -p mayphus-node
 make build            # build core + node
 make test             # Rust, Android, and Echo Dot tests
 make deploy           # deploy hub node (with --features jobs)
-make deploy-android   # build & deploy Mi 8 (with --features copilot)
+make deploy-android   # build & deploy Android (with --features copilot)
 make deploy-echo-dot  # cross-build & deploy Echo Dot 2
 make deploy-tv        # cross-build & deploy Pi TV
 ```
+
+---
+
+MIT License · [github.com/mayphus/mayphus](https://github.com/mayphus/mayphus)
