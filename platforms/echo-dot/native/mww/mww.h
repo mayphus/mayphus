@@ -56,7 +56,7 @@ void mww_model_quantize(const struct mww_model *m, const uint16_t *features, int
 
 #define MWW_MODEL_MAX  (1 << 20)        /* the official models are 35-81 KB */
 #define MWW_MODELS_MAX 16               /* main.c lists at most this many wake words */
-#define MWW_CUTOFF_MIN 0.50f
+#define MWW_CUTOFF_MIN 0.35f
 #define MWW_CUTOFF_MAX 0.99f
 #define MWW_WINDOW_MIN 1
 #define MWW_WINDOW_MAX 20
