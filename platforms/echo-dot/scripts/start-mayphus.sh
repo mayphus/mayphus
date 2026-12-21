@@ -31,25 +31,26 @@ if [ "${1:-}" = "--watchdog" ]; then
     if [ "$(getprop init.svc.halo-regiond 2>/dev/null || true)" = "running" ]; then
       stop halo-regiond >/dev/null 2>&1 || true
     fi
-    # Periodic daily NTP resync (MT8163 has no RTC battery).
-    now_ts=$(date +%s 2>/dev/null || echo 0)
-    if [ -x "$BASE/mayphus-echo-audio" ] && [ $((now_ts - last_ntp)) -ge 86400 ] 2>/dev/null; then
-      if "$BASE/mayphus-echo-audio" sync-clock >/dev/null 2>&1; then
-        last_ntp=$(date +%s 2>/dev/null || echo "$now_ts")
+    wip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -n 1)
+    if [ -z "$wip" ]; then
+      wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconnect >/dev/null 2>&1 || true
+      dhcpcd -n wlan0 >/dev/null 2>&1 || true
+    else
+      # Retry NTP whenever the clock is still unset (e.g. cold boot before Wi-Fi), or daily.
+      cur_year=$(date -u +%Y 2>/dev/null || echo 2010)
+      now_ts=$(date +%s 2>/dev/null || echo 0)
+      if [ -x "$BASE/mayphus-echo-audio" ]; then
+        if [ "$cur_year" -lt 2024 ] 2>/dev/null || [ $((now_ts - last_ntp)) -ge 86400 ] 2>/dev/null; then
+          if "$BASE/mayphus-echo-audio" sync-clock >/dev/null 2>&1; then
+            last_ntp=$(date +%s 2>/dev/null || echo "$now_ts")
+          fi
+        fi
       fi
     fi
     if [ -f "$LOG_FILE" ]; then
       sz=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
       if [ "$sz" -gt 524288 ] 2>/dev/null; then
         tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv "${LOG_FILE}.tmp" "$LOG_FILE" 2>/dev/null || true
-      fi
-    fi
-    wip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -n 1)
-    if [ -z "$wip" ]; then
-      wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconnect >/dev/null 2>&1 || true
-      dhcpcd -n wlan0 >/dev/null 2>&1 || true
-      if [ -x "$BASE/mayphus-echo-audio" ]; then
-        "$BASE/mayphus-echo-audio" sync-clock >/dev/null 2>&1 || true
       fi
     fi
     npid=$(cat "$PID_FILE" 2>/dev/null || true)
