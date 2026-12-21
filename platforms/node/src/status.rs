@@ -195,6 +195,14 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
     }
     out.push_str(&counts);
     out.push('\n');
+    if health
+        .get("pendingDecisions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        > 0
+    {
+        out.push_str("  -> run 'mayphus decisions' to review pending approvals\n");
+    }
 
     let peers = nodes
         .get("peers")
@@ -560,6 +568,335 @@ pub fn run_eval_cli(proposal_path: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecisionsCmd {
+    List {
+        url: Option<String>,
+        json_mode: bool,
+    },
+    Review {
+        url: Option<String>,
+    },
+    Resolve {
+        id: i64,
+        approved: bool,
+        answer: String,
+        url: Option<String>,
+    },
+}
+
+const DECISIONS_USAGE: &str = "\
+Usage:
+  mayphus decisions [list] [--json] [--url URL] [URL]
+  mayphus decisions review [--url URL] [URL]
+  mayphus decisions approve <id> [NOTE...] [--url URL]
+  mayphus decisions reject <id> [REASON...] [--url URL]";
+
+fn extract_url_flags(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let mut rest = Vec::new();
+    let mut url: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--url" {
+            let Some(next) = args.get(i + 1) else {
+                return Err(format!("missing value for --url\n{DECISIONS_USAGE}"));
+            };
+            if url.is_some() {
+                return Err(format!("duplicate --url flag\n{DECISIONS_USAGE}"));
+            }
+            url = Some(next.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--url=") {
+            if val.is_empty() {
+                return Err(format!("empty value for --url\n{DECISIONS_USAGE}"));
+            }
+            if url.is_some() {
+                return Err(format!("duplicate --url flag\n{DECISIONS_USAGE}"));
+            }
+            url = Some(val.to_string());
+            i += 1;
+        } else {
+            rest.push(arg.clone());
+            i += 1;
+        }
+    }
+    Ok((rest, url))
+}
+
+fn parse_decisions_args(args: &[String]) -> Result<DecisionsCmd, String> {
+    let (rest, mut url) = extract_url_flags(args)?;
+    let Some(first) = rest.first().map(String::as_str) else {
+        return Ok(DecisionsCmd::List {
+            url,
+            json_mode: false,
+        });
+    };
+
+    match first {
+        "list" => {
+            let mut json_mode = false;
+            for arg in &rest[1..] {
+                if arg == "--json" {
+                    json_mode = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
+                } else if url.is_none() {
+                    url = Some(arg.clone());
+                } else {
+                    return Err(format!("unexpected argument: {arg}\n{DECISIONS_USAGE}"));
+                }
+            }
+            Ok(DecisionsCmd::List { url, json_mode })
+        }
+        "review" => {
+            for arg in &rest[1..] {
+                if arg.starts_with('-') {
+                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
+                } else if url.is_none() {
+                    url = Some(arg.clone());
+                } else {
+                    return Err(format!("unexpected argument: {arg}\n{DECISIONS_USAGE}"));
+                }
+            }
+            Ok(DecisionsCmd::Review { url })
+        }
+        "approve" | "reject" => {
+            let approved = first == "approve";
+            let Some(id_raw) = rest.get(1) else {
+                return Err(format!("missing decision id for '{first}'\n{DECISIONS_USAGE}"));
+            };
+            let id = id_raw
+                .parse::<i64>()
+                .map_err(|_| format!("invalid decision id '{id_raw}'\n{DECISIONS_USAGE}"))?;
+            let mut note_parts = Vec::new();
+            for arg in &rest[2..] {
+                if arg.starts_with('-') {
+                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
+                }
+                note_parts.push(arg.as_str());
+            }
+            let answer = if note_parts.is_empty() {
+                if approved {
+                    "approved via cli".to_string()
+                } else {
+                    "rejected via cli".to_string()
+                }
+            } else {
+                note_parts.join(" ")
+            };
+            Ok(DecisionsCmd::Resolve {
+                id,
+                approved,
+                answer,
+                url,
+            })
+        }
+        _ => {
+            let mut json_mode = false;
+            for arg in &rest {
+                if arg == "--json" {
+                    json_mode = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
+                } else if url.is_none() {
+                    url = Some(arg.clone());
+                } else {
+                    return Err(format!("unexpected argument: {arg}\n{DECISIONS_USAGE}"));
+                }
+            }
+            Ok(DecisionsCmd::List { url, json_mode })
+        }
+    }
+}
+
+fn format_single_decision(d: &Value, now_ms: i64) -> String {
+    let mut out = String::new();
+    let id = d.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let job_id = d.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
+    let age = format_age(d.get("createdAtMs").and_then(|v| v.as_i64()), now_ms);
+    let question = d.get("question").and_then(|v| v.as_str()).unwrap_or("");
+    out.push_str(&format!("Decision #{id}  (job #{job_id}, {age})\n"));
+    for line in question.lines() {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out
+}
+
+pub fn format_decisions_list(decisions: &[Value], now_ms: i64) -> String {
+    if decisions.is_empty() {
+        return "No pending decisions.\n".into();
+    }
+    let mut out = String::new();
+    for (i, d) in decisions.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format_single_decision(d, now_ms));
+    }
+    out.push_str("\nUse 'mayphus decisions review' or 'mayphus decisions approve|reject <id>'.\n");
+    out
+}
+
+async fn fetch_decisions(
+    client: &reqwest::Client,
+    base: &str,
+    tok: &str,
+) -> Result<Value, String> {
+    let mut req = client.get(format!("{base}/api/decisions"));
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {base}/api/decisions failed: {e}"))?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "GET {base}/api/decisions HTTP 404 (target node may not be built with --features jobs)"
+        ));
+    }
+    if !res.status().is_success() {
+        return Err(format!("GET {base}/api/decisions HTTP {}", res.status()));
+    }
+    res.json()
+        .await
+        .map_err(|e| format!("invalid /api/decisions JSON: {e}"))
+}
+
+async fn post_decision(
+    client: &reqwest::Client,
+    base: &str,
+    tok: &str,
+    id: i64,
+    approved: bool,
+    answer: &str,
+) -> Result<Value, String> {
+    let mut req = client
+        .post(format!("{base}/api/decisions/{id}"))
+        .json(&json!({ "approved": approved, "answer": answer }));
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("POST {base}/api/decisions/{id} failed: {e}"))?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "POST {base}/api/decisions/{id} HTTP 404 (target node may not be built with --features jobs)"
+        ));
+    }
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!(
+            "POST {base}/api/decisions/{id} HTTP {status}: {body}"
+        ));
+    }
+    res.json()
+        .await
+        .map_err(|e| format!("invalid /api/decisions/{id} JSON: {e}"))
+}
+
+pub async fn run_decisions_cli(args: &[String]) -> Result<(), String> {
+    use std::io::{self, BufRead, Write};
+
+    let cmd = parse_decisions_args(args)?;
+    let arg_url = match &cmd {
+        DecisionsCmd::List { url, .. }
+        | DecisionsCmd::Review { url }
+        | DecisionsCmd::Resolve { url, .. } => url.as_deref(),
+    };
+    let data_dir = default_data_dir();
+    let file_env = load_node_env_fallbacks(&data_dir);
+    let base = resolve_status_url(arg_url, &file_env);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
+
+    match cmd {
+        DecisionsCmd::List { json_mode, .. } => {
+            let body = fetch_decisions(&client, &base, &tok).await?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+            } else {
+                let list = body
+                    .get("decisions")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                print!("{}", format_decisions_list(list, now_ms()));
+            }
+        }
+        DecisionsCmd::Resolve {
+            id,
+            approved,
+            answer,
+            ..
+        } => {
+            let body = post_decision(&client, &base, &tok, id, approved, &answer).await?;
+            let job_id = body.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
+            let verb = if approved { "approved" } else { "rejected" };
+            println!("Decision #{id} {verb} (job #{job_id}).");
+        }
+        DecisionsCmd::Review { .. } => {
+            let body = fetch_decisions(&client, &base, &tok).await?;
+            let list = body
+                .get("decisions")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if list.is_empty() {
+                print!("No pending decisions.\n");
+                return Ok(());
+            }
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            for (idx, d) in list.iter().enumerate() {
+                if idx > 0 {
+                    println!();
+                }
+                let id = d.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                print!("{}", format_single_decision(d, now_ms()));
+                print!("Action for decision #{id} [a=approve / r=reject / s=skip / q=quit]: ");
+                io::stdout().flush().map_err(|e| format!("flush stdout: {e}"))?;
+                let mut line = String::new();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("read stdin: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                match line.trim().to_ascii_lowercase().as_str() {
+                    "a" | "approve" | "y" | "yes" => {
+                        let res = post_decision(&client, &base, &tok, id, true, "approved via cli")
+                            .await?;
+                        let job_id = res.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        println!("Decision #{id} approved (job #{job_id}).");
+                    }
+                    "r" | "reject" | "n" | "no" => {
+                        let res = post_decision(&client, &base, &tok, id, false, "rejected via cli")
+                            .await?;
+                        let job_id = res.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        println!("Decision #{id} rejected (job #{job_id}).");
+                    }
+                    "q" | "quit" => {
+                        println!("Stopped review.");
+                        break;
+                    }
+                    _ => {
+                        println!("Skipped decision #{id}.");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,12 +940,18 @@ mod tests {
         assert!(rendered.contains("brain: abcdef12"));
         assert!(rendered.contains("ha_ws: connected"));
         assert!(rendered.contains("pending_decisions: 1"));
+        assert!(rendered.contains("run 'mayphus decisions' to review pending approvals"));
         assert!(rendered.contains("sync"));
         assert!(rendered.contains("drift(99998888)"));
         assert!(rendered.contains("just now"));
         assert!(rendered.contains("2m ago"));
         assert!(rendered.contains("via http://pb62:9123"));
         assert!(rendered.contains("[ok] sunset-lamp"));
+
+        let mut no_pending = health.clone();
+        no_pending["pendingDecisions"] = json!(0);
+        let rendered_zero = format_fleet_status(&no_pending, &nodes, "http://pb62:9123", now);
+        assert!(!rendered_zero.contains("run 'mayphus decisions'"));
 
         let empty = format_fleet_status(&health, &json!({ "peers": [] }), "http://pb62:9123", now);
         assert!(empty.contains("Peers: (none connected)"));
@@ -669,5 +1012,75 @@ mod tests {
         assert!(rendered.contains("echo-dot"));
         assert!(rendered.contains("pi-tv"));
         assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi-tv").unwrap());
+    }
+
+    #[test]
+    fn parses_decisions_cli_args_and_formats_proposals() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_decisions_args(&s(&[])).unwrap(),
+            DecisionsCmd::List {
+                url: None,
+                json_mode: false,
+            }
+        );
+        assert_eq!(
+            parse_decisions_args(&s(&["--json", "http://pb62:9123"])).unwrap(),
+            DecisionsCmd::List {
+                url: Some("http://pb62:9123".into()),
+                json_mode: true,
+            }
+        );
+        assert_eq!(
+            parse_decisions_args(&s(&["list", "--url", "http://pb62:9123", "--json"])).unwrap(),
+            DecisionsCmd::List {
+                url: Some("http://pb62:9123".into()),
+                json_mode: true,
+            }
+        );
+        assert_eq!(
+            parse_decisions_args(&s(&["review", "http://pb62:9123"])).unwrap(),
+            DecisionsCmd::Review {
+                url: Some("http://pb62:9123".into()),
+            }
+        );
+        assert_eq!(
+            parse_decisions_args(&s(&["approve", "7", "looks", "good", "--url", "http://pb62:9123"])).unwrap(),
+            DecisionsCmd::Resolve {
+                id: 7,
+                approved: true,
+                answer: "looks good".into(),
+                url: Some("http://pb62:9123".into()),
+            }
+        );
+        assert_eq!(
+            parse_decisions_args(&s(&["reject", "8", "--url=http://pb62:9123"])).unwrap(),
+            DecisionsCmd::Resolve {
+                id: 8,
+                approved: false,
+                answer: "rejected via cli".into(),
+                url: Some("http://pb62:9123".into()),
+            }
+        );
+        assert!(parse_decisions_args(&s(&["approve", "not-a-number"])).is_err());
+        assert!(parse_decisions_args(&s(&["approve"])).is_err());
+        assert!(parse_decisions_args(&s(&["--bogus"])).is_err());
+        assert!(parse_decisions_args(&s(&["review", "--bogus"])).is_err());
+
+        let now = 1_700_000_060_000i64;
+        assert_eq!(format_decisions_list(&[], now), "No pending decisions.\n");
+        let list = vec![json!({
+            "id": 7,
+            "jobId": 42,
+            "question": "Approve mayphus.scm evolution #7 (require_decision)?\n(rule desk-lamp\n  (at sunset))",
+            "createdAtMs": now - 120_000
+        })];
+        let out = format_decisions_list(&list, now);
+        assert!(out.contains("Decision #7  (job #42, 2m ago)"));
+        assert!(out.contains("  Approve mayphus.scm evolution #7 (require_decision)?"));
+        assert!(out.contains("  (rule desk-lamp"));
+        assert!(out.contains("    (at sunset))"));
+        assert!(out.contains("mayphus decisions review"));
     }
 }

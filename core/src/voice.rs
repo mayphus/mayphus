@@ -767,6 +767,39 @@ async fn connect_and_setup_gemini(
     finish_gemini_setup(ws, model, voice, instructions, tool_decls, resumption_handle).await
 }
 
+#[cfg(feature = "jobs")]
+fn append_pending_decisions_context(
+    instructions: &mut String,
+    decisions: &[crate::jobs::DecisionRecord],
+) {
+    if decisions.is_empty() {
+        return;
+    }
+    instructions.push_str(&format!(
+        "\n\n## Pending Human Decisions ({})\n",
+        decisions.len()
+    ));
+    instructions.push_str(
+        "Handle the user's current request first. When natural, briefly mention that pending approval(s) are waiting; only read details or call `decision_resolve` if the user asks, or remind them they can also review via `mayphus decisions` in the CLI.\n",
+    );
+    for d in decisions {
+        let first_line = d
+            .question
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let mut summary: String = first_line.chars().take(160).collect();
+        if first_line.chars().count() > 160 {
+            summary.push_str("...");
+        }
+        instructions.push_str(&format!(
+            "- Decision #{} (job #{}): {}\n",
+            d.id, d.job_id, summary
+        ));
+    }
+}
+
 async fn build_initial_voice_context(
     state: &AppState,
 ) -> (
@@ -790,7 +823,8 @@ async fn build_initial_voice_context(
     let local_time = format_local_time(now_secs, tz_offset_secs);
     let legacy_mem =
         std::fs::read_to_string(state.config.data_dir.join("MEMORY.md")).unwrap_or_default();
-    let instructions = build_voice_instructions_with_context(
+    #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
+    let mut instructions = build_voice_instructions_with_context(
         &prog,
         &store_mems,
         &recent_msgs,
@@ -798,6 +832,11 @@ async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
+    #[cfg(feature = "jobs")]
+    {
+        let pending = state.jobs.list_pending_decisions(5).unwrap_or_default();
+        append_pending_decisions_context(&mut instructions, &pending);
+    }
     let scm_tools = Arc::new(prog.tools.clone());
     let (tool_decls, tool_owners_map) = build_live_tools(state, &scm_tools).await;
     (
@@ -1713,5 +1752,42 @@ mod tests {
         assert_eq!(total, 10);
         assert_eq!(buf.len(), 1);
         assert_eq!(buf[0], (6u8..16).collect::<Vec<_>>());
+    }
+
+    #[cfg(feature = "jobs")]
+    #[test]
+    fn appends_pending_decisions_context_safely() {
+        let mut base = "Base instructions".to_string();
+        append_pending_decisions_context(&mut base, &[]);
+        assert_eq!(base, "Base instructions");
+
+        let long_cn = "拟议规则：".to_string() + &"夜".repeat(200);
+        let decisions = vec![
+            crate::jobs::DecisionRecord {
+                id: 7,
+                job_id: 42,
+                question: format!("\n  {long_cn}\n(rule test (at sunrise))"),
+                status: "pending".into(),
+                answer: None,
+                created_at_ms: 0,
+                resolved_at_ms: None,
+            },
+            crate::jobs::DecisionRecord {
+                id: 8,
+                job_id: 43,
+                question: "Approve new reflex?".into(),
+                status: "pending".into(),
+                answer: None,
+                created_at_ms: 0,
+                resolved_at_ms: None,
+            },
+        ];
+        append_pending_decisions_context(&mut base, &decisions);
+        assert!(base.contains("## Pending Human Decisions (2)"));
+        assert!(base.contains("- Decision #7 (job #42): 拟议规则："));
+        assert!(base.contains("..."));
+        assert!(base.contains("- Decision #8 (job #43): Approve new reflex?"));
+        assert!(base.contains("mayphus decisions"));
+        assert!(base.contains("decision_resolve"));
     }
 }
