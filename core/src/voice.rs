@@ -841,6 +841,12 @@ async fn execute_live_tool(
     name: &str,
     args: &Value,
 ) -> Value {
+    if !state.brain.read().await.program.tool_allowed(name) {
+        return json!({
+            "ok": false,
+            "error": format!("tool '{name}' is disabled by active policy")
+        });
+    }
     match name {
         "scm_read" => {
             let brain = state.brain.read().await;
@@ -1315,7 +1321,13 @@ async fn build_initial_voice_context(
         append_pending_decisions_context(&mut instructions, &pending);
     }
     let scm_tools = Arc::new(prog.tools.clone());
-    let (tool_decls, tool_owners_map) = build_live_tools(state, &scm_tools).await;
+    let (mut tool_decls, tool_owners_map) = build_live_tools(state, &scm_tools).await;
+    tool_decls.retain(|decl| {
+        decl.get("name")
+            .and_then(|v| v.as_str())
+            .map(|name| prog.tool_allowed(name))
+            .unwrap_or(false)
+    });
     (
         Arc::new(prog),
         instructions,
@@ -2084,7 +2096,13 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 }
             }
 
-            if !state_bg.config.self_evolve {
+            let brain_allows_evolve = state_bg
+                .brain
+                .read()
+                .await
+                .program
+                .effective_self_evolve(state_bg.config.self_evolve);
+            if !brain_allows_evolve {
                 return;
             }
             match propose_scm_evolution(
@@ -2439,5 +2457,41 @@ mod tests {
         assert!(!should_restore_ducked_tv_from_status(&json!({
             "result": { "active": false, "playing": false }
         })));
+    }
+
+    #[tokio::test]
+    async fn execute_live_tool_rejects_disallowed_policy_tools() {
+        let dir = std::env::temp_dir().join(format!("mayphus-voice-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+        save_mayphus_scm(&dir, "(tools-deny scm_read)").expect("save scm");
+        let mut cfg = crate::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        let state = AppState {
+            config: cfg,
+            store,
+            #[cfg(feature = "jobs")]
+            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
+            brain: Arc::new(tokio::sync::RwLock::new(
+                crate::scm::CompiledBrain::load(&dir),
+            )),
+            http: reqwest::Client::new(),
+            peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(tokio::sync::RwLock::new(
+                crate::node::NodeDiagnostics::default(),
+            )),
+            local_tools: Arc::new(vec![]),
+            tool_executor: None,
+        };
+        let res = execute_live_tool(&state, &[], &HashMap::new(), "scm_read", &json!({})).await;
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
+        assert!(res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("disabled by active policy"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

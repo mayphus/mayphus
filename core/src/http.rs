@@ -321,6 +321,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     let mut payload = json!({
         "ok": true,
         "engine": "mayphus",
+        "profile": crate::scm::BUILD_PROFILE,
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "voice": state.config.voice,

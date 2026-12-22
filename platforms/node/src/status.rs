@@ -177,9 +177,15 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         "disconnected".to_string()
     };
 
+    let profile_badge = health
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(|s| format!("   profile: {s}"))
+        .unwrap_or_default();
     out.push_str(&format!("Mayphus Node: {node_id} ({base_url})\n"));
     out.push_str(&format!(
-        "  brain: {}   ha_ws: {ha_label}   voice_active: {voice_active}\n",
+        "  brain: {}{profile_badge}   ha_ws: {ha_label}   voice_active: {voice_active}\n",
         if hub_rev.is_empty() { "-" } else { short_rev(hub_rev) }
     ));
     let mut counts = format!("  memories: {memories}   auto_rules: {auto_rules}   gates: {gates}");
@@ -952,6 +958,17 @@ mod tests {
         no_pending["pendingDecisions"] = json!(0);
         let rendered_zero = format_fleet_status(&no_pending, &nodes, "http://pb62:9123", now);
         assert!(!rendered_zero.contains("run 'mayphus decisions'"));
+
+        let mut profiled = health.clone();
+        profiled["profile"] = json!("niece");
+        let rendered_profiled = format_fleet_status(&profiled, &nodes, "http://pb62:9123", now);
+        assert!(rendered_profiled.contains("brain: abcdef12   profile: niece"));
+
+        let mut default_profile = health.clone();
+        default_profile["profile"] = json!("default");
+        let rendered_default =
+            format_fleet_status(&default_profile, &nodes, "http://pb62:9123", now);
+        assert!(!rendered_default.contains("profile:"));
 
         let empty = format_fleet_status(&health, &json!({ "peers": [] }), "http://pb62:9123", now);
         assert!(empty.contains("Peers: (none connected)"));

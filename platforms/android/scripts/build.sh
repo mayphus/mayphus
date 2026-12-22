@@ -30,8 +30,10 @@ done
 echo "[android/build] compiling native mayphus-hw..."
 "$NDK_CC" -O2 -Wall -Wextra -pthread -lm "$ROOT_DIR/native/mayphus-hw.c" -o "$BUILD_DIR/mayphus-hw"
 
-echo "[android/build] compiling Rust libmayphus_core.so (arm64-v8a)..."
+MAYPHUS_PROFILE="${MAYPHUS_PROFILE:-default}"
+echo "[android/build] compiling Rust libmayphus_core.so (arm64-v8a, profile=$MAYPHUS_PROFILE)..."
 (cd "$RUST_DIR" && \
+  MAYPHUS_PROFILE="$MAYPHUS_PROFILE" \
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_CC" \
   CC_aarch64_linux_android="$NDK_CC" \
   AR_aarch64_linux_android="$NDK_AR" \

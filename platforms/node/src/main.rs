@@ -139,10 +139,20 @@ async fn main() {
                 #[cfg(feature = "browser")]
                 "browser",
             ];
-            if features.is_empty() {
-                println!("mayphus {}", env!("CARGO_PKG_VERSION"));
+            let profile = mayphus_core::scm::BUILD_PROFILE;
+            let profile_suffix = if profile != "default" && !profile.is_empty() {
+                format!(" [profile: {profile}]")
             } else {
-                println!("mayphus {} ({})", env!("CARGO_PKG_VERSION"), features.join(", "));
+                String::new()
+            };
+            if features.is_empty() {
+                println!("mayphus {}{profile_suffix}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!(
+                    "mayphus {} ({}){profile_suffix}",
+                    env!("CARGO_PKG_VERSION"),
+                    features.join(", ")
+                );
             }
             return;
         }

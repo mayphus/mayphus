@@ -2,8 +2,8 @@ use crate::config::{civil_date_time, tz_offset_secs};
 use crate::gemini::{call_text_llm, extract_scm_evolution, TextLlmConfig};
 use crate::node::{now_unix_ms, reload_brain, AppState};
 use crate::scm::{
-    check_output_gate, match_reflex, merge_scm_evolution, parse_program, parse_top_level_heads,
-    save_mayphus_scm, scm_rev_hash, ScmRsiPolicy, DEFAULT_MAYPHUS_SCM, DEFAULT_TOOLS_SCM,
+    check_output_gate, default_scm_source, match_reflex, merge_scm_evolution, parse_program,
+    parse_top_level_heads, save_mayphus_scm, scm_rev_hash, ScmRsiPolicy,
     IMMUTABLE_AUTO_APPLY_ALLOWLIST,
 };
 use crate::store::{EpisodeRecord, EvolutionRecord, NewEvolutionRecord};
@@ -92,7 +92,8 @@ pub fn evaluate_scm_candidate(
     let mut failures = Vec::new();
     let mut warnings = Vec::new();
 
-    let base_full = format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}\n\n{current_custom}");
+    let defaults = default_scm_source();
+    let base_full = format!("{defaults}\n\n{current_custom}");
     let base_prog = parse_program(&base_full);
     let policy = &base_prog.rsi;
 
@@ -145,7 +146,7 @@ pub fn evaluate_scm_candidate(
     };
 
     let merged_rev = scm_rev_hash(&merged);
-    let cand_full = format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}\n\n{merged}");
+    let cand_full = format!("{defaults}\n\n{merged}");
     let cand_prog = parse_program(&cand_full);
 
     // SAVER Layer 0 Safety Floor Gate Invariants.
@@ -422,7 +423,7 @@ fn format_archive_feedback(history: &[EvolutionRecord]) -> String {
 pub async fn run_reflection_cycle(state: &AppState, force: bool) -> Result<Value, String> {
     let _ = check_and_rollback_if_regressed(state).await;
 
-    let (current_custom, evolve_prompt, policy) = {
+    let (current_custom, evolve_prompt, policy, self_evolve_allowed) = {
         let brain = state.brain.read().await;
         let ep = brain
             .program
@@ -432,8 +433,19 @@ pub async fn run_reflection_cycle(state: &AppState, force: bool) -> Result<Value
             .unwrap_or_else(|| {
                 "Analyze execution traces, tool errors, user interruptions, and past evolution outcomes. Propose ONLY minimal surgical top-level Scheme updates or reply NO_CHANGE.".into()
             });
-        (brain.custom_source.clone(), ep, brain.program.rsi.clone())
+        let allowed = brain
+            .program
+            .effective_self_evolve(state.config.self_evolve);
+        (
+            brain.custom_source.clone(),
+            ep,
+            brain.program.rsi.clone(),
+            allowed,
+        )
     };
+    if !force && !self_evolve_allowed {
+        return Ok(json!({ "ok": true, "status": "disabled" }));
+    }
 
     let now = now_unix_ms();
     if !force {
@@ -522,8 +534,14 @@ pub async fn run_reflection_cycle(state: &AppState, force: bool) -> Result<Value
     apply_or_stage_evolution(state, &trigger, &proposal, &report, baseline_friction).await
 }
 
-fn is_rsi_scheduler_enabled(state: &AppState) -> bool {
-    if !state.config.self_evolve {
+async fn is_rsi_scheduler_enabled(state: &AppState) -> bool {
+    let allowed = state
+        .brain
+        .read()
+        .await
+        .program
+        .effective_self_evolve(state.config.self_evolve);
+    if !allowed {
         return false;
     }
     if let Ok(raw) = std::env::var("MAYPHUS_RSI_SCHEDULER") {
@@ -542,7 +560,7 @@ pub fn spawn_rsi_scheduler(state: AppState) {
         loop {
             interval.tick().await;
             let _ = check_and_rollback_if_regressed(&state).await;
-            if !is_rsi_scheduler_enabled(&state) {
+            if !is_rsi_scheduler_enabled(&state).await {
                 continue;
             }
             let policy = state.brain.read().await.program.rsi.clone();
@@ -641,6 +659,45 @@ mod tests {
         let r_bad_syntax = evaluate_scm_candidate("", "(prompt voice", &[]);
         assert!(!r_bad_syntax.passed);
         assert!(!r_bad_syntax.syntax_ok);
+
+        // Policy tampering proposals -> rejected.
+        for form in [
+            "(tools-allow weather)",
+            "(tools-deny scm_save)",
+            "(self-evolve true)",
+        ] {
+            let r_policy = evaluate_scm_candidate("", form, &[]);
+            assert!(!r_policy.passed, "expected rejection for {form}");
+            assert_eq!(r_policy.layer, ProposalLayer::Rejected, "form={form}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reflection_respects_brain_self_evolve_false() {
+        let dir = std::env::temp_dir().join(format!("mayphus-rsi-disabled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).expect("store"));
+        save_mayphus_scm(&dir, "(self-evolve false)\n").expect("save");
+        let mut cfg = NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.self_evolve = true;
+        let state = AppState {
+            config: cfg,
+            store,
+            #[cfg(feature = "jobs")]
+            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
+            brain: Arc::new(RwLock::new(CompiledBrain::load(&dir))),
+            http: reqwest::Client::new(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+            local_tools: Arc::new(vec![]),
+            tool_executor: None,
+        };
+        let res = run_reflection_cycle(&state, false).await.expect("reflect");
+        assert_eq!(res.get("status").and_then(|v| v.as_str()), Some("disabled"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

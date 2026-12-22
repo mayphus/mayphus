@@ -119,6 +119,9 @@ pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
     let peer_caller: PeerToolCaller = Arc::new(move |node_opt, tool, args| {
         let st = state_for_peer.clone();
         Box::pin(async move {
+            if !st.brain.read().await.program.tool_allowed(&tool) {
+                return Err(format!("tool '{tool}' is disabled by active policy"));
+            }
             let target = match node_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(n) => n.to_string(),
                 None => crate::mesh::find_tool_owner(&st, &tool)

@@ -15,6 +15,8 @@ use std::sync::Arc;
 use crate::store::NodeStore;
 
 pub const DEFAULT_MAYPHUS_SCM: &str = include_str!("../../life.scm");
+pub const BUILD_PROFILE: &str = env!("MAYPHUS_BUILD_PROFILE");
+pub const BUILD_PROFILE_SCM: &str = include_str!(concat!(env!("OUT_DIR"), "/build_profile.scm"));
 
 pub const DEFAULT_TOOLS_SCM: &str = r#"
 (tool memory_write "Save a durable fact or preference into synced Mayphus memory." (params (note "Concise fact to remember"))
@@ -157,8 +159,26 @@ pub struct ScmProgram {
     pub reflexes: Vec<ScmReflex>,
     pub rsi: ScmRsiPolicy,
     pub quiet_hours: Option<(u16, u16)>,
+    pub tools_allow: Option<Vec<String>>,
+    pub tools_deny: Vec<String>,
+    pub self_evolve: Option<bool>,
     pub defs: Vec<Sexp>,
     pub raw_source: String,
+}
+
+impl ScmProgram {
+    pub fn tool_allowed(&self, name: &str) -> bool {
+        if let Some(allow) = &self.tools_allow {
+            if !allow.iter().any(|t| t == name) {
+                return false;
+            }
+        }
+        !self.tools_deny.iter().any(|t| t == name)
+    }
+
+    pub fn effective_self_evolve(&self, config_enabled: bool) -> bool {
+        config_enabled && self.self_evolve.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -169,11 +189,19 @@ pub struct CompiledBrain {
     pub program: ScmProgram,
 }
 
+pub fn default_scm_source() -> String {
+    if BUILD_PROFILE_SCM.trim().is_empty() {
+        format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}")
+    } else {
+        format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}\n\n{BUILD_PROFILE_SCM}")
+    }
+}
+
 impl CompiledBrain {
     pub fn load(data_dir: &Path) -> Self {
         let custom_source = read_custom_scm_source(data_dir);
         let rev = scm_rev_hash(&custom_source);
-        let defaults = format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}");
+        let defaults = default_scm_source();
         let mut program = parse_program(&defaults);
         let effective_source = if !custom_source.trim().is_empty() {
             match parse_sexp(&custom_source) {
@@ -385,11 +413,12 @@ pub fn read_custom_scm_source(data_dir: &Path) -> String {
 }
 
 pub fn read_effective_scm_source(data_dir: &Path) -> String {
+    let defaults = default_scm_source();
     let custom = read_custom_scm_source(data_dir);
     if !custom.trim().is_empty() {
-        return format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}\n\n{custom}");
+        return format!("{defaults}\n\n{custom}");
     }
-    format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}")
+    defaults
 }
 
 pub fn load_program(data_dir: &Path) -> ScmProgram {
@@ -693,6 +722,62 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
                 };
                 if !val_str.is_empty() {
                     prog.facts.insert(key.clone(), val_str);
+                }
+            }
+        }
+        "tools-allow" => {
+            let mut allow = Vec::new();
+            for item in &items[1..] {
+                match item {
+                    Sexp::Atom(s) | Sexp::Str(s) if !s.trim().is_empty() => {
+                        allow.push(s.trim().to_string());
+                    }
+                    Sexp::List(sub) => {
+                        for inner in sub {
+                            if let Sexp::Atom(s) | Sexp::Str(s) = inner {
+                                if !s.trim().is_empty() {
+                                    allow.push(s.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            prog.tools_allow = Some(allow);
+        }
+        "tools-deny" => {
+            for item in &items[1..] {
+                match item {
+                    Sexp::Atom(s) | Sexp::Str(s) if !s.trim().is_empty() => {
+                        let name = s.trim().to_string();
+                        if !prog.tools_deny.contains(&name) {
+                            prog.tools_deny.push(name);
+                        }
+                    }
+                    Sexp::List(sub) => {
+                        for inner in sub {
+                            if let Sexp::Atom(s) | Sexp::Str(s) = inner {
+                                let name = s.trim().to_string();
+                                if !name.is_empty() && !prog.tools_deny.contains(&name) {
+                                    prog.tools_deny.push(name);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "self-evolve" => {
+            if let [_, val] = items.as_slice() {
+                match val {
+                    Sexp::Atom(s) | Sexp::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "#t" | "1" | "yes" => prog.self_evolve = Some(true),
+                        "false" | "#f" | "0" | "no" => prog.self_evolve = Some(false),
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
         }
@@ -2587,5 +2672,137 @@ mod tests {
             }
             other => panic!("expected MergedAndPush, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_profile_policy_parsing_and_tool_filtering() {
+        assert!(!BUILD_PROFILE.trim().is_empty());
+
+        let allow_prog = parse_program(
+            r#"
+            (tools-allow weather tv_play end_session)
+            (tools-deny tv_play)
+            (self-evolve false)
+            "#,
+        );
+        assert!(allow_prog.tool_allowed("weather"));
+        assert!(allow_prog.tool_allowed("end_session"));
+        assert!(!allow_prog.tool_allowed("tv_play"));
+        assert!(!allow_prog.tool_allowed("scm_save"));
+        assert!(!allow_prog.effective_self_evolve(true));
+
+        let deny_prog = parse_program("(tools-deny scm_save scm_eval)");
+        assert!(deny_prog.tool_allowed("weather"));
+        assert!(!deny_prog.tool_allowed("scm_save"));
+        assert!(deny_prog.effective_self_evolve(true));
+        assert!(!deny_prog.effective_self_evolve(false));
+    }
+
+    #[test]
+    fn all_repo_profiles_parse_keep_safety_gates_and_reference_known_tools() {
+        let known_tools = [
+            "memory_write",
+            "memory_search",
+            "memory_forget",
+            "ha_states",
+            "ha_service",
+            "weather",
+            "scm_read",
+            "scm_save",
+            "scm_eval",
+            "peer_list",
+            "rule_list",
+            "rule_add",
+            "rule_remove",
+            "web_search",
+            "web_fetch",
+            "end_session",
+            "job_enqueue",
+            "job_list",
+            "decision_resolve",
+            "copilot_trip",
+            "get_location",
+            "copilot_status",
+            "copilot_stop",
+            "shell_exec",
+            "file_read",
+            "file_write",
+            "tv_speak",
+            "tv_calm",
+            "tv_play",
+            "tv_library",
+            "tv_next",
+            "tv_stop",
+            "tv_play_pause",
+            "tv_pause",
+            "tv_resume",
+            "tv_mute",
+            "tv_volume_up",
+            "tv_volume_down",
+            "tv_status",
+            "tv_show_card",
+            "tv_clear_card",
+            "echo_led",
+            "echo_tone",
+            "browser_open",
+            "browser_snapshot",
+            "browser_act",
+            "browser_close",
+        ];
+
+        let profiles_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("profiles");
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&profiles_dir).expect("read profiles dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("scm") {
+                continue;
+            }
+            count += 1;
+            let profile_src = std::fs::read_to_string(&path).expect("read profile file");
+            parse_sexp(&profile_src)
+                .unwrap_or_else(|e| panic!("profile {} failed to parse: {e}", path.display()));
+            let combined = format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}\n\n{profile_src}");
+            let prog = parse_program(&combined);
+
+            let on_call_urgent = check_output_gate(&prog, "speaker", "urgent", 14 * 60, true);
+            assert!(
+                !on_call_urgent.allowed && on_call_urgent.reason.as_deref() == Some("phone_call_active"),
+                "profile {} broke phone_call_active gate: {on_call_urgent:?}",
+                path.display()
+            );
+            let night_normal = check_output_gate(&prog, "speaker", "normal", 23 * 60 + 30, false);
+            assert!(
+                !night_normal.allowed && night_normal.reason.as_deref() == Some("quiet_hours"),
+                "profile {} broke quiet_hours gate: {night_normal:?}",
+                path.display()
+            );
+            let night_urgent = check_output_gate(&prog, "speaker", "urgent", 2 * 60, false);
+            assert!(
+                night_urgent.allowed,
+                "profile {} blocked urgent night output: {night_urgent:?}",
+                path.display()
+            );
+
+            if let Some(allow) = &prog.tools_allow {
+                for tool in allow {
+                    assert!(
+                        known_tools.contains(&tool.as_str()),
+                        "profile {} references unknown tool in tools-allow: {tool}",
+                        path.display()
+                    );
+                }
+            }
+            for tool in &prog.tools_deny {
+                assert!(
+                    known_tools.contains(&tool.as_str()),
+                    "profile {} references unknown tool in tools-deny: {tool}",
+                    path.display()
+                );
+            }
+        }
+        assert!(count > 0, "expected at least one profile in profiles/");
     }
 }
