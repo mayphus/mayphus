@@ -259,8 +259,8 @@ pub fn build_timer_surface(
             "btn_snooze",
             "Snooze 5m",
             "primary",
-            "timer_snooze",
-            json!({ "query": rec.id, "minutes": 5 }),
+            "timer",
+            json!({ "action": "snooze", "query": rec.id, "minutes": 5 }),
         ));
         components.push(comp_button(
             "btn_dismiss",
@@ -275,8 +275,8 @@ pub fn build_timer_surface(
             "btn_cancel",
             "Cancel",
             "danger",
-            "timer_cancel",
-            json!({ "query": rec.id }),
+            "timer",
+            json!({ "action": "cancel", "query": rec.id }),
         ));
         components.push(comp_button(
             "btn_dismiss",
@@ -484,52 +484,49 @@ pub fn build_notice_surface(
 pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) -> Value {
     match name.trim() {
         "dismiss" => json!({ "ok": true, "clearCard": true }),
-        "timer_snooze" => {
-            if !state.brain.read().await.program.tool_allowed("timer_snooze") {
-                return json!({ "ok": false, "error": "tool 'timer_snooze' is disabled by active policy" });
+        "timer" => {
+            if !state.brain.read().await.program.tool_allowed("timer") {
+                return json!({ "ok": false, "error": "tool 'timer' is disabled by active policy" });
             }
+            let op = context.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
             let query = context
                 .get("query")
                 .or_else(|| context.get("timerId"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let minutes = context
-                .get("minutes")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or(5);
-            match state.store.snooze_timer(query, minutes) {
-                Ok(Some(timer)) => {
-                    let st_bg = state.clone();
-                    tokio::spawn(async move {
-                        crate::mesh::broadcast_and_sync_timers(st_bg).await;
-                    });
-                    let card = build_timer_surface(&timer, now_unix_ms(), tz_offset_secs(), false);
-                    json!({ "ok": true, "timer": timer, "card": card })
-                }
-                Ok(None) => json!({ "ok": false, "error": "no matching timer to snooze" }),
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        "timer_cancel" => {
-            if !state.brain.read().await.program.tool_allowed("timer_cancel") {
-                return json!({ "ok": false, "error": "tool 'timer_cancel' is disabled by active policy" });
-            }
-            let query = context
-                .get("query")
-                .or_else(|| context.get("timerId"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            match state.store.cancel_timers(query) {
-                Ok(cancelled) => {
-                    if !cancelled.is_empty() {
-                        let st_bg = state.clone();
-                        tokio::spawn(async move {
-                            crate::mesh::broadcast_and_sync_timers(st_bg).await;
-                        });
+            match op {
+                "snooze" => {
+                    let minutes = context
+                        .get("minutes")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(5);
+                    match state.store.snooze_timer(query, minutes) {
+                        Ok(Some(timer)) => {
+                            let st_bg = state.clone();
+                            tokio::spawn(async move {
+                                crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                            });
+                            let card =
+                                build_timer_surface(&timer, now_unix_ms(), tz_offset_secs(), false);
+                            json!({ "ok": true, "timer": timer, "card": card })
+                        }
+                        Ok(None) => json!({ "ok": false, "error": "no matching timer to snooze" }),
+                        Err(e) => json!({ "ok": false, "error": e }),
                     }
-                    json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len(), "clearCard": true })
                 }
-                Err(e) => json!({ "ok": false, "error": e }),
+                "cancel" => match state.store.cancel_timers(query) {
+                    Ok(cancelled) => {
+                        if !cancelled.is_empty() {
+                            let st_bg = state.clone();
+                            tokio::spawn(async move {
+                                crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                            });
+                        }
+                        json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len(), "clearCard": true })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                },
+                other => json!({ "ok": false, "error": format!("unsupported timer action: {other}") }),
             }
         }
         #[cfg(feature = "copilot")]
@@ -621,7 +618,8 @@ mod tests {
         let comps = fired["a2ui"]["components"].as_array().unwrap();
         assert!(comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "timer_snooze"));
+            .any(|c| c["component"]["Button"]["action"]["name"] == "timer"
+                && c["component"]["Button"]["action"]["context"]["action"] == "snooze"));
         assert!(comps
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "dismiss"));
@@ -630,7 +628,8 @@ mod tests {
         let active_comps = active["a2ui"]["components"].as_array().unwrap();
         assert!(active_comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "timer_cancel"));
+            .any(|c| c["component"]["Button"]["action"]["name"] == "timer"
+                && c["component"]["Button"]["action"]["context"]["action"] == "cancel"));
     }
 
     #[test]

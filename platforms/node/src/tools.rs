@@ -17,6 +17,8 @@ pub fn shell_tool_decls() -> Vec<Value> {
         json!({
             "name": "shell_exec",
             "description": "Execute a shell command on this node.",
+            "voice": false,
+            "dev": true,
             "parameters": {
                 "command": { "type": "string" },
                 "cwd": { "type": "string" },
@@ -26,11 +28,15 @@ pub fn shell_tool_decls() -> Vec<Value> {
         json!({
             "name": "file_read",
             "description": "Read a UTF-8 file on this node.",
+            "voice": false,
+            "dev": true,
             "parameters": { "path": { "type": "string" } }
         }),
         json!({
             "name": "file_write",
             "description": "Write a UTF-8 file on this node.",
+            "voice": false,
+            "dev": true,
             "parameters": {
                 "path": { "type": "string" },
                 "content": { "type": "string" }
@@ -109,8 +115,8 @@ pub fn shell_tool_executor() -> ToolExecutor {
 
 pub fn speaker_tool_decls() -> Vec<Value> {
     vec![
-        json!({ "name": "tv_speak", "description": "Speak text aloud on this node's speaker.", "parameters": { "text": { "type": "string" } } }),
-        json!({ "name": "tv_calm", "description": "Stop speech/audio and dismiss any active card on this node.", "parameters": {} }),
+        json!({ "name": "tv_speak", "description": "Speak text aloud on this node's speaker.", "voice": false, "parameters": { "text": { "type": "string" } } }),
+        json!({ "name": "tv_calm", "description": "Stop speech/audio and dismiss any active card on this node.", "voice": false, "parameters": {} }),
     ]
 }
 
@@ -124,16 +130,20 @@ pub fn media_tool_decls() -> Vec<Value> {
                 "query": { "type": "string", "description": "Show, video, or music search query (searches local library first, then YouTube)" }
             }
         }),
-        json!({ "name": "tv_library", "description": "List shows, music, and stories available in the local TV media library.", "parameters": {} }),
-        json!({ "name": "tv_next", "description": "Play the next episode or track in the current or last-watched TV show.", "parameters": {} }),
-        json!({ "name": "tv_stop", "description": "Stop fullscreen media playback.", "parameters": {} }),
-        json!({ "name": "tv_play_pause", "description": "Toggle play/pause on media playback.", "parameters": {} }),
-        json!({ "name": "tv_pause", "description": "Pause media playback.", "parameters": {} }),
-        json!({ "name": "tv_resume", "description": "Resume paused media playback, or relaunch the last watched TV show where you left off.", "parameters": {} }),
-        json!({ "name": "tv_mute", "description": "Toggle mute on media playback.", "parameters": {} }),
-        json!({ "name": "tv_volume_up", "description": "Increase media volume.", "parameters": {} }),
-        json!({ "name": "tv_volume_down", "description": "Decrease media volume.", "parameters": {} }),
-        json!({ "name": "tv_status", "description": "Get media playback status.", "parameters": {} }),
+        json!({
+            "name": "tv_control",
+            "description": "Control TV media playback or query the local media library.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "One of: pause, resume, play_pause, stop, next, mute, volume_up, volume_down, status, library"
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
     ]
 }
 
@@ -142,6 +152,7 @@ pub fn display_tool_decls() -> Vec<Value> {
         json!({
             "name": "tv_show_card",
             "description": "Display a pure A2UI v0.8 surface on this node's #000000 OLED canvas. Auto-dismisses after ttlSecs unless sticky is true.",
+            "voice": false,
             "parameters": {
                 "kind": { "type": "string" },
                 "a2ui": { "type": "object", "description": "A2UI v0.8 surface object ({ version, surfaceId, root, styles, components })" },
@@ -149,7 +160,7 @@ pub fn display_tool_decls() -> Vec<Value> {
                 "ttlSecs": { "type": "integer" }
             }
         }),
-        json!({ "name": "tv_clear_card", "description": "Dismiss any active card on this node's display.", "parameters": {} }),
+        json!({ "name": "tv_clear_card", "description": "Dismiss any active card on this node's display.", "voice": false, "parameters": {} }),
     ]
 }
 
@@ -274,22 +285,29 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     play_media_target(url, query).await
                 }
-                "tv_library" => Ok(list_media_library()),
-                "tv_next" => {
-                    stop_local_audio().await;
-                    let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
-                    play_next_media().await
+                "tv_control" => {
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    match action {
+                        "library" => Ok(list_media_library()),
+                        "next" => {
+                            stop_local_audio().await;
+                            let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
+                            play_next_media().await
+                        }
+                        "stop" => {
+                            stop_local_media().await;
+                            Ok(json!({ "stopped": true }))
+                        }
+                        "status" => Ok(mpv_status().await),
+                        "play_pause" | "pause" | "resume" | "mute" | "volume_up"
+                        | "volume_down" => mpv_control(action).await,
+                        other => Err(format!("Unknown tv_control action: {other}")),
+                    }
                 }
-                "tv_stop" => {
-                    stop_local_media().await;
-                    Ok(json!({ "stopped": true }))
-                }
-                "tv_play_pause" | "tv_pause" | "tv_resume" | "tv_mute" | "tv_volume_up"
-                | "tv_volume_down" => {
-                    let action = name.strip_prefix("tv_").unwrap_or("play_pause");
-                    mpv_control(action).await
-                }
-                "tv_status" => Ok(mpv_status().await),
                 "tv_show_card" => {
                     post_tv_card(&http, "/card", &args).await?;
                     Ok(json!({ "shown": true }))
@@ -334,6 +352,7 @@ pub fn edge_tool_decls() -> Vec<Value> {
         json!({
             "name": "echo_led",
             "description": "Set Echo Dot LED ring state or raw 72-char RGB hex frame.",
+            "voice": false,
             "parameters": {
                 "state": { "type": "string" },
                 "frame": { "type": "string" }
@@ -342,6 +361,7 @@ pub fn edge_tool_decls() -> Vec<Value> {
         json!({
             "name": "echo_tone",
             "description": "Play a short chime tone on Echo Dot speaker.",
+            "voice": false,
             "parameters": {
                 "freq": { "type": "integer" },
                 "ms": { "type": "integer" }

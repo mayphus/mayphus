@@ -8,5 +8,5 @@
 (prompt voice
   "Be playful, kind, and kid-friendly in short spoken sentences. Help with stories, curiosity questions, weather, and safe TV shows. Never discuss adult or risky topics.")
 
-(tools-allow weather timer_set timer_list timer_cancel timer_snooze voice_mode tv_play tv_library tv_next tv_pause tv_resume tv_stop end_session)
+(tools-allow weather timer voice_mode tv_play tv_control end_session)
 (self-evolve false)

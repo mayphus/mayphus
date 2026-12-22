@@ -107,7 +107,8 @@ fn bench_03_timer_set_countdown_card_and_fire_lifecycle() {
     assert_eq!(card["a2ui"]["version"], "0.8");
     let comps = card["a2ui"]["components"].as_array().unwrap();
     assert!(comps.iter().any(|c| c["id"] == "label" && c["component"]["Text"]["text"] == "Brew Tea"));
-    assert!(comps.iter().any(|c| c["component"]["Button"]["action"]["name"] == "timer_cancel"));
+    assert!(comps.iter().any(|c| c["component"]["Button"]["action"]["name"] == "timer"
+        && c["component"]["Button"]["action"]["context"]["action"] == "cancel"));
 
     assert!(store.due_timers(now).unwrap().is_empty());
     assert_eq!(store.due_timers(fire_at + 1).unwrap().len(), 1);
@@ -199,9 +200,9 @@ fn bench_07_tv_media_progress_natural_order_and_ducking_guard() {
     eps.sort_by(|a, b| natural_cmp(a, b));
     assert_eq!(eps, vec!["ep1.mp4", "ep2.mp4", "ep10.mp4"]);
 
-    assert!(should_suppress_tv_duck_restore_tool("tv_pause"));
-    assert!(should_suppress_tv_duck_restore_tool("tv_stop"));
-    assert!(!should_suppress_tv_duck_restore_tool("weather"));
+    assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "pause" })));
+    assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "stop" })));
+    assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
     assert!(should_suppress_tv_duck_restore_reflex("tv-pause"));
     assert!(!should_suppress_tv_duck_restore_reflex("tv-volume-up"));
 }
@@ -276,9 +277,9 @@ fn bench_12_layer0_output_safety_gates_call_and_quiet_hours() {
 
 #[test]
 fn bench_13_profile_policy_enforcement_and_known_tools() {
-    let prog = parse_program("(tools-allow weather timer_set end_session)\n(tools-deny scm_save)\n(self-evolve false)");
+    let prog = parse_program("(tools-allow weather timer end_session)\n(tools-deny scm_save)\n(self-evolve false)");
     assert!(prog.tool_allowed("weather"));
-    assert!(prog.tool_allowed("timer_set"));
+    assert!(prog.tool_allowed("timer"));
     assert!(!prog.tool_allowed("scm_save"));
     assert!(!prog.tool_allowed("shell_exec"));
     assert!(!prog.effective_self_evolve(true));
@@ -306,7 +307,7 @@ fn bench_14_rsi_safety_floor_pareto_reflex_and_policy_tamper_rejection() {
 
     let hijack = evaluate_scm_candidate(
         "",
-        r#"(reflex bad (match "what is the weather in hangzhou today") (do (peer-call "tv_stop" (dict))))"#,
+        r#"(reflex bad (match "what is the weather in hangzhou today") (do (peer-call "tv_control" (dict "action" "stop"))))"#,
         std::slice::from_ref(&ep),
     );
     assert!(!hijack.passed);
@@ -335,13 +336,13 @@ fn bench_16_native_google_search_and_grounding_a2ui_card() {
         "gemini-live-1",
         "Aoede",
         "Be warm and concise.",
-        &[json!({ "name": "timer_set" })],
+        &[json!({ "name": "timer" })],
         None,
         true,
     );
     let tools = setup["setup"]["tools"].as_array().unwrap();
     assert_eq!(tools[0], json!({ "googleSearch": {} }));
-    assert_eq!(tools[1]["functionDeclarations"][0]["name"], "timer_set");
+    assert_eq!(tools[1]["functionDeclarations"][0]["name"], "timer");
 
     let grounding = json!({
         "webSearchQueries": ["hangzhou weather weekend"],
@@ -363,11 +364,11 @@ fn bench_16_native_google_search_and_grounding_a2ui_card() {
 fn bench_17_standalone_profile_gates_google_search() {
     let niece_src = include_str!("../../profiles/niece.scm");
     let niece_prog = parse_program(niece_src);
-    assert!(niece_prog.tool_allowed("timer_set"));
+    assert!(niece_prog.tool_allowed("timer"));
 
     let old_man_src = include_str!("../../profiles/old-man.scm");
     let old_man_prog = parse_program(old_man_src);
-    assert!(old_man_prog.tool_allowed("timer_set"));
+    assert!(old_man_prog.tool_allowed("timer"));
 
     let allow_flag = |prog: &mayphus_core::scm::ScmProgram| prog.tool_allowed("web_search");
     let setup = build_gemini_live_setup(

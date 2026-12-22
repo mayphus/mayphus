@@ -50,40 +50,40 @@
 ; Declarative Cross-Organ Event Automations
 (on "bus:phone_call"
   (when (= (json-get event "value") "active")
-    (peer-call "tv_pause" (dict))))
+    (peer-call "tv_control" (dict "action" "pause"))))
 
 ; Instant Local Voice Reflexes (exact normalized transcript match)
 (reflex tv-pause
   (match "pause [the] tv" "暂停电视")
-  (do (peer-call "tv_pause" (dict))))
+  (do (peer-call "tv_control" (dict "action" "pause"))))
 
 (reflex tv-resume
   (match "resume [the] tv" "unpause [the] tv" "继续播放")
-  (do (peer-call "tv_resume" (dict))))
+  (do (peer-call "tv_control" (dict "action" "resume"))))
 
 (reflex tv-play-pause
   (match "play pause tv" "播放暂停电视")
-  (do (peer-call "tv_play_pause" (dict))))
+  (do (peer-call "tv_control" (dict "action" "play_pause"))))
 
 (reflex tv-stop
   (match "stop [the] tv" "停止电视" "关掉电视")
-  (do (peer-call "tv_stop" (dict))))
+  (do (peer-call "tv_control" (dict "action" "stop"))))
 
 (reflex tv-mute
   (match "mute [the] tv" "unmute [the] tv" "电视静音" "取消静音")
-  (do (peer-call "tv_mute" (dict))))
+  (do (peer-call "tv_control" (dict "action" "mute"))))
 
 (reflex tv-volume-up
   (match "tv volume up" "turn up the tv" "volume up tv" "louder" "电视声音大一点" "声音大一点")
-  (do (peer-call "tv_volume_up" (dict))))
+  (do (peer-call "tv_control" (dict "action" "volume_up"))))
 
 (reflex tv-volume-down
   (match "tv volume down" "turn down the tv" "volume down tv" "quieter" "电视声音小一点" "声音小一点")
-  (do (peer-call "tv_volume_down" (dict))))
+  (do (peer-call "tv_control" (dict "action" "volume_down"))))
 
 (reflex tv-next
   (match "next episode" "next video" "next on [the] tv" "下一集" "下一个")
-  (do (peer-call "tv_next" (dict))))
+  (do (peer-call "tv_control" (dict "action" "next"))))
 
 ; Recursive Self-Improvement Policy (GEPA traces + DGM archive + SAVER safety floor)
 ; Layer 0 (immutable in Rust): auth, output gates, eval harness, auto-rollback.

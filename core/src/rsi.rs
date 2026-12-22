@@ -707,7 +707,7 @@ mod tests {
         // Reflex that misfires on a real past episode -> REJECTED by Pareto check.
         let r_bad_reflex = evaluate_scm_candidate(
             "",
-            r#"(reflex hijack (match "how is the weather tomorrow morning") (do (peer-call "tv_stop" (dict))))"#,
+            r#"(reflex hijack (match "how is the weather tomorrow morning") (do (peer-call "tv_control" (dict "action" "stop"))))"#,
             std::slice::from_ref(&ep),
         );
         assert!(!r_bad_reflex.passed);

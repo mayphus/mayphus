@@ -664,6 +664,7 @@ public final class MayphusVoiceService extends Service {
         tool.put("name", name);
         tool.put("description", desc);
         tool.put("gated", false);
+        tool.put("voice", false);
         tool.put("parameters", params);
         return tool;
     }

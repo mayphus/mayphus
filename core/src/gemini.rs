@@ -758,7 +758,7 @@ Unprefixed note to ignore
 
     #[test]
     fn build_gemini_live_setup_combines_google_search_and_functions() {
-        let fns = vec![json!({ "name": "timer_set" })];
+        let fns = vec![json!({ "name": "timer" })];
         let with_search = build_gemini_live_setup(
             "gemini-live-1",
             "Aoede",

@@ -160,11 +160,15 @@ fn plan_ha_media_ducks(states: &[Value]) -> Vec<HaMediaDuckAction> {
     actions
 }
 
-pub fn should_suppress_tv_duck_restore_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "tv_stop" | "tv_pause" | "tv_play_pause" | "tv_calm" | "tv_play" | "tv_next" | "tv_resume"
-    )
+pub fn should_suppress_tv_duck_restore_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "tv_play" | "tv_calm" => true,
+        "tv_control" => matches!(
+            args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+            "stop" | "pause" | "play_pause" | "next" | "resume"
+        ),
+        _ => false,
+    }
 }
 
 pub fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
@@ -248,7 +252,7 @@ impl MediaDuckGuard {
                                 .iter()
                                 .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(want))
                         };
-                        if has("tv_status") && has("tv_pause") && has("tv_resume") {
+                        if has("tv_control") {
                             Some(id.clone())
                         } else {
                             None
@@ -261,8 +265,8 @@ impl MediaDuckGuard {
                 let status = call_peer_tool_with_timeout(
                     &s,
                     &peer_id,
-                    "tv_status",
-                    &json!({}),
+                    "tv_control",
+                    &json!({ "action": "status" }),
                     duck_timeout,
                 )
                 .await;
@@ -276,8 +280,8 @@ impl MediaDuckGuard {
                     let res = call_peer_tool_with_timeout(
                         &s,
                         &peer_id,
-                        "tv_pause",
-                        &json!({}),
+                        "tv_control",
+                        &json!({ "action": "pause" }),
                         duck_timeout,
                     )
                     .await;
@@ -381,8 +385,8 @@ impl Drop for MediaDuckGuard {
                 let status = call_peer_tool_with_timeout(
                     &s,
                     peer_id,
-                    "tv_status",
-                    &json!({}),
+                    "tv_control",
+                    &json!({ "action": "status" }),
                     restore_timeout,
                 )
                 .await;
@@ -393,8 +397,8 @@ impl Drop for MediaDuckGuard {
                 let _ = call_peer_tool_with_timeout(
                     &s,
                     peer_id,
-                    "tv_resume",
-                    &json!({}),
+                    "tv_control",
+                    &json!({ "action": "resume" }),
                     restore_timeout,
                 )
                 .await;
@@ -528,7 +532,7 @@ pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     if name == "copilot_trip" || name == "copilot_status" {
         return Some(crate::copilot::build_nav_card(res));
     }
-    if name == "timer_set" || name == "timer_snooze" {
+    if name == "timer" {
         let timer_val = res.get("timer").cloned()?;
         let rec: crate::store::TimerRecord = serde_json::from_value(timer_val).ok()?;
         return Some(crate::timers::build_timer_card(
@@ -600,43 +604,21 @@ async fn build_live_tools(
     let dev_tools = voice_dev_tools_enabled();
     let mut decls = vec![
         json!({
-            "name": "timer_set",
-            "description": "Set a one-shot timer, alarm, or reminder synced across all Mayphus devices. Use inMinutes/inSeconds for countdowns or at ('HH:MM' or 'YYYY-MM-DD HH:MM') for clock times.",
+            "name": "timer",
+            "description": "Manage one-shot timers, alarms, and reminders synced across Mayphus devices. Use action='set' (with inMinutes/inSeconds or at='HH:MM'/'YYYY-MM-DD HH:MM'), 'list', 'cancel' (query), or 'snooze' (query, minutes).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "kind": { "type": "STRING", "description": "One of: timer, alarm, reminder" },
-                    "label": { "type": "STRING", "description": "Short label, e.g. Tea, Wake up, Take medicine" },
-                    "inMinutes": { "type": "NUMBER", "description": "Relative duration in minutes (e.g. 10 or 0.5)" },
-                    "inSeconds": { "type": "INTEGER", "description": "Relative duration in seconds (e.g. 90)" },
-                    "at": { "type": "STRING", "description": "Local wall-clock time 'HH:MM' (auto rolls to tomorrow if passed) or 'YYYY-MM-DD HH:MM'" }
-                }
-            }
-        }),
-        json!({
-            "name": "timer_list",
-            "description": "List all active timers, alarms, and reminders with remaining time.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-        json!({
-            "name": "timer_cancel",
-            "description": "Cancel active timer(s), alarm(s), or reminder(s) matching a label, kind, id, or 'all'.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "query": { "type": "STRING", "description": "Label, kind ('timer'/'alarm'/'reminder'), id, or 'all' (optional if only one is active)" }
-                }
-            }
-        }),
-        json!({
-            "name": "timer_snooze",
-            "description": "Snooze a recently fired or active timer/alarm/reminder by a number of minutes (default 5).",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "query": { "type": "STRING", "description": "Optional label, kind, or id" },
-                    "minutes": { "type": "INTEGER", "description": "Minutes to snooze (default 5)" }
-                }
+                    "action": { "type": "STRING", "description": "One of: set, list, cancel, snooze" },
+                    "kind": { "type": "STRING", "description": "For set: timer, alarm, or reminder" },
+                    "label": { "type": "STRING", "description": "For set: short label, e.g. Tea, Wake up, Take medicine" },
+                    "inMinutes": { "type": "NUMBER", "description": "For set: relative duration in minutes" },
+                    "inSeconds": { "type": "INTEGER", "description": "For set: relative duration in seconds" },
+                    "at": { "type": "STRING", "description": "For set: local wall-clock 'HH:MM' or 'YYYY-MM-DD HH:MM'" },
+                    "query": { "type": "STRING", "description": "For cancel/snooze: label, kind, id, or 'all'" },
+                    "minutes": { "type": "INTEGER", "description": "For snooze: minutes to snooze (default 5)" }
+                },
+                "required": ["action"]
             }
         }),
         json!({
@@ -664,32 +646,17 @@ async fn build_live_tools(
 
     if ha_configured || dev_tools {
         decls.push(json!({
-            "name": "rule_list",
-            "description": "List all active declarative automation rules loaded from mayphus.scm.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }));
-        decls.push(json!({
-            "name": "rule_add",
-            "description": "Add or replace a real automation rule in mayphus.scm (hot-reloaded immediately). Use this for any schedule, sunrise/sunset, or entity-triggered automation instead of memory_write.",
+            "name": "rule",
+            "description": "Manage declarative automation rules in mayphus.scm (hot-reloaded immediately). Use action='list', 'add' (id, trigger, sexp), or 'remove' (id).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "id": { "type": "STRING", "description": "Short kebab-case rule id, e.g. desk-lamp-sunrise" },
-                    "trigger": { "type": "STRING", "description": "Trigger S-expression body inside parens, e.g. 'at sunrise', 'at sunset', 'at \"07:30\"', or 'on \"binary_sensor.door\" \"on\"'" },
-                    "action": { "type": "STRING", "description": "Scheme action expression, e.g. '(ha-call \"light\" \"turn_on\" \"light.desk_lamp\" \"{\\\"brightness_pct\\\":1}\")'" }
+                    "action": { "type": "STRING", "description": "One of: list, add, remove" },
+                    "id": { "type": "STRING", "description": "For add/remove: short kebab-case rule id" },
+                    "trigger": { "type": "STRING", "description": "For add: trigger body, e.g. 'at sunrise', 'at \"07:30\"', or 'on \"binary_sensor.door\" \"on\"'" },
+                    "sexp": { "type": "STRING", "description": "For add: Scheme action expression, e.g. '(ha-call \"light\" \"turn_on\" \"light.desk_lamp\")'" }
                 },
-                "required": ["id", "trigger", "action"]
-            }
-        }));
-        decls.push(json!({
-            "name": "rule_remove",
-            "description": "Remove an automation rule by id from mayphus.scm.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "id": { "type": "STRING", "description": "Rule id to remove" }
-                },
-                "required": ["id"]
+                "required": ["action"]
             }
         }));
     }
@@ -859,6 +826,11 @@ async fn build_live_tools(
             let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let is_voice_hidden = t.get("voice").and_then(|v| v.as_bool()) == Some(false);
+            let is_dev_tool = t.get("dev").and_then(|v| v.as_bool()) == Some(true);
+            if is_voice_hidden && !(dev_tools && is_dev_tool) {
+                continue;
+            }
             if !seen.insert(name.to_string()) {
                 continue;
             }
@@ -945,57 +917,67 @@ async fn execute_live_tool(
             let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
             json!({ "ok": true, "self": state.config.node_id, "peers": peers })
         }
-        "rule_list" => {
-            let brain = state.brain.read().await;
-            let rules: Vec<Value> = brain
-                .program
-                .auto_rules
-                .iter()
-                .map(|r| json!({ "id": r.id, "trigger": format!("{:?}", r.trigger) }))
-                .collect();
-            json!({ "ok": true, "rev": brain.rev, "rules": rules })
-        }
-        "rule_add" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let trigger = args.get("trigger").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if id.is_empty() || trigger.is_empty() || action.is_empty() {
-                return json!({ "ok": false, "error": "id, trigger, and action are required" });
-            }
-            if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                return json!({ "ok": false, "error": "rule id must contain only ASCII letters, digits, '-' or '_'" });
-            }
-            let trig_form = if trigger.starts_with('(') {
-                trigger.to_string()
-            } else {
-                format!("({trigger})")
-            };
-            let rule_sexp = format!("(rule {id}\n  {trig_form}\n  (do {action}))");
-            let current = state.brain.read().await.custom_source.clone();
-            let updated = upsert_rule_in_scm(&current, id, &rule_sexp);
-            match save_mayphus_scm(&state.config.data_dir, &updated) {
-                Ok(path) => {
-                    let rev = reload_brain(state).await;
-                    sync_brain_to_peers(state, &rev).await;
-                    json!({ "ok": true, "id": id, "path": path, "rev": rev, "rule": rule_sexp })
+        "rule" => {
+            let op = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").trim();
+            match op {
+                "list" => {
+                    let brain = state.brain.read().await;
+                    let rules: Vec<Value> = brain
+                        .program
+                        .auto_rules
+                        .iter()
+                        .map(|r| json!({ "id": r.id, "trigger": format!("{:?}", r.trigger) }))
+                        .collect();
+                    json!({ "ok": true, "rev": brain.rev, "rules": rules })
                 }
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        "rule_remove" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if id.is_empty() {
-                return json!({ "ok": false, "error": "id is required" });
-            }
-            let current = state.brain.read().await.custom_source.clone();
-            let updated = remove_rule_from_scm(&current, id);
-            match save_mayphus_scm(&state.config.data_dir, &updated) {
-                Ok(path) => {
-                    let rev = reload_brain(state).await;
-                    sync_brain_to_peers(state, &rev).await;
-                    json!({ "ok": true, "id": id, "path": path, "rev": rev })
+                "add" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let trigger = args.get("trigger").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let action = args
+                        .get("sexp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if id.is_empty() || trigger.is_empty() || action.is_empty() {
+                        return json!({ "ok": false, "error": "id, trigger, and sexp are required" });
+                    }
+                    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                        return json!({ "ok": false, "error": "rule id must contain only ASCII letters, digits, '-' or '_'" });
+                    }
+                    let trig_form = if trigger.starts_with('(') {
+                        trigger.to_string()
+                    } else {
+                        format!("({trigger})")
+                    };
+                    let rule_sexp = format!("(rule {id}\n  {trig_form}\n  (do {action}))");
+                    let current = state.brain.read().await.custom_source.clone();
+                    let updated = upsert_rule_in_scm(&current, id, &rule_sexp);
+                    match save_mayphus_scm(&state.config.data_dir, &updated) {
+                        Ok(path) => {
+                            let rev = reload_brain(state).await;
+                            sync_brain_to_peers(state, &rev).await;
+                            json!({ "ok": true, "id": id, "path": path, "rev": rev, "rule": rule_sexp })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
                 }
-                Err(e) => json!({ "ok": false, "error": e }),
+                "remove" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if id.is_empty() {
+                        return json!({ "ok": false, "error": "id is required" });
+                    }
+                    let current = state.brain.read().await.custom_source.clone();
+                    let updated = remove_rule_from_scm(&current, id);
+                    match save_mayphus_scm(&state.config.data_dir, &updated) {
+                        Ok(path) => {
+                            let rev = reload_brain(state).await;
+                            sync_brain_to_peers(state, &rev).await;
+                            json!({ "ok": true, "id": id, "path": path, "rev": rev })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                other => json!({ "ok": false, "error": format!("unknown rule action: {other}") }),
             }
         }
         "web_search" => {
@@ -1028,101 +1010,105 @@ async fn execute_live_tool(
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         }
-        "timer_set" => {
-            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
-            let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("");
-            let at = args.get("at").and_then(|v| v.as_str());
-            let in_seconds = args
-                .get("inSeconds")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
-            let in_minutes = args
-                .get("inMinutes")
-                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
-            let now = now_unix_ms();
+        "timer" => {
+            let op = args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
             let tz = crate::config::tz_offset_secs();
-            match crate::timers::parse_timer_schedule(kind, at, in_seconds, in_minutes, now, tz) {
-                Ok((fire_at_ms, duration_ms)) => match state.store.create_timer(
-                    kind,
-                    label,
-                    fire_at_ms,
-                    duration_ms,
-                    &state.config.node_id,
-                ) {
-                    Ok(timer) => {
-                        let st_bg = state.clone();
-                        tokio::spawn(async move {
-                            crate::mesh::broadcast_and_sync_timers(st_bg).await;
-                        });
-                        json!({
-                            "ok": true,
-                            "timer": timer,
-                            "fireAtLocal": crate::timers::format_local_hhmm(fire_at_ms, tz),
-                            "remaining": crate::timers::format_remaining(duration_ms),
-                        })
+            match op {
+                "set" => {
+                    let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
+                    let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    let at = args.get("at").and_then(|v| v.as_str());
+                    let in_seconds = args
+                        .get("inSeconds")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                    let in_minutes = args
+                        .get("inMinutes")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                    let now = now_unix_ms();
+                    match crate::timers::parse_timer_schedule(kind, at, in_seconds, in_minutes, now, tz) {
+                        Ok((fire_at_ms, duration_ms)) => match state.store.create_timer(
+                            kind,
+                            label,
+                            fire_at_ms,
+                            duration_ms,
+                            &state.config.node_id,
+                        ) {
+                            Ok(timer) => {
+                                let st_bg = state.clone();
+                                tokio::spawn(async move {
+                                    crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                                });
+                                json!({
+                                    "ok": true,
+                                    "timer": timer,
+                                    "fireAtLocal": crate::timers::format_local_hhmm(fire_at_ms, tz),
+                                    "remaining": crate::timers::format_remaining(duration_ms),
+                                })
+                            }
+                            Err(e) => json!({ "ok": false, "error": e }),
+                        },
+                        Err(e) => json!({ "ok": false, "error": e }),
                     }
-                    Err(e) => json!({ "ok": false, "error": e }),
-                },
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        "timer_list" => {
-            let now = now_unix_ms();
-            let tz = crate::config::tz_offset_secs();
-            match state.store.list_timers(false) {
-                Ok(list) => {
-                    let items: Vec<Value> = list
-                        .into_iter()
-                        .map(|t| {
+                }
+                "list" => {
+                    let now = now_unix_ms();
+                    match state.store.list_timers(false) {
+                        Ok(list) => {
+                            let items: Vec<Value> = list
+                                .into_iter()
+                                .map(|t| {
+                                    json!({
+                                        "id": t.id,
+                                        "kind": t.kind,
+                                        "label": t.label,
+                                        "fireAtLocal": crate::timers::format_local_hhmm(t.fire_at_ms, tz),
+                                        "remaining": crate::timers::format_remaining(t.fire_at_ms - now),
+                                    })
+                                })
+                                .collect();
+                            json!({ "ok": true, "timers": items, "count": items.len() })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                "cancel" => {
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    match state.store.cancel_timers(query) {
+                        Ok(cancelled) => {
+                            if !cancelled.is_empty() {
+                                let st_bg = state.clone();
+                                tokio::spawn(async move {
+                                    crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                                });
+                            }
+                            json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len() })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                "snooze" => {
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let minutes = args
+                        .get("minutes")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(5);
+                    match state.store.snooze_timer(query, minutes) {
+                        Ok(Some(timer)) => {
+                            let st_bg = state.clone();
+                            tokio::spawn(async move {
+                                crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                            });
                             json!({
-                                "id": t.id,
-                                "kind": t.kind,
-                                "label": t.label,
-                                "fireAtLocal": crate::timers::format_local_hhmm(t.fire_at_ms, tz),
-                                "remaining": crate::timers::format_remaining(t.fire_at_ms - now),
+                                "ok": true,
+                                "timer": timer,
+                                "fireAtLocal": crate::timers::format_local_hhmm(timer.fire_at_ms, tz),
                             })
-                        })
-                        .collect();
-                    json!({ "ok": true, "timers": items, "count": items.len() })
-                }
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        "timer_cancel" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            match state.store.cancel_timers(query) {
-                Ok(cancelled) => {
-                    if !cancelled.is_empty() {
-                        let st_bg = state.clone();
-                        tokio::spawn(async move {
-                            crate::mesh::broadcast_and_sync_timers(st_bg).await;
-                        });
+                        }
+                        Ok(None) => json!({ "ok": false, "error": "no matching timer to snooze" }),
+                        Err(e) => json!({ "ok": false, "error": e }),
                     }
-                    json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len() })
                 }
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        "timer_snooze" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let minutes = args
-                .get("minutes")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or(5);
-            let tz = crate::config::tz_offset_secs();
-            match state.store.snooze_timer(query, minutes) {
-                Ok(Some(timer)) => {
-                    let st_bg = state.clone();
-                    tokio::spawn(async move {
-                        crate::mesh::broadcast_and_sync_timers(st_bg).await;
-                    });
-                    json!({
-                        "ok": true,
-                        "timer": timer,
-                        "fireAtLocal": crate::timers::format_local_hhmm(timer.fire_at_ms, tz),
-                    })
-                }
-                Ok(None) => json!({ "ok": false, "error": "no matching timer to snooze" }),
-                Err(e) => json!({ "ok": false, "error": e }),
+                other => json!({ "ok": false, "error": format!("unknown timer action: {other}") }),
             }
         }
         "voice_mode" => {
@@ -2104,7 +2090,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                            if should_suppress_tv_duck_restore_tool(&name) {
+                            if should_suppress_tv_duck_restore_tool(&name, &args) {
                                 media_duck.suppress_tv_restore();
                             }
                             if should_suppress_ha_duck_restore_tool(&name, &args) {
@@ -2844,20 +2830,17 @@ mod tests {
 
     #[test]
     fn suppresses_media_duck_restore_on_user_playback_actions() {
-        for tool in [
-            "tv_stop",
-            "tv_pause",
-            "tv_play_pause",
-            "tv_calm",
-            "tv_play",
-            "tv_next",
-            "tv_resume",
-        ] {
-            assert!(should_suppress_tv_duck_restore_tool(tool), "tool={tool}");
+        assert!(should_suppress_tv_duck_restore_tool("tv_play", &json!({})));
+        assert!(should_suppress_tv_duck_restore_tool("tv_calm", &json!({})));
+        for act in ["stop", "pause", "play_pause", "next", "resume"] {
+            assert!(
+                should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": act })),
+                "expected tv_control {act} to suppress TV duck restore"
+            );
         }
-        assert!(!should_suppress_tv_duck_restore_tool("tv_status"));
-        assert!(!should_suppress_tv_duck_restore_tool("tv_volume_up"));
-        assert!(!should_suppress_tv_duck_restore_tool("weather"));
+        assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "status" })));
+        assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "volume_up" })));
+        assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
 
         for rid in ["tv-stop", "tv-pause", "tv-resume", "tv-play-pause", "tv-next"] {
             assert!(should_suppress_tv_duck_restore_reflex(rid), "rid={rid}");
@@ -2955,6 +2938,26 @@ mod tests {
             local_tools: Arc::new(vec![]),
             tool_executor: None,
         };
+        // Register peer tools including voice:false internal/dev tools and ensure only voice-eligible ones appear.
+        state.peers.write().await.insert(
+            "pi-tv".into(),
+            json!({
+                "tools": [
+                    { "name": "tv_play", "description": "Play", "parameters": {} },
+                    { "name": "tv_control", "description": "Control", "parameters": {} },
+                    { "name": "tv_show_card", "description": "Card", "voice": false, "parameters": {} },
+                    { "name": "tv_speak", "description": "Speak", "voice": false, "parameters": {} }
+                ]
+            }),
+        );
+        state.peers.write().await.insert(
+            "macbook".into(),
+            json!({
+                "tools": [
+                    { "name": "shell_exec", "description": "Shell", "voice": false, "dev": true, "parameters": {} }
+                ]
+            }),
+        );
         let scm_tools = state.brain.read().await.program.tools.clone();
         let (decls, _) = build_live_tools(&state, &scm_tools, false).await;
         let names: Vec<&str> = decls
@@ -2962,7 +2965,7 @@ mod tests {
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
         #[cfg_attr(not(any(feature = "jobs", feature = "copilot")), allow(unused_mut))]
-        let mut max_tools = 12usize;
+        let mut max_tools = 10usize;
         #[cfg(feature = "jobs")]
         {
             max_tools += 3;
@@ -2976,10 +2979,13 @@ mod tests {
             "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
             names.len()
         );
-        for dev_only in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule_add"] {
+        assert!(names.contains(&"timer"));
+        assert!(names.contains(&"tv_play"));
+        assert!(names.contains(&"tv_control"));
+        for hidden in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule", "tv_show_card", "tv_speak", "shell_exec"] {
             assert!(
-                !names.contains(&dev_only),
-                "dev/admin tool '{dev_only}' should not be in default voice toolset: {names:?}"
+                !names.contains(&hidden),
+                "hidden/dev tool '{hidden}' should not be in default voice toolset: {names:?}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
