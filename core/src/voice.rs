@@ -1,7 +1,7 @@
 use crate::devices::ha_call_service;
 use crate::gemini::{
-    build_gemini_live_setup_with_resumption, propose_scm_evolution,
-    synthesize_session_memory_updates, MemoryUpdate, TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
+    build_gemini_live_setup_with_resumption, synthesize_session_memory_updates, MemoryUpdate,
+    TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{
     broadcast_and_sync_episodes, broadcast_and_sync_memories, broadcast_and_sync_messages,
@@ -820,46 +820,10 @@ async fn build_live_tools(
     scm_tools: &[ScmTool],
     has_camera: bool,
 ) -> (Vec<Value>, HashMap<String, String>) {
+    let ha_configured =
+        !state.config.ha_url.trim().is_empty() && !state.config.ha_token.trim().is_empty();
+    let dev_tools = voice_dev_tools_enabled();
     let mut decls = vec![
-        json!({
-            "name": "scm_read",
-            "description": "Read the current mayphus.scm source defining rules, memory, prompts, and tools.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-        json!({
-            "name": "peer_list",
-            "description": "List connected Mayphus peer nodes and their capabilities.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-        json!({
-            "name": "rule_list",
-            "description": "List all active declarative automation rules loaded from mayphus.scm.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-        json!({
-            "name": "rule_add",
-            "description": "Add or replace a real automation rule in mayphus.scm (hot-reloaded immediately). Use this for any schedule, sunrise/sunset, or entity-triggered automation instead of memory_write.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "id": { "type": "STRING", "description": "Short kebab-case rule id, e.g. desk-lamp-sunrise" },
-                    "trigger": { "type": "STRING", "description": "Trigger S-expression body inside parens, e.g. 'at sunrise', 'at sunset', 'at \"07:30\"', or 'on \"binary_sensor.door\" \"on\"'" },
-                    "action": { "type": "STRING", "description": "Scheme action expression, e.g. '(ha-call \"light\" \"turn_on\" \"light.desk_lamp\" \"{\\\"brightness_pct\\\":1}\")'" }
-                },
-                "required": ["id", "trigger", "action"]
-            }
-        }),
-        json!({
-            "name": "rule_remove",
-            "description": "Remove an automation rule by id from mayphus.scm.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "id": { "type": "STRING", "description": "Rule id to remove" }
-                },
-                "required": ["id"]
-            }
-        }),
         json!({
             "name": "web_search",
             "description": "Search the live web for current facts, news, documentation, or URLs. Returns concise results with URLs.",
@@ -870,18 +834,6 @@ async fn build_live_tools(
                     "maxResults": { "type": "INTEGER", "description": "Max results (1-10, default 5)" }
                 },
                 "required": ["query"]
-            }
-        }),
-        json!({
-            "name": "web_fetch",
-            "description": "Fetch a public HTTP/HTTPS web page and extract clean readable text (no JS execution). Use for articles, docs, and simple pages.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "url": { "type": "STRING", "description": "Public http:// or https:// URL" },
-                    "maxChars": { "type": "INTEGER", "description": "Max extracted chars (500-24000, default 8000)" }
-                },
-                "required": ["url"]
             }
         }),
         json!({
@@ -947,7 +899,61 @@ async fn build_live_tools(
         }),
     ];
 
-    if voice_dev_tools_enabled() {
+    if ha_configured || dev_tools {
+        decls.push(json!({
+            "name": "rule_list",
+            "description": "List all active declarative automation rules loaded from mayphus.scm.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "rule_add",
+            "description": "Add or replace a real automation rule in mayphus.scm (hot-reloaded immediately). Use this for any schedule, sunrise/sunset, or entity-triggered automation instead of memory_write.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": { "type": "STRING", "description": "Short kebab-case rule id, e.g. desk-lamp-sunrise" },
+                    "trigger": { "type": "STRING", "description": "Trigger S-expression body inside parens, e.g. 'at sunrise', 'at sunset', 'at \"07:30\"', or 'on \"binary_sensor.door\" \"on\"'" },
+                    "action": { "type": "STRING", "description": "Scheme action expression, e.g. '(ha-call \"light\" \"turn_on\" \"light.desk_lamp\" \"{\\\"brightness_pct\\\":1}\")'" }
+                },
+                "required": ["id", "trigger", "action"]
+            }
+        }));
+        decls.push(json!({
+            "name": "rule_remove",
+            "description": "Remove an automation rule by id from mayphus.scm.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": { "type": "STRING", "description": "Rule id to remove" }
+                },
+                "required": ["id"]
+            }
+        }));
+    }
+
+    if dev_tools {
+        decls.push(json!({
+            "name": "scm_read",
+            "description": "Read the current mayphus.scm source defining rules, memory, prompts, and tools.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "peer_list",
+            "description": "List connected Mayphus peer nodes and their capabilities.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "web_fetch",
+            "description": "Fetch a public HTTP/HTTPS web page and extract clean readable text (no JS execution). Use for articles, docs, and simple pages.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "url": { "type": "STRING", "description": "Public http:// or https:// URL" },
+                    "maxChars": { "type": "INTEGER", "description": "Max extracted chars (500-24000, default 8000)" }
+                },
+                "required": ["url"]
+            }
+        }));
         decls.push(json!({
             "name": "scm_save",
             "description": "Update mayphus.scm (validated before saving; hot-reloaded on next turn).",
@@ -1051,9 +1057,6 @@ async fn build_live_tools(
             }
         }));
     }
-
-    let ha_configured =
-        !state.config.ha_url.trim().is_empty() && !state.config.ha_token.trim().is_empty();
 
     let mut seen: HashSet<String> = decls
         .iter()
@@ -2636,7 +2639,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 gemini_api_key: &state_bg.config.gemini_api_key,
                 gemini_model: &state_bg.config.gemini_memory_model,
             };
-            let (mut existing, known_context, current_custom, current_rev) = {
+            let (mut existing, known_context) = {
                 let brain = state_bg.brain.read().await;
                 let mut known: Vec<String> = brain
                     .program
@@ -2647,12 +2650,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 for r in &brain.program.auto_rules {
                     known.push(format!("automation rule {} ({:?})", r.id, r.trigger));
                 }
-                (
-                    brain.program.memories.clone(),
-                    known,
-                    brain.custom_source.clone(),
-                    brain.rev.clone(),
-                )
+                (brain.program.memories.clone(), known)
             };
             if let Ok(dynamic) = state_bg.store.list_memories(50) {
                 existing.extend(dynamic);
@@ -2721,56 +2719,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     });
                 }
             }
-
-            let brain_allows_evolve = state_bg
-                .brain
-                .read()
-                .await
-                .program
-                .effective_self_evolve(state_bg.config.self_evolve);
-            if !brain_allows_evolve {
-                return;
-            }
-            match propose_scm_evolution(
-                &state_bg.http,
-                llm,
-                &current_custom,
-                &transcript,
-                &existing,
-            )
-            .await
-            {
-                Ok(Some(candidate)) => {
-                    // Guard against concurrent edits made while the LLM was running.
-                    if state_bg.brain.read().await.rev != current_rev {
-                        tracing::warn!("skipped self-evolution: mayphus.scm changed concurrently");
-                        return;
-                    }
-                    let since_48h = crate::node::now_unix_ms().saturating_sub(2 * 86_400_000);
-                    let recent_eps = state_bg.store.list_episodes(since_48h, 100).unwrap_or_default();
-                    let (_, baseline_friction) = state_bg
-                        .store
-                        .recent_episode_summary(since_48h)
-                        .unwrap_or((0, 0.0));
-                    let report =
-                        crate::rsi::evaluate_scm_candidate(&current_custom, &candidate, &recent_eps);
-                    if let Err(err) = crate::rsi::apply_or_stage_evolution(
-                        &state_bg,
-                        "post_session_voice",
-                        &candidate,
-                        &report,
-                        baseline_friction,
-                    )
-                    .await
-                    {
-                        tracing::warn!("RSI post-session evolution failed: {err}");
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!("self-evolution pass failed: {err}");
-                }
-            }
+            // Scheme evolution is owned solely by the overnight RSI scheduler (core/src/rsi.rs).
         });
     }
 }
@@ -3118,6 +3067,53 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .contains("disabled by active policy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_voice_toolset_stays_lean() {
+        let dir = std::env::temp_dir().join(format!("mayphus-voice-lean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = crate::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.ha_url.clear();
+        cfg.ha_token.clear();
+        let state = AppState {
+            config: cfg,
+            store,
+            #[cfg(feature = "jobs")]
+            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
+            brain: Arc::new(tokio::sync::RwLock::new(
+                crate::scm::CompiledBrain::load(&dir),
+            )),
+            http: reqwest::Client::new(),
+            peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(tokio::sync::RwLock::new(
+                crate::node::NodeDiagnostics::default(),
+            )),
+            local_tools: Arc::new(vec![]),
+            tool_executor: None,
+        };
+        let scm_tools = state.brain.read().await.program.tools.clone();
+        let (decls, _) = build_live_tools(&state, &scm_tools, false).await;
+        let names: Vec<&str> = decls
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            names.len() <= 12,
+            "default voice toolset bloated ({} tools): {names:?}",
+            names.len()
+        );
+        for dev_only in ["scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule_add"] {
+            assert!(
+                !names.contains(&dev_only),
+                "dev/admin tool '{dev_only}' should not be in default voice toolset: {names:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

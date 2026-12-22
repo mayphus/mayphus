@@ -31,6 +31,9 @@
 (principle uniform-nodes
   "Treat every device and server as a uniform node differentiated only by features; any node may resolve reflexes via rules or an LLM and escalate unhandled actions to a peer.")
 
+(principle simplicity-budget
+  "Keep the Rust core small and calm: prefer reusing existing primitives or expressing behavior in .scm over adding new Rust modules, sync endpoints, or default voice tools; live with shipped changes on real hardware before stacking new subsystems.")
+
 ; Declarative Output Organ Safety Gates
 (gate mute-speaker-on-call
   (priority 100)

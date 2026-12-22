@@ -610,23 +610,6 @@ pub fn apply_consolidation_actions(
     }))
 }
 
-pub async fn summarize_session_memory(
-    client: &reqwest::Client,
-    llm: TextLlmConfig<'_>,
-    transcript: &str,
-    existing_memories: &[String],
-) -> Result<Vec<String>, String> {
-    let updates =
-        synthesize_session_memory_updates(client, llm, transcript, existing_memories, &[]).await?;
-    Ok(updates
-        .into_iter()
-        .filter_map(|u| match u {
-            MemoryUpdate::Add { note, .. } | MemoryUpdate::Replace { new: note, .. } => Some(note),
-            _ => None,
-        })
-        .collect())
-}
-
 pub async fn ask_gemini_text(
     client: &reqwest::Client,
     llm: TextLlmConfig<'_>,
@@ -654,52 +637,6 @@ pub fn extract_scm_evolution(raw_reply: &str) -> Option<String> {
         return None;
     }
     Some(stripped.to_string())
-}
-
-pub async fn propose_scm_evolution(
-    client: &reqwest::Client,
-    llm: TextLlmConfig<'_>,
-    current_scm: &str,
-    transcript: &str,
-    memories: &[String],
-) -> Result<Option<String>, String> {
-    if !llm.is_configured() || transcript.trim().is_empty() {
-        return Ok(None);
-    }
-    let mem_text = memories
-        .iter()
-        .rev()
-        .take(20)
-        .rev()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n- ");
-    let prompt = format!(
-        "You maintain Mayphus's living Scheme brain (`mayphus.scm`).\n\
-         Decide whether this recent voice conversation warrants adding or updating a top-level Scheme form in `mayphus.scm`.\n\
-         Only propose changes when there is a durable behavioral improvement, preference rule, voice prompt refinement, \
-         useful `(tool ...)`, `(rule id (at/on ...) (do ...))`, `(on \"bus:...\" ...)`, `(every \"...\" ...)`, `(gate ...)`, or `(quiet-hours \"HH:MM\" \"HH:MM\")`.\n\
-         Do NOT add one-off facts/memories here (those are stored separately in SQLite).\n\
-         If no update is needed, reply with exactly: NO_CHANGE\n\
-         If an update IS needed, reply with ONLY the new or updated top-level Scheme form(s) to merge (no prose, no markdown fences). \
-         Do NOT repeat unchanged existing forms — they are preserved automatically.\n\n\
-         Supported top-level forms:\n\
-         - (prompt voice \"...\")\n\
-         - (rule id \"description\")\n\
-         - (principle id \"description\")\n\
-         - (rule id (at sunrise|sunset|\"HH:MM\") (do ...)) or (rule id (on \"entity_id\" \"state\") (do ...))\n\
-         - (fact key value)\n\
-         - (tool name \"desc\" (params (arg \"desc\")) body...)\n\
-         - (on \"bus:event\" body...)\n\
-         - (every \"5m\" body...)\n\
-         - (gate id (priority N) (when ...) (redirect target) (reason \"...\"))\n\
-         - (quiet-hours \"HH:MM\" \"HH:MM\")\n\n\
-         Current custom mayphus.scm:\n{current_scm}\n\n\
-         Recent memories:\n- {mem_text}\n\n\
-         Conversation:\n{transcript}"
-    );
-    let text = call_text_llm(client, llm, &prompt, 25).await?;
-    Ok(extract_scm_evolution(&text))
 }
 
 #[cfg(test)]

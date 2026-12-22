@@ -2522,7 +2522,8 @@ mod tests {
     #[test]
     fn parses_life_scm_principles_quiet_hours_and_gates() {
         let prog = parse_program(DEFAULT_MAYPHUS_SCM);
-        assert_eq!(prog.rules.len(), 7);
+        assert_eq!(prog.rules.len(), 8);
+        assert!(prog.rules.iter().any(|r| r.id == "simplicity-budget"));
         assert_eq!(prog.quiet_hours, Some((23 * 60, 6 * 60)));
         assert_eq!(prog.gates.len(), 2);
         assert_eq!(prog.gates[0].id, "mute-speaker-on-call");
