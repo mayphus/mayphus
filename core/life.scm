@@ -50,8 +50,16 @@
     (peer-call "tv_pause" (dict))))
 
 ; Instant Local Voice Reflexes (exact normalized transcript match)
+(reflex tv-pause
+  (match "pause [the] tv" "暂停电视")
+  (do (peer-call "tv_pause" (dict))))
+
+(reflex tv-resume
+  (match "resume [the] tv" "unpause [the] tv" "继续播放")
+  (do (peer-call "tv_resume" (dict))))
+
 (reflex tv-play-pause
-  (match "pause [the] tv" "resume [the] tv" "play pause tv" "unpause [the] tv" "暂停电视" "继续播放" "播放暂停电视")
+  (match "play pause tv" "播放暂停电视")
   (do (peer-call "tv_play_pause" (dict))))
 
 (reflex tv-stop

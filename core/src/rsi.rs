@@ -182,10 +182,10 @@ pub fn evaluate_scm_candidate(
     // Pareto Reflex Replay Checks (built-in invariants + real episodes).
     let mut reflex_passed = 0usize;
     let mut reflex_total = 3usize;
-    if match_reflex(&cand_prog, "pause the tv").map(|r| r.id.as_str()) == Some("tv-play-pause") {
+    if match_reflex(&cand_prog, "pause the tv").map(|r| r.id.as_str()) == Some("tv-pause") {
         reflex_passed += 1;
     } else {
-        failures.push("reflex invariant failed: 'pause the tv' must match tv-play-pause".into());
+        failures.push("reflex invariant failed: 'pause the tv' must match tv-pause".into());
     }
     if match_reflex(&cand_prog, "please do not pause the tv right now").is_none() {
         reflex_passed += 1;

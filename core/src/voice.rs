@@ -160,6 +160,43 @@ fn plan_ha_media_ducks(states: &[Value]) -> Vec<HaMediaDuckAction> {
     actions
 }
 
+fn should_suppress_tv_duck_restore_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "tv_stop" | "tv_pause" | "tv_play_pause" | "tv_calm" | "tv_play" | "tv_next" | "tv_resume"
+    )
+}
+
+fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
+    matches!(
+        id,
+        "tv-stop" | "tv-pause" | "tv-resume" | "tv-play-pause" | "tv-next"
+    )
+}
+
+fn should_suppress_ha_duck_restore_tool(name: &str, args: &Value) -> bool {
+    if name != "ha_service" {
+        return false;
+    }
+    let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+    let service = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+    domain == "media_player"
+        && matches!(
+            service,
+            "media_pause" | "media_stop" | "turn_off" | "media_play_pause" | "volume_mute" | "media_play"
+        )
+}
+
+fn should_restore_ducked_tv_from_status(status: &Value) -> bool {
+    let data = status
+        .get("output")
+        .or_else(|| status.get("result"))
+        .unwrap_or(status);
+    let active = data.get("active").and_then(|v| v.as_bool()) == Some(true);
+    let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
+    active && !playing
+}
+
 struct MediaDuckState {
     paused_peers: Vec<String>,
     ha_actions: Vec<HaMediaDuckAction>,
@@ -168,14 +205,30 @@ struct MediaDuckState {
 struct MediaDuckGuard {
     task: Option<tokio::task::JoinHandle<MediaDuckState>>,
     state: Option<AppState>,
+    suppress_tv: Arc<std::sync::atomic::AtomicBool>,
+    suppress_ha: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MediaDuckGuard {
+    fn suppress_tv_restore(&self) {
+        self.suppress_tv
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn suppress_ha_restore(&self) {
+        self.suppress_ha
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn start(state: AppState) -> Self {
+        let suppress_tv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let suppress_ha = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if !media_duck_enabled() {
             return Self {
                 task: None,
                 state: None,
+                suppress_tv,
+                suppress_ha,
             };
         }
         let s = state.clone();
@@ -298,6 +351,8 @@ impl MediaDuckGuard {
         Self {
             task: Some(task),
             state: Some(state),
+            suppress_tv,
+            suppress_ha,
         }
     }
 }
@@ -306,13 +361,35 @@ impl Drop for MediaDuckGuard {
     fn drop(&mut self) {
         let Some(task) = self.task.take() else { return };
         let Some(s) = self.state.take() else { return };
+        let suppress_tv = self.suppress_tv.clone();
+        let suppress_ha = self.suppress_ha.clone();
         tokio::spawn(async move {
             let Ok(ducked) = task.await else { return };
             if ducked.paused_peers.is_empty() && ducked.ha_actions.is_empty() {
                 return;
             }
             let restore_timeout = Duration::from_millis(1500);
+            let tv_suppressed = suppress_tv.load(std::sync::atomic::Ordering::Relaxed);
+            let ha_suppressed = suppress_ha.load(std::sync::atomic::Ordering::Relaxed);
+            let mut restored_peers = Vec::new();
+            let mut skipped_peers = Vec::new();
             for peer_id in &ducked.paused_peers {
+                if tv_suppressed {
+                    skipped_peers.push((peer_id.clone(), "suppressed"));
+                    continue;
+                }
+                let status = call_peer_tool_with_timeout(
+                    &s,
+                    peer_id,
+                    "tv_status",
+                    &json!({}),
+                    restore_timeout,
+                )
+                .await;
+                if !should_restore_ducked_tv_from_status(&status) {
+                    skipped_peers.push((peer_id.clone(), "not_paused"));
+                    continue;
+                }
                 let _ = call_peer_tool_with_timeout(
                     &s,
                     peer_id,
@@ -321,44 +398,52 @@ impl Drop for MediaDuckGuard {
                     restore_timeout,
                 )
                 .await;
+                restored_peers.push(peer_id.clone());
             }
-            let ha_url = s.config.ha_url.trim().trim_end_matches('/');
-            let ha_token = s.config.ha_token.trim();
-            if !ha_url.is_empty() && !ha_token.is_empty() {
-                for action in &ducked.ha_actions {
-                    let (service, entity_id, data) = match action {
-                        HaMediaDuckAction::DuckVolume {
-                            entity_id, prev, ..
-                        } => (
-                            "volume_set",
-                            entity_id.as_str(),
-                            Some(json!({ "volume_level": prev })),
-                        ),
-                        HaMediaDuckAction::Mute { entity_id } => (
-                            "volume_mute",
-                            entity_id.as_str(),
-                            Some(json!({ "is_volume_muted": false })),
-                        ),
-                        HaMediaDuckAction::Pause { entity_id } => {
-                            ("media_play", entity_id.as_str(), None)
+            let mut restored_ha = 0usize;
+            if !ha_suppressed {
+                let ha_url = s.config.ha_url.trim().trim_end_matches('/');
+                let ha_token = s.config.ha_token.trim();
+                if !ha_url.is_empty() && !ha_token.is_empty() {
+                    for action in &ducked.ha_actions {
+                        let (service, entity_id, data) = match action {
+                            HaMediaDuckAction::DuckVolume {
+                                entity_id, prev, ..
+                            } => (
+                                "volume_set",
+                                entity_id.as_str(),
+                                Some(json!({ "volume_level": prev })),
+                            ),
+                            HaMediaDuckAction::Mute { entity_id } => (
+                                "volume_mute",
+                                entity_id.as_str(),
+                                Some(json!({ "is_volume_muted": false })),
+                            ),
+                            HaMediaDuckAction::Pause { entity_id } => {
+                                ("media_play", entity_id.as_str(), None)
+                            }
+                        };
+                        let call = ha_call_service(
+                            &s.http,
+                            ha_url,
+                            ha_token,
+                            "media_player",
+                            service,
+                            Some(entity_id),
+                            data.as_ref(),
+                        );
+                        if tokio::time::timeout(restore_timeout, call).await.is_ok() {
+                            restored_ha += 1;
                         }
-                    };
-                    let call = ha_call_service(
-                        &s.http,
-                        ha_url,
-                        ha_token,
-                        "media_player",
-                        service,
-                        Some(entity_id),
-                        data.as_ref(),
-                    );
-                    let _ = tokio::time::timeout(restore_timeout, call).await;
+                    }
                 }
             }
             tracing::info!(
-                "voice media restore: peers={:?} ha={}",
-                ducked.paused_peers,
-                ducked.ha_actions.len()
+                "voice media restore: restored_peers={:?} skipped_peers={:?} restored_ha={} ha_suppressed={}",
+                restored_peers,
+                skipped_peers,
+                restored_ha,
+                ha_suppressed
             );
         });
     }
@@ -1225,7 +1310,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         return;
     }
 
-    let _media_duck = MediaDuckGuard::start(state.clone());
+    let media_duck = MediaDuckGuard::start(state.clone());
 
     if state.config.gemini_api_key.trim().is_empty() {
         let _ = client_ws
@@ -1593,6 +1678,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            if should_suppress_tv_duck_restore_tool(&name) {
+                                media_duck.suppress_tv_restore();
+                            }
+                            if should_suppress_ha_duck_restore_tool(&name, &args) {
+                                media_duck.suppress_ha_restore();
+                            }
                             let _ = c_tx
                                 .send(Message::Text(
                                     json!({ "type": "tool_call", "name": name })
@@ -1655,6 +1746,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     reflex_fired_this_turn = true;
                                     turn_reflex_id = Some(reflex.id.clone());
                                     let rid = reflex.id.clone();
+                                    if should_suppress_tv_duck_restore_reflex(&rid) {
+                                        media_duck.suppress_tv_restore();
+                                    }
                                     let body = reflex.body.clone();
                                     let prog_bg = prog.clone();
                                     let st_bg = state.clone();
@@ -2277,5 +2371,55 @@ mod tests {
         assert!(base.contains("- Decision #8 (job #43): Approve new reflex?"));
         assert!(base.contains("mayphus decisions"));
         assert!(base.contains("decision_resolve"));
+    }
+
+    #[test]
+    fn suppresses_media_duck_restore_on_user_playback_actions() {
+        for tool in [
+            "tv_stop",
+            "tv_pause",
+            "tv_play_pause",
+            "tv_calm",
+            "tv_play",
+            "tv_next",
+            "tv_resume",
+        ] {
+            assert!(should_suppress_tv_duck_restore_tool(tool), "tool={tool}");
+        }
+        assert!(!should_suppress_tv_duck_restore_tool("tv_status"));
+        assert!(!should_suppress_tv_duck_restore_tool("tv_volume_up"));
+        assert!(!should_suppress_tv_duck_restore_tool("weather"));
+
+        for rid in ["tv-stop", "tv-pause", "tv-resume", "tv-play-pause", "tv-next"] {
+            assert!(should_suppress_tv_duck_restore_reflex(rid), "rid={rid}");
+        }
+        assert!(!should_suppress_tv_duck_restore_reflex("tv-volume-up"));
+        assert!(!should_suppress_tv_duck_restore_reflex("tv-mute"));
+
+        assert!(should_suppress_ha_duck_restore_tool(
+            "ha_service",
+            &json!({ "domain": "media_player", "service": "media_pause" })
+        ));
+        assert!(should_suppress_ha_duck_restore_tool(
+            "ha_service",
+            &json!({ "domain": "media_player", "service": "media_stop" })
+        ));
+        assert!(!should_suppress_ha_duck_restore_tool(
+            "ha_service",
+            &json!({ "domain": "light", "service": "turn_off" })
+        ));
+
+        assert!(should_restore_ducked_tv_from_status(&json!({
+            "output": { "active": true, "playing": false }
+        })));
+        assert!(!should_restore_ducked_tv_from_status(&json!({
+            "output": { "active": true, "playing": true }
+        })));
+        assert!(!should_restore_ducked_tv_from_status(&json!({
+            "output": { "active": false }
+        })));
+        assert!(!should_restore_ducked_tv_from_status(&json!({
+            "result": { "active": false, "playing": false }
+        })));
     }
 }

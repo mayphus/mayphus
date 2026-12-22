@@ -2509,15 +2509,23 @@ mod tests {
         );
         assert_eq!(
             match_reflex(&prog, "Pause the TV!").map(|r| r.id.as_str()),
-            Some("tv-play-pause")
+            Some("tv-pause")
         );
         assert_eq!(
             match_reflex(&prog, "pause tv").map(|r| r.id.as_str()),
-            Some("tv-play-pause")
+            Some("tv-pause")
         );
         assert_eq!(
             match_reflex(&prog, "暂停电视").map(|r| r.id.as_str()),
-            Some("tv-play-pause")
+            Some("tv-pause")
+        );
+        assert_eq!(
+            match_reflex(&prog, "resume the tv").map(|r| r.id.as_str()),
+            Some("tv-resume")
+        );
+        assert_eq!(
+            match_reflex(&prog, "继续播放").map(|r| r.id.as_str()),
+            Some("tv-resume")
         );
         assert!(match_reflex(&prog, "please do not pause the tv right now").is_none());
     }
