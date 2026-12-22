@@ -63,6 +63,28 @@ pub async fn run_node_with_tools(
         tool_executor,
     };
 
+    let (keep_msgs, keep_eps, keep_bus) = if config.self_evolve {
+        (2000, 2000, 1000)
+    } else {
+        (500, 500, 300)
+    };
+    if let Err(err) = state.store.maintenance(keep_msgs, keep_eps, keep_bus) {
+        tracing::warn!("initial sqlite maintenance failed: {err}");
+    }
+    let maint_store = state.store.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            match maint_store.maintenance(keep_msgs, keep_eps, keep_bus) {
+                Ok((pm, pe, pb)) if pm > 0 || pe > 0 || pb > 0 => {
+                    info!("sqlite maintenance pruned msgs={pm} eps={pe} bus={pb} and truncated WAL");
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!("sqlite maintenance failed: {err}"),
+            }
+        }
+    });
+
     run_peer_connectors(state.clone()).await;
     spawn_scm_scheduler(state.clone());
     automation::spawn_automation_engine(state.clone());

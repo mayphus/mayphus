@@ -1,6 +1,6 @@
 use crate::node::{is_authorized, now_unix_ms, unauthorized_response, ws_msg_to_json, AppState};
-use crate::scm::{sync_scm_from_peer, CompiledBrain};
-use crate::store::MemoryRecord;
+use crate::scm::{sync_scm_with_peer_merged, CompiledBrain};
+use crate::store::{EpisodeRecord, MemoryRecord, MessageSyncRecord};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -211,6 +211,123 @@ pub async fn broadcast_and_sync_memories(state: AppState) {
     for peer_url in state.config.peers.clone() {
         if let Err(err) = sync_memories_with_peer(&state, &peer_url).await {
             warn!("memory sync with {peer_url} failed: {err}");
+        }
+    }
+}
+
+pub async fn broadcast_messages_updated(state: &AppState) {
+    let frame = json!({ "type": "messages.updated", "from": state.config.node_id }).to_string();
+    let senders: Vec<_> = state.peer_senders.read().await.values().cloned().collect();
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
+}
+
+pub async fn broadcast_episodes_updated(state: &AppState) {
+    let frame = json!({ "type": "episodes.updated", "from": state.config.node_id }).to_string();
+    let senders: Vec<_> = state.peer_senders.read().await.values().cloned().collect();
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
+}
+
+pub async fn sync_messages_with_peer(state: &AppState, peer_url: &str) -> Result<usize, String> {
+    let base = peer_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(0);
+    }
+    let max_age_ms = 4 * 3_600_000i64;
+    let limit = 20usize;
+    let local_records = state
+        .store
+        .list_recent_message_records("general", max_age_ms, limit)
+        .unwrap_or_default();
+    let mut req = state
+        .http
+        .post(format!("{base}/api/messages/sync"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({
+            "records": local_records,
+            "threadId": "general",
+            "maxAgeMs": max_age_ms,
+            "limit": limit,
+        }));
+    let tok = state.config.admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("peer /api/messages/sync HTTP {}", res.status()));
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let Some(arr) = body.get("records") else {
+        return Ok(0);
+    };
+    let remote_records: Vec<MessageSyncRecord> =
+        serde_json::from_value(arr.clone()).unwrap_or_default();
+    state.store.merge_messages(&remote_records)
+}
+
+pub async fn broadcast_and_sync_messages(state: AppState) {
+    broadcast_messages_updated(&state).await;
+    for peer_url in state.config.peers.clone() {
+        if let Err(err) = sync_messages_with_peer(&state, &peer_url).await {
+            warn!("message sync with {peer_url} failed: {err}");
+        }
+    }
+}
+
+pub async fn sync_episodes_with_peer(
+    state: &AppState,
+    peer_url: &str,
+    pull: bool,
+) -> Result<usize, String> {
+    let base = peer_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(0);
+    }
+    let since_ms = now_unix_ms().saturating_sub(2 * 86_400_000);
+    let mut local_records = state.store.list_episodes(since_ms, 100).unwrap_or_default();
+    if !state.config.self_evolve {
+        local_records.retain(|ep| ep.node_id == state.config.node_id);
+    }
+    let mut req = state
+        .http
+        .post(format!("{base}/api/episodes/sync"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({
+            "records": local_records,
+            "sinceMs": since_ms,
+            "pull": pull,
+            "limit": 100,
+        }));
+    let tok = state.config.admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("peer /api/episodes/sync HTTP {}", res.status()));
+    }
+    if !pull {
+        return Ok(0);
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let Some(arr) = body.get("records") else {
+        return Ok(0);
+    };
+    let remote_records: Vec<EpisodeRecord> =
+        serde_json::from_value(arr.clone()).unwrap_or_default();
+    state.store.merge_episodes(&remote_records)
+}
+
+pub async fn broadcast_and_sync_episodes(state: AppState) {
+    broadcast_episodes_updated(&state).await;
+    for peer_url in state.config.peers.clone() {
+        if let Err(err) = sync_episodes_with_peer(&state, &peer_url, state.config.self_evolve).await
+        {
+            warn!("episode sync with {peer_url} failed: {err}");
         }
     }
 }
@@ -556,9 +673,10 @@ pub async fn run_peer_connectors(state: AppState) {
                 match conn {
                     Ok((ws, _)) => {
                         info!("connected to peer {target}");
-                        if let Ok(Some(_rev)) = sync_scm_from_peer(
+                        if let Ok(Some(_rev)) = sync_scm_with_peer_merged(
                             &state.http,
                             &state.config.data_dir,
+                            &state.store,
                             &peer_url,
                             &state.config.admin_token,
                         )
@@ -568,6 +686,15 @@ pub async fn run_peer_connectors(state: AppState) {
                         }
                         if let Err(err) = sync_memories_with_peer(&state, &peer_url).await {
                             warn!("initial memory sync with {peer_url} failed: {err}");
+                        }
+                        if let Err(err) = sync_messages_with_peer(&state, &peer_url).await {
+                            warn!("initial message sync with {peer_url} failed: {err}");
+                        }
+                        if let Err(err) =
+                            sync_episodes_with_peer(&state, &peer_url, state.config.self_evolve)
+                                .await
+                        {
+                            warn!("initial episode sync with {peer_url} failed: {err}");
                         }
                         let (mut ws_tx, mut ws_rx) = ws.split();
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -651,9 +778,10 @@ pub async fn run_peer_connectors(state: AppState) {
                                                 .unwrap_or("");
                                             let local_rev = state.brain.read().await.rev.clone();
                                             if !remote_rev.is_empty() && remote_rev != local_rev {
-                                                if let Ok(Some(_)) = sync_scm_from_peer(
+                                                if let Ok(Some(_)) = sync_scm_with_peer_merged(
                                                     &state.http,
                                                     &state.config.data_dir,
+                                                    &state.store,
                                                     &peer_url,
                                                     &state.config.admin_token,
                                                 )
@@ -671,6 +799,23 @@ pub async fn run_peer_connectors(state: AppState) {
                                             tokio::spawn(async move {
                                                 let _ = sync_memories_with_peer(&st, &url).await;
                                             });
+                                        }
+                                        "messages.updated" => {
+                                            let st = state.clone();
+                                            let url = peer_url.clone();
+                                            tokio::spawn(async move {
+                                                let _ = sync_messages_with_peer(&st, &url).await;
+                                            });
+                                        }
+                                        "episodes.updated" => {
+                                            if state.config.self_evolve {
+                                                let st = state.clone();
+                                                let url = peer_url.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = sync_episodes_with_peer(&st, &url, true)
+                                                        .await;
+                                                });
+                                            }
                                         }
                                         "mesh.peers" => {
                                             if let Some(arr) =

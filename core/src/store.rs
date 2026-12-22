@@ -14,6 +14,17 @@ pub struct ThreadMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct MessageSyncRecord {
+    #[serde(default)]
+    pub sync_key: String,
+    pub thread_id: String,
+    pub role: String,
+    pub text: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct MemoryRecord {
     pub note: String,
     pub norm_key: String,
@@ -38,7 +49,10 @@ pub struct EpisodeInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeRecord {
+    #[serde(default)]
     pub id: i64,
+    #[serde(default)]
+    pub sync_key: String,
     pub brain_rev: String,
     pub node_id: String,
     pub user_text: String,
@@ -139,14 +153,18 @@ impl NodeStore {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=3000;
+             PRAGMA wal_autocheckpoint=100;
+             PRAGMA journal_size_limit=524288;
              CREATE TABLE IF NOT EXISTS messages (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                thread_id TEXT NOT NULL,
                role TEXT NOT NULL,
                text TEXT NOT NULL,
-               created_at_ms INTEGER NOT NULL
+               created_at_ms INTEGER NOT NULL,
+               sync_key TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
+             CREATE INDEX IF NOT EXISTS idx_messages_thread_ts ON messages(thread_id, created_at_ms, id);
              CREATE TABLE IF NOT EXISTS devices (
                token TEXT PRIMARY KEY,
                node_id TEXT NOT NULL,
@@ -185,7 +203,8 @@ impl NodeStore {
                interrupted INTEGER NOT NULL DEFAULT 0,
                latency_ms INTEGER NOT NULL DEFAULT 0,
                friction_score REAL NOT NULL DEFAULT 0.0,
-               created_at_ms INTEGER NOT NULL
+               created_at_ms INTEGER NOT NULL,
+               sync_key TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_episodes_rev ON episodes(brain_rev, id);
              CREATE INDEX IF NOT EXISTS idx_episodes_ts ON episodes(created_at_ms);
@@ -235,6 +254,16 @@ impl NodeStore {
         )
         .map_err(|e| e.to_string())?;
 
+        // Idempotent schema migrations for pre-sync databases.
+        ensure_column(&conn, "messages", "sync_key", "TEXT")?;
+        ensure_column(&conn, "episodes", "sync_key", "TEXT")?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_sync_key ON messages(sync_key) WHERE sync_key IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_sync_key ON episodes(sync_key) WHERE sync_key IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_messages_thread_ts ON messages(thread_id, created_at_ms, id);",
+        )
+        .map_err(|e| e.to_string())?;
+
         // Backfill FTS indexes when opening an existing pre-FTS database.
         let mem_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
@@ -263,10 +292,11 @@ impl NodeStore {
 
     pub fn append_message(&self, thread_id: &str, role: &str, text: &str) -> Result<i64, String> {
         let now = now_ms();
+        let sync_key = message_sync_key(thread_id, role, text, now);
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         conn.execute(
-            "INSERT INTO messages (thread_id, role, text, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![thread_id, role, text, now],
+            "INSERT INTO messages (thread_id, role, text, created_at_ms, sync_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![thread_id, role, text, now, sync_key],
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
@@ -313,7 +343,7 @@ impl NodeStore {
                 "SELECT id, thread_id, role, text, created_at_ms
                  FROM messages
                  WHERE thread_id = ?1 AND created_at_ms >= ?2
-                 ORDER BY id DESC LIMIT ?3",
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -333,6 +363,105 @@ impl NodeStore {
         }
         out.reverse();
         Ok(out)
+    }
+
+    pub fn list_recent_message_records(
+        &self,
+        thread_id: &str,
+        max_age_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageSyncRecord>, String> {
+        let cutoff = now_ms().saturating_sub(max_age_ms);
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(sync_key, ''), thread_id, role, text, created_at_ms
+                 FROM messages
+                 WHERE thread_id = ?1 AND created_at_ms >= ?2
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id, cutoff, limit.clamp(1, 100) as i64], |row| {
+                let raw_key: String = row.get(0)?;
+                let thread_id: String = row.get(1)?;
+                let role: String = row.get(2)?;
+                let text: String = row.get(3)?;
+                let created_at_ms: i64 = row.get(4)?;
+                let sync_key = if raw_key.trim().is_empty() {
+                    message_sync_key(&thread_id, &role, &text, created_at_ms)
+                } else {
+                    raw_key
+                };
+                Ok(MessageSyncRecord {
+                    sync_key,
+                    thread_id,
+                    role,
+                    text,
+                    created_at_ms,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn merge_messages(&self, records: &[MessageSyncRecord]) -> Result<usize, String> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let fallback_now = now_ms();
+        let mut inserted = 0usize;
+        for rec in records {
+            let role = rec.role.trim();
+            let text = rec.text.trim();
+            if role.is_empty() || text.is_empty() {
+                continue;
+            }
+            let thread_id = if rec.thread_id.trim().is_empty() {
+                "general"
+            } else {
+                rec.thread_id.trim()
+            };
+            let ts = if rec.created_at_ms > 0 {
+                rec.created_at_ms
+            } else {
+                fallback_now
+            };
+            let sync_key = if rec.sync_key.trim().is_empty() {
+                message_sync_key(thread_id, role, text, ts)
+            } else {
+                rec.sync_key.trim().to_string()
+            };
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM messages
+                        WHERE sync_key = ?1
+                           OR (thread_id = ?2 AND role = ?3 AND created_at_ms = ?4 AND text = ?5)
+                    )",
+                    params![sync_key, thread_id, role, ts, text],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if exists {
+                continue;
+            }
+            let n = conn
+                .execute(
+                    "INSERT OR IGNORE INTO messages (thread_id, role, text, created_at_ms, sync_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![thread_id, role, text, ts, sync_key],
+                )
+                .map_err(|e| e.to_string())?;
+            inserted += n;
+        }
+        Ok(inserted)
     }
 
     pub fn prune_old_messages(&self, thread_id: &str, keep_last: usize) -> Result<usize, String> {
@@ -666,10 +795,21 @@ impl NodeStore {
 
     pub fn record_episode(&self, ep: &EpisodeInput) -> Result<i64, String> {
         let now = now_ms();
+        let sync_key = episode_sync_key(
+            &ep.node_id,
+            &ep.brain_rev,
+            now,
+            &ep.user_text,
+            &ep.assistant_text,
+            &ep.tools_json,
+            ep.tool_errors,
+            ep.interrupted,
+            ep.latency_ms,
+        );
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         conn.execute(
-            "INSERT INTO episodes (brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO episodes (brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms, sync_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 ep.brain_rev,
                 ep.node_id,
@@ -681,7 +821,8 @@ impl NodeStore {
                 if ep.interrupted { 1i64 } else { 0i64 },
                 ep.latency_ms as i64,
                 ep.friction_score,
-                now
+                now,
+                sync_key
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -692,9 +833,9 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms
+                "SELECT id, brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms, COALESCE(sync_key, '')
                  FROM episodes WHERE created_at_ms >= ?1
-                 ORDER BY id DESC LIMIT ?2",
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -708,6 +849,79 @@ impl NodeStore {
         Ok(out)
     }
 
+    pub fn merge_episodes(&self, records: &[EpisodeRecord]) -> Result<usize, String> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let fallback_now = now_ms();
+        let mut inserted = 0usize;
+        for rec in records {
+            let node_id = rec.node_id.trim();
+            if node_id.is_empty()
+                || (rec.user_text.trim().is_empty() && rec.assistant_text.trim().is_empty())
+            {
+                continue;
+            }
+            let ts = if rec.created_at_ms > 0 {
+                rec.created_at_ms
+            } else {
+                fallback_now
+            };
+            let sync_key = if rec.sync_key.trim().is_empty() {
+                episode_sync_key(
+                    node_id,
+                    &rec.brain_rev,
+                    ts,
+                    &rec.user_text,
+                    &rec.assistant_text,
+                    &rec.tools_json,
+                    rec.tool_errors,
+                    rec.interrupted,
+                    rec.latency_ms,
+                )
+            } else {
+                rec.sync_key.trim().to_string()
+            };
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM episodes
+                        WHERE sync_key = ?1
+                           OR (node_id = ?2 AND created_at_ms = ?3 AND user_text = ?4 AND assistant_text = ?5)
+                    )",
+                    params![sync_key, node_id, ts, rec.user_text, rec.assistant_text],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if exists {
+                continue;
+            }
+            let n = conn
+                .execute(
+                    "INSERT OR IGNORE INTO episodes (brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms, sync_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        rec.brain_rev,
+                        node_id,
+                        rec.user_text,
+                        rec.assistant_text,
+                        rec.tools_json,
+                        rec.tool_errors as i64,
+                        rec.reflex_id,
+                        if rec.interrupted { 1i64 } else { 0i64 },
+                        rec.latency_ms as i64,
+                        rec.friction_score,
+                        ts,
+                        sync_key
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            inserted += n;
+        }
+        Ok(inserted)
+    }
+
     pub fn list_friction_episodes(
         &self,
         since_ms: i64,
@@ -717,7 +931,7 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms
+                "SELECT id, brain_rev, node_id, user_text, assistant_text, tools_json, tool_errors, reflex_id, interrupted, latency_ms, friction_score, created_at_ms, COALESCE(sync_key, '')
                  FROM episodes WHERE created_at_ms >= ?1 AND friction_score >= ?2
                  ORDER BY friction_score DESC, id DESC LIMIT ?3",
             )
@@ -771,11 +985,59 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let deleted = conn
             .execute(
-                "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY id DESC LIMIT ?1)",
+                "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
                 params![keep_last as i64],
             )
             .map_err(|e| e.to_string())?;
         Ok(deleted)
+    }
+
+    pub fn prune_old_bus_frames(&self, keep_last: usize) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM bus_frames WHERE id NOT IN (SELECT id FROM bus_frames ORDER BY id DESC LIMIT ?1)",
+                params![keep_last as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<(i64, i64), String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn maintenance(
+        &self,
+        keep_messages: usize,
+        keep_episodes: usize,
+        keep_bus_frames: usize,
+    ) -> Result<(usize, usize, usize), String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let pruned_msgs = conn
+            .execute(
+                "DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
+                params![keep_messages as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        let pruned_eps = conn
+            .execute(
+                "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
+                params![keep_episodes as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        let pruned_bus = conn
+            .execute(
+                "DELETE FROM bus_frames WHERE id NOT IN (SELECT id FROM bus_frames ORDER BY id DESC LIMIT ?1)",
+                params![keep_bus_frames as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        Ok((pruned_msgs, pruned_eps, pruned_bus))
     }
 
     pub fn record_evolution(&self, rec: &NewEvolutionRecord) -> Result<i64, String> {
@@ -872,20 +1134,89 @@ impl NodeStore {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for c in cols {
+        if c.map_err(|e| e.to_string())? == col {
+            return Ok(());
+        }
+    }
+    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn message_sync_key(thread_id: &str, role: &str, text: &str, created_at_ms: i64) -> String {
+    crate::scm::scm_rev_hash(&format!("{thread_id}\0{role}\0{created_at_ms}\0{}", text.trim()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn episode_sync_key(
+    node_id: &str,
+    brain_rev: &str,
+    created_at_ms: i64,
+    user_text: &str,
+    assistant_text: &str,
+    tools_json: &str,
+    tool_errors: u32,
+    interrupted: bool,
+    latency_ms: u64,
+) -> String {
+    crate::scm::scm_rev_hash(&format!(
+        "{node_id}\0{brain_rev}\0{created_at_ms}\0{}\0{}\0{tools_json}\0{tool_errors}\0{interrupted}\0{latency_ms}",
+        user_text.trim(),
+        assistant_text.trim()
+    ))
+}
+
 fn row_to_episode(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRecord> {
+    let id = r.get(0)?;
+    let brain_rev: String = r.get(1)?;
+    let node_id: String = r.get(2)?;
+    let user_text: String = r.get(3)?;
+    let assistant_text: String = r.get(4)?;
+    let tools_json: String = r.get(5)?;
+    let tool_errors = r.get::<_, i64>(6)?.max(0) as u32;
+    let reflex_id = r.get(7)?;
+    let interrupted = r.get::<_, i64>(8)? != 0;
+    let latency_ms = r.get::<_, i64>(9)?.max(0) as u64;
+    let friction_score = r.get(10)?;
+    let created_at_ms = r.get(11)?;
+    let raw_key: String = r.get(12)?;
+    let sync_key = if raw_key.trim().is_empty() {
+        episode_sync_key(
+            &node_id,
+            &brain_rev,
+            created_at_ms,
+            &user_text,
+            &assistant_text,
+            &tools_json,
+            tool_errors,
+            interrupted,
+            latency_ms,
+        )
+    } else {
+        raw_key
+    };
     Ok(EpisodeRecord {
-        id: r.get(0)?,
-        brain_rev: r.get(1)?,
-        node_id: r.get(2)?,
-        user_text: r.get(3)?,
-        assistant_text: r.get(4)?,
-        tools_json: r.get(5)?,
-        tool_errors: r.get::<_, i64>(6)?.max(0) as u32,
-        reflex_id: r.get(7)?,
-        interrupted: r.get::<_, i64>(8)? != 0,
-        latency_ms: r.get::<_, i64>(9)?.max(0) as u64,
-        friction_score: r.get(10)?,
-        created_at_ms: r.get(11)?,
+        id,
+        sync_key,
+        brain_rev,
+        node_id,
+        user_text,
+        assistant_text,
+        tools_json,
+        tool_errors,
+        reflex_id,
+        interrupted,
+        latency_ms,
+        friction_score,
+        created_at_ms,
     })
 }
 
@@ -1129,6 +1460,80 @@ mod tests {
             .update_evolution_status(evo_id, "rolled_back", Some(0.6))
             .expect("rollback status");
         assert!(store.latest_applied_evolution().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_messages_episodes_and_runs_maintenance() {
+        let dir = std::env::temp_dir().join(format!("mayphus-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = NodeStore::open(&dir).expect("open store");
+        let base_ts = now_ms() - 60_000;
+
+        // Interleaved cross-device message merge + dedup (sync_key and legacy match).
+        let m1 = MessageSyncRecord {
+            sync_key: String::new(),
+            thread_id: "general".into(),
+            role: "user".into(),
+            text: "from echo dot".into(),
+            created_at_ms: base_ts + 1_000,
+        };
+        let m2 = MessageSyncRecord {
+            sync_key: String::new(),
+            thread_id: "general".into(),
+            role: "assistant".into(),
+            text: "reply on echo dot".into(),
+            created_at_ms: base_ts + 2_000,
+        };
+        assert_eq!(store.merge_messages(&[m1.clone(), m2.clone()]).unwrap(), 2);
+        assert_eq!(store.merge_messages(&[m1.clone(), m2.clone()]).unwrap(), 0);
+        store.append_message("general", "user", "follow-up on mac").unwrap();
+        let ordered = store.list_recent_messages("general", 10, 3_600_000).unwrap();
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0].text, "from echo dot");
+        assert_eq!(ordered[1].text, "reply on echo dot");
+        assert_eq!(ordered[2].text, "follow-up on mac");
+
+        let recs = store.list_recent_message_records("general", 3_600_000, 10).unwrap();
+        assert_eq!(recs.len(), 3);
+        assert!(recs.iter().all(|r| !r.sync_key.is_empty()));
+        assert_eq!(store.merge_messages(&recs).unwrap(), 0);
+
+        // Edge episode rollup preserves remote node_id and deduplicates idempotently.
+        let ep = EpisodeRecord {
+            id: 99,
+            sync_key: String::new(),
+            brain_rev: "revE".into(),
+            node_id: "echo-dot".into(),
+            user_text: "what's the weather".into(),
+            assistant_text: "clear".into(),
+            tools_json: "[{\"name\":\"weather\",\"ok\":false}]".into(),
+            tool_errors: 1,
+            reflex_id: None,
+            interrupted: true,
+            latency_ms: 4200,
+            friction_score: 0.7,
+            created_at_ms: base_ts + 3_000,
+        };
+        assert_eq!(store.merge_episodes(std::slice::from_ref(&ep)).unwrap(), 1);
+        assert_eq!(store.merge_episodes(std::slice::from_ref(&ep)).unwrap(), 0);
+        let friction = store.list_friction_episodes(0, 0.5, 10).unwrap();
+        assert_eq!(friction.len(), 1);
+        assert_eq!(friction[0].node_id, "echo-dot");
+        let (ep_cnt, _) = store.recent_episode_summary(0).unwrap();
+        assert_eq!(ep_cnt, 1);
+
+        // Maintenance prunes messages, episodes, and bus_frames and truncates WAL.
+        for i in 0..5 {
+            store.publish_bus("sense", "echo-dot", &format!("{{\"i\":{i}}}")).unwrap();
+        }
+        let (pm, pe, pb) = store.maintenance(2, 1, 2).unwrap();
+        assert_eq!(pm, 1);
+        assert_eq!(pe, 0);
+        assert_eq!(pb, 3);
+        assert_eq!(store.tail_bus(10).unwrap().len(), 2);
+        let _ = store.checkpoint_wal().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

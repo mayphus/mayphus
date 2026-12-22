@@ -1222,6 +1222,168 @@ pub async fn eval_scm_block_with_prog(
     Ok(last.to_json())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScmMergeOutcome {
+    Unchanged,
+    UseRemote(String),
+    KeepLocalAndPush(String),
+    MergedAndPush(String),
+}
+
+fn is_keyed_scm_head(head: &str) -> bool {
+    matches!(
+        head,
+        "rule" | "principle" | "prompt" | "fact" | "tool" | "gate" | "reflex" | "quiet-hours"
+    )
+}
+
+fn index_top_level_forms(
+    source: &str,
+) -> Result<(HashMap<(String, String), String>, Vec<String>), String> {
+    let mut keyed = HashMap::new();
+    let mut unkeyed = Vec::new();
+    if source.trim().is_empty() {
+        return Ok((keyed, unkeyed));
+    }
+    let exprs = parse_sexp(source)?;
+    let spans = extract_top_level_spans(source);
+    for (expr, (start, end)) in exprs.iter().zip(spans.iter()) {
+        let raw = source[*start..*end].trim().to_string();
+        if let Some((head, key_opt)) = form_head_and_key(expr) {
+            if is_keyed_scm_head(head) {
+                let k = if head == "quiet-hours" {
+                    String::new()
+                } else {
+                    key_opt.unwrap_or("").to_string()
+                };
+                keyed.insert((head.to_string(), k), raw);
+                continue;
+            }
+        }
+        if !unkeyed.contains(&raw) {
+            unkeyed.push(raw);
+        }
+    }
+    Ok((keyed, unkeyed))
+}
+
+pub fn merge_scm_three_way(
+    base: Option<&str>,
+    local: &str,
+    remote: &str,
+) -> Result<ScmMergeOutcome, String> {
+    let local_hash = scm_rev_hash(local);
+    let remote_hash = scm_rev_hash(remote);
+    if local_hash == remote_hash {
+        return Ok(ScmMergeOutcome::Unchanged);
+    }
+    let Some(b) = base else {
+        return Ok(ScmMergeOutcome::UseRemote(remote.to_string()));
+    };
+    let base_hash = scm_rev_hash(b);
+    if local_hash == base_hash {
+        return Ok(ScmMergeOutcome::UseRemote(remote.to_string()));
+    }
+    if remote_hash == base_hash {
+        return Ok(ScmMergeOutcome::KeepLocalAndPush(local.to_string()));
+    }
+
+    let (base_keyed, base_unkeyed) = index_top_level_forms(b)?;
+    let (local_keyed, local_unkeyed) = index_top_level_forms(local)?;
+    let (remote_keyed, remote_unkeyed) = index_top_level_forms(remote)?;
+
+    let mut merged = remote.to_string();
+    let mut keys: Vec<&(String, String)> = local_keyed.keys().collect();
+    keys.sort();
+    for key in keys {
+        let raw_local = &local_keyed[key];
+        let base_val = base_keyed.get(key);
+        let remote_val = remote_keyed.get(key);
+        if base_val != Some(raw_local) && remote_val == base_val {
+            merged = upsert_top_level_form(&merged, &key.0, &key.1, raw_local);
+        }
+    }
+    for form in local_unkeyed {
+        if !base_unkeyed.contains(&form) && !remote_unkeyed.contains(&form) {
+            let t = merged.trim_end();
+            if t.is_empty() {
+                merged = format!("{form}\n");
+            } else {
+                merged = format!("{t}\n\n{form}\n");
+            }
+        }
+    }
+
+    parse_sexp(&merged)?;
+    Ok(ScmMergeOutcome::MergedAndPush(merged))
+}
+
+pub async fn sync_scm_with_peer_merged(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    store: &crate::store::NodeStore,
+    peer_url: &str,
+    admin_token: &str,
+) -> Result<Option<String>, String> {
+    let base_url = peer_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return Ok(None);
+    }
+    let mut req = client
+        .get(format!("{base_url}/api/scm"))
+        .timeout(std::time::Duration::from_millis(1500));
+    let tok = admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("peer /api/scm HTTP {}", res.status()));
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let Some(remote) = body.get("custom").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    if remote.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let local = read_custom_scm_source(data_dir);
+    let base = store.kv_get("scm:last_synced").ok().flatten();
+    match merge_scm_three_way(base.as_deref(), &local, remote)? {
+        ScmMergeOutcome::Unchanged => {
+            if base.as_deref() != Some(local.as_str()) {
+                let _ = store.kv_set("scm:last_synced", &local);
+            }
+            Ok(None)
+        }
+        ScmMergeOutcome::UseRemote(content) => {
+            save_mayphus_scm(data_dir, &content)?;
+            let _ = store.kv_set("scm:last_synced", &content);
+            Ok(Some(scm_rev_hash(&content)))
+        }
+        ScmMergeOutcome::KeepLocalAndPush(content) => {
+            if push_scm_to_peer(client, data_dir, base_url, admin_token)
+                .await
+                .is_ok()
+            {
+                let _ = store.kv_set("scm:last_synced", &content);
+            }
+            Ok(None)
+        }
+        ScmMergeOutcome::MergedAndPush(content) => {
+            save_mayphus_scm(data_dir, &content)?;
+            if push_scm_to_peer(client, data_dir, base_url, admin_token)
+                .await
+                .is_ok()
+            {
+                let _ = store.kv_set("scm:last_synced", &content);
+            }
+            Ok(Some(scm_rev_hash(&content)))
+        }
+    }
+}
+
 pub async fn sync_scm_from_peer(
     client: &reqwest::Client,
     data_dir: &Path,
@@ -2373,5 +2535,46 @@ mod tests {
             "(rsi (auto-apply prompt gate rule tool rsi define reflex))",
         );
         assert_eq!(malicious.rsi.auto_apply_heads, vec!["prompt", "reflex"]);
+    }
+
+    #[test]
+    fn merges_scm_three_way_preserving_offline_edits_and_deletions() {
+        let base = "(fact city \"Hangzhou\")\n(rule morning (at \"07:00\") (do (ha-call \"light\" \"turn_on\" \"light.a\")))\n";
+        let remote_deleted = "(fact city \"Hangzhou\")\n";
+        // Local untouched -> remote deletion propagates without zombie resurrection.
+        assert_eq!(
+            merge_scm_three_way(Some(base), base, remote_deleted).unwrap(),
+            ScmMergeOutcome::UseRemote(remote_deleted.into())
+        );
+
+        // Remote untouched -> local offline edit is kept and pushed.
+        let local_added = format!("{base}(rule night (at \"22:00\") (do (ha-call \"light\" \"turn_off\" \"light.a\")))\n");
+        assert_eq!(
+            merge_scm_three_way(Some(base), &local_added, base).unwrap(),
+            ScmMergeOutcome::KeepLocalAndPush(local_added.clone())
+        );
+
+        // Concurrent offline additions -> merged cleanly with both rules valid.
+        let remote_added = format!("{base}(rule evening (at \"19:00\") (do (ha-call \"light\" \"turn_on\" \"light.b\")))\n");
+        match merge_scm_three_way(Some(base), &local_added, &remote_added).unwrap() {
+            ScmMergeOutcome::MergedAndPush(merged) => {
+                assert!(merged.contains("(rule night"));
+                assert!(merged.contains("(rule evening"));
+                assert!(merged.contains("(rule morning"));
+                parse_sexp(&merged).expect("merged scheme valid");
+            }
+            other => panic!("expected MergedAndPush, got {other:?}"),
+        }
+
+        // Same-key conflict -> remote wins deterministically.
+        let local_conflict = "(fact city \"Shanghai\")\n";
+        let remote_conflict = "(fact city \"Beijing\")\n";
+        match merge_scm_three_way(Some(base), local_conflict, remote_conflict).unwrap() {
+            ScmMergeOutcome::MergedAndPush(merged) => {
+                assert!(merged.contains("\"Beijing\""));
+                assert!(!merged.contains("\"Shanghai\""));
+            }
+            other => panic!("expected MergedAndPush, got {other:?}"),
+        }
     }
 }

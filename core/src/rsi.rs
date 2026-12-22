@@ -592,6 +592,7 @@ mod tests {
     fn evaluates_layers_safety_floor_and_pareto_reflex_checks() {
         let ep = EpisodeRecord {
             id: 1,
+            sync_key: String::new(),
             brain_rev: "rev0".into(),
             node_id: "pb62".into(),
             user_text: "how is the weather tomorrow morning".into(),

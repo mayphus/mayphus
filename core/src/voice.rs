@@ -4,8 +4,8 @@ use crate::gemini::{
     TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{
-    broadcast_and_sync_memories, broadcast_brain_updated, call_peer_tool,
-    call_peer_tool_with_timeout,
+    broadcast_and_sync_episodes, broadcast_and_sync_memories, broadcast_and_sync_messages,
+    broadcast_brain_updated, call_peer_tool, call_peer_tool_with_timeout,
 };
 use crate::node::{
     is_authorized, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json, AppState,
@@ -51,6 +51,8 @@ pub async fn handle_voice_ws(
 }
 
 pub(crate) async fn sync_brain_to_peers(state: &AppState, rev: &str) {
+    let custom = crate::scm::read_custom_scm_source(&state.config.data_dir);
+    let _ = state.store.kv_set("scm:last_synced", &custom);
     broadcast_brain_updated(state, rev).await;
     for peer in &state.config.peers {
         let _ = push_scm_to_peer(&state.http, &state.config.data_dir, peer, &state.config.admin_token).await;
@@ -1739,6 +1741,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 latency_ms,
                                 friction_score,
                             });
+                            let st_sync = state.clone();
+                            tokio::spawn(async move {
+                                broadcast_and_sync_messages(st_sync.clone()).await;
+                                broadcast_and_sync_episodes(st_sync).await;
+                            });
                             session_turns
                                 .write()
                                 .await
@@ -1877,8 +1884,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
     client_reader.abort();
 
-    let _ = state.store.prune_old_messages("general", 2000);
-    let _ = state.store.prune_old_episodes(2000);
+    let (keep_msgs, keep_eps, keep_bus) = if state.config.self_evolve {
+        (2000, 2000, 1000)
+    } else {
+        (500, 500, 300)
+    };
+    let _ = state.store.maintenance(keep_msgs, keep_eps, keep_bus);
 
     let transcript = session_turns.read().await.join("\n\n");
     let has_text_llm = !state.config.deepinfra_api_key.trim().is_empty()

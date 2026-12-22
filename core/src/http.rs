@@ -5,7 +5,8 @@ use crate::audio::{
 };
 use crate::devices::{ha_call_service, ha_get_states};
 use crate::mesh::{
-    broadcast_and_sync_memories, broadcast_brain_updated, broadcast_memory_updated, handle_mesh_ws,
+    broadcast_and_sync_memories, broadcast_brain_updated, broadcast_memory_updated,
+    broadcast_messages_updated, handle_mesh_ws,
 };
 use crate::node::{
     check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms, reload_brain,
@@ -15,7 +16,7 @@ use crate::rsi::{evaluate_scm_candidate, rollback_last_evolution, run_reflection
 use crate::scm::{
     eval_scm_block_with_prog, eval_scm_string_with_prog, save_mayphus_scm, scm_rev_hash, Sexp, Val,
 };
-use crate::store::MemoryRecord;
+use crate::store::{EpisodeRecord, MemoryRecord, MessageSyncRecord};
 use crate::voice::{handle_voice_ws, spawn_display_forward};
 use axum::{
     extract::{Query, State},
@@ -55,6 +56,36 @@ pub struct MemorySyncRequest {
     pub records: Vec<MemoryRecord>,
     #[serde(default)]
     pub since_ms: i64,
+}
+
+fn default_general_thread() -> String {
+    "general".into()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSyncRequest {
+    #[serde(default)]
+    pub records: Vec<MessageSyncRecord>,
+    #[serde(default = "default_general_thread")]
+    pub thread_id: String,
+    #[serde(default)]
+    pub max_age_ms: i64,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeSyncRequest {
+    #[serde(default)]
+    pub records: Vec<EpisodeRecord>,
+    #[serde(default)]
+    pub since_ms: i64,
+    #[serde(default)]
+    pub pull: bool,
+    #[serde(default)]
+    pub limit: usize,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +163,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rsi/rollback", post(handle_rsi_rollback))
         .route("/api/memory", get(handle_memory_read).post(handle_memory_write))
         .route("/api/memory/sync", post(handle_memory_sync))
+        .route("/api/messages/sync", post(handle_messages_sync))
+        .route("/api/episodes/sync", post(handle_episodes_sync))
         .route("/api/nodes", get(handle_nodes))
         .route("/api/bus/publish", post(handle_bus_publish))
         .route("/api/bus/tail", get(handle_bus_tail))
@@ -342,6 +375,7 @@ async fn handle_scm_write(
     }
     match save_mayphus_scm(&state.config.data_dir, &req.content) {
         Ok(path) => {
+            let _ = state.store.kv_set("scm:last_synced", &req.content);
             let rev = reload_brain(&state).await;
             broadcast_brain_updated(&state, &rev).await;
             (StatusCode::OK, Json(json!({ "ok": true, "path": path, "rev": rev }))).into_response()
@@ -514,6 +548,94 @@ async fn handle_memory_sync(
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "merged": merged, "records": local_records })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_messages_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MessageSyncRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.merge_messages(&req.records) {
+        Ok(merged) => {
+            if merged > 0 {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_messages_updated(&st_bg).await;
+                });
+            }
+            let thread_id = if req.thread_id.trim().is_empty() {
+                "general"
+            } else {
+                req.thread_id.trim()
+            };
+            let max_age_ms = if req.max_age_ms <= 0 {
+                4 * 3_600_000
+            } else {
+                req.max_age_ms.clamp(60_000, 24 * 3_600_000)
+            };
+            let limit = if req.limit == 0 {
+                20
+            } else {
+                req.limit.clamp(1, 50)
+            };
+            let local_records = state
+                .store
+                .list_recent_message_records(thread_id, max_age_ms, limit)
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "merged": merged, "records": local_records })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_episodes_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EpisodeSyncRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.merge_episodes(&req.records) {
+        Ok(merged) => {
+            let records = if req.pull {
+                let since_ms = if req.since_ms <= 0 {
+                    now_unix_ms().saturating_sub(2 * 86_400_000)
+                } else {
+                    req.since_ms
+                };
+                let limit = if req.limit == 0 {
+                    100
+                } else {
+                    req.limit.clamp(1, 200)
+                };
+                state.store.list_episodes(since_ms, limit).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "merged": merged, "records": records })),
             )
                 .into_response()
         }
