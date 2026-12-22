@@ -1,4 +1,6 @@
 mod init;
+#[cfg(feature = "echo-dsp")]
+mod echo_dsp;
 mod led;
 mod status;
 mod tools;
@@ -263,10 +265,17 @@ fn is_privacy_muted() -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug)]
+struct WakeHandoff {
+    child: tokio::process::Child,
+    stderr_lines: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+}
+
 enum EdgeTrigger {
     ToggleButton,
-    WakeWord(Option<u8>),
+    WakeWord {
+        beam: Option<u8>,
+        handoff_stderr: Option<tokio::io::Lines<BufReader<tokio::process::ChildStderr>>>,
+    },
     WakeExited(u64),
     RestartWake(u64),
     MuteChanged(bool),
@@ -331,11 +340,40 @@ async fn stop_wake_child(child: &mut Option<tokio::process::Child>) {
     }
 }
 
+fn is_wake_capture_cmd(cmd: &str) -> bool {
+    split_cmd_line(cmd).get(1).map(|s| s.as_str()) == Some("wake-capture")
+}
+
 async fn spawn_wake_watcher(
     wake_cmd: &str,
     tx: tokio::sync::mpsc::UnboundedSender<EdgeTrigger>,
     wake_gen: u64,
 ) -> Option<tokio::process::Child> {
+    if is_wake_capture_cmd(wake_cmd) {
+        let mut child = spawn_cmd_line_ex(wake_cmd, true, false, true)?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                let mut woke = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim_start().starts_with("WAKE") {
+                        info!("wake word detected: {}", line.trim());
+                        woke = true;
+                        let _ = tx.send(EdgeTrigger::WakeWord {
+                            beam: parse_doa_beam(&line),
+                            handoff_stderr: Some(lines),
+                        });
+                        break;
+                    }
+                    eprintln!("{line}");
+                }
+                if !woke {
+                    let _ = tx.send(EdgeTrigger::WakeExited(wake_gen));
+                }
+            });
+        }
+        return Some(child);
+    }
     let mut child = spawn_cmd_line(wake_cmd, true, false)?;
     if let Some(stdout) = child.stdout.take() {
         tokio::spawn(async move {
@@ -345,7 +383,10 @@ async fn spawn_wake_watcher(
                 if line.trim_start().starts_with("WAKE") {
                     info!("wake word detected: {}", line.trim());
                     woke = true;
-                    let _ = tx.send(EdgeTrigger::WakeWord(parse_doa_beam(&line)));
+                    let _ = tx.send(EdgeTrigger::WakeWord {
+                        beam: parse_doa_beam(&line),
+                        handoff_stderr: None,
+                    });
                     break;
                 }
             }
@@ -597,17 +638,25 @@ async fn watch_edge_io(listen_addr: &str) {
                     let done_tx = trig_tx.clone();
                     let has_wake = wake_cmd.is_some();
                     tokio::spawn(async move {
-                        run_edge_voice_session(&url, rx, led_c, doa_c, has_wake).await;
+                        run_edge_voice_session(&url, rx, led_c, doa_c, has_wake, None).await;
                         let _ = done_tx.send(EdgeTrigger::SessionEnded);
                     });
                 }
             }
-            EdgeTrigger::WakeWord(beam) => {
+            EdgeTrigger::WakeWord { beam, handoff_stderr } => {
                 wake_gen = wake_gen.wrapping_add(1);
-                if let Some(mut c) = wake_child.take() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
-                }
+                let handoff_child = if handoff_stderr.is_some() {
+                    wake_child.take()
+                } else {
+                    if let Some(mut c) = wake_child.take() {
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
+                    }
+                    None
+                };
                 if active || is_privacy_muted() {
+                    if let Some(mut c) = handoff_child {
+                        let _ = c.kill().await;
+                    }
                     if is_privacy_muted() {
                         update_led_state(&current_led, "muted");
                     }
@@ -616,6 +665,9 @@ async fn watch_edge_io(listen_addr: &str) {
                 if let Ok(mut g) = doa_beam.lock() {
                     *g = beam;
                 }
+                let handoff = handoff_child
+                    .zip(handoff_stderr)
+                    .map(|(child, stderr_lines)| WakeHandoff { child, stderr_lines });
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 stop_tx = Some(tx);
                 active = true;
@@ -624,7 +676,7 @@ async fn watch_edge_io(listen_addr: &str) {
                 let doa_c = doa_beam.clone();
                 let done_tx = trig_tx.clone();
                 tokio::spawn(async move {
-                    run_edge_voice_session(&url, rx, led_c, doa_c, true).await;
+                    run_edge_voice_session(&url, rx, led_c, doa_c, true, handoff).await;
                     let _ = done_tx.send(EdgeTrigger::SessionEnded);
                 });
             }
@@ -688,6 +740,45 @@ fn is_speech_rms(rms: u32, noise_floor: &mut f32) -> bool {
     r >= (*noise_floor * 2.6).max(900.0)
 }
 
+fn parse_barge_in_line(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("BARGE_IN")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let kind = rest.split_whitespace().next().unwrap_or("voice");
+    Some(kind.to_string())
+}
+
+fn should_drop_tts_during_local_barge(
+    now: tokio::time::Instant,
+    local_barge_until: Option<tokio::time::Instant>,
+) -> bool {
+    local_barge_until.map(|until| now < until).unwrap_or(false)
+}
+
+fn should_barge_in_on_post_turn_transcript(
+    text: &str,
+    speaking: bool,
+    now: tokio::time::Instant,
+    playback_end_at: tokio::time::Instant,
+    tts_started_at: tokio::time::Instant,
+    tts_ended_at: Option<tokio::time::Instant>,
+) -> bool {
+    if speaking || now >= playback_end_at {
+        return false;
+    }
+    if now.saturating_duration_since(tts_started_at) < std::time::Duration::from_millis(800) {
+        return false;
+    }
+    let Some(ended_at) = tts_ended_at else {
+        return false;
+    };
+    if now.saturating_duration_since(ended_at) < std::time::Duration::from_millis(150) {
+        return false;
+    }
+    text.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+}
+
 fn tts_pcm_duration(bytes_len: usize) -> std::time::Duration {
     // 24 kHz S16_LE mono = 48,000 bytes/sec
     std::time::Duration::from_micros((bytes_len as u64).saturating_mul(1_000_000) / 48_000)
@@ -709,6 +800,18 @@ fn voice_idle_timeout(has_wake: bool) -> Option<std::time::Duration> {
 fn duplex_aec_enabled() -> bool {
     matches!(
         std::env::var("MAYPHUS_DUPLEX_AEC")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+#[cfg(feature = "echo-dsp")]
+fn raw_duplex_enabled() -> bool {
+    matches!(
+        std::env::var("MAYPHUS_RAW_DUPLEX")
             .unwrap_or_default()
             .trim()
             .to_lowercase()
@@ -771,18 +874,19 @@ fn spawn_playback_pipeline(
     (play, play_tx, play_task)
 }
 
+const PREBUF_MAX_BYTES: usize = 80_000;
+const PREBUF_LEAD_SILENCE_CHUNKS: usize = 20; // 20 * 40ms (1280 B) = 800ms at 16kHz S16_LE
+const PREBUF_LEAD_SILENCE_CHUNK_BYTES: usize = 1280;
+
 async fn run_edge_voice_session(
     ws_url: &str,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SessionCmd>,
     current_led: Arc<Mutex<String>>,
     doa_beam: Arc<Mutex<Option<u8>>>,
     has_wake: bool,
+    handoff: Option<WakeHandoff>,
 ) {
-    let session_start = tokio::time::Instant::now();
     update_led_state(&current_led, "connecting");
-    tokio::spawn(async move {
-        play_earcon("wake", None, false).await;
-    });
 
     let cap_cmd = std::env::var("MAYPHUS_CAPTURE_CMD")
         .ok()
@@ -793,24 +897,33 @@ async fn run_edge_voice_session(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Start mic capture immediately so one-breath speech after wake word is pre-buffered.
-    let mut rec = if let Some(ref cmd) = cap_cmd {
-        spawn_cmd_line_ex(cmd, true, false, true)
+    // Reuse the live wake-capture process when present (0 ms handoff gap).
+    let (mut rec, rec_err_lines) = if let Some(h) = handoff {
+        (Some(h.child), Some(h.stderr_lines))
     } else {
-        let cap_dev = std::env::var("MAYPHUS_ALSA_CAPTURE").unwrap_or_else(|_| "default".into());
-        Command::new("arecord")
-            .args(["-D", &cap_dev, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-q"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()
+        let mut r = if let Some(ref cmd) = cap_cmd {
+            spawn_cmd_line_ex(cmd, true, false, true)
+        } else {
+            let cap_dev = std::env::var("MAYPHUS_ALSA_CAPTURE").unwrap_or_else(|_| "default".into());
+            Command::new("arecord")
+                .args(["-D", &cap_dev, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-q"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()
+        };
+        let err_lines = r
+            .as_mut()
+            .and_then(|c| c.stderr.take())
+            .map(|e| BufReader::new(e).lines());
+        (r, err_lines)
     };
     let rec_out = rec.as_mut().and_then(|c| c.stdout.take());
-    let rec_err = rec.as_mut().and_then(|c| c.stderr.take());
     let doa_err_clone = doa_beam.clone();
+    let (barge_tx, mut barge_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let barge_tx_rec = barge_tx.clone();
     let rec_err_task = tokio::spawn(async move {
-        let Some(e) = rec_err else { return };
-        let mut lines = BufReader::new(e).lines();
+        let Some(mut lines) = rec_err_lines else { return };
         while let Ok(Some(line)) = lines.next_line().await {
             if line.trim_start().starts_with("DOA ") {
                 if let Some(b) = parse_doa_beam(&line) {
@@ -818,6 +931,8 @@ async fn run_edge_voice_session(
                         *g = Some(b);
                     }
                 }
+            } else if let Some(kind) = parse_barge_in_line(&line) {
+                let _ = barge_tx.send(kind);
             } else {
                 eprintln!("{line}");
             }
@@ -826,6 +941,73 @@ async fn run_edge_voice_session(
     let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let rec_task = tokio::spawn(async move {
         let Some(mut r) = rec_out else { return };
+        #[cfg(feature = "echo-dsp")]
+        if raw_duplex_enabled() {
+            let mut dsp = echo_dsp::EchoDsp::from_env();
+            let barge_watch_cmd = std::env::var("MAYPHUS_BARGE_WATCH_CMD")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            struct BargeChildGuard(Option<tokio::process::Child>);
+            impl Drop for BargeChildGuard {
+                fn drop(&mut self) {
+                    if let Some(mut c) = self.0.take() {
+                        let _ = c.start_kill();
+                    }
+                }
+            }
+            let mut bw_guard = BargeChildGuard(None);
+            let mut bw_stdin: Option<tokio::process::ChildStdin> = None;
+            let mut bw_tried = false;
+            let mut buf = [0u8; 2048];
+            loop {
+                match r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(sz) => {
+                        let out = dsp.process_stereo_bytes(&buf[..sz]);
+                        if out.local_barge {
+                            let _ = barge_tx_rec.send("voice".into());
+                        }
+                        if out.ref_active && !out.pcm_mono.is_empty() {
+                            if !bw_tried {
+                                bw_tried = true;
+                                if let Some(ref cmd) = barge_watch_cmd {
+                                    if let Some(mut c) = spawn_cmd_line_ex(cmd, true, true, false) {
+                                        bw_stdin = c.stdin.take();
+                                        if let Some(stdout) = c.stdout.take() {
+                                            let btx = barge_tx_rec.clone();
+                                            tokio::spawn(async move {
+                                                let mut lines = BufReader::new(stdout).lines();
+                                                while let Ok(Some(line)) = lines.next_line().await {
+                                                    if let Some(kind) = parse_barge_in_line(&line) {
+                                                        let _ = btx.send(kind);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        bw_guard.0 = Some(c);
+                                    }
+                                }
+                            }
+                            if let Some(ref mut sin) = bw_stdin {
+                                if sin.write_all(&out.pcm_mono).await.is_err() {
+                                    bw_stdin = None;
+                                }
+                            }
+                        }
+                        if !out.pcm_mono.is_empty() && rec_tx.send(out.pcm_mono).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(bw_stdin);
+            if let Some(mut c) = bw_guard.0.take() {
+                let _ = c.kill().await;
+            }
+            return;
+        }
+        let _ = barge_tx_rec;
         let mut buf = [0u8; 1280];
         loop {
             match r.read(&mut buf).await {
@@ -884,8 +1066,6 @@ async fn run_edge_voice_session(
     let mut ready = false;
     let mut prebuf: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
     let mut prebuf_bytes: usize = 0;
-    const PREBUF_MAX_BYTES: usize = 80_000;
-    let earcon_skip_until = session_start + std::time::Duration::from_millis(200);
 
     let mut speaking = false;
     let mut had_turn = false;
@@ -895,6 +1075,8 @@ async fn run_edge_voice_session(
     let mut end_session_deadline = tokio::time::Instant::now();
     let mut playback_end_at = tokio::time::Instant::now();
     let mut tts_started_at = tokio::time::Instant::now();
+    let mut tts_ended_at: Option<tokio::time::Instant> = None;
+    let mut local_barge_until: Option<tokio::time::Instant> = None;
     let mut last_activity = tokio::time::Instant::now();
     let mut mute_mic_until = tokio::time::Instant::now();
     let mut noise_floor_rms: f32 = 300.0;
@@ -904,6 +1086,21 @@ async fn run_edge_voice_session(
 
     loop {
         tokio::select! {
+            Some(kind) = barge_rx.recv() => {
+                let now = tokio::time::Instant::now();
+                if speaking || now < playback_end_at {
+                    info!("voice playback interrupted by local barge-in ({kind}); stopping speaker immediately");
+                    reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
+                    speaking = false;
+                    led_is_speaking = false;
+                    playback_end_at = now;
+                    tts_ended_at = None;
+                    mute_mic_until = now;
+                    last_activity = now;
+                    local_barge_until = Some(now + std::time::Duration::from_millis(2500));
+                    update_led_state(&current_led, "listening");
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(SessionCmd::ActionPressed) => {
@@ -961,9 +1158,6 @@ async fn run_edge_voice_session(
                     Some(pcm) => {
                         let now = tokio::time::Instant::now();
                         if !ready {
-                            if now < earcon_skip_until {
-                                continue;
-                            }
                             while prebuf_bytes + pcm.len() > PREBUF_MAX_BYTES {
                                 if let Some(old) = prebuf.pop_front() {
                                     prebuf_bytes = prebuf_bytes.saturating_sub(old.len());
@@ -1010,11 +1204,16 @@ async fn run_edge_voice_session(
                 match msg {
                     Some(Ok(Message::Binary(b))) => {
                         let now = tokio::time::Instant::now();
+                        if should_drop_tts_during_local_barge(now, local_barge_until) {
+                            continue;
+                        }
+                        local_barge_until = None;
                         playback_end_at = playback_end_at.max(now) + tts_pcm_duration(b.len());
                         let _ = play_tx.send(b.to_vec());
                         if !speaking || !led_is_speaking {
                             if !speaking {
                                 tts_started_at = now;
+                                tts_ended_at = None;
                             }
                             speaking = true;
                             led_is_speaking = true;
@@ -1031,11 +1230,22 @@ async fn run_edge_voice_session(
                                     ready = true;
                                     last_activity = now;
                                     let mut send_failed = false;
-                                    while let Some(chunk) = prebuf.pop_front() {
-                                        prebuf_bytes = prebuf_bytes.saturating_sub(chunk.len());
-                                        if tx.send(Message::Binary(chunk.into())).await.is_err() {
-                                            send_failed = true;
-                                            break;
+                                    if !prebuf.is_empty() {
+                                        let zero = vec![0u8; PREBUF_LEAD_SILENCE_CHUNK_BYTES];
+                                        for _ in 0..PREBUF_LEAD_SILENCE_CHUNKS {
+                                            if tx.send(Message::Binary(zero.clone().into())).await.is_err() {
+                                                send_failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !send_failed {
+                                        while let Some(chunk) = prebuf.pop_front() {
+                                            prebuf_bytes = prebuf_bytes.saturating_sub(chunk.len());
+                                            if tx.send(Message::Binary(chunk.into())).await.is_err() {
+                                                send_failed = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     if send_failed {
@@ -1055,22 +1265,21 @@ async fn run_edge_voice_session(
                                 }
                                 "transcript_interim" => {
                                     last_activity = now;
-                                    let non_empty = v
-                                        .get("text")
-                                        .and_then(|x| x.as_str())
-                                        .map(|s| !s.trim().is_empty())
-                                        .unwrap_or(false);
-                                    if non_empty
-                                        && !speaking
-                                        && now < playback_end_at
-                                        && now.saturating_duration_since(tts_started_at)
-                                            >= std::time::Duration::from_millis(800)
-                                    {
+                                    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                                    if should_barge_in_on_post_turn_transcript(
+                                        text,
+                                        speaking,
+                                        now,
+                                        playback_end_at,
+                                        tts_started_at,
+                                        tts_ended_at,
+                                    ) {
                                         info!("voice playback interrupted by barge-in (post_turn_transcript); returning to listening");
                                         reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
                                         speaking = false;
                                         led_is_speaking = false;
                                         playback_end_at = now;
+                                        tts_ended_at = None;
                                         mute_mic_until = now;
                                         update_led_state(&current_led, "listening");
                                     }
@@ -1089,10 +1298,13 @@ async fn run_edge_voice_session(
                                     speaking = true;
                                     led_is_speaking = true;
                                     tts_started_at = now;
+                                    tts_ended_at = None;
+                                    local_barge_until = None;
                                     last_activity = now;
                                     update_led_state(&current_led, "speaking");
                                 }
                                 "tts_end" => {
+                                    local_barge_until = None;
                                     let interrupted = v.get("interrupted").and_then(|x| x.as_bool()) == Some(true);
                                     if interrupted {
                                         info!("voice playback interrupted by barge-in (gemini_interrupted); returning to listening");
@@ -1103,12 +1315,16 @@ async fn run_edge_voice_session(
                                         end_session_pending = false;
                                         end_session_turn_done = false;
                                         playback_end_at = now;
+                                        tts_ended_at = None;
                                         mute_mic_until = now;
                                         last_activity = now;
                                         update_led_state(&current_led, "listening");
                                     } else {
                                         speaking = false;
                                         had_turn = true;
+                                        if tts_ended_at.is_none() {
+                                            tts_ended_at = Some(now);
+                                        }
                                         let done_at = now.max(playback_end_at);
                                         last_activity = done_at;
                                         mute_mic_until = done_at + echo_guard;
@@ -1119,8 +1335,12 @@ async fn run_edge_voice_session(
                                     }
                                 }
                                 "turn_done" => {
+                                    local_barge_until = None;
                                     speaking = false;
                                     had_turn = true;
+                                    if tts_ended_at.is_none() {
+                                        tts_ended_at = Some(now);
+                                    }
                                     let done_at = now.max(playback_end_at);
                                     last_activity = done_at;
                                     mute_mic_until = done_at + echo_guard;
@@ -1230,6 +1450,89 @@ mod tests {
     fn earcon_args_formats_optional_volume() {
         assert_eq!(earcon_args("wake", None), vec!["earcon", "wake"]);
         assert_eq!(earcon_args("volume", Some(60)), vec!["earcon", "volume", "60"]);
+    }
+
+    #[test]
+    fn detects_wake_capture_cmd() {
+        assert!(is_wake_capture_cmd(
+            "/data/local/mayphus/mayphus-echo-audio wake-capture /data/local/mayphus/alexa.tflite 0.50 4 6"
+        ));
+        assert!(!is_wake_capture_cmd(
+            "/data/local/mayphus/mayphus-echo-audio wake /data/local/mayphus/alexa.tflite 0.50 4 6"
+        ));
+        assert!(!is_wake_capture_cmd(""));
+        assert_eq!(
+            PREBUF_LEAD_SILENCE_CHUNKS * PREBUF_LEAD_SILENCE_CHUNK_BYTES,
+            25_600
+        );
+    }
+
+    #[test]
+    fn parses_barge_in_lines_and_drop_window() {
+        assert_eq!(parse_barge_in_line("BARGE_IN voice"), Some("voice".into()));
+        assert_eq!(parse_barge_in_line("  BARGE_IN wake  "), Some("wake".into()));
+        assert_eq!(parse_barge_in_line("BARGE_IN"), Some("voice".into()));
+        assert_eq!(parse_barge_in_line("BARGE_INFO"), None);
+        assert_eq!(parse_barge_in_line("aec ref=100"), None);
+
+        let now = tokio::time::Instant::now();
+        assert!(!should_drop_tts_during_local_barge(now, None));
+        assert!(should_drop_tts_during_local_barge(
+            now,
+            Some(now + std::time::Duration::from_millis(500))
+        ));
+        assert!(!should_drop_tts_during_local_barge(
+            now + std::time::Duration::from_millis(600),
+            Some(now + std::time::Duration::from_millis(500))
+        ));
+    }
+
+    #[test]
+    fn post_turn_barge_in_filters_noise_and_trailing_transcripts() {
+        let t0 = tokio::time::Instant::now();
+        let started = t0;
+        let ended = t0 + std::time::Duration::from_millis(1000);
+        let playback_end = t0 + std::time::Duration::from_millis(3000);
+        let after_guard = ended + std::time::Duration::from_millis(200);
+
+        assert!(should_barge_in_on_post_turn_transcript(
+            "stop", false, after_guard, playback_end, started, Some(ended)
+        ));
+        assert!(should_barge_in_on_post_turn_transcript(
+            "停下", false, after_guard, playback_end, started, Some(ended)
+        ));
+        // Still speaking
+        assert!(!should_barge_in_on_post_turn_transcript(
+            "stop", true, after_guard, playback_end, started, Some(ended)
+        ));
+        // Missing tts_ended_at or too close to turn end
+        assert!(!should_barge_in_on_post_turn_transcript(
+            "stop", false, after_guard, playback_end, started, None
+        ));
+        assert!(!should_barge_in_on_post_turn_transcript(
+            "stop",
+            false,
+            ended + std::time::Duration::from_millis(50),
+            playback_end,
+            started,
+            Some(ended)
+        ));
+        // Punctuation / single-char artifact
+        assert!(!should_barge_in_on_post_turn_transcript(
+            " . ", false, after_guard, playback_end, started, Some(ended)
+        ));
+        assert!(!should_barge_in_on_post_turn_transcript(
+            "2", false, after_guard, playback_end, started, Some(ended)
+        ));
+        // Playback already ended
+        assert!(!should_barge_in_on_post_turn_transcript(
+            "stop",
+            false,
+            playback_end,
+            playback_end,
+            started,
+            Some(ended)
+        ));
     }
 
     #[test]

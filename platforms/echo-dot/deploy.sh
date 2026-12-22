@@ -56,6 +56,9 @@ dot_adb shell "mkdir -p /data/local/mayphus/data"
 dot_adb push "$ROOT_DIR/build/mayphus-node" /data/local/mayphus/mayphus-node >/dev/null
 dot_adb push "$ROOT_DIR/build/mayphus-echo-audio" /data/local/mayphus/mayphus-echo-audio >/dev/null
 dot_adb push "$ROOT_DIR/models/alexa/alexa.tflite" /data/local/mayphus/alexa.tflite >/dev/null
+if [ -f "$ROOT_DIR/models/stop/stop.tflite" ]; then
+  dot_adb push "$ROOT_DIR/models/stop/stop.tflite" /data/local/mayphus/stop.tflite >/dev/null
+fi
 dot_adb push "$ROOT_DIR/scripts/start-mayphus.sh" /data/local/mayphus/start-mayphus.sh >/dev/null
 dot_adb push "$ROOT_DIR/config/services.disable" /data/local/mayphus/services.disable >/dev/null
 dot_adb push "$TMP_ENV" /data/local/mayphus/node.env >/dev/null
@@ -111,7 +114,7 @@ if [ -s "$TMP_SECRETS" ]; then
   echo "[echo-dot] synced HA/TV secrets to /data/local/mayphus/secrets.env"
 fi
 
-dot_adb shell "chmod 755 /data/local/mayphus/mayphus-node /data/local/mayphus/mayphus-echo-audio /data/local/mayphus/start-mayphus.sh && chmod 644 /data/local/mayphus/services.disable /data/local/mayphus/node.env /data/local/mayphus/alexa.tflite"
+dot_adb shell "chmod 755 /data/local/mayphus/mayphus-node /data/local/mayphus/mayphus-echo-audio /data/local/mayphus/start-mayphus.sh && chmod 644 /data/local/mayphus/services.disable /data/local/mayphus/node.env /data/local/mayphus/alexa.tflite && ([ -f /data/local/mayphus/stop.tflite ] && chmod 644 /data/local/mayphus/stop.tflite || true)"
 
 if [ -n "${WIFI_SSID:-}" ] && [[ "${ECHO_DOT_SERIAL:-}" != *:* ]]; then
   bash "$ROOT_DIR/scripts/wifi.sh"

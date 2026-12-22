@@ -501,9 +501,10 @@ static void denoise_process_hop(struct spectral_denoise *sd, const float *in_hop
     for (unsigned int k = 0; k < DENOISE_BINS; k++) {
         float psd = re[k] * re[k] + im[k] * im[k];
         if (sd->init_frames < 4) {
+            float init_psd = fminf(psd, 1500.0f);
             sd->noise_psd[k] = (sd->init_frames == 0)
-                ? psd
-                : (0.7f * sd->noise_psd[k] + 0.3f * psd);
+                ? init_psd
+                : (0.7f * sd->noise_psd[k] + 0.3f * init_psd);
         } else if (!freeze_noise) {
             float npsd = sd->noise_psd[k];
             if (psd < npsd) {
@@ -561,9 +562,9 @@ struct agc_state {
 };
 
 static void agc_init(struct agc_state *agc) {
-    agc->gain = 16.0f;
-    agc->noise_rms = 30.0f;
-    agc->env_rms = 30.0f;
+    agc->gain = 40.0f;
+    agc->noise_rms = 12.0f;
+    agc->env_rms = 12.0f;
 }
 
 static void agc_process_period(struct agc_state *agc, const float *in,
@@ -595,19 +596,20 @@ static void agc_process_period(struct agc_state *agc, const float *in,
         } else {
             agc->noise_rms = 0.998f * agc->noise_rms + 0.002f * rms;
         }
-        if (agc->noise_rms < 4.0f) agc->noise_rms = 4.0f;
-        if (agc->noise_rms > 200.0f) agc->noise_rms = 200.0f;
+        if (agc->noise_rms < 3.0f) agc->noise_rms = 3.0f;
+        if (agc->noise_rms > 120.0f) agc->noise_rms = 120.0f;
 
-        snr = agc->env_rms / (agc->noise_rms + 1.0f);
-        if (snr <= 1.35f) {
-            target_rms = 130.0f;
+        float eff_n = fmaxf(agc->noise_rms, 20.0f);
+        snr = agc->env_rms / (eff_n + 1.0f);
+        if (snr <= 1.55f) {
+            target_rms = 80.0f;
             eff_max = 6.0f;
-        } else if (snr >= 2.2f) {
+        } else if (snr >= 2.8f) {
             target_rms = 2400.0f;
             eff_max = max_gain;
         } else {
-            float t = (snr - 1.35f) / 0.85f;
-            target_rms = 130.0f + t * (2400.0f - 130.0f);
+            float t = (snr - 1.55f) / 1.25f;
+            target_rms = 80.0f + t * (2400.0f - 80.0f);
             eff_max = 6.0f + t * (max_gain - 6.0f);
         }
     }
@@ -622,7 +624,11 @@ static void agc_process_period(struct agc_state *agc, const float *in,
     float prev_gain = agc->gain;
     float next_gain;
     if (desired < prev_gain) {
-        next_gain = 0.5f * prev_gain + 0.5f * desired;
+        if (enable_expander && rms * prev_gain <= 1.3f * target_rms) {
+            next_gain = 0.93f * prev_gain + 0.07f * desired;
+        } else {
+            next_gain = 0.5f * prev_gain + 0.5f * desired;
+        }
     } else if (enable_expander && snr >= 1.6f) {
         next_gain = 0.55f * prev_gain + 0.45f * desired;
     } else if (enable_expander) {
@@ -650,40 +656,68 @@ static void agc_process_period(struct agc_state *agc, const float *in,
     if (out_sum_sq) *out_sum_sq = out_sq;
 }
 
-#define AEC_N     256u
-#define AEC_HOP   128u
-#define AEC_BINS  (AEC_N / 2u + 1u)
-#define AEC_PARTS 8u /* 8 * 128 = 1024 taps = 64 ms @ 16 kHz */
+#define AEC_N             256u
+#define AEC_HOP           128u
+#define AEC_BINS          (AEC_N / 2u + 1u)
+#define AEC_PARTS         16u /* 16 * 128 = 2048 taps = 128 ms @ 16 kHz */
+#define AEC_LOOKBACK_HOPS 12u /* 96 ms pre-roll flushed on barge-in onset */
+
+/* Static echo-weighted 7-mic sum: down-weights ch3/ch4 directly above the speaker. */
+static const float g_mic_weights[7] = {1.4f, 1.4f, 1.0f, 0.4f, 0.5f, 1.3f, 1.0f};
 
 struct aec_state {
     float x_time[AEC_N];
+    float x_win_ring[AEC_N];
     float X_re[AEC_PARTS][AEC_BINS];
     float X_im[AEC_PARTS][AEC_BINS];
-    float W_re[AEC_PARTS][AEC_BINS];
-    float W_im[AEC_PARTS][AEC_BINS];
+    float W_fg_re[AEC_PARTS][AEC_BINS];
+    float W_fg_im[AEC_PARTS][AEC_BINS];
+    float W_bg_re[AEC_PARTS][AEC_BINS];
+    float W_bg_im[AEC_PARTS][AEC_BINS];
     float S[AEC_BINS];
-    unsigned int head;
-    float sup;
     float echo_gain;
-    float ref_env;
-    float y_env;
-    int dt_streak;
+    float prev_ref_rms;
+    float e_bg_env;
+    float e_fg_env;
+    float mic_env;
+    float y_pow_env[AEC_BINS];
+    float x_pow_env[AEC_BINS];
+    float res_pow_tail[AEC_BINS];
+    float noise_psd[AEC_BINS];
+    float e_in_ring[AEC_N];
+    float ola[AEC_HOP];
+    float lookback[AEC_LOOKBACK_HOPS][AEC_HOP];
+    unsigned int head;
+    unsigned int lb_idx;
+    unsigned int lb_count;
     int ref_hangover;
-    int warmup_blocks;
+    int fg_converged;
+    int good_hops;
+    int copy_streak;
+    int barge_streak;
+    int local_streak;
+    int local_cooldown;
+    int onset_guard;
+    int barge_active;
+    int barge_hang;
+    int noise_init;
+    int prev_barge_open;
 };
 
 static void aec_init(struct aec_state *aec) {
     denoise_ensure_tables();
     memset(aec, 0, sizeof(*aec));
-    aec->sup = 1.0f;
-    aec->echo_gain = 2.2f;
+    aec->echo_gain = 0.70f;
+    for (unsigned int k = 0; k < AEC_BINS; k++) {
+        aec->noise_psd[k] = 150000.0f;
+    }
 }
 
-static void aec_constrain_partition(struct aec_state *aec, unsigned int p) {
+static void aec_constrain_part(float W_re[AEC_BINS], float W_im[AEC_BINS]) {
     float re[AEC_N];
     float im[AEC_N];
-    memcpy(re, aec->W_re[p], AEC_BINS * sizeof(float));
-    memcpy(im, aec->W_im[p], AEC_BINS * sizeof(float));
+    memcpy(re, W_re, AEC_BINS * sizeof(float));
+    memcpy(im, W_im, AEC_BINS * sizeof(float));
     for (unsigned int k = 1u; k < AEC_N / 2u; k++) {
         re[AEC_N - k] = re[k];
         im[AEC_N - k] = -im[k];
@@ -697,13 +731,21 @@ static void aec_constrain_partition(struct aec_state *aec, unsigned int p) {
     memset(re + AEC_HOP, 0, AEC_HOP * sizeof(float));
     memset(im, 0, sizeof(im));
     fft256(re, im);
-    memcpy(aec->W_re[p], re, AEC_BINS * sizeof(float));
-    memcpy(aec->W_im[p], im, AEC_BINS * sizeof(float));
+    memcpy(W_re, re, AEC_BINS * sizeof(float));
+    memcpy(W_im, im, AEC_BINS * sizeof(float));
 }
 
+/*
+ * Two-path PBFDAF + per-bin spectral Residual Echo Suppressor (RES) + barge-in gate.
+ * Returns bitmask:
+ *   bit 0 (1): playback/reverb tail is active
+ *   bit 1 (2): near-end barge-in speech gate is open (out_hop contains clean speech)
+ *   bit 2 (4): barge-in just transitioned 0->1 (caller may flush lookback pre-roll)
+ *   bit 3 (8): high-confidence local voice barge-in (caller may stop playback immediately)
+ */
 static int aec_process_hop(struct aec_state *aec, const float *mic_hop,
                            const float *ref_hop, float *out_hop,
-                           float *sup_hop,
+                           float *out_efg_hop,
                            float *out_ref_rms, float *out_mic_rms,
                            float *out_err_rms) {
     double ref_sq = 0.0;
@@ -714,35 +756,72 @@ static int aec_process_hop(struct aec_state *aec, const float *mic_hop,
     }
     float ref_rms = (float)sqrt(ref_sq / (double)AEC_HOP);
     float mic_rms = (float)sqrt(mic_sq / (double)AEC_HOP);
+    int onset_edge = (ref_rms > 4.0f * aec->prev_ref_rms + 100.0f);
+    if (onset_edge) {
+        aec->onset_guard = 10; /* 80 ms guard across steep playback restarts */
+    } else if (aec->onset_guard > 0) {
+        aec->onset_guard--;
+    }
+    aec->prev_ref_rms = ref_rms;
 
     if (ref_rms > 1.5f) {
-        aec->ref_hangover = 16; /* ~128 ms reverb tail */
+        aec->ref_hangover = 44; /* 352 ms reverb tail */
     } else if (aec->ref_hangover > 0) {
         aec->ref_hangover--;
     }
+    if (aec->local_cooldown > 0) {
+        aec->local_cooldown--;
+    }
+
+    memmove(aec->x_win_ring, aec->x_win_ring + AEC_HOP, AEC_HOP * sizeof(float));
+    memcpy(aec->x_win_ring + AEC_HOP, ref_hop, AEC_HOP * sizeof(float));
 
     if (aec->ref_hangover == 0) {
+        /* Track quiet room noise PSD per bin during non-playback silence. */
+        float re[AEC_N];
+        float im[AEC_N];
+        memmove(aec->e_in_ring, aec->e_in_ring + AEC_HOP, AEC_HOP * sizeof(float));
+        memcpy(aec->e_in_ring + AEC_HOP, mic_hop, AEC_HOP * sizeof(float));
+        for (unsigned int i = 0; i < AEC_N; i++) {
+            re[i] = aec->e_in_ring[i] * g_denoise_win[i];
+            im[i] = 0.0f;
+        }
+        fft256(re, im);
+        for (unsigned int k = 0; k < AEC_BINS; k++) {
+            float p = re[k] * re[k] + im[k] * im[k];
+            if (aec->noise_init < 8) {
+                aec->noise_psd[k] = (aec->noise_init == 0)
+                    ? p
+                    : (0.7f * aec->noise_psd[k] + 0.3f * p);
+            } else if (p < aec->noise_psd[k]) {
+                aec->noise_psd[k] = 0.85f * aec->noise_psd[k] + 0.15f * p;
+            } else if (p < 3.0f * aec->noise_psd[k]) {
+                aec->noise_psd[k] = 0.99f * aec->noise_psd[k] + 0.01f * p;
+            }
+        }
+        if (aec->noise_init < 8) aec->noise_init++;
+
+        /* Clear delay line X, keeping converged W_fg/W_bg warm across inter-sentence pauses. */
         memset(aec->x_time, 0, sizeof(aec->x_time));
         memset(aec->X_re, 0, sizeof(aec->X_re));
         memset(aec->X_im, 0, sizeof(aec->X_im));
         memset(aec->S, 0, sizeof(aec->S));
-        aec->warmup_blocks = 0;
-        aec->sup = 1.0f;
-        aec->ref_env = 0.0f;
-        aec->y_env = 0.0f;
-        aec->dt_streak = 0;
+        memset(aec->y_pow_env, 0, sizeof(aec->y_pow_env));
+        memset(aec->x_pow_env, 0, sizeof(aec->x_pow_env));
+        memset(aec->res_pow_tail, 0, sizeof(aec->res_pow_tail));
+        memset(aec->ola, 0, sizeof(aec->ola));
+        aec->barge_streak = 0;
+        aec->local_streak = 0;
+        aec->barge_active = 0;
+        aec->barge_hang = 0;
+        aec->lb_count = 0;
+        aec->prev_barge_open = 0;
         memcpy(out_hop, mic_hop, AEC_HOP * sizeof(float));
-        for (unsigned int i = 0; i < AEC_HOP; i++) {
-            sup_hop[i] = 1.0f;
-        }
+        if (out_efg_hop) memcpy(out_efg_hop, mic_hop, AEC_HOP * sizeof(float));
         if (out_ref_rms) *out_ref_rms = ref_rms;
         if (out_mic_rms) *out_mic_rms = mic_rms;
         if (out_err_rms) *out_err_rms = mic_rms;
         return 0;
-    }
-
-    if (aec->warmup_blocks < 1000) {
-        aec->warmup_blocks++;
     }
 
     /* Overlap-save input spectrum X[head] */
@@ -757,84 +836,111 @@ static int aec_process_hop(struct aec_state *aec, const float *mic_hop,
     memcpy(aec->X_re[h], re, AEC_BINS * sizeof(float));
     memcpy(aec->X_im[h], im, AEC_BINS * sizeof(float));
 
-    /* Partitioned-block frequency-domain convolution across 8 partitions (64 ms) */
-    float Y_re[AEC_BINS];
-    float Y_im[AEC_BINS];
-    memset(Y_re, 0, sizeof(Y_re));
-    memset(Y_im, 0, sizeof(Y_im));
+    /* Partitioned-block frequency-domain convolution for foreground and shadow filters. */
+    float Yfg_re[AEC_BINS];
+    float Yfg_im[AEC_BINS];
+    float Ybg_re[AEC_BINS];
+    float Ybg_im[AEC_BINS];
+    memset(Yfg_re, 0, sizeof(Yfg_re));
+    memset(Yfg_im, 0, sizeof(Yfg_im));
+    memset(Ybg_re, 0, sizeof(Ybg_re));
+    memset(Ybg_im, 0, sizeof(Ybg_im));
     for (unsigned int p = 0; p < AEC_PARTS; p++) {
         unsigned int idx = (h + AEC_PARTS - p) & (AEC_PARTS - 1u);
         const float *xr = aec->X_re[idx];
         const float *xi = aec->X_im[idx];
-        const float *wr = aec->W_re[p];
-        const float *wi = aec->W_im[p];
+        const float *fwr = aec->W_fg_re[p];
+        const float *fwi = aec->W_fg_im[p];
+        const float *bwr = aec->W_bg_re[p];
+        const float *bwi = aec->W_bg_im[p];
         for (unsigned int k = 0; k < AEC_BINS; k++) {
-            Y_re[k] += wr[k] * xr[k] - wi[k] * xi[k];
-            Y_im[k] += wr[k] * xi[k] + wi[k] * xr[k];
+            Yfg_re[k] += fwr[k] * xr[k] - fwi[k] * xi[k];
+            Yfg_im[k] += fwr[k] * xi[k] + fwi[k] * xr[k];
+            Ybg_re[k] += bwr[k] * xr[k] - bwi[k] * xi[k];
+            Ybg_im[k] += bwr[k] * xi[k] + bwi[k] * xr[k];
         }
     }
 
-    memcpy(re, Y_re, AEC_BINS * sizeof(float));
-    memcpy(im, Y_im, AEC_BINS * sizeof(float));
+    const float inv_n = 1.0f / (float)AEC_N;
+    memcpy(re, Yfg_re, AEC_BINS * sizeof(float));
+    memcpy(im, Yfg_im, AEC_BINS * sizeof(float));
     for (unsigned int k = 1u; k < AEC_N / 2u; k++) {
         re[AEC_N - k] = re[k];
         im[AEC_N - k] = -im[k];
     }
-    /* Inverse FFT via conjugate */
     for (unsigned int i = 0; i < AEC_N; i++) im[i] = -im[i];
     fft256(re, im);
-
-    const float inv_n = 1.0f / (float)AEC_N;
-    float err_hop[AEC_HOP];
-    double y_sq = 0.0;
-    double err_sq = 0.0;
+    float e_fg[AEC_HOP];
+    double efg_sq = 0.0;
     for (unsigned int i = 0; i < AEC_HOP; i++) {
         float y = re[AEC_HOP + i] * inv_n;
-        float e = mic_hop[i] - y;
-        err_hop[i] = e;
-        y_sq += (double)y * (double)y;
-        err_sq += (double)e * (double)e;
-    }
-    float y_rms = (float)sqrt(y_sq / (double)AEC_HOP);
-    float err_rms = (float)sqrt(err_sq / (double)AEC_HOP);
-    aec->ref_env = fmaxf(ref_rms, 0.88f * aec->ref_env);
-    aec->y_env = fmaxf(y_rms, 0.86f * aec->y_env);
-
-    if (ref_rms > 120.0f && mic_rms < 2.6f * ref_rms) {
-        float g_inst = mic_rms / ref_rms;
-        if (g_inst > aec->echo_gain) {
-            aec->echo_gain = 0.85f * aec->echo_gain + 0.15f * g_inst;
-        } else {
-            aec->echo_gain = 0.992f * aec->echo_gain + 0.008f * g_inst;
-        }
-        if (aec->echo_gain < 0.5f) aec->echo_gain = 0.5f;
-        if (aec->echo_gain > 3.0f) aec->echo_gain = 3.0f;
+        e_fg[i] = mic_hop[i] - y;
+        efg_sq += (double)e_fg[i] * (double)e_fg[i];
     }
 
-    /* Guard against onset divergence: never let AEC amplify speaker echo. */
-    int diverged = 0;
-    if (err_rms > 1.08f * mic_rms && mic_rms > 10.0f) {
-        diverged = 1;
-        err_rms = mic_rms;
-        memcpy(err_hop, mic_hop, AEC_HOP * sizeof(float));
-        if (mic_rms > 0.0f && y_rms > 1.35f * mic_rms) {
-            for (unsigned int p = 0; p < AEC_PARTS; p++) {
-                for (unsigned int k = 0; k < AEC_BINS; k++) {
-                    aec->W_re[p][k] *= 0.80f;
-                    aec->W_im[p][k] *= 0.80f;
-                }
+    memcpy(re, Ybg_re, AEC_BINS * sizeof(float));
+    memcpy(im, Ybg_im, AEC_BINS * sizeof(float));
+    for (unsigned int k = 1u; k < AEC_N / 2u; k++) {
+        re[AEC_N - k] = re[k];
+        im[AEC_N - k] = -im[k];
+    }
+    for (unsigned int i = 0; i < AEC_N; i++) im[i] = -im[i];
+    fft256(re, im);
+    float e_bg[AEC_HOP];
+    double ebg_sq = 0.0;
+    for (unsigned int i = 0; i < AEC_HOP; i++) {
+        float y = re[AEC_HOP + i] * inv_n;
+        e_bg[i] = mic_hop[i] - y;
+        ebg_sq += (double)e_bg[i] * (double)e_bg[i];
+    }
+
+    float efg_rms = (float)sqrt(efg_sq / (double)AEC_HOP);
+    float ebg_rms = (float)sqrt(ebg_sq / (double)AEC_HOP);
+
+    /* Update power envelopes and shadow->foreground transfer only when ref is active. */
+    if (ref_rms > 30.0f) {
+        float m_pow = (float)(mic_sq / (double)AEC_HOP);
+        float efg_pow = (float)(efg_sq / (double)AEC_HOP);
+        float ebg_pow = (float)(ebg_sq / (double)AEC_HOP);
+        aec->mic_env = 0.90f * aec->mic_env + 0.10f * m_pow;
+        aec->e_fg_env = 0.90f * aec->e_fg_env + 0.10f * efg_pow;
+        aec->e_bg_env = 0.90f * aec->e_bg_env + 0.10f * ebg_pow;
+
+        if (ebg_rms > 1.25f * mic_rms + 30.0f && ebg_rms > 1.25f * efg_rms + 30.0f) {
+            memcpy(aec->W_bg_re, aec->W_fg_re, sizeof(aec->W_bg_re));
+            memcpy(aec->W_bg_im, aec->W_fg_im, sizeof(aec->W_bg_im));
+            aec->e_bg_env = aec->e_fg_env;
+            aec->copy_streak = 0;
+        } else if (aec->e_bg_env < 0.94f * aec->e_fg_env && aec->e_bg_env < 0.85f * aec->mic_env) {
+            if (++aec->copy_streak >= 2) {
+                memcpy(aec->W_fg_re, aec->W_bg_re, sizeof(aec->W_fg_re));
+                memcpy(aec->W_fg_im, aec->W_bg_im, sizeof(aec->W_fg_im));
+                aec->e_fg_env = aec->e_bg_env;
+                aec->copy_streak = 0;
             }
+        } else if (ebg_rms < 0.70f * efg_rms && ebg_rms < 0.70f * mic_rms && mic_rms > 50.0f) {
+            memcpy(aec->W_fg_re, aec->W_bg_re, sizeof(aec->W_fg_re));
+            memcpy(aec->W_fg_im, aec->W_bg_im, sizeof(aec->W_fg_im));
+            aec->e_fg_env = aec->e_bg_env;
+            aec->copy_streak = 0;
+        } else {
+            aec->copy_streak = 0;
         }
-    } else {
+
+        if (aec->mic_env > 100.0f && aec->e_fg_env < 0.25f * aec->mic_env) {
+            if (aec->good_hops < 200) aec->good_hops++;
+            if (aec->good_hops >= 30) aec->fg_converged = 1;
+        } else if (aec->e_fg_env > 0.65f * aec->mic_env && aec->good_hops > 0) {
+            aec->good_hops--;
+        }
+
+        /* Unthrottled shadow filter update; foreground is protected by the copy rule. */
+        const float mu = 0.40f;
         memset(re, 0, AEC_HOP * sizeof(float));
-        memcpy(re + AEC_HOP, err_hop, AEC_HOP * sizeof(float));
+        memcpy(re + AEC_HOP, e_bg, AEC_HOP * sizeof(float));
         memset(im, 0, sizeof(im));
         fft256(re, im);
 
-        float est_echo = fmaxf(y_rms, aec->echo_gain * ref_rms);
-        int double_talk = (mic_rms > 1.45f * est_echo + 80.0f)
-            || (y_rms > 0.55f * mic_rms && err_rms > 1.35f * y_rms + 80.0f);
-        float mu = double_talk ? 0.015f : 0.48f;
         for (unsigned int k = 0; k < AEC_BINS; k++) {
             float px = 0.0f;
             for (unsigned int p = 0; p < AEC_PARTS; p++) {
@@ -845,109 +951,485 @@ static int aec_process_hop(struct aec_state *aec, const float *mic_hop,
             }
             float s_k = 0.85f * aec->S[k] + 0.15f * px;
             aec->S[k] = s_k;
-            if (px > 4096.0f) {
-                float norm = mu / (s_k + 800000.0f);
+            if (px > 10000.0f) {
+                float norm = mu / (s_k + 1000.0f * (float)AEC_N);
                 float er = re[k] * norm;
                 float ei = im[k] * norm;
                 for (unsigned int p = 0; p < AEC_PARTS; p++) {
                     unsigned int idx = (h + AEC_PARTS - p) & (AEC_PARTS - 1u);
                     float xr = aec->X_re[idx][k];
                     float xi = aec->X_im[idx][k];
-                    /* W += norm * E * conj(X) */
-                    float wr = aec->W_re[p][k] * 0.9995f + (er * xr + ei * xi);
-                    float wi = aec->W_im[p][k] * 0.9995f + (ei * xr - er * xi);
+                    float wr = aec->W_bg_re[p][k] * 0.9999f + (er * xr + ei * xi);
+                    float wi = aec->W_bg_im[p][k] * 0.9999f + (ei * xr - er * xi);
                     if (wr > 20.0f) wr = 20.0f;
                     if (wr < -20.0f) wr = -20.0f;
                     if (wi > 20.0f) wi = 20.0f;
                     if (wi < -20.0f) wi = -20.0f;
-                    aec->W_re[p][k] = wr;
-                    aec->W_im[p][k] = wi;
+                    aec->W_bg_re[p][k] = wr;
+                    aec->W_bg_im[p][k] = wi;
                 }
             }
         }
-        aec_constrain_partition(aec, 0u);
-        aec_constrain_partition(aec, 1u + (h % (AEC_PARTS - 1u)));
-    }
+        for (unsigned int p = 0; p < AEC_PARTS; p++) {
+            aec_constrain_part(aec->W_bg_re[p], aec->W_bg_im[p]);
+        }
 
+        if (aec->fg_converged && ref_rms > 150.0f && efg_rms < 0.25f * mic_rms && !aec->barge_active) {
+            float g_inst = mic_rms / ref_rms;
+            if (g_inst > aec->echo_gain) {
+                aec->echo_gain = 0.90f * aec->echo_gain + 0.10f * g_inst;
+            } else {
+                aec->echo_gain = 0.98f * aec->echo_gain + 0.02f * g_inst;
+            }
+            if (aec->echo_gain < 0.30f) aec->echo_gain = 0.30f;
+            if (aec->echo_gain > 2.50f) aec->echo_gain = 2.50f;
+        }
+    }
     aec->head = (h + 1u) & (AEC_PARTS - 1u);
 
-    int converged = (aec->y_env > 0.35f * aec->echo_gain * aec->ref_env);
-    float res_floor = converged
-        ? (fmaxf(0.55f * aec->y_env, 0.48f * aec->echo_gain * aec->ref_env) + 90.0f)
-        : (fmaxf(0.70f * aec->y_env, 0.62f * aec->echo_gain * aec->ref_env) + 90.0f);
-    if (!diverged && aec->warmup_blocks > 20 && err_rms > res_floor) {
-        if (aec->dt_streak < 100) aec->dt_streak++;
-    } else {
-        aec->dt_streak = 0;
+    const float *best_e = e_fg;
+    if (efg_rms > 1.05f * mic_rms && mic_rms > 20.0f) {
+        best_e = mic_hop;
+        efg_rms = mic_rms;
+    }
+    if (out_efg_hop) {
+        memcpy(out_efg_hop, best_e, AEC_HOP * sizeof(float));
     }
 
-    float target_sup;
-    if (diverged || aec->warmup_blocks <= 20 || aec->dt_streak < 5) {
-        target_sup = 0.008f;
-    } else if (err_rms >= 1.75f * res_floor) {
-        target_sup = 1.0f;
-    } else {
-        target_sup = 0.008f + 0.992f * ((err_rms - res_floor) / (0.75f * res_floor));
-    }
-    /* Release gently during the post-playback reverb tail so follow-up speech isn't clipped. */
-    if (ref_rms <= 15.0f && aec->ref_hangover > 0 && aec->ref_hangover <= 10) {
-        float tail_floor = 0.25f + 0.75f * ((float)(10 - aec->ref_hangover) / 10.0f);
-        if (target_sup < tail_floor) target_sup = tail_floor;
-    }
+    float erle_ratio = (aec->mic_env > 100.0f) ? (aec->e_fg_env / (aec->mic_env + 1.0f)) : 1.0f;
+    float eff_leak = aec->fg_converged ? (erle_ratio * 3.0f) : 1.0f;
+    if (eff_leak < 0.058f) eff_leak = 0.058f;
+    if (eff_leak > 1.0f) eff_leak = 1.0f;
 
-    float prev_sup = aec->sup;
-    float next_sup;
-    if (diverged || aec->warmup_blocks <= 20) {
-        prev_sup = 0.008f;
-        next_sup = 0.008f;
-    } else {
-        next_sup = (target_sup > prev_sup)
-            ? (0.60f * prev_sup + 0.40f * target_sup)
-            : (0.45f * prev_sup + 0.55f * target_sup);
+    float Xw_re[AEC_N];
+    float Xw_im[AEC_N];
+    for (unsigned int i = 0; i < AEC_N; i++) {
+        Xw_re[i] = aec->x_win_ring[i] * g_denoise_win[i];
+        Xw_im[i] = 0.0f;
     }
-    aec->sup = next_sup;
+    fft256(Xw_re, Xw_im);
 
-    memcpy(out_hop, err_hop, AEC_HOP * sizeof(float));
-    float inv_hop = 1.0f / (float)AEC_HOP;
+    memmove(aec->e_in_ring, aec->e_in_ring + AEC_HOP, AEC_HOP * sizeof(float));
+    memcpy(aec->e_in_ring + AEC_HOP, best_e, AEC_HOP * sizeof(float));
+    for (unsigned int i = 0; i < AEC_N; i++) {
+        re[i] = aec->e_in_ring[i] * g_denoise_win[i];
+        im[i] = 0.0f;
+    }
+    fft256(re, im);
+
+    float g_eg2 = aec->echo_gain * aec->echo_gain;
+    double ref_spec_sum = 0.0;
+    for (unsigned int k = 0; k < AEC_BINS; k++) {
+        float yp = (Yfg_re[k] * Yfg_re[k] + Yfg_im[k] * Yfg_im[k]) * 0.375f;
+        float xp = (Xw_re[k] * Xw_re[k] + Xw_im[k] * Xw_im[k]) * g_eg2;
+        aec->y_pow_env[k] = fmaxf(yp, 0.58f * aec->y_pow_env[k]);
+        aec->x_pow_env[k] = fmaxf(xp, 0.72f * aec->x_pow_env[k]);
+        float p_res = aec->fg_converged
+            ? fmaxf(eff_leak * aec->y_pow_env[k], 0.032f * aec->x_pow_env[k])
+            : (1.5f * aec->x_pow_env[k]);
+        aec->res_pow_tail[k] = fmaxf(p_res, 0.91f * aec->res_pow_tail[k]);
+        if (k >= 3u && k <= 64u) ref_spec_sum += (double)aec->res_pow_tail[k];
+    }
+    float nl_floor = (float)(ref_spec_sum / 62.0) * 0.10f;
+
+    int excess_bins = 0;
+    double log_snr_sum = 0.0;
+    double sp_ep = 0.0;
+    double sp_pr = 0.0;
+    for (unsigned int k = 0; k < AEC_BINS; k++) {
+        float ep = re[k] * re[k] + im[k] * im[k];
+        float pr = fmaxf(aec->res_pow_tail[k], nl_floor);
+        float noise_k = fmaxf(aec->noise_psd[k], 1000.0f);
+        float bg_k = pr + noise_k;
+
+        float post = ep / (bg_k + 1.0f);
+        float g;
+        if (post <= 1.25f) {
+            g = 0.06f;
+        } else {
+            g = (post - 1.25f) / post;
+            if (g < 0.06f) g = 0.06f;
+            if (g > 1.0f) g = 1.0f;
+        }
+        re[k] *= g;
+        im[k] *= g;
+        if (k > 0u && k < AEC_N / 2u) {
+            re[AEC_N - k] *= g;
+            im[AEC_N - k] *= g;
+        }
+
+        if (k >= 4u && k <= 56u) {
+            sp_ep += (double)ep;
+            sp_pr += (double)bg_k;
+            float bin_snr = ep / (1.8f * pr + 3.0f * noise_k + 1.0f);
+            if (bin_snr > 1.0f) {
+                excess_bins++;
+                log_snr_sum += (double)logf(bin_snr);
+            }
+        }
+    }
+    for (unsigned int i = 0; i < AEC_N; i++) im[i] = -im[i];
+    fft256(re, im);
+    float res_hop[AEC_HOP];
     for (unsigned int i = 0; i < AEC_HOP; i++) {
-        sup_hop[i] = prev_sup + (next_sup - prev_sup) * ((float)(i + 1u) * inv_hop);
+        res_hop[i] = aec->ola[i] + re[i] * inv_n;
+        aec->ola[i] = re[AEC_HOP + i] * inv_n;
+    }
+
+    float ratio = (float)(sp_ep / (sp_pr + 1.0));
+    float log_snr = (float)(log_snr_sum / 53.0);
+    int is_speech = aec->fg_converged && !onset_edge && (
+        (excess_bins >= 12 && ratio > 1.70f && log_snr > 0.24f) ||
+        (excess_bins >= 22 && ratio > 1.38f && log_snr > 0.19f)
+    );
+    int is_strong_voice = aec->fg_converged && aec->good_hops >= 50 && aec->onset_guard == 0
+        && efg_rms >= 180.0f && (
+            (excess_bins >= 14 && ratio > 2.30f && log_snr > 0.30f) ||
+            (excess_bins >= 20 && ratio > 2.10f && log_snr > 0.26f)
+        );
+
+    int just_opened = 0;
+    int local_barge = 0;
+    if (is_speech) {
+        if (++aec->barge_streak >= 5) { /* 40 ms sustained speech-band excess */
+            if (!aec->barge_active) just_opened = 1;
+            aec->barge_active = 1;
+            aec->barge_hang = 38; /* 304 ms hangover across syllables */
+        }
+    } else {
+        aec->barge_streak = 0;
+        if (aec->barge_hang > 0) {
+            /* Close faster only when residual is genuinely near silence floor. */
+            if (ref_rms > 150.0f && efg_rms < 55.0f && efg_rms < 0.12f * mic_rms) {
+                aec->barge_hang = (aec->barge_hang > 4) ? (aec->barge_hang - 4) : 0;
+            } else {
+                aec->barge_hang--;
+            }
+            if (aec->barge_hang == 0) {
+                aec->barge_active = 0;
+            }
+        }
+    }
+
+    if (is_strong_voice) {
+        if (++aec->local_streak >= 8 && aec->local_cooldown == 0) {
+            local_barge = 1;
+            aec->local_cooldown = 75; /* ~600 ms cooldown */
+            if (!aec->barge_active) just_opened = 1;
+            aec->barge_active = 1;
+            if (aec->barge_hang < 48) aec->barge_hang = 48; /* 384 ms seamless handoff */
+            fprintf(stderr, "local_barge_stats ref=%.0f mic=%.0f efg=%.0f ratio=%.2f bins=%d\n",
+                    ref_rms, mic_rms, efg_rms, ratio, excess_bins);
+        }
+    } else {
+        aec->local_streak = 0;
     }
 
     if (out_ref_rms) *out_ref_rms = ref_rms;
     if (out_mic_rms) *out_mic_rms = mic_rms;
-    if (out_err_rms) *out_err_rms = err_rms;
+    if (out_err_rms) *out_err_rms = efg_rms;
+
+    if (aec->barge_active) {
+        memcpy(out_hop, res_hop, AEC_HOP * sizeof(float));
+        aec->prev_barge_open = 1;
+        return 1 | 2 | (just_opened ? 4 : 0) | (local_barge ? 8 : 0);
+    }
+    memcpy(aec->lookback[aec->lb_idx], res_hop, AEC_HOP * sizeof(float));
+    aec->lb_idx = (aec->lb_idx + 1u) % AEC_LOOKBACK_HOPS;
+    if (aec->lb_count < AEC_LOOKBACK_HOPS) aec->lb_count++;
+    memset(out_hop, 0, AEC_HOP * sizeof(float));
+    aec->prev_barge_open = 0;
     return 1;
 }
 
-static int aec_process_period(struct aec_state *aec, const float *mic_in,
-                              const float *ref_in, float *out, float *sup_out,
-                              unsigned int n,
-                              float *out_ref_rms, float *out_mic_rms,
-                              float *out_err_rms) {
-    unsigned int off = 0;
-    int active = 0;
-    float ref_r = 0.0f, mic_r = 0.0f, err_r = 0.0f;
-    while (off + AEC_HOP <= n) {
-        float rr = 0.0f, mr = 0.0f, er = 0.0f;
-        if (aec_process_hop(aec, mic_in + off, ref_in + off, out + off,
-                            sup_out + off, &rr, &mr, &er)) {
-            active = 1;
-        }
-        ref_r = rr;
-        mic_r = mr;
-        err_r = er;
-        off += AEC_HOP;
+struct capture_wake {
+    struct mww_features fe;
+    struct mww_model *model;
+    struct agc_state agc;
+    int stride;
+    int window;
+    int threshold;
+    int have;
+    int nprob;
+    int hold;
+    uint8_t prob[MWW_WINDOW_MAX];
+    uint16_t feat[16][MWW_CHANNELS];
+};
+
+static int capture_wake_open(struct capture_wake *cw, const char *path, float cutoff, int window) {
+    memset(cw, 0, sizeof(*cw));
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uint8_t *buf = malloc(MWW_MODEL_MAX);
+    if (!buf) { fclose(f); return -1; }
+    size_t n = fread(buf, 1, MWW_MODEL_MAX, f);
+    fclose(f);
+    char err[256];
+    cw->model = mww_model_load(buf, n, err, sizeof(err));
+    free(buf);
+    if (!cw->model) {
+        fprintf(stderr, "capture wake model load failed (%s): %s\n", path, err);
+        return -1;
     }
-    if (off < n) {
-        memcpy(out + off, mic_in + off, (n - off) * sizeof(float));
-        for (unsigned int i = off; i < n; i++) {
-            sup_out[i] = 1.0f;
+    if (mww_features_init(&cw->fe) != 0) {
+        mww_model_free(cw->model);
+        cw->model = NULL;
+        return -1;
+    }
+    agc_init(&cw->agc);
+    cw->stride = mww_model_stride(cw->model);
+    if (cw->stride < 1 || cw->stride > 16) cw->stride = 3;
+    if (window < MWW_WINDOW_MIN) window = MWW_WINDOW_MIN;
+    if (window > MWW_WINDOW_MAX) window = MWW_WINDOW_MAX;
+    if (cutoff < MWW_CUTOFF_MIN) cutoff = MWW_CUTOFF_MIN;
+    if (cutoff > MWW_CUTOFF_MAX) cutoff = MWW_CUTOFF_MAX;
+    cw->window = window;
+    cw->threshold = (int)(cutoff * 255.0f);
+    cw->hold = HOLD_INFERENCES;
+    return 0;
+}
+
+static void capture_wake_close(struct capture_wake *cw) {
+    if (!cw->model) return;
+    mww_features_free(&cw->fe);
+    mww_model_free(cw->model);
+    cw->model = NULL;
+}
+
+static int capture_wake_feed(struct capture_wake *cw, const int16_t *s, size_t n) {
+    if (!cw->model) return -1;
+    while (n > 0) {
+        int done = 0;
+        size_t k = mww_features_run(&cw->fe, s, n, cw->feat[cw->have], &done);
+        if (k == 0) break;
+        s += k;
+        n -= k;
+        if (!done || ++cw->have < cw->stride) continue;
+        cw->have = 0;
+        int p = mww_model_run(cw->model, cw->feat[0]);
+        if (p < 0) {
+            mww_model_reset(cw->model);
+            cw->nprob = 0;
+            continue;
+        }
+        memmove(cw->prob + 1, cw->prob, sizeof(cw->prob[0]) * (MWW_WINDOW_MAX - 1));
+        cw->prob[0] = (uint8_t)p;
+        if (cw->nprob < cw->window) cw->nprob++;
+        if (cw->hold > 0) {
+            cw->hold--;
+            continue;
+        }
+        if (cw->nprob < cw->window) continue;
+        int sum = 0;
+        for (int i = 0; i < cw->window; i++) sum += cw->prob[i];
+        if (sum > cw->threshold * cw->window) {
+            cw->hold = HOLD_INFERENCES;
+            cw->nprob = 0;
+            return sum / cw->window;
         }
     }
-    if (out_ref_rms) *out_ref_rms = ref_r;
-    if (out_mic_rms) *out_mic_rms = mic_r;
-    if (out_err_rms) *out_err_rms = err_r;
-    return active;
+    return -1;
+}
+
+static int run_capture_loop(struct tinyalsa_api *api, struct pcm *pcm,
+                            unsigned int frame_bytes, int ch,
+                            struct multibeam *mb, struct aec_state *aec,
+                            uint8_t *in_buf) {
+    const char *raw_env = getenv("MAYPHUS_RAW_DUPLEX");
+    int raw_duplex = (raw_env && (strcmp(raw_env, "1") == 0 || strcmp(raw_env, "true") == 0 || strcmp(raw_env, "yes") == 0));
+    int16_t raw_stereo[CAPTURE_PERIOD * 2];
+    int16_t out_buf[CAPTURE_PERIOD];
+    struct bq_hpf hpf_mic;
+    struct bq_hpf hpf_ref;
+    memset(&hpf_mic, 0, sizeof(hpf_mic));
+    memset(&hpf_ref, 0, sizeof(hpf_ref));
+    struct spectral_denoise denoise;
+    denoise_init(&denoise);
+    struct agc_state agc;
+    agc_init(&agc);
+    struct capture_wake cwake;
+    memset(&cwake, 0, sizeof(cwake));
+    int has_cwake = 0;
+    int cwake_tried = 0;
+    const char *cwake_path = getenv("MAYPHUS_CAPTURE_WAKE_MODEL");
+    float beams[NUM_BEAMS][CAPTURE_PERIOD];
+    float ch6_buf[CAPTURE_PERIOD];
+    float doa_buf[CAPTURE_PERIOD];
+    float mic_hp[CAPTURE_PERIOD];
+    float ref_hp[CAPTURE_PERIOD];
+    float aec_buf[CAPTURE_PERIOD];
+    float efg_buf[CAPTURE_PERIOD];
+    float den_buf[CAPTURE_PERIOD];
+    int16_t lb_out[AEC_HOP];
+    int16_t wake_s16[CAPTURE_PERIOD];
+    unsigned int log_periods = 0;
+    int logged_first_ref = 0;
+    size_t in_bytes = (size_t)CAPTURE_PERIOD * frame_bytes;
+
+    while (g_running) {
+        int rc = api->pcm_read(pcm, in_buf, (unsigned int)in_bytes);
+        if (rc != 0) {
+            fprintf(stderr, "pcm_read failed: %s\n", api->pcm_get_error(pcm));
+            break;
+        }
+        if (ch == 6) {
+            float ref_sq = 0.0f;
+            /* Static echo-weighted 7-mic sum keeps the acoustic path fixed for linear AEC. */
+            for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
+                const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
+                float sum = 0.0f;
+                for (unsigned int c = 0; c < 7u; c++) {
+                    sum += extract_s24_3le_f(frame + (size_t)c * 3u) * g_mic_weights[c];
+                }
+                float mic_raw = sum / 7.0f;
+                float ref_raw = extract_s24_3le_f(frame + 7u * 3u);
+                ref_sq += ref_raw * ref_raw;
+                if (raw_duplex) {
+                    raw_stereo[i * 2u] = clamp_i16(mic_raw);
+                    raw_stereo[i * 2u + 1u] = clamp_i16(ref_raw);
+                } else {
+                    mic_hp[i] = bq_hpf_step(&hpf_mic, mic_raw);
+                    ref_hp[i] = bq_hpf_step(&hpf_ref, ref_raw);
+                }
+            }
+            float raw_ref_rms = sqrtf(ref_sq / (float)CAPTURE_PERIOD);
+            /* Update DOA only outside playback so LED ring tracks speaker direction. */
+            if (raw_duplex ? (raw_ref_rms < 10.0f) : (aec->ref_hangover == 0)) {
+                int doa_changed = 0;
+                multibeam_compute_all(mb, in_buf, frame_bytes, CAPTURE_PERIOD, beams, ch6_buf);
+                multibeam_select_capture(mb, beams, ch6_buf, CAPTURE_PERIOD, 0, doa_buf, &doa_changed);
+                if (doa_changed && mb->active_beam >= 0) {
+                    fprintf(stderr, "DOA %d %d\n", mb->active_beam, (330 + 60 * mb->active_beam) % 360);
+                    fflush(stderr);
+                }
+            }
+        } else {
+            for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
+                const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
+                float mic_raw = extract_s24_3le_f(frame + (size_t)ch * 3u);
+                float ref_raw = extract_s24_3le_f(frame + 7u * 3u);
+                if (raw_duplex) {
+                    raw_stereo[i * 2u] = clamp_i16(mic_raw);
+                    raw_stereo[i * 2u + 1u] = clamp_i16(ref_raw);
+                } else {
+                    mic_hp[i] = bq_hpf_step(&hpf_mic, mic_raw);
+                    ref_hp[i] = bq_hpf_step(&hpf_ref, ref_raw);
+                }
+            }
+        }
+
+        if (raw_duplex) {
+            if (write_all(STDOUT_FILENO, raw_stereo, sizeof(raw_stereo)) < 0) {
+                break;
+            }
+            continue;
+        }
+
+        float ref_rms = 0.0f, mic_rms = 0.0f, err_rms = 0.0f;
+        int ref_active = 0;
+        int barge_open = 0;
+        int just_opened = 0;
+        int local_barge = 0;
+        int wake_barge = 0;
+        unsigned int off = 0;
+        while (off + AEC_HOP <= CAPTURE_PERIOD) {
+            float rr = 0.0f, mr = 0.0f, er = 0.0f;
+            int flags = aec_process_hop(aec, mic_hp + off, ref_hp + off, aec_buf + off,
+                                        efg_buf + off, &rr, &mr, &er);
+            if (flags & 1) ref_active = 1;
+            if (flags & 2) barge_open = 1;
+            if (flags & 4) just_opened = 1;
+            if (flags & 8) local_barge = 1;
+            ref_rms = rr;
+            mic_rms = mr;
+            err_rms = er;
+            off += AEC_HOP;
+        }
+        if (off < CAPTURE_PERIOD) {
+            memcpy(aec_buf + off, mic_hp + off, (CAPTURE_PERIOD - off) * sizeof(float));
+            memcpy(efg_buf + off, mic_hp + off, (CAPTURE_PERIOD - off) * sizeof(float));
+        }
+
+        if (!cwake_tried && ref_rms > 10.0f) {
+            cwake_tried = 1;
+            if (cwake_path && cwake_path[0] && access(cwake_path, R_OK) == 0) {
+                if (capture_wake_open(&cwake, cwake_path, 0.55f, 4) == 0) {
+                    has_cwake = 1;
+                    fprintf(stderr, "capture wake barge-in enabled: %s\n", cwake_path);
+                    fflush(stderr);
+                }
+            }
+        }
+        if (has_cwake && ref_active && aec->fg_converged) {
+            agc_process_period(&cwake.agc, efg_buf, wake_s16, CAPTURE_PERIOD, 140.0f, 0, NULL);
+            int wmean = capture_wake_feed(&cwake, wake_s16, CAPTURE_PERIOD);
+            if (wmean >= 0) {
+                wake_barge = 1;
+                if (!aec->barge_active) just_opened = 1;
+                aec->barge_active = 1;
+                aec->barge_hang = 56; /* ~448 ms seamless handoff */
+                barge_open = 1;
+                memcpy(aec_buf, efg_buf, sizeof(aec_buf));
+                fprintf(stderr, "BARGE_IN wake\n");
+                fflush(stderr);
+            }
+        }
+        if (local_barge && !wake_barge) {
+            fprintf(stderr, "BARGE_IN voice\n");
+            fflush(stderr);
+        }
+
+        /* On barge-in onset, emit saved pre-roll so Gemini hears the first consonant. */
+        if (just_opened && aec->lb_count > 0) {
+            float lb_gain = agc.gain;
+            if (lb_gain < 16.0f) lb_gain = 16.0f;
+            if (lb_gain > 55.0f) lb_gain = 55.0f;
+            unsigned int count = aec->lb_count;
+            unsigned int start = (aec->lb_idx + AEC_LOOKBACK_HOPS - count) % AEC_LOOKBACK_HOPS;
+            for (unsigned int h = 0; h < count; h++) {
+                const float *src = aec->lookback[(start + h) % AEC_LOOKBACK_HOPS];
+                for (unsigned int i = 0; i < AEC_HOP; i++) {
+                    lb_out[i] = clamp_i16(src[i] * lb_gain);
+                }
+                if (write_all(STDOUT_FILENO, lb_out, sizeof(lb_out)) < 0) {
+                    goto out;
+                }
+            }
+            aec->lb_count = 0;
+        }
+
+        if (ref_active && !barge_open) {
+            /* Gated during playback/reverb tail: output true zeros and freeze AGC gain. */
+            memset(out_buf, 0, sizeof(out_buf));
+            if (agc.gain < 16.0f) agc.gain = 16.0f;
+            if (agc.gain > 55.0f) agc.gain = 55.0f;
+        } else if (ref_active && barge_open) {
+            /* Post-RES double-talk speech: apply bounded AGC without expander muting. */
+            agc_process_period(&agc, aec_buf, out_buf, CAPTURE_PERIOD, 55.0f, 0, NULL);
+        } else {
+            denoise_process_period(&denoise, aec_buf, CAPTURE_PERIOD, 0, den_buf);
+            agc_process_period(&agc, den_buf, out_buf, CAPTURE_PERIOD, 100.0f, 1, NULL);
+        }
+
+        if (ref_rms > 10.0f) {
+            if (!logged_first_ref || (++log_periods % 64u == 0u)) {
+                float erle_db = (aec->mic_env > 10.0f && aec->e_fg_env > 1.0f)
+                    ? (10.0f * log10f(aec->mic_env / aec->e_fg_env))
+                    : 0.0f;
+                fprintf(stderr, "aec ref=%.0f mic=%.0f efg=%.0f erle=%.1fdB eg=%.2f conv=%d barge=%d\n",
+                        ref_rms, mic_rms, err_rms, erle_db, aec->echo_gain, aec->fg_converged, barge_open);
+                fflush(stderr);
+                logged_first_ref = 1;
+            }
+        }
+        if (write_all(STDOUT_FILENO, out_buf, sizeof(out_buf)) < 0) {
+            break;
+        }
+    }
+
+out:
+    capture_wake_close(&cwake);
+    return 0;
 }
 
 static int cmd_capture(struct tinyalsa_api *api, int ch) {
@@ -981,7 +1463,6 @@ static int cmd_capture(struct tinyalsa_api *api, int ch) {
 
     size_t in_bytes = (size_t)CAPTURE_PERIOD * frame_bytes;
     uint8_t *in_buf = malloc(in_bytes);
-    int16_t out_buf[CAPTURE_PERIOD];
     if (!in_buf) {
         fprintf(stderr, "malloc failed\n");
         api->pcm_close(pcm);
@@ -1000,83 +1481,12 @@ static int cmd_capture(struct tinyalsa_api *api, int ch) {
     multibeam_init(mb);
     aec_init(aec);
 
-    struct bq_hpf hpf_mic;
-    struct bq_hpf hpf_ref;
-    memset(&hpf_mic, 0, sizeof(hpf_mic));
-    memset(&hpf_ref, 0, sizeof(hpf_ref));
-    struct spectral_denoise denoise;
-    denoise_init(&denoise);
-    struct agc_state agc;
-    agc_init(&agc);
-    float beams[NUM_BEAMS][CAPTURE_PERIOD];
-    float ch6_buf[CAPTURE_PERIOD];
-    float mic_hp[CAPTURE_PERIOD];
-    float ref_hp[CAPTURE_PERIOD];
-    float aec_buf[CAPTURE_PERIOD];
-    float sup_buf[CAPTURE_PERIOD];
-    float den_buf[CAPTURE_PERIOD];
-    unsigned int log_periods = 0;
-    int logged_first_ref = 0;
-
-    while (g_running) {
-        int rc = api->pcm_read(pcm, in_buf, (unsigned int)in_bytes);
-        if (rc != 0) {
-            fprintf(stderr, "pcm_read failed: %s\n", api->pcm_get_error(pcm));
-            break;
-        }
-        if (ch == 6) {
-            int doa_changed = 0;
-            multibeam_compute_all(mb, in_buf, frame_bytes, CAPTURE_PERIOD, beams, ch6_buf);
-            multibeam_select_capture(mb, beams, ch6_buf, CAPTURE_PERIOD,
-                                     aec->ref_hangover > 0, mic_hp, &doa_changed);
-            if (doa_changed && mb->active_beam >= 0) {
-                fprintf(stderr, "DOA %d %d\n", mb->active_beam, (330 + 60 * mb->active_beam) % 360);
-                fflush(stderr);
-            }
-            for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
-                const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
-                float ref_raw = 0.5f * (extract_s24_3le_f(frame + 7u * 3u) +
-                                        extract_s24_3le_f(frame + 8u * 3u));
-                ref_hp[i] = bq_hpf_step(&hpf_ref, ref_raw);
-            }
-        } else {
-            for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
-                const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
-                mic_hp[i] = bq_hpf_step(&hpf_mic, extract_s24_3le_f(frame + (size_t)ch * 3u));
-                float ref_raw = 0.5f * (extract_s24_3le_f(frame + 7u * 3u) +
-                                        extract_s24_3le_f(frame + 8u * 3u));
-                ref_hp[i] = bq_hpf_step(&hpf_ref, ref_raw);
-            }
-        }
-        float ref_rms = 0.0f, mic_rms = 0.0f, err_rms = 0.0f;
-        int ref_active = aec_process_period(aec, mic_hp, ref_hp, aec_buf, sup_buf, CAPTURE_PERIOD,
-                                            &ref_rms, &mic_rms, &err_rms);
-        denoise_process_period(&denoise, aec_buf, CAPTURE_PERIOD, ref_active, den_buf);
-        agc_process_period(&agc, den_buf, out_buf, CAPTURE_PERIOD,
-                           ref_active ? 10.0f : 36.0f, ref_active ? 0 : 1, NULL);
-        if (ref_active) {
-            for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
-                out_buf[i] = clamp_i16((float)out_buf[i] * sup_buf[i]);
-            }
-        }
-        if (ref_rms > 10.0f) {
-            if (!logged_first_ref || (++log_periods % 64u == 0u)) {
-                fprintf(stderr, "aec ref=%.0f mic=%.0f err=%.0f sup=%.3f\n",
-                        ref_rms, mic_rms, err_rms, aec->sup);
-                fflush(stderr);
-                logged_first_ref = 1;
-            }
-        }
-        if (write_all(STDOUT_FILENO, out_buf, sizeof(out_buf)) < 0) {
-            break;
-        }
-    }
-
+    int rc = run_capture_loop(api, pcm, frame_bytes, ch, mb, aec, in_buf);
     free(mb);
     free(aec);
     free(in_buf);
     api->pcm_close(pcm);
-    return 0;
+    return rc;
 }
 
 static int cmd_probe(struct tinyalsa_api *api) {
@@ -1859,7 +2269,7 @@ static int mww_runner_feed(struct mww_runner *r, const int16_t *s, size_t n) {
 }
 
 static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
-                    float cutoff, int window, int ch) {
+                    float cutoff, int window, int ch, int continue_capture) {
     if (ch < 0 || ch >= (int)CAPTURE_CHANS) {
         fprintf(stderr, "invalid channel %d (expected 0..%u)\n", ch, CAPTURE_CHANS - 1);
         return 1;
@@ -1940,16 +2350,32 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
     }
     free(model_buf);
 
-    struct multibeam *mb = multi ? calloc(1, sizeof(*mb)) : NULL;
-    if (multi && !mb) {
-        for (int j = 0; j < 6; j++) mww_runner_close(&extra_runners[j]);
-        free(extra_runners);
+    struct multibeam *mb = (multi || continue_capture) ? calloc(1, sizeof(*mb)) : NULL;
+    if ((multi || continue_capture) && !mb) {
+        if (multi) {
+            for (int j = 0; j < 6; j++) mww_runner_close(&extra_runners[j]);
+            free(extra_runners);
+        }
         free(in_buf);
         api->pcm_close(pcm);
         mww_runner_close(&runner);
         return 1;
     }
     if (mb) multibeam_init(mb);
+
+    struct aec_state *aec = continue_capture ? calloc(1, sizeof(*aec)) : NULL;
+    if (continue_capture && !aec) {
+        free(mb);
+        if (multi) {
+            for (int j = 0; j < 6; j++) mww_runner_close(&extra_runners[j]);
+            free(extra_runners);
+        }
+        free(in_buf);
+        api->pcm_close(pcm);
+        mww_runner_close(&runner);
+        return 1;
+    }
+    if (aec) aec_init(aec);
 
     struct bq_hpf hpf;
     memset(&hpf, 0, sizeof(hpf));
@@ -1975,22 +2401,24 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         if (multi) {
             multibeam_compute_all(mb, in_buf, frame_bytes, CAPTURE_PERIOD, beams, ch6_buf);
             for (int b = 0; b < 6; b++) {
-                agc_process_period(&agcs[b], beams[b], s16_buf, CAPTURE_PERIOD, 28.0f, 0, &sum_sq[b]);
+                agc_process_period(&agcs[b], beams[b], s16_buf, CAPTURE_PERIOD, 200.0f, 0, &sum_sq[b]);
                 int mean = mww_runner_feed(&extra_runners[b], s16_buf, CAPTURE_PERIOD);
                 if (mean >= 0) {
-                    printf("WAKE %d beam=%d deg=%d\n", mean, b, (330 + 60 * b) % 360);
-                    fflush(stdout);
+                    FILE *wout = continue_capture ? stderr : stdout;
+                    fprintf(wout, "WAKE %d beam=%d deg=%d\n", mean, b, (330 + 60 * b) % 360);
+                    fflush(wout);
                     rc = 0;
                     triggered = 1;
                     break;
                 }
             }
             if (triggered) break;
-            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 28.0f, 0, &sum_sq[6]);
+            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 200.0f, 0, &sum_sq[6]);
             int mean6 = mww_runner_feed(&runner, mono_buf, CAPTURE_PERIOD);
             if (mean6 >= 0) {
-                printf("WAKE %d beam=6 deg=-1\n", mean6);
-                fflush(stdout);
+                FILE *wout = continue_capture ? stderr : stdout;
+                fprintf(wout, "WAKE %d beam=6 deg=-1\n", mean6);
+                fflush(wout);
                 rc = 0;
                 break;
             }
@@ -1999,11 +2427,12 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
                 const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
                 ch6_buf[i] = bq_hpf_step(&hpf, extract_s24_3le_f(frame + (size_t)ch * 3u));
             }
-            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 28.0f, 0, &sum_sq[6]);
+            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 200.0f, 0, &sum_sq[6]);
             int mean = mww_runner_feed(&runner, mono_buf, CAPTURE_PERIOD);
             if (mean >= 0) {
-                printf("WAKE %d beam=%d deg=-1\n", mean, ch);
-                fflush(stdout);
+                FILE *wout = continue_capture ? stderr : stdout;
+                fprintf(wout, "WAKE %d beam=%d deg=-1\n", mean, ch);
+                fflush(wout);
                 rc = 0;
                 break;
             }
@@ -2046,13 +2475,19 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         }
     }
 
+    if (continue_capture && rc == 0 && g_running) {
+        if (mb) mb->active_beam = -1;
+        rc = run_capture_loop(api, pcm, frame_bytes, ch, mb, aec, in_buf);
+    }
+
+    api->pcm_close(pcm);
+    free(aec);
     if (multi) {
         for (int b = 0; b < 6; b++) mww_runner_close(&extra_runners[b]);
         free(extra_runners);
-        free(mb);
     }
+    free(mb);
     free(in_buf);
-    api->pcm_close(pcm);
     mww_runner_close(&runner);
     return rc;
 }
@@ -2095,6 +2530,94 @@ static int cmd_wake_test(const char *model_path, float cutoff, int window) {
     return 1;
 }
 
+static int cmd_barge_watch(int argc, char **argv) {
+    enum { MAX_BARGE_MODELS = 4 };
+    struct barge_entry {
+        char name[32];
+        struct mww_runner runner;
+    };
+    struct barge_entry entries[MAX_BARGE_MODELS];
+    memset(entries, 0, sizeof(entries));
+    int count = 0;
+
+    for (int i = 2; i < argc && count < MAX_BARGE_MODELS; i++) {
+        char spec[512];
+        strncpy(spec, argv[i], sizeof(spec) - 1);
+        spec[sizeof(spec) - 1] = '\0';
+        char *eq = strchr(spec, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *name = spec;
+        char *path = eq + 1;
+        float cutoff = 0.55f;
+        int window = 4;
+        char *c1 = strchr(path, ':');
+        if (c1) {
+            *c1 = '\0';
+            cutoff = (float)atof(c1 + 1);
+            char *c2 = strchr(c1 + 1, ':');
+            if (c2) window = atoi(c2 + 1);
+        }
+        if (mww_runner_open(&entries[count].runner, path, cutoff, window) == 0) {
+            entries[count].runner.hold = 10; /* ~300 ms warmup on clean AEC3 output */
+            strncpy(entries[count].name, name, sizeof(entries[count].name) - 1);
+            fprintf(stderr, "barge-watch loaded %s (%s cutoff=%.2f window=%d)\n",
+                    entries[count].name, path, cutoff, window);
+            count++;
+        }
+    }
+    fflush(stderr);
+    if (count == 0) {
+        fprintf(stderr, "barge-watch: no valid models loaded\n");
+        return 1;
+    }
+
+    int16_t buf[CAPTURE_PERIOD];
+    size_t carry = 0;
+    int cooldown = 0;
+    while (g_running) {
+        uint8_t *dst = ((uint8_t *)buf) + carry;
+        ssize_t n = read_some(STDIN_FILENO, dst, sizeof(buf) - carry);
+        if (n <= 0) break;
+        size_t total = carry + (size_t)n;
+        size_t samples = total / sizeof(int16_t);
+        size_t rem = total & 1u;
+        if (samples > 0) {
+            int fired = -1;
+            for (int m = 0; m < count; m++) {
+                int mean = mww_runner_feed(&entries[m].runner, buf, samples);
+                if (mean >= 0 && cooldown == 0 && fired < 0) {
+                    fired = m;
+                }
+            }
+            if (cooldown > 0) {
+                cooldown -= (int)samples;
+                if (cooldown < 0) cooldown = 0;
+            }
+            if (fired >= 0) {
+                printf("BARGE_IN %s\n", entries[fired].name);
+                fflush(stdout);
+                cooldown = 12800; /* 800 ms cooldown */
+                for (int m = 0; m < count; m++) {
+                    mww_model_reset(entries[m].runner.model);
+                    entries[m].runner.nprob = 0;
+                    entries[m].runner.have = 0;
+                }
+            }
+        }
+        if (rem) {
+            uint8_t *raw = (uint8_t *)buf;
+            raw[0] = raw[total - 1u];
+        }
+        carry = rem;
+    }
+
+    for (int m = 0; m < count; m++) {
+        mww_runner_close(&entries[m].runner);
+    }
+    return 0;
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
             "usage:\n"
@@ -2105,9 +2628,11 @@ static void usage(const char *prog) {
             "  %s earcon <wake|end|mute_on|mute_off|volume|error> [vol_pct]\n"
             "  %s probe                                             # capture 16 periods and print RMS per channel\n"
             "  %s wake <model.tflite> [cutoff] [window] [channel]   # run local microWakeWord; exit 0 on WAKE\n"
+            "  %s wake-capture <model.tflite> [cutoff] [window] [channel] # seamless wake->capture on one ALSA handle\n"
             "  %s wake-test <model.tflite> [cutoff] [window]        # test model against S16_LE 16k mono stdin\n"
+            "  %s barge-watch <name=path[:cut[:win]]> ...           # watch mono S16_LE 16k stdin for barge keywords\n"
             "  %s sync-clock [ntp_host ...]                         # sync UTC clock via SNTP (UDP 123)\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -2122,6 +2647,13 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "sync-clock") == 0) {
         return cmd_sync_clock(argc, argv);
+    }
+    if (strcmp(argv[1], "barge-watch") == 0) {
+        if (argc < 3) {
+            usage(argv[0]);
+            return 1;
+        }
+        return cmd_barge_watch(argc, argv);
     }
     if (strcmp(argv[1], "wake-test") == 0) {
         if (argc < 3) {
@@ -2172,14 +2704,15 @@ int main(int argc, char **argv) {
         }
     } else if (strcmp(argv[1], "probe") == 0) {
         rc = cmd_probe(&api);
-    } else if (strcmp(argv[1], "wake") == 0) {
+    } else if (strcmp(argv[1], "wake") == 0 || strcmp(argv[1], "wake-capture") == 0) {
         if (argc < 3) {
             usage(argv[0]);
         } else {
+            int continue_capture = (strcmp(argv[1], "wake-capture") == 0);
             float cutoff = (argc >= 4) ? (float)atof(argv[3]) : 0.66f;
             int window = (argc >= 5) ? atoi(argv[4]) : 5;
             int ch = (argc >= 6) ? atoi(argv[5]) : 6;
-            rc = cmd_wake(&api, argv[2], cutoff, window, ch);
+            rc = cmd_wake(&api, argv[2], cutoff, window, ch, continue_capture);
         }
     } else {
         usage(argv[0]);

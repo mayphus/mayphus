@@ -51,7 +51,8 @@ echo "[echo-dot/build] cross-compiling mayphus-node (armv7-linux-androideabi)...
   CC_armv7_linux_androideabi="$NDK_CC" \
   AR_armv7_linux_androideabi="$NDK_AR" \
   RANLIB_armv7_linux_androideabi="$NDK_RANLIB" \
-  cargo build -p mayphus-node --target armv7-linux-androideabi --release
+  RUSTFLAGS="-C target-feature=+neon" \
+  cargo build -p mayphus-node --target armv7-linux-androideabi --release --features echo-dsp
 )
 
 cp "$RUST_DIR/target/armv7-linux-androideabi/release/mayphus" "$BUILD_DIR/mayphus-node"

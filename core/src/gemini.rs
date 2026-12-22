@@ -128,6 +128,15 @@ pub fn build_gemini_live_setup_with_resumption(
             "parts": [{ "text": instructions }]
         },
         "sessionResumption": session_resumption,
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {
+                "disabled": false,
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "prefixPaddingMs": 120,
+                "silenceDurationMs": 800
+            }
+        },
         "inputAudioTranscription": {},
         "outputAudioTranscription": {}
     });
@@ -344,6 +353,14 @@ mod tests {
         let setup = build_gemini_live_setup("gemini-live-1", "Charon", "Be concise.", &[]);
         assert_eq!(setup["setup"]["model"], "models/gemini-live-1");
         assert_eq!(setup["setup"]["sessionResumption"], json!({}));
+        assert_eq!(
+            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
+            800
+        );
+        assert_eq!(
+            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
+            "END_SENSITIVITY_LOW"
+        );
         assert_eq!(
             setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
             "Charon"

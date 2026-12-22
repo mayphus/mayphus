@@ -223,7 +223,7 @@ if [ -x /system/bin/tinymix ]; then
   for adc in ADC_A ADC_B ADC_C ADC_D; do
     tinymix "${adc} Left Ip Select ${adc} DIF1_L switch" 1 >/dev/null 2>&1 || true
     tinymix "${adc} Right Ip Select ${adc} DIF1_R switch" 1 >/dev/null 2>&1 || true
-    tinymix "${adc} MICPGA Volume Ctrl" 80 80 >/dev/null 2>&1 || true
+    tinymix "${adc} MICPGA Volume Ctrl" 48 48 >/dev/null 2>&1 || true
     tinymix "${adc} DIF1_L Input Gain" 0 >/dev/null 2>&1 || true
     tinymix "${adc} DIF1_R Input Gain" 0 >/dev/null 2>&1 || true
     tinymix "${adc} Left Mute" Off >/dev/null 2>&1 || true
@@ -297,12 +297,20 @@ export MAYPHUS_PLAYBACK_CMD="$BASE/mayphus-echo-audio play"
 export MAYPHUS_AUDIO_BIN="$BASE/mayphus-echo-audio"
 export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-700}"
 export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-1}"
+export MAYPHUS_RAW_DUPLEX="${MAYPHUS_RAW_DUPLEX:-1}"
+export MAYPHUS_RNNOISE="${MAYPHUS_RNNOISE:-1}"
 export MAYPHUS_VOICE_IDLE_SECS="${MAYPHUS_VOICE_IDLE_SECS:-20}"
 export MAYPHUS_WAKE_CUTOFF="${MAYPHUS_WAKE_CUTOFF:-0.50}"
 export MAYPHUS_WAKE_WINDOW="${MAYPHUS_WAKE_WINDOW:-4}"
 export MAYPHUS_TZ_OFFSET_SECS="${MAYPHUS_TZ_OFFSET_SECS:-28800}"
 if [ -f "$WAKE_MODEL" ]; then
-  export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake $WAKE_MODEL $MAYPHUS_WAKE_CUTOFF $MAYPHUS_WAKE_WINDOW 6}"
+  export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture $WAKE_MODEL $MAYPHUS_WAKE_CUTOFF $MAYPHUS_WAKE_WINDOW 6}"
+fi
+BARGE_SPECS=""
+[ -f "$WAKE_MODEL" ] && BARGE_SPECS="alexa=$WAKE_MODEL:0.55:4"
+[ -f "$BASE/stop.tflite" ] && BARGE_SPECS="${BARGE_SPECS:+$BARGE_SPECS }stop=$BASE/stop.tflite:0.50:5"
+if [ -n "$BARGE_SPECS" ]; then
+  export MAYPHUS_BARGE_WATCH_CMD="${MAYPHUS_BARGE_WATCH_CMD:-$BASE/mayphus-echo-audio barge-watch $BARGE_SPECS}"
 fi
 export MAYPHUS_VOICE_URL="${MAYPHUS_VOICE_URL:-${VOICE_URL:-ws://127.0.0.1:9123/voice/stream}}"
 export MAYPHUS_PEERS="${MAYPHUS_PEERS:-${PEERS:-}}"
