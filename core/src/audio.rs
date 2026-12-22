@@ -41,6 +41,13 @@ pub fn ytdlp_bin() -> String {
         .unwrap_or_else(|| "yt-dlp".into())
 }
 
+pub fn ytdlp_cookies_path() -> Option<String> {
+    std::env::var("MAYPHUS_YTDLP_COOKIES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+}
+
 pub fn mpv_ytdl_format() -> String {
     std::env::var("MAYPHUS_MPV_YTDL_FORMAT")
         .ok()
@@ -333,6 +340,9 @@ fn parse_ytdlp_output_line(line: &str) -> Option<(String, String)> {
 async fn resolve_ytdlp_search(query: &str) -> Result<(String, String), String> {
     let bin = ytdlp_bin();
     let mut cmd = tokio::process::Command::new(&bin);
+    if let Some(cookies) = ytdlp_cookies_path() {
+        cmd.args(["--cookies", &cookies]);
+    }
     cmd.args([
         "--no-playlist",
         "--flat-playlist",
@@ -603,6 +613,9 @@ pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result
         &watch_arg,
         &ipc_arg,
     ]);
+    if let Some(cookies) = ytdlp_cookies_path() {
+        cmd.arg(format!("--ytdl-raw-options=cookies={cookies}"));
+    }
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg(format!("--force-media-title={t}"));
     }
@@ -701,7 +714,12 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
     } else {
         effective_query
     };
-    let (resolved_url, title) = resolve_ytdlp_search(yt_query).await?;
+    let (resolved_url, title) = match resolve_ytdlp_search(yt_query).await {
+        Ok(res) => res,
+        Err(err) => {
+            return Err(format_media_search_error(effective_query, &err, &list_media_library()));
+        }
+    };
     play_media_url_with_title(&resolved_url, Some(&title)).await?;
     Ok(json!({
         "ok": true,
@@ -710,6 +728,36 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
         "source": "youtube",
         "mediaKind": "video",
     }))
+}
+
+fn format_media_search_error(query: &str, yt_err: &str, library: &Value) -> String {
+    let lower = yt_err.to_ascii_lowercase();
+    let needs_cookies = lower.contains("403")
+        || lower.contains("sign in")
+        || lower.contains("bot")
+        || lower.contains("cookies");
+    let mut parts = Vec::new();
+    if query.trim().is_empty() {
+        parts.push("no local media matched".to_string());
+    } else {
+        parts.push(format!("no local media matched '{query}'"));
+    }
+    if needs_cookies {
+        parts.push("YouTube search requires MAYPHUS_YTDLP_COOKIES".to_string());
+    } else {
+        parts.push(yt_err.to_string());
+    }
+    if let Some(cols) = library.get("collections").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = cols
+            .iter()
+            .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+            .take(25)
+            .collect();
+        if !names.is_empty() {
+            parts.push(format!("Available local library: {}", names.join(", ")));
+        }
+    }
+    parts.join("; ")
 }
 
 pub async fn stop_local_media() {
@@ -1039,6 +1087,15 @@ mod tests {
         let fallback = parse_ytdlp_output_line("Test Video\txyz789\tNA\tNA").expect("id fallback");
         assert_eq!(fallback.0, "https://www.youtube.com/watch?v=xyz789");
         assert_eq!(fallback.1, "Test Video");
+
+        let enriched = format_media_search_error(
+            "jazz",
+            "yt-dlp search failed: HTTP Error 403: Forbidden",
+            &lib,
+        );
+        assert!(enriched.contains("MAYPHUS_YTDLP_COOKIES"));
+        assert!(enriched.contains("Bluey"));
+        assert!(enriched.contains("Raffi"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
