@@ -266,6 +266,20 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
             }
             Ok(Val::Bool(inserted))
         }
+        "forget-memory" => {
+            let q = args.first().map(Val::as_str).unwrap_or_default();
+            let forgotten = ctx.store.forget_memory(&q)?;
+            if !forgotten.is_empty() {
+                if let Some(ref notify) = ctx.memory_notifier {
+                    notify();
+                }
+            }
+            Ok(Val::from_json(&json!({
+                "ok": true,
+                "forgotten": forgotten,
+                "count": forgotten.len()
+            })))
+        }
         "search-memory" => {
             let q = args.first().map(Val::as_str).unwrap_or_default();
             let mut combined: Vec<Value> = ctx

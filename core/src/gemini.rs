@@ -249,7 +249,7 @@ pub async fn summarize_session_memory(
         .collect::<Vec<_>>()
         .join("\n- ");
     let prompt = format!(
-        "Extract 0 to 3 durable personal facts, preferences, routines, smart-home devices, or ongoing projects from this voice conversation that are NOT already in Existing Memory. Skip transient questions, trivia, stories, time checks, or one-off light toggles. Return ONLY one concise bullet per line (no numbering, no markdown). If nothing durable was learned, return NONE.\n\nExisting Memory:\n- {existing}\n\nConversation:\n{transcript}"
+        "Extract 0 to 3 durable personal facts, preferences, routines, smart-home devices, or ongoing projects from this voice conversation that are NOT already in Existing Memory. Skip transient questions, trivia, stories, time checks, or one-off light toggles. Do NOT infer language preferences, nationality, or location from a single short, ambiguous, or stray foreign-language ASR snippet (which may be a speech-recognition mishearing). Only record language preferences if the user explicitly states them or sustains clear multi-turn conversation in that language. Return ONLY one concise bullet per line (no numbering, no markdown). If nothing durable was learned, return NONE.\n\nExisting Memory:\n- {existing}\n\nConversation:\n{transcript}"
     );
     let text = call_text_llm(client, llm, &prompt, 15).await?;
     let text = text.trim();

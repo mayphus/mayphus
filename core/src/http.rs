@@ -45,6 +45,11 @@ pub struct MemoryWriteRequest {
 }
 
 #[derive(Deserialize)]
+pub struct MemoryForgetRequest {
+    pub query: String,
+}
+
+#[derive(Deserialize)]
 pub struct MemoryQuery {
     pub since: Option<i64>,
 }
@@ -161,7 +166,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rsi/eval", post(handle_rsi_eval))
         .route("/api/rsi/reflect", post(handle_rsi_reflect))
         .route("/api/rsi/rollback", post(handle_rsi_rollback))
-        .route("/api/memory", get(handle_memory_read).post(handle_memory_write))
+        .route(
+            "/api/memory",
+            get(handle_memory_read)
+                .post(handle_memory_write)
+                .delete(handle_memory_forget),
+        )
+        .route("/api/memory/forget", post(handle_memory_forget))
         .route("/api/memory/sync", post(handle_memory_sync))
         .route("/api/messages/sync", post(handle_messages_sync))
         .route("/api/episodes/sync", post(handle_episodes_sync))
@@ -525,6 +536,40 @@ async fn handle_memory_write(
     }
 }
 
+async fn handle_memory_forget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MemoryForgetRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.forget_memory(&req.query) {
+        Ok(forgotten) => {
+            if !forgotten.is_empty() {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_and_sync_memories(st_bg).await;
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "forgotten": forgotten,
+                    "count": forgotten.len()
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_memory_sync(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -543,7 +588,7 @@ async fn handle_memory_sync(
             }
             let local_records = state
                 .store
-                .list_memory_records(req.since_ms, 500)
+                .list_memory_records_for_sync(req.since_ms, 500)
                 .unwrap_or_default();
             (
                 StatusCode::OK,

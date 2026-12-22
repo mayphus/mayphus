@@ -23,6 +23,9 @@ pub const DEFAULT_TOOLS_SCM: &str = r#"
 (tool memory_search "Search past conversations and saved memories by keyword." (params (query "Keyword to search"))
   (search-memory query))
 
+(tool memory_forget "Delete or forget incorrect or outdated saved memories matching a keyword or phrase (synced across all devices)." (params (query "Keyword or phrase matching the memory to forget"))
+  (forget-memory query))
+
 (tool ha_states "Read Home Assistant device states (pass a domain like 'light', 'switch', 'sun.sun' or substring to filter; use 'light' to list all lights, 'sun.sun' for sunrise/sunset)." (params (filter "Optional entity or name filter"))
   (ha-states filter))
 
@@ -1495,7 +1498,7 @@ pub fn build_voice_instructions_with_context(
         .get("voice")
         .cloned()
         .unwrap_or_else(|| {
-            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use ha_states/ha_service for smart-home control, weather for forecasts and sunrise/sunset times, rule_add/rule_list/rule_remove for automations and schedules, memory_write only for durable personal facts, and memory_search for earlier conversations. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), tv_library to check local TV shows/music, tv_next to advance to the next episode, and tv_pause/tv_resume/tv_stop/tv_volume_up/tv_volume_down/tv_mute for TV playback control; tv_play and tv_resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim an automation, alarm, or schedule was created unless rule_add returned ok.".into()
+            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use ha_states/ha_service for smart-home control, weather for forecasts and sunrise/sunset times, rule_add/rule_list/rule_remove for automations and schedules, memory_write only for durable personal facts, memory_forget to delete incorrect or outdated saved memories, and memory_search for earlier conversations. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), tv_library to check local TV shows/music, tv_next to advance to the next episode, and tv_pause/tv_resume/tv_stop/tv_volume_up/tv_volume_down/tv_mute for TV playback control; tv_play and tv_resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim an automation, alarm, or schedule was created unless rule_add returned ok.".into()
         });
     let mut out = format!("{base_prompt}\n");
 

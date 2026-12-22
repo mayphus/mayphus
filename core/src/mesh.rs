@@ -183,7 +183,7 @@ pub async fn sync_memories_with_peer(state: &AppState, peer_url: &str) -> Result
     if base.is_empty() {
         return Ok(0);
     }
-    let local_records = state.store.list_memory_records(0, 500).unwrap_or_default();
+    let local_records = state.store.list_memory_records_for_sync(0, 500).unwrap_or_default();
     let mut req = state
         .http
         .post(format!("{base}/api/memory/sync"))

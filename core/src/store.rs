@@ -30,6 +30,8 @@ pub struct MemoryRecord {
     pub norm_key: String,
     pub source: String,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub deleted_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,7 +186,8 @@ impl NodeStore {
                note TEXT NOT NULL,
                norm_key TEXT NOT NULL UNIQUE,
                source TEXT NOT NULL DEFAULT 'runtime',
-               created_at_ms INTEGER NOT NULL
+               created_at_ms INTEGER NOT NULL,
+               deleted_at_ms INTEGER
              );
              CREATE TABLE IF NOT EXISTS kv (
                key TEXT PRIMARY KEY,
@@ -257,6 +260,7 @@ impl NodeStore {
         // Idempotent schema migrations for pre-sync databases.
         ensure_column(&conn, "messages", "sync_key", "TEXT")?;
         ensure_column(&conn, "episodes", "sync_key", "TEXT")?;
+        ensure_column(&conn, "memories", "deleted_at_ms", "INTEGER")?;
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_sync_key ON messages(sync_key) WHERE sync_key IS NOT NULL;
              CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_sync_key ON episodes(sync_key) WHERE sync_key IS NOT NULL;
@@ -527,7 +531,7 @@ impl NodeStore {
                 "SELECT m.note
                  FROM memories_fts f
                  JOIN memories m ON m.id = f.rowid
-                 WHERE memories_fts MATCH ?1
+                 WHERE memories_fts MATCH ?1 AND m.deleted_at_ms IS NULL
                  ORDER BY bm25(memories_fts)
                  LIMIT ?2",
             ) {
@@ -548,7 +552,7 @@ impl NodeStore {
         let mut stmt = conn
             .prepare(
                 "SELECT note FROM memories
-                 WHERE note LIKE ?1 ESCAPE '\\'
+                 WHERE deleted_at_ms IS NULL AND note LIKE ?1 ESCAPE '\\'
                  ORDER BY id DESC LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
@@ -595,17 +599,94 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let inserted = conn
             .execute(
-                "INSERT OR IGNORE INTO memories (note, norm_key, source, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, NULL)
+                 ON CONFLICT(norm_key) DO UPDATE SET
+                   note = excluded.note,
+                   source = excluded.source,
+                   created_at_ms = excluded.created_at_ms,
+                   deleted_at_ms = NULL
+                 WHERE memories.deleted_at_ms IS NOT NULL",
                 params![clean, norm_key, source, now],
             )
             .map_err(|e| e.to_string())?;
         Ok(inserted > 0)
     }
 
+    pub fn forget_memory(&self, query: &str) -> Result<Vec<String>, String> {
+        let q = query.trim();
+        if q.chars().count() < 2 {
+            return Err("query must be at least 2 characters".into());
+        }
+        let norm_q = q.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+
+        // 1) Exact norm_key match.
+        let mut matched: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, note FROM memories WHERE deleted_at_ms IS NULL AND norm_key = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![norm_q], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        // 2) Case-insensitive substring fallback.
+        if matched.is_empty() {
+            let like = format!("%{}%", escape_like(&q.to_lowercase()));
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, note FROM memories
+                     WHERE deleted_at_ms IS NULL AND LOWER(note) LIKE ?1 ESCAPE '\\'
+                     ORDER BY id DESC LIMIT 20",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![like], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            matched = rows.filter_map(Result::ok).collect();
+        }
+
+        // 3) FTS5 fallback.
+        if matched.is_empty() {
+            if let Some(fts_q) = build_fts_query(q) {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT m.id, m.note
+                     FROM memories_fts f
+                     JOIN memories m ON m.id = f.rowid
+                     WHERE memories_fts MATCH ?1 AND m.deleted_at_ms IS NULL
+                     ORDER BY bm25(memories_fts) LIMIT 10",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(params![fts_q], |r| Ok((r.get(0)?, r.get(1)?)))
+                    {
+                        matched = rows.filter_map(Result::ok).collect();
+                    }
+                }
+            }
+        }
+
+        let now = now_ms();
+        let mut forgotten = Vec::new();
+        for (id, note) in matched {
+            let n = conn
+                .execute(
+                    "UPDATE memories SET deleted_at_ms = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL",
+                    params![now, id],
+                )
+                .map_err(|e| e.to_string())?;
+            if n > 0 {
+                forgotten.push(note);
+            }
+        }
+        Ok(forgotten)
+    }
+
     pub fn list_memories(&self, limit: usize) -> Result<Vec<String>, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT note FROM memories ORDER BY id DESC LIMIT ?1")
+            .prepare("SELECT note FROM memories WHERE deleted_at_ms IS NULL ORDER BY id DESC LIMIT ?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![limit as i64], |row| row.get::<_, String>(0))
@@ -622,9 +703,9 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT note, norm_key, source, created_at_ms
+                "SELECT note, norm_key, source, created_at_ms, deleted_at_ms
                  FROM memories
-                 WHERE created_at_ms >= ?1
+                 WHERE deleted_at_ms IS NULL AND created_at_ms >= ?1
                  ORDER BY created_at_ms ASC, id ASC
                  LIMIT ?2",
             )
@@ -636,6 +717,36 @@ impl NodeStore {
                     norm_key: row.get(1)?,
                     source: row.get(2)?,
                     created_at_ms: row.get(3)?,
+                    deleted_at_ms: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_memory_records_for_sync(&self, since_ms: i64, limit: usize) -> Result<Vec<MemoryRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT note, norm_key, source, created_at_ms, deleted_at_ms
+                 FROM memories
+                 WHERE COALESCE(deleted_at_ms, created_at_ms) >= ?1
+                 ORDER BY COALESCE(deleted_at_ms, created_at_ms) ASC, id ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms, limit.min(1000) as i64], |row| {
+                Ok(MemoryRecord {
+                    note: row.get(0)?,
+                    norm_key: row.get(1)?,
+                    source: row.get(2)?,
+                    created_at_ms: row.get(3)?,
+                    deleted_at_ms: row.get(4)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -651,7 +762,7 @@ impl NodeStore {
             return Ok(0);
         }
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        let mut inserted_total = 0usize;
+        let mut merged = 0usize;
         let fallback_now = now_ms();
         for rec in records {
             let clean = rec.note.trim();
@@ -673,22 +784,60 @@ impl NodeStore {
             } else {
                 fallback_now
             };
-            let n = conn
-                .execute(
-                    "INSERT OR IGNORE INTO memories (note, norm_key, source, created_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![clean, norm_key, source, ts],
+            let existing: Option<(i64, i64, Option<i64>)> = conn
+                .query_row(
+                    "SELECT id, created_at_ms, deleted_at_ms FROM memories WHERE norm_key = ?1",
+                    params![norm_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
-                .map_err(|e| e.to_string())?;
-            inserted_total += n;
+                .ok();
+            match existing {
+                None => {
+                    conn.execute(
+                        "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![clean, norm_key, source, ts, rec.deleted_at_ms],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    merged += 1;
+                }
+                Some((id, local_created, local_deleted)) => {
+                    if let Some(dt) = rec.deleted_at_ms {
+                        if local_deleted.is_none() && dt >= local_created {
+                            conn.execute(
+                                "UPDATE memories SET deleted_at_ms = ?1 WHERE id = ?2",
+                                params![dt, id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            merged += 1;
+                        } else if local_deleted.map(|ld| dt > ld).unwrap_or(false) {
+                            conn.execute(
+                                "UPDATE memories SET deleted_at_ms = ?1 WHERE id = ?2",
+                                params![dt, id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    } else if let Some(ld) = local_deleted {
+                        // Only revive if explicitly re-created strictly after deletion.
+                        if ts > ld {
+                            conn.execute(
+                                "UPDATE memories SET note = ?1, source = ?2, created_at_ms = ?3, deleted_at_ms = NULL WHERE id = ?4",
+                                params![clean, source, ts, id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            merged += 1;
+                        }
+                    }
+                }
+            }
         }
-        Ok(inserted_total)
+        Ok(merged)
     }
 
     pub fn count_memories(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM memories WHERE deleted_at_ms IS NULL", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
         Ok(count.max(0) as usize)
     }
@@ -1380,6 +1529,7 @@ mod tests {
                 norm_key: String::new(),
                 source: "peer:mi8".into(),
                 created_at_ms: 1_700_000_000_000,
+                deleted_at_ms: None,
             },
         ];
         assert_eq!(store.merge_memories(&incoming).expect("merge"), 1);
@@ -1562,5 +1712,47 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgets_memories_with_tombstones_and_blocks_stale_resurrection() {
+        let d1 = std::env::temp_dir().join(format!("mayphus-tombstone-1-{}", std::process::id()));
+        let d2 = std::env::temp_dir().join(format!("mayphus-tombstone-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+        let s1 = NodeStore::open(&d1).expect("open s1");
+        let s2 = NodeStore::open(&d2).expect("open s2");
+
+        s1.add_memory("User communicates in both Chinese and Korean.", "voice_synthesis").unwrap();
+        let active = s1.list_memory_records_for_sync(0, 10).unwrap();
+        assert_eq!(s2.merge_memories(&active).unwrap(), 1);
+        assert_eq!(s2.count_memories().unwrap(), 1);
+
+        // Forget on s1 hides from reads, searches, and counts.
+        let forgot = s1.forget_memory("Chinese and Korean").unwrap();
+        assert_eq!(forgot, vec!["User communicates in both Chinese and Korean.".to_string()]);
+        assert_eq!(s1.count_memories().unwrap(), 0);
+        assert!(s1.list_memories(10).unwrap().is_empty());
+        assert!(s1.search_memories("Korean", 10).unwrap().is_empty());
+        assert!(s1.list_memory_records(0, 10).unwrap().is_empty());
+
+        // Tombstone is included in sync records and propagates to s2.
+        let sync_recs = s1.list_memory_records_for_sync(0, 10).unwrap();
+        assert_eq!(sync_recs.len(), 1);
+        assert!(sync_recs[0].deleted_at_ms.is_some());
+        assert_eq!(s2.merge_memories(&sync_recs).unwrap(), 1);
+        assert_eq!(s2.count_memories().unwrap(), 0);
+
+        // Stale active record must NOT resurrect the forgotten memory.
+        assert_eq!(s2.merge_memories(&active).unwrap(), 0);
+        assert_eq!(s2.count_memories().unwrap(), 0);
+
+        // Explicit re-addition revives cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(s1.add_memory("User communicates in both Chinese and Korean.", "voice").unwrap());
+        assert_eq!(s1.count_memories().unwrap(), 1);
+
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
     }
 }
