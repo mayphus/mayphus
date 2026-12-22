@@ -1,3 +1,4 @@
+pub mod a2ui;
 pub mod audio;
 pub mod automation;
 #[cfg(feature = "browser")]
@@ -10,6 +11,7 @@ pub mod gemini;
 pub mod http;
 #[cfg(feature = "jobs")]
 pub mod jobs;
+pub mod mcp;
 pub mod memory_eval;
 pub mod mesh;
 pub mod node;
@@ -35,11 +37,49 @@ pub async fn run_node(config: NodeConfig) -> Result<(), String> {
 
 pub async fn run_node_with_tools(
     config: NodeConfig,
-    local_tools: Vec<Value>,
+    mut local_tools: Vec<Value>,
     tool_executor: Option<ToolExecutor>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
     let brain = Arc::new(RwLock::new(CompiledBrain::load(&config.data_dir)));
+    let mcp = mcp::McpManager::load_from_dir(&config.data_dir).await;
+    let tool_executor = if !mcp.is_empty() {
+        let existing: std::collections::HashSet<String> = local_tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        let mut added = 0usize;
+        for decl in mcp.tool_decls() {
+            if let Some(name) = decl.get("name").and_then(|v| v.as_str()) {
+                if !existing.contains(name) {
+                    local_tools.push(decl.clone());
+                    added += 1;
+                }
+            }
+        }
+        info!(
+            "loaded {added} MCP tools from {} servers",
+            mcp.server_count()
+        );
+        let base_exec = tool_executor;
+        let mcp_exec = mcp.clone();
+        let wrapped: ToolExecutor = Arc::new(move |name: String, args: Value| {
+            let mcp_bg = mcp_exec.clone();
+            let base = base_exec.clone();
+            Box::pin(async move {
+                if mcp_bg.has_tool(&name) {
+                    return mcp_bg.call_tool(&name, &args).await;
+                }
+                if let Some(exec) = base {
+                    return exec(name, args).await;
+                }
+                Err(format!("Unknown local tool: {name}"))
+            })
+        });
+        Some(wrapped)
+    } else {
+        tool_executor
+    };
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()

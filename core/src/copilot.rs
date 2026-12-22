@@ -399,15 +399,7 @@ pub fn build_nav_card(res: &Value) -> Value {
             items.push(format!("Destination: {cond} {t:.0}°C"));
         }
     }
-    json!({
-        "type": "show_card",
-        "kind": "nav",
-        "title": title,
-        "body": body,
-        "items": items,
-        "sticky": active,
-        "ttlSecs": if active { 0 } else { 10 }
-    })
+    crate::a2ui::build_nav_surface(&title, &body, &items, active)
 }
 
 #[derive(Debug, Clone)]
@@ -689,6 +681,12 @@ mod tests {
         assert_eq!(card["title"], "↑  West Lake · 18 min");
         assert_eq!(card["items"].as_array().unwrap().len(), 3);
         assert_eq!(card["sticky"], true);
+        assert_eq!(card["a2ui"]["version"], "0.8");
+        assert!(card["a2ui"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
         assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");
         assert_eq!(turn_arrow("左转"), "↰");
         assert_eq!(turn_arrow("掉头"), "↺");

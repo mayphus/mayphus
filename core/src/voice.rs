@@ -1,6 +1,6 @@
 use crate::devices::ha_call_service;
 use crate::gemini::{
-    build_gemini_live_setup_with_resumption, synthesize_session_memory_updates, MemoryUpdate,
+    build_gemini_live_setup_ex, synthesize_session_memory_updates, MemoryUpdate,
     TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{
@@ -449,14 +449,6 @@ impl Drop for MediaDuckGuard {
     }
 }
 
-pub(crate) fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 pub fn voice_mode_directive(mode: &str) -> Option<(&'static str, &'static str)> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "default" | "normal" | "assistant" => Some(("default", "")),
@@ -531,154 +523,13 @@ pub fn encode_realtime_image_frame(data_b64: &str, mime_type: &str) -> Result<St
     .to_string())
 }
 
-fn wrap_svg_lines(text: &str, max_width_units: usize, max_lines: usize) -> Vec<String> {
-    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() || max_lines == 0 {
-        return vec![];
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut width = 0usize;
-    let char_w = |c: char| if c.is_ascii() { 1 } else { 2 };
-
-    for ch in clean.chars() {
-        let w = char_w(ch);
-        if width + w > max_width_units && !current.is_empty() {
-            if let Some(sp) = current.rfind(' ') {
-                if sp > current.len() / 2 {
-                    let tail = current[sp + 1..].to_string();
-                    current.truncate(sp);
-                    lines.push(current.trim_end().to_string());
-                    if lines.len() == max_lines {
-                        if let Some(last) = lines.last_mut() {
-                            last.push_str("...");
-                        }
-                        return lines;
-                    }
-                    width = tail.chars().map(char_w).sum();
-                    current = tail;
-                    if !(ch == ' ' && current.is_empty()) {
-                        current.push(ch);
-                        width += w;
-                    }
-                    continue;
-                }
-            }
-            lines.push(current.trim_end().to_string());
-            if lines.len() == max_lines {
-                if let Some(last) = lines.last_mut() {
-                    last.push_str("...");
-                }
-                return lines;
-            }
-            current.clear();
-            width = 0;
-            if ch == ' ' {
-                continue;
-            }
-        }
-        current.push(ch);
-        width += w;
-    }
-    if !current.trim().is_empty() && lines.len() < max_lines {
-        lines.push(current.trim().to_string());
-    }
-    lines
-}
-
-fn build_search_card(res: &Value) -> Option<Value> {
-    let data = res.get("result").unwrap_or(res);
-    let query = data.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let mut body_text = data
-        .get("answer")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let results = data
-        .get("results")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if body_text.is_empty() {
-        if let Some(first) = results.first() {
-            let t = first.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let s = first.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-            body_text = if !s.is_empty() {
-                format!("{t} — {s}")
-            } else {
-                t.to_string()
-            };
-        }
-    }
-    if query.is_empty() && body_text.is_empty() {
-        return None;
-    }
-    let query_line = wrap_svg_lines(query, 44, 1).into_iter().next().unwrap_or_default();
-    let answer_lines = wrap_svg_lines(&body_text, 48, 4);
-    let mut sources = Vec::new();
-    for r in results.iter().take(3) {
-        let label = r
-            .get("url")
-            .and_then(|v| v.as_str())
-            .and_then(|u| reqwest::Url::parse(u).ok())
-            .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
-            .or_else(|| r.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            .unwrap_or_default();
-        if !label.is_empty() && !sources.contains(&label) {
-            sources.push(label);
-        }
-    }
-    let source_line = sources.join("   ·   ");
-    let mut tspans = String::new();
-    for (idx, line) in answer_lines.iter().enumerate() {
-        let y = 410 + idx * 92;
-        tspans.push_str(&format!(
-            r##"  <text x="132" y="{y}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="60" font-weight="500" fill="#FFFFFF">{}</text>
-"##,
-            xml_escape(line)
-        ));
-    }
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
-  <rect width="1920" height="1080" fill="#000000"/>
-  <rect x="92" y="190" width="10" height="620" rx="5" fill="#3B82F6"/>
-  <text x="132" y="255" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="44" font-weight="400" fill="#93C5FD">{}</text>
-{tspans}  <text x="132" y="920" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="34" font-weight="400" fill="#7A7A7A">{}</text>
-</svg>"##,
-        xml_escape(&query_line),
-        xml_escape(&source_line),
-    );
-    Some(json!({
-        "type": "show_card",
-        "kind": "search",
-        "svg": svg,
-        "ttlSecs": 25
-    }))
-}
-
-fn weather_accent_color(cond: &str, temp_c: Option<f64>) -> &'static str {
-    let lower = cond.to_ascii_lowercase();
-    if lower.contains("rain") || lower.contains("drizzle") || lower.contains("shower") || lower.contains("storm") {
-        "#4E8FD9"
-    } else if lower.contains("snow") || lower.contains("ice") || lower.contains("sleet") {
-        "#CFD8E3"
-    } else if lower.contains("cloud") || lower.contains("overcast") || lower.contains("fog") || lower.contains("mist") {
-        "#7E8794"
-    } else if temp_c.unwrap_or(18.0) <= 5.0 {
-        "#6FA8DC"
-    } else {
-        "#F25C43"
-    }
-}
-
 pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     #[cfg(feature = "copilot")]
     if name == "copilot_trip" || name == "copilot_status" {
         return Some(crate::copilot::build_nav_card(res));
     }
     if name == "web_search" {
-        return build_search_card(res);
+        return crate::a2ui::build_search_card_from_result(res);
     }
     if name == "timer_set" || name == "timer_snooze" {
         let timer_val = res.get("timer").cloned()?;
@@ -693,63 +544,7 @@ pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     if name != "weather" {
         return None;
     }
-    let data = res.get("result").unwrap_or(res);
-    let location = data.get("location").and_then(|v| v.as_str()).unwrap_or("Weather");
-    let cond = data.get("condition").and_then(|v| v.as_str()).unwrap_or("");
-    let temp = data.get("temperature_c").and_then(|v| v.as_f64());
-    let feels = data.get("feels_like_c").and_then(|v| v.as_f64());
-    let hum = data.get("humidity_pct").and_then(|v| v.as_f64());
-    let wind = data.get("wind_kmh").and_then(|v| v.as_f64());
-
-    let big_temp = match temp {
-        Some(t) => format!("{t:.0}°"),
-        None => "--°".to_string(),
-    };
-    let subtitle = match (cond.is_empty(), feels) {
-        (false, Some(f)) => format!("{cond}  ·  {location}  ·  Feels {f:.0}°"),
-        (false, None) => format!("{cond}  ·  {location}"),
-        (true, _) => location.to_string(),
-    };
-    let mut metrics = Vec::new();
-    if let (Some(lo), Some(hi)) = (
-        data.pointer("/today/low_c").and_then(|v| v.as_f64()),
-        data.pointer("/today/high_c").and_then(|v| v.as_f64()),
-    ) {
-        let rain = data
-            .pointer("/today/rain_prob_pct")
-            .and_then(|v| v.as_f64())
-            .map(|r| format!("  ·  Rain {r:.0}%"))
-            .unwrap_or_default();
-        metrics.push(format!("{lo:.0}°–{hi:.0}°{rain}"));
-    }
-    if let Some(h) = hum {
-        metrics.push(format!("Humidity {h:.0}%"));
-    }
-    if let Some(w) = wind {
-        metrics.push(format!("Wind {w:.0} km/h"));
-    }
-    let meta_line = metrics.join("   ·   ");
-    let accent = weather_accent_color(cond, temp);
-
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
-  <rect width="1920" height="1080" fill="#000000"/>
-  <circle cx="1440" cy="490" r="280" fill="{accent}"/>
-  <text x="120" y="560" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="320" font-weight="700" fill="#FFFFFF">{}</text>
-  <text x="132" y="672" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="52" font-weight="400" fill="#C4C4C4">{}</text>
-  <text x="132" y="920" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="38" font-weight="400" fill="#767676">{}</text>
-</svg>"##,
-        xml_escape(&big_temp),
-        xml_escape(&subtitle),
-        xml_escape(&meta_line),
-    );
-
-    Some(json!({
-        "type": "show_card",
-        "kind": "weather",
-        "svg": svg,
-        "ttlSecs": 25
-    }))
+    crate::a2ui::build_weather_surface(res)
 }
 
 fn pick_display_peer_from_map(peers: &HashMap<String, Value>, preferred: Option<&str>) -> Option<String> {
@@ -824,18 +619,6 @@ async fn build_live_tools(
         !state.config.ha_url.trim().is_empty() && !state.config.ha_token.trim().is_empty();
     let dev_tools = voice_dev_tools_enabled();
     let mut decls = vec![
-        json!({
-            "name": "web_search",
-            "description": "Search the live web for current facts, news, documentation, or URLs. Returns concise results with URLs.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "query": { "type": "STRING", "description": "Search query" },
-                    "maxResults": { "type": "INTEGER", "description": "Max results (1-10, default 5)" }
-                },
-                "required": ["query"]
-            }
-        }),
         json!({
             "name": "timer_set",
             "description": "Set a one-shot timer, alarm, or reminder synced across all Mayphus devices. Use inMinutes/inSeconds for countdowns or at ('HH:MM' or 'YYYY-MM-DD HH:MM') for clock times.",
@@ -932,6 +715,18 @@ async fn build_live_tools(
     }
 
     if dev_tools {
+        decls.push(json!({
+            "name": "web_search",
+            "description": "Search the live web for current facts, news, documentation, or URLs. Returns concise results with URLs.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Search query" },
+                    "maxResults": { "type": "INTEGER", "description": "Max results (1-10, default 5)" }
+                },
+                "required": ["query"]
+            }
+        }));
         decls.push(json!({
             "name": "scm_read",
             "description": "Read the current mayphus.scm source defining rules, memory, prompts, and tools.",
@@ -1062,6 +857,27 @@ async fn build_live_tools(
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
+
+    // Local tools (e.g. MCP servers loaded from ~/.mayphus/mcp.json) work standalone without any hub/peers.
+    for t in state.local_tools.iter() {
+        let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !name.starts_with("mcp_") {
+            continue;
+        }
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+        let raw_params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
+        let schema = normalize_tool_parameters_schema(raw_params);
+        decls.push(json!({
+            "name": name,
+            "description": desc,
+            "parameters": schema
+        }));
+    }
 
     // Peer-registered tools (e.g. tv_speak, shell_exec) take precedence
     // over declarative fallback definitions in DEFAULT_TOOLS_SCM to avoid duplicate declarations.
@@ -1517,6 +1333,14 @@ async fn execute_live_tool(
             json!({ "ok": true, "active": false })
         }
         _ => {
+            if name.starts_with("mcp_") {
+                if let Some(ref exec) = state.tool_executor {
+                    return match exec(name.to_string(), args.clone()).await {
+                        Ok(res) => res,
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    };
+                }
+            }
             if let Some(owner) = tool_owners.get(name) {
                 return call_peer_tool(state, owner, name, args).await;
             }
@@ -1545,6 +1369,10 @@ enum ClientInput {
         mime_type: String,
         data_b64: String,
         error: Option<String>,
+    },
+    A2uiAction {
+        name: String,
+        context: Value,
     },
     Stop,
 }
@@ -1599,13 +1427,15 @@ async fn finish_gemini_setup(
     instructions: &str,
     tool_decls: &[Value],
     resumption_handle: Option<&str>,
+    enable_google_search: bool,
 ) -> Result<GeminiWs, (&'static str, String)> {
-    let setup = build_gemini_live_setup_with_resumption(
+    let setup = build_gemini_live_setup_ex(
         model,
         voice,
         instructions,
         tool_decls,
         resumption_handle,
+        enable_google_search,
     );
     ws.send(TgMessage::Text(setup.to_string().into()))
         .await
@@ -1657,6 +1487,7 @@ async fn connect_and_setup_gemini(
     instructions: &str,
     tool_decls: &[Value],
     resumption_handle: Option<&str>,
+    enable_google_search: bool,
 ) -> Result<GeminiWs, (&'static str, String)> {
     let ws = match tokio::time::timeout(Duration::from_secs(15), connect_async(url)).await {
         Ok(Ok((ws, _))) => ws,
@@ -1673,7 +1504,16 @@ async fn connect_and_setup_gemini(
             ));
         }
     };
-    finish_gemini_setup(ws, model, voice, instructions, tool_decls, resumption_handle).await
+    finish_gemini_setup(
+        ws,
+        model,
+        voice,
+        instructions,
+        tool_decls,
+        resumption_handle,
+        enable_google_search,
+    )
+    .await
 }
 
 #[cfg(feature = "jobs")]
@@ -1885,6 +1725,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
     };
 
+    let enable_google_search = prog.tool_allowed("web_search");
     let mut active_gemini = match finish_gemini_setup(
         initial_ws,
         &state.config.gemini_live_model,
@@ -1892,6 +1733,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         &instructions,
         &tool_decls,
         None,
+        enable_google_search,
     )
     .await
     {
@@ -1926,7 +1768,10 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             .into(),
         ))
         .await;
-    tracing::info!("voice session ready (tools={}, mode={active_mode}, camera={has_camera})", tool_decls.len());
+    tracing::info!(
+        "voice session ready (tools={}, googleSearch={enable_google_search}, mode={active_mode}, camera={has_camera})",
+        tool_decls.len()
+    );
     let _session_guard = VoiceSessionGuard::enter(state.diagnostics.clone()).await;
 
     let (c_in_tx, mut c_in_rx) = mpsc::unbounded_channel::<ClientInput>();
@@ -1965,6 +1810,16 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     data_b64,
                                     error,
                                 });
+                            }
+                            Some("a2ui_action") => {
+                                let name = v
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let context =
+                                    v.get("context").cloned().unwrap_or_else(|| json!({}));
+                                let _ = c_in_tx.send(ClientInput::A2uiAction { name, context });
                             }
                             _ => {}
                         }
@@ -2019,6 +1874,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut turn_started_at: Option<tokio::time::Instant> = None;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
+        let mut turn_grounding: Option<Value> = None;
         let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let mut cancelled_ids: HashSet<String> = HashSet::new();
         let (tool_done_tx, mut tool_done_rx) =
@@ -2078,6 +1934,22 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        Some(ClientInput::A2uiAction { name, context }) => {
+                            let res = crate::a2ui::execute_a2ui_action(&state, &name, &context).await;
+                            if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = c_tx
+                                    .send(Message::Text(
+                                        json!({ "type": "clear_card" }).to_string().into(),
+                                    ))
+                                    .await;
+                                spawn_display_forward(&state, "tv_clear_card", json!({}));
+                            } else if let Some(card) = res.get("card").cloned() {
+                                let _ = c_tx
+                                    .send(Message::Text(card.to_string().into()))
+                                    .await;
+                                spawn_display_forward(&state, "tv_show_card", card);
                             }
                         }
                         Some(ClientInput::Stop) | None => {
@@ -2357,6 +2229,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     };
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         assistant_buf.clear();
+                        turn_grounding = None;
                         tts_started = false;
                         reflex_fired_this_turn = false;
                         turn_interrupted = true;
@@ -2445,9 +2318,22 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             }
                         }
                     }
+                    if let Some(gm) = sc.get("groundingMetadata") {
+                        turn_grounding = Some(gm.clone());
+                    }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
                         let u = user_buf.trim().to_string();
                         let a = assistant_buf.trim().to_string();
+                        if let Some(gm) = turn_grounding.take() {
+                            if let Some(card) =
+                                crate::a2ui::build_search_surface_from_grounding(&u, &a, &gm)
+                            {
+                                let _ = c_tx
+                                    .send(Message::Text(card.to_string().into()))
+                                    .await;
+                                spawn_display_forward(&state, "tv_show_card", card);
+                            }
+                        }
                         user_buf.clear();
                         assistant_buf.clear();
                         if !u.is_empty() {
@@ -2559,6 +2445,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     &instructions,
                     &tool_decls,
                     Some(&handle),
+                    enable_google_search,
                 ));
                 let mut client_stopped = false;
                 let reconnected = loop {
@@ -2583,6 +2470,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                             ));
                                         }
                                     }
+                                }
+                                Some(ClientInput::A2uiAction { name, context }) => {
+                                    let _ = crate::a2ui::execute_a2ui_action(&state, &name, &context).await;
                                 }
                                 Some(ClientInput::Stop) | None => {
                                     client_stopped = true;
@@ -2787,12 +2677,11 @@ mod tests {
         let card = build_tool_card("weather", &wrapped).expect("weather card");
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "weather");
-        let svg = card["svg"].as_str().expect("weather svg");
-        assert!(svg.contains("<svg"));
-        assert!(svg.contains("3°"));
-        assert!(svg.contains("Hangzhou, China"));
-        assert!(svg.contains("Overcast"));
-        assert!(svg.contains("Rain 10%"));
+        assert_eq!(card["a2ui"]["version"], "0.8");
+        assert!(card["title"].as_str().unwrap().contains("3°"));
+        assert!(card["body"].as_str().unwrap().contains("Hangzhou, China"));
+        assert!(card["body"].as_str().unwrap().contains("Overcast"));
+        assert!(card["items"].as_array().unwrap().iter().any(|v| v == "Rain 10%"));
         assert!(build_tool_card("memory_write", &wrapped).is_none());
     }
 
@@ -3103,6 +2992,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
+        #[cfg_attr(not(any(feature = "jobs", feature = "copilot")), allow(unused_mut))]
         let mut max_tools = 12usize;
         #[cfg(feature = "jobs")]
         {
@@ -3117,7 +3007,7 @@ mod tests {
             "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
             names.len()
         );
-        for dev_only in ["scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule_add"] {
+        for dev_only in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule_add"] {
             assert!(
                 !names.contains(&dev_only),
                 "dev/admin tool '{dev_only}' should not be in default voice toolset: {names:?}"

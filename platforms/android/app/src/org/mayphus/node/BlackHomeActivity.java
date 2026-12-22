@@ -18,7 +18,11 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -32,7 +36,67 @@ import org.json.JSONObject;
 public final class BlackHomeActivity extends Activity {
     public static final String ACTION_SHOW_CARD = "org.mayphus.node.SHOW_CARD";
     public static final String ACTION_CLEAR_CARD = "org.mayphus.node.CLEAR_CARD";
+    public static final String ACTION_A2UI_ACTION = "org.mayphus.node.A2UI_ACTION";
     public static final String EXTRA_CARD_JSON = "card_json";
+    public static final String EXTRA_ACTION_JSON = "action_json";
+
+    private static final String A2UI_RENDERER_HTML =
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            + "<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>"
+            + "<style>"
+            + "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}"
+            + "html,body{margin:0;padding:0;width:100%;height:100%;background:#000;color:#fff;"
+            + "font-family:sans-serif;overflow:hidden;}"
+            + "#stage{width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:28px;}"
+            + ".col{display:flex;flex-direction:column;width:100%;}"
+            + ".row{display:flex;flex-direction:row;align-items:center;}"
+            + ".row.wrap{flex-wrap:wrap;}"
+            + ".gap-sm{gap:10px;}.gap-md{gap:18px;}.gap-lg{gap:28px;}"
+            + ".card{width:100%;border-left:5px solid #4E8FD9;padding:8px 0 8px 22px;}"
+            + ".hero{font-size:68px;font-weight:700;line-height:1.05;letter-spacing:-1.5px;}"
+            + ".h1{font-size:34px;font-weight:600;line-height:1.2;}"
+            + ".h2{font-size:24px;font-weight:500;line-height:1.3;}"
+            + ".h3{font-size:20px;font-weight:500;line-height:1.3;}"
+            + ".body{font-size:21px;font-weight:400;line-height:1.45;}"
+            + ".caption{font-size:16px;font-weight:500;letter-spacing:0.6px;}"
+            + ".badge{display:inline-block;padding:6px 12px;border-radius:999px;font-size:13px;"
+            + "font-weight:600;letter-spacing:0.6px;background:#1A1A1A;border:1px solid #333;color:#E5E7EB;}"
+            + ".divider{height:1px;width:100%;background:#262626;margin:4px 0;}"
+            + ".img{max-width:100%;max-height:45vh;border-radius:12px;object-fit:contain;}"
+            + ".btn{border:1px solid #3A3A3C;background:#1C1C1E;color:#fff;font-size:18px;font-weight:600;"
+            + "padding:14px 24px;border-radius:14px;min-width:110px;text-align:center;}"
+            + ".btn:active{opacity:0.75;}"
+            + ".btn-primary{background:#2563EB;border-color:#3B82F6;}"
+            + ".btn-danger{background:#7F1D1D;border-color:#DC2626;}"
+            + "</style></head><body><div id='stage'></div><script>"
+            + "function renderA2UI(surface){"
+            + "var stage=document.getElementById('stage');stage.textContent='';"
+            + "if(!surface||!surface.components){return;}"
+            + "var map={};for(var i=0;i<surface.components.length;i++){var c=surface.components[i];if(c&&c.id)map[c.id]=c.component||{};}"
+            + "var primary=(surface.styles&&surface.styles.primaryColor)||'#4E8FD9';"
+            + "function mk(id){var def=map[id];if(!def)return null;"
+            + "if(def.Column){var el=document.createElement('div');el.className='col gap-'+(def.Column.gap||'md');"
+            + "var kids=def.Column.children||[];for(var i=0;i<kids.length;i++){var ch=mk(kids[i]);if(ch)el.appendChild(ch);}return el;}"
+            + "if(def.Row){var el=document.createElement('div');el.className='row gap-'+(def.Row.gap||'md')+(def.Row.wrap?' wrap':'');"
+            + "var kids=def.Row.children||[];for(var i=0;i<kids.length;i++){var ch=mk(kids[i]);if(ch)el.appendChild(ch);}return el;}"
+            + "if(def.Card){var el=document.createElement('div');el.className='card';el.style.borderLeftColor=def.Card.accent||primary;"
+            + "var ch=mk(def.Card.child);if(ch)el.appendChild(ch);return el;}"
+            + "if(def.Text){var el=document.createElement('div');el.className=def.Text.usageHint||'body';"
+            + "if(def.Text.color)el.style.color=def.Text.color;el.textContent=def.Text.text||'';return el;}"
+            + "if(def.Badge){var el=document.createElement('span');el.className='badge';"
+            + "if(def.Badge.color){el.style.borderColor=def.Badge.color;el.style.color=def.Badge.color;}"
+            + "el.textContent=def.Badge.text||'';return el;}"
+            + "if(def.Divider){var el=document.createElement('div');el.className='divider';return el;}"
+            + "if(def.Image){var el=document.createElement('img');el.className='img';el.src=def.Image.url||'';el.alt=def.Image.alt||'';return el;}"
+            + "if(def.Button){var el=document.createElement('button');el.type='button';"
+            + "var v=def.Button.variant||'secondary';el.className='btn btn-'+v;el.textContent=def.Button.label||'OK';"
+            + "el.addEventListener('click',function(ev){ev.stopPropagation();"
+            + "if(window.MayphusA2UI&&def.Button.action){window.MayphusA2UI.onAction(JSON.stringify(def.Button.action));}});"
+            + "return el;}return null;}"
+            + "stage.addEventListener('click',function(){if(window.MayphusA2UI){window.MayphusA2UI.onAction(JSON.stringify({name:'dismiss',context:{}}));}});"
+            + "var root=mk(surface.root||'root');if(root)stage.appendChild(root);"
+            + "}"
+            + "</script></body></html>";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable hideCardRunnable = this::hideCard;
@@ -82,7 +146,35 @@ public final class BlackHomeActivity extends Activity {
         svgView.setBackgroundColor(Color.BLACK);
         svgView.setVerticalScrollBarEnabled(false);
         svgView.setHorizontalScrollBarEnabled(false);
-        svgView.getSettings().setJavaScriptEnabled(false);
+        WebSettings ws = svgView.getSettings();
+        ws.setJavaScriptEnabled(false);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setDomStorageEnabled(false);
+        svgView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return true;
+            }
+        });
+        svgView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void onAction(String actionJson) {
+                if (actionJson == null || actionJson.trim().isEmpty()) return;
+                try {
+                    JSONObject act = new JSONObject(actionJson);
+                    String name = act.optString("name", "").trim();
+                    if ("dismiss".equals(name)) {
+                        handler.post(BlackHomeActivity.this::hideCard);
+                    }
+                    Intent b = new Intent(ACTION_A2UI_ACTION);
+                    b.setPackage(getPackageName());
+                    b.putExtra(EXTRA_ACTION_JSON, actionJson);
+                    sendBroadcast(b);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "MayphusA2UI");
         svgView.setClickable(false);
         svgView.setFocusable(false);
         svgView.setVisibility(View.GONE);
@@ -215,7 +307,38 @@ public final class BlackHomeActivity extends Activity {
             svgView.setVisibility(View.GONE);
             captionView.setVisibility(View.GONE);
 
-            if (!svg.isEmpty()) {
+            JSONObject a2ui = obj.optJSONObject("a2ui");
+            if (a2ui != null) {
+                final String a2uiJson = a2ui.toString();
+                svgView.getSettings().setJavaScriptEnabled(true);
+                svgView.setClickable(true);
+                svgView.setFocusable(true);
+                svgView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        return true;
+                    }
+
+                    @Override
+                    public void onPageFinished(WebView view, String url) {
+                        String safeArg = JSONObject.quote(a2uiJson);
+                        view.evaluateJavascript(
+                                "try{renderA2UI(JSON.parse(" + safeArg + "));}catch(e){}",
+                                null);
+                    }
+                });
+                svgView.loadDataWithBaseURL(null, A2UI_RENDERER_HTML, "text/html", "UTF-8", null);
+                svgView.setVisibility(View.VISIBLE);
+            } else if (!svg.isEmpty()) {
+                svgView.getSettings().setJavaScriptEnabled(false);
+                svgView.setClickable(false);
+                svgView.setFocusable(false);
+                svgView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        return true;
+                    }
+                });
                 String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                         + "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;"
                         + "display:flex;align-items:center;justify-content:center;}"

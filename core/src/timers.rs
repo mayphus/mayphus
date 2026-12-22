@@ -3,7 +3,7 @@ use crate::config::{civil_date_time, tz_offset_secs};
 use crate::mesh::{broadcast_and_sync_timers, call_peer_tool, find_tool_owner};
 use crate::node::{check_node_gate, now_unix_ms, AppState};
 use crate::store::TimerRecord;
-use crate::voice::{spawn_display_forward, xml_escape};
+use crate::voice::spawn_display_forward;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -168,55 +168,7 @@ pub fn build_timer_card(
     tz_offset_secs: i64,
     fired: bool,
 ) -> Value {
-    let accent = if fired || rec.kind == "alarm" {
-        "#FF453A"
-    } else if rec.kind == "reminder" {
-        "#30D158"
-    } else {
-        "#FF9F0A"
-    };
-    let hhmm = format_local_hhmm(rec.fire_at_ms, tz_offset_secs);
-    let headline = if fired {
-        match rec.kind.as_str() {
-            "alarm" => "ALARM".to_string(),
-            "reminder" => "REMIND".to_string(),
-            _ => "DONE".to_string(),
-        }
-    } else if rec.kind == "alarm" || rec.kind == "reminder" {
-        hhmm.clone()
-    } else {
-        format_remaining(rec.fire_at_ms - now_ms)
-    };
-    let kind_label = match rec.kind.as_str() {
-        "alarm" => "Alarm",
-        "reminder" => "Reminder",
-        _ => "Timer",
-    };
-    let meta = if fired {
-        format!("{kind_label}  ·  {hhmm}")
-    } else {
-        format!("{kind_label}  ·  At {hhmm}  ·  {} left", format_remaining(rec.fire_at_ms - now_ms))
-    };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
-  <rect width="1920" height="1080" fill="#000000"/>
-  <circle cx="1520" cy="540" r="220" fill="{accent}" opacity="0.92"/>
-  <text x="120" y="520" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="260" font-weight="700" fill="#FFFFFF">{}</text>
-  <text x="132" y="650" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="60" font-weight="400" fill="#D4D4D4">{}</text>
-  <text x="132" y="920" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="38" font-weight="400" fill="#7A7A7A">{}</text>
-</svg>"##,
-        xml_escape(&headline),
-        xml_escape(&rec.label),
-        xml_escape(&meta),
-    );
-    json!({
-        "type": "show_card",
-        "kind": "timer",
-        "timerId": rec.id,
-        "fired": fired,
-        "svg": svg,
-        "ttlSecs": if fired { 45 } else { 25 }
-    })
+    crate::a2ui::build_timer_surface(rec, now_ms, tz_offset_secs, fired)
 }
 
 fn is_leader_node() -> bool {
@@ -361,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_timer_svg_card_and_formats_remaining() {
+    fn builds_timer_a2ui_card_and_formats_remaining() {
         assert_eq!(format_remaining(0), "00:00");
         assert_eq!(format_remaining(585_000), "09:45");
         assert_eq!(format_remaining(4_500_000), "1h 15m");
@@ -379,9 +331,9 @@ mod tests {
         let card = build_timer_card(&rec, 1_700_000_000_000, 28_800, false);
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "timer");
-        let svg = card["svg"].as_str().unwrap();
-        assert!(svg.contains("10:00"));
-        assert!(svg.contains("Tea &amp; Toast"));
-        assert!(svg.contains("#FF9F0A"));
+        assert_eq!(card["title"], "10:00");
+        assert_eq!(card["body"], "Tea & Toast");
+        assert_eq!(card["a2ui"]["version"], "0.8");
+        assert_eq!(card["a2ui"]["styles"]["primaryColor"], "#FF9F0A");
     }
 }

@@ -254,6 +254,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/library", get(handle_media_library))
         .route("/media/next", post(handle_media_next))
         .route("/media/progress", get(handle_media_progress))
+        .route("/api/a2ui/action", post(handle_a2ui_action))
         .route("/mesh/ws", get(handle_mesh_ws))
         .route("/ws", get(handle_mesh_ws))
         .route("/voice/stream", get(handle_voice_ws));
@@ -380,6 +381,15 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         .store
         .recent_episode_summary(since_24h)
         .unwrap_or((0, 0.0));
+    let mcp_tools_count = state
+        .local_tools
+        .iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.starts_with("mcp_"))
+        })
+        .count();
     #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
     let mut payload = json!({
         "ok": true,
@@ -401,6 +411,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "gatesCount": gates_count,
         "reflexesCount": reflexes_count,
         "memoriesCount": memories_count,
+        "mcpTools": mcp_tools_count,
         "episodes24h": episodes_24h,
         "avgFriction24h": avg_friction_24h,
         "lastAutomationRuns": diag.last_automation_runs,
@@ -1090,6 +1101,30 @@ async fn handle_auth_status(State(state): State<AppState>, headers: HeaderMap) -
         "role": if device_id.is_some() { "device" } else { "public" },
         "deviceId": device_id,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct A2uiActionRequest {
+    pub name: String,
+    #[serde(default)]
+    pub context: Value,
+}
+
+async fn handle_a2ui_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<A2uiActionRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let res = crate::a2ui::execute_a2ui_action(&state, &req.name, &req.context).await;
+    let status = if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(res)).into_response()
 }
 
 async fn handle_bus_publish(

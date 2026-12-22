@@ -111,6 +111,17 @@ pub fn build_gemini_live_setup_with_resumption(
     tools: &[Value],
     resumption_handle: Option<&str>,
 ) -> Value {
+    build_gemini_live_setup_ex(model, voice, instructions, tools, resumption_handle, false)
+}
+
+pub fn build_gemini_live_setup_ex(
+    model: &str,
+    voice: &str,
+    instructions: &str,
+    tools: &[Value],
+    resumption_handle: Option<&str>,
+    enable_google_search: bool,
+) -> Value {
     let session_resumption = match resumption_handle.map(str::trim).filter(|s| !s.is_empty()) {
         Some(h) => json!({ "handle": h }),
         None => json!({}),
@@ -141,8 +152,15 @@ pub fn build_gemini_live_setup_with_resumption(
         "inputAudioTranscription": {},
         "outputAudioTranscription": {}
     });
+    let mut tool_entries = Vec::new();
+    if enable_google_search {
+        tool_entries.push(json!({ "googleSearch": {} }));
+    }
     if !tools.is_empty() {
-        setup["tools"] = json!([{ "functionDeclarations": tools }]);
+        tool_entries.push(json!({ "functionDeclarations": tools }));
+    }
+    if !tool_entries.is_empty() {
+        setup["tools"] = Value::Array(tool_entries);
     }
     json!({ "setup": setup })
 }
@@ -754,5 +772,34 @@ Unprefixed note to ignore
                 },
             ]
         );
+    }
+
+    #[test]
+    fn build_gemini_live_setup_ex_combines_google_search_and_functions() {
+        let fns = vec![json!({ "name": "timer_set" })];
+        let with_search = build_gemini_live_setup_ex(
+            "gemini-live-1",
+            "Aoede",
+            "Be concise.",
+            &fns,
+            None,
+            true,
+        );
+        let tools = with_search["setup"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0], json!({ "googleSearch": {} }));
+        assert_eq!(tools[1]["functionDeclarations"], json!(fns));
+
+        let without_search = build_gemini_live_setup_with_resumption(
+            "gemini-live-1",
+            "Aoede",
+            "Be concise.",
+            &fns,
+            Some("tok-1"),
+        );
+        let tools2 = without_search["setup"]["tools"].as_array().unwrap();
+        assert_eq!(tools2.len(), 1);
+        assert!(tools2[0].get("functionDeclarations").is_some());
+        assert_eq!(without_search["setup"]["sessionResumption"]["handle"], "tok-1");
     }
 }

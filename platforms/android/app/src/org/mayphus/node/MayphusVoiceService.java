@@ -113,6 +113,19 @@ public final class MayphusVoiceService extends Service {
     private AcousticEchoCanceler aec;
     private NoiseSuppressor ns;
 
+    private final android.content.BroadcastReceiver a2uiActionReceiver =
+            new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context context, Intent intent) {
+                    if (intent == null || !BlackHomeActivity.ACTION_A2UI_ACTION.equals(intent.getAction())) {
+                        return;
+                    }
+                    String raw = intent.getStringExtra(BlackHomeActivity.EXTRA_ACTION_JSON);
+                    if (raw == null || raw.trim().isEmpty()) return;
+                    handleA2uiAction(raw);
+                }
+            };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -146,6 +159,7 @@ public final class MayphusVoiceService extends Service {
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
         startLocationUpdates();
+        registerA2uiActionReceiver();
         applySpeakerVolume(targetVolumePct, true);
         connectMesh();
         sendLed("idle");
@@ -169,6 +183,10 @@ public final class MayphusVoiceService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        try {
+            unregisterReceiver(a2uiActionReceiver);
+        } catch (Throwable ignored) {
+        }
         stopVoiceSession();
         if (meshWs != null) {
             meshWs.close();
@@ -1312,6 +1330,88 @@ public final class MayphusVoiceService extends Service {
             sendBroadcast(b);
         } catch (Throwable err) {
             Log.w(TAG, "dispatchShowCard failed: " + err.getMessage());
+        }
+    }
+
+    private void registerA2uiActionReceiver() {
+        android.content.IntentFilter filter =
+                new android.content.IntentFilter(BlackHomeActivity.ACTION_A2UI_ACTION);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(a2uiActionReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(a2uiActionReceiver, filter);
+        }
+    }
+
+    private void handleA2uiAction(String rawActionJson) {
+        try {
+            JSONObject act = new JSONObject(rawActionJson);
+            String name = act.optString("name", "").trim();
+            JSONObject context = act.optJSONObject("context");
+            if (context == null) context = new JSONObject();
+            if (name.isEmpty()) return;
+            if ("dismiss".equals(name)) {
+                dispatchClearCard();
+                return;
+            }
+            SimpleWebSocket cur = voiceWs;
+            if (cur != null && cur.isOpen()) {
+                JSONObject frame = new JSONObject();
+                frame.put("type", "a2ui_action");
+                frame.put("name", name);
+                frame.put("context", context);
+                cur.sendText(frame.toString());
+                return;
+            }
+            final String actionName = name;
+            final JSONObject actionCtx = context;
+            executor.submit(() -> {
+                java.net.HttpURLConnection conn = null;
+                try {
+                    String targetBase = localCoreStarted ? "http://127.0.0.1:9123" : baseUrl;
+                    String url = targetBase.replaceAll("/+$", "") + "/api/a2ui/action";
+                    conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(4000);
+                    conn.setReadTimeout(6000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    for (Map.Entry<String, String> h : authHeaders().entrySet()) {
+                        conn.setRequestProperty(h.getKey(), h.getValue());
+                    }
+                    JSONObject body = new JSONObject();
+                    body.put("name", actionName);
+                    body.put("context", actionCtx);
+                    byte[] bytes = body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    try (java.io.OutputStream out = conn.getOutputStream()) {
+                        out.write(bytes);
+                    }
+                    java.io.InputStream in = conn.getResponseCode() >= 400
+                            ? conn.getErrorStream()
+                            : conn.getInputStream();
+                    if (in == null) return;
+                    String respStr;
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                        respStr = sb.toString();
+                    }
+                    JSONObject resp = new JSONObject(respStr);
+                    if (resp.optBoolean("clearCard", false)) {
+                        dispatchClearCard();
+                    } else if (resp.has("card") && resp.optJSONObject("card") != null) {
+                        dispatchShowCard(resp.optJSONObject("card"));
+                    }
+                } catch (Throwable err) {
+                    Log.w(TAG, "A2UI action POST failed: " + err.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            });
+        } catch (Throwable err) {
+            Log.w(TAG, "Invalid A2UI action JSON: " + err.getMessage());
         }
     }
 
