@@ -264,25 +264,9 @@ impl NodeStore {
         )
         .map_err(|e| e.to_string())?;
 
-        // Backfill FTS indexes when opening an existing pre-FTS database.
-        let mem_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
-            .unwrap_or(0);
-        let mem_fts_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
-            .unwrap_or(0);
-        if mem_count != mem_fts_count {
-            let _ = conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')", []);
-        }
-        let msg_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
-            .unwrap_or(0);
-        let msg_fts_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
-            .unwrap_or(0);
-        if msg_count != msg_fts_count {
-            let _ = conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", []);
-        }
+        // Backfill or repair FTS indexes when opening an existing database.
+        ensure_fts_healthy(&conn, "memories_fts");
+        ensure_fts_healthy(&conn, "messages_fts");
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1018,12 +1002,21 @@ impl NodeStore {
         keep_bus_frames: usize,
     ) -> Result<(usize, usize, usize), String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        let pruned_msgs = conn
-            .execute(
-                "DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
-                params![keep_messages as i64],
-            )
-            .map_err(|e| e.to_string())?;
+        ensure_fts_healthy(&conn, "messages_fts");
+        let pruned_msgs = match conn.execute(
+            "DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
+            params![keep_messages as i64],
+        ) {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", []);
+                conn.execute(
+                    "DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
+                    params![keep_messages as i64],
+                )
+                .map_err(|e| e.to_string())?
+            }
+        };
         let pruned_eps = conn
             .execute(
                 "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
@@ -1131,6 +1124,14 @@ impl NodeStore {
             )
             .map_err(|e| e.to_string())?;
         Ok(count.max(0) as usize)
+    }
+}
+
+fn ensure_fts_healthy(conn: &Connection, fts_table: &str) {
+    let check_sql = format!("INSERT INTO {fts_table}({fts_table}, rank) VALUES('integrity-check', 1)");
+    if conn.execute(&check_sql, []).is_err() {
+        let rebuild_sql = format!("INSERT INTO {fts_table}({fts_table}) VALUES('rebuild')");
+        let _ = conn.execute(&rebuild_sql, []);
     }
 }
 
@@ -1534,6 +1535,31 @@ mod tests {
         assert_eq!(pb, 3);
         assert_eq!(store.tail_bus(10).unwrap().len(), 2);
         let _ = store.checkpoint_wal().unwrap();
+
+        // Simulate a drifted/corrupt messages_fts entry and verify maintenance self-heals.
+        {
+            let conn = store.conn.lock().unwrap();
+            let _ = conn.execute(
+                "INSERT INTO messages_fts(rowid, text) VALUES (999999, 'ghost row')",
+                [],
+            );
+            assert!(conn
+                .execute(
+                    "INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)",
+                    [],
+                )
+                .is_err());
+        }
+        assert!(store.maintenance(1, 1, 2).is_ok());
+        {
+            let conn = store.conn.lock().unwrap();
+            assert!(conn
+                .execute(
+                    "INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)",
+                    [],
+                )
+                .is_ok());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
