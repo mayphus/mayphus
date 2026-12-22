@@ -1,6 +1,6 @@
 pub use crate::audio::{
-    list_media_library, play_media_target, play_media_url, play_tts_locally, stop_local_audio,
-    stop_local_media,
+    list_media_library, load_media_progress, play_media_target, play_media_url, play_next_media,
+    play_tts_locally, resume_last_media, stop_local_audio, stop_local_media,
 };
 pub use crate::http::{build_router, spawn_scm_scheduler};
 pub use crate::mesh::run_peer_connectors;

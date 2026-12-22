@@ -1,8 +1,11 @@
 use crate::config::NodeConfig;
 use crate::gemini::synthesize_gemini_tts_wav;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -12,7 +15,235 @@ static ACTIVE_AUDIO_PID: Mutex<Option<u32>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_PID: Mutex<Option<u32>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_TITLE: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_KIND: Mutex<Option<&'static str>> = Mutex::const_new(None);
+static ACTIVE_MEDIA_PATH: Mutex<Option<String>> = Mutex::const_new(None);
+static ACTIVE_MEDIA_COLLECTION: Mutex<Option<String>> = Mutex::const_new(None);
+static ACTIVE_MEDIA_POS: Mutex<(f64, f64)> = Mutex::const_new((0.0, 0.0));
+static MEDIA_PROGRESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static TTS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProgressEntry {
+    pub collection_key: Option<String>,
+    pub path: String,
+    pub title: String,
+    pub media_kind: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub completed: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProgressStore {
+    #[serde(default)]
+    pub last_played: Option<MediaProgressEntry>,
+    #[serde(default)]
+    pub collections: HashMap<String, MediaProgressEntry>,
+    #[serde(default)]
+    pub files: HashMap<String, MediaProgressEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalMediaSelection {
+    pub path: String,
+    pub title: String,
+    pub media_kind: &'static str,
+    pub collection_key: Option<String>,
+    pub resume_sec: f64,
+    pub advanced_next: bool,
+}
+
+pub fn media_progress_path() -> PathBuf {
+    if let Ok(p) = std::env::var("MAYPHUS_MEDIA_PROGRESS_PATH") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(dir) = std::env::var("MAYPHUS_DATA_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("media-progress.json");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim();
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".mayphus").join("media-progress.json");
+        }
+    }
+    PathBuf::from("/tmp/mayphus-media-progress.json")
+}
+
+pub fn load_media_progress_from(path: &Path) -> MediaProgressStore {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return MediaProgressStore::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn load_media_progress() -> MediaProgressStore {
+    load_media_progress_from(&media_progress_path())
+}
+
+pub fn save_media_progress_to(path: &Path, store: &MediaProgressStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn is_media_completed(position_sec: f64, duration_sec: f64, force_completed: bool) -> bool {
+    if force_completed {
+        return true;
+    }
+    duration_sec > 10.0 && ((position_sec / duration_sec) >= 0.90 || (duration_sec - position_sec) <= 15.0)
+}
+
+fn record_media_progress_at(
+    store_path: &Path,
+    media_path: &str,
+    title: &str,
+    collection_key: Option<&str>,
+    media_kind: &str,
+    position_sec: f64,
+    duration_sec: f64,
+    force_completed: bool,
+) {
+    let _guard = MEDIA_PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_media_progress_from(store_path);
+    let existing = store.files.get(media_path);
+    let eff_dur = if duration_sec > 0.0 {
+        duration_sec
+    } else {
+        existing.map(|e| e.duration_sec).unwrap_or(0.0)
+    };
+    let eff_pos = if position_sec.is_finite() && position_sec >= 0.0 {
+        position_sec
+    } else {
+        0.0
+    };
+    let completed = is_media_completed(eff_pos, eff_dur, force_completed);
+    let entry = MediaProgressEntry {
+        collection_key: collection_key.map(String::from),
+        path: media_path.to_string(),
+        title: title.to_string(),
+        media_kind: media_kind.to_string(),
+        position_sec: eff_pos,
+        duration_sec: eff_dur,
+        completed,
+        updated_at_ms: now_unix_ms(),
+    };
+    store.files.insert(entry.path.clone(), entry.clone());
+    if let Some(ref ck) = entry.collection_key {
+        store.collections.insert(ck.clone(), entry.clone());
+    }
+    store.last_played = Some(entry);
+    if let Err(err) = save_media_progress_to(store_path, &store) {
+        tracing::warn!("failed to save media progress to {}: {err}", store_path.display());
+    }
+}
+
+pub fn record_media_progress(
+    media_path: &str,
+    title: &str,
+    collection_key: Option<&str>,
+    media_kind: &str,
+    position_sec: f64,
+    duration_sec: f64,
+    force_completed: bool,
+) {
+    let path = media_progress_path();
+    record_media_progress_at(
+        &path,
+        media_path,
+        title,
+        collection_key,
+        media_kind,
+        position_sec,
+        duration_sec,
+        force_completed,
+    );
+}
+
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut as_str = String::new();
+                while let Some(c) = ai.peek().copied() {
+                    if c.is_ascii_digit() {
+                        as_str.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bs_str = String::new();
+                while let Some(c) = bi.peek().copied() {
+                    if c.is_ascii_digit() {
+                        bs_str.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let an = as_str.parse::<u64>().unwrap_or(0);
+                let bn = bs_str.parse::<u64>().unwrap_or(0);
+                match an.cmp(&bn) {
+                    Ordering::Equal => match as_str.len().cmp(&bs_str.len()) {
+                        Ordering::Equal => continue,
+                        other => return other,
+                    },
+                    other => return other,
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let al = ac.to_lowercase().to_string();
+                let bl = bc.to_lowercase().to_string();
+                match al.cmp(&bl) {
+                    Ordering::Equal => continue,
+                    other => return other,
+                }
+            }
+        }
+    }
+}
+
+pub fn collection_key_for(dirs: &[PathBuf], file_path: &Path) -> Option<String> {
+    for dir in dirs {
+        if let Ok(rel) = file_path.strip_prefix(dir) {
+            let category = dir.file_name()?.to_str()?.to_lowercase();
+            let top = rel.components().next()?.as_os_str().to_str()?.to_lowercase();
+            if !category.is_empty() && !top.is_empty() {
+                return Some(format!("{category}/{top}"));
+            }
+        }
+    }
+    None
+}
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts"];
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "ogg", "opus", "wav", "aac"];
@@ -203,17 +434,99 @@ pub fn list_media_library_in(dirs: &[PathBuf]) -> Value {
             }
         }
     }
-    json!({ "ok": true, "collections": collections })
+    let mut result = json!({ "ok": true, "collections": collections });
+    if let Some(last) = load_media_progress().last_played {
+        result["lastPlayed"] = serde_json::to_value(last).unwrap_or(Value::Null);
+    }
+    result
 }
 
 pub fn list_media_library() -> Value {
     list_media_library_in(&media_dirs())
 }
 
-pub fn search_local_media_in(
+fn build_selection(
+    dirs: &[PathBuf],
+    item: &(PathBuf, String, &'static str),
+    resume_sec: f64,
+    advanced_next: bool,
+) -> LocalMediaSelection {
+    let path_str = item.0.to_string_lossy().to_string();
+    let collection_key = collection_key_for(dirs, &item.0);
+    LocalMediaSelection {
+        path: path_str,
+        title: clean_media_title(&item.0),
+        media_kind: item.2,
+        collection_key,
+        resume_sec: if resume_sec >= 2.0 { resume_sec } else { 0.0 },
+        advanced_next,
+    }
+}
+
+fn next_in_collection(
+    dirs: &[PathBuf],
+    files: &[(PathBuf, String, &'static str)],
+    entry: &MediaProgressEntry,
+) -> Option<LocalMediaSelection> {
+    let ck = entry
+        .collection_key
+        .clone()
+        .or_else(|| collection_key_for(dirs, Path::new(&entry.path)));
+    let col_items: Vec<&(PathBuf, String, &'static str)> = match ck {
+        Some(ref key) => files
+            .iter()
+            .filter(|(p, _, _)| collection_key_for(dirs, p).as_deref() == Some(key.as_str()))
+            .collect(),
+        None => files.iter().collect(),
+    };
+    if col_items.is_empty() {
+        return None;
+    }
+    let idx = col_items
+        .iter()
+        .position(|(p, _, _)| p.to_string_lossy() == entry.path)
+        .map(|i| (i + 1) % col_items.len())
+        .unwrap_or(0);
+    Some(build_selection(dirs, col_items[idx], 0.0, true))
+}
+
+fn resume_or_advance_entry(
+    dirs: &[PathBuf],
+    files: &[(PathBuf, String, &'static str)],
+    entry: &MediaProgressEntry,
+) -> Option<LocalMediaSelection> {
+    if !entry.completed {
+        if let Some(item) = files.iter().find(|(p, _, _)| p.to_string_lossy() == entry.path) {
+            return Some(build_selection(dirs, item, entry.position_sec.max(0.0), false));
+        }
+        if Path::new(&entry.path).is_file() {
+            let kind = if is_audio_file(&entry.path) {
+                "audio"
+            } else {
+                "video"
+            };
+            return Some(LocalMediaSelection {
+                path: entry.path.clone(),
+                title: entry.title.clone(),
+                media_kind: kind,
+                collection_key: entry.collection_key.clone(),
+                resume_sec: if entry.position_sec >= 2.0 {
+                    entry.position_sec
+                } else {
+                    0.0
+                },
+                advanced_next: false,
+            });
+        }
+    }
+    next_in_collection(dirs, files, entry)
+}
+
+pub fn select_local_media_in(
     dirs: &[PathBuf],
     query: &str,
-) -> Option<(String, String, &'static str)> {
+    progress: &MediaProgressStore,
+) -> Option<LocalMediaSelection> {
     if dirs.is_empty() {
         return None;
     }
@@ -224,25 +537,66 @@ pub fn search_local_media_in(
     if files.is_empty() {
         return None;
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_by(|a, b| natural_cmp(&a.1, &b.1));
 
     let norm = query.trim().to_lowercase();
-    let is_generic = matches!(
+
+    if matches!(
         norm.as_str(),
-        "" | "something" | "anything" | "random" | "video" | "show" | "tv" | "cartoon"
-    );
-    if is_generic {
+        "resume"
+            | "continue"
+            | "continue watching"
+            | "last"
+            | "where i left off"
+            | "继续"
+            | "接着看"
+            | "继续播放"
+    ) {
+        if let Some(ref last) = progress.last_played {
+            return resume_or_advance_entry(dirs, &files, last);
+        }
+        return None;
+    }
+
+    if matches!(
+        norm.as_str(),
+        "next" | "next episode" | "next video" | "next track" | "下一集" | "下一个"
+    ) {
+        if let Some(ref last) = progress.last_played {
+            return next_in_collection(dirs, &files, last);
+        }
+        return None;
+    }
+
+    if norm == "random" {
         let pool: Vec<_> = files.iter().filter(|f| f.2 == "video").collect();
         let chosen = if !pool.is_empty() {
             pool[pseudo_random_index(pool.len())]
         } else {
             &files[pseudo_random_index(files.len())]
         };
-        return Some((
-            chosen.0.to_string_lossy().to_string(),
-            clean_media_title(&chosen.0),
-            chosen.2,
-        ));
+        return Some(build_selection(dirs, chosen, 0.0, false));
+    }
+
+    let is_generic = matches!(
+        norm.as_str(),
+        "" | "something" | "anything" | "video" | "show" | "tv" | "cartoon"
+    );
+    if is_generic {
+        if let Some(ref last) = progress.last_played {
+            if last.media_kind == "video" {
+                if let Some(sel) = resume_or_advance_entry(dirs, &files, last) {
+                    return Some(sel);
+                }
+            }
+        }
+        let pool: Vec<_> = files.iter().filter(|f| f.2 == "video").collect();
+        let chosen = if !pool.is_empty() {
+            pool[pseudo_random_index(pool.len())]
+        } else {
+            &files[pseudo_random_index(files.len())]
+        };
+        return Some(build_selection(dirs, chosen, 0.0, false));
     }
 
     if matches!(norm.as_str(), "music" | "song" | "songs") {
@@ -250,12 +604,17 @@ pub fn search_local_media_in(
         if pool.is_empty() {
             return None;
         }
-        let chosen = pool[pseudo_random_index(pool.len())];
-        return Some((
-            chosen.0.to_string_lossy().to_string(),
-            clean_media_title(&chosen.0),
-            chosen.2,
-        ));
+        if let Some(ref last) = progress.last_played {
+            if let Some(pos) = pool.iter().position(|(p, _, _)| p.to_string_lossy() == last.path) {
+                return if !last.completed {
+                    Some(build_selection(dirs, pool[pos], last.position_sec.max(0.0), false))
+                } else {
+                    let next = pool[(pos + 1) % pool.len()];
+                    Some(build_selection(dirs, next, 0.0, true))
+                };
+            }
+        }
+        return Some(build_selection(dirs, pool[pseudo_random_index(pool.len())], 0.0, false));
     }
 
     if matches!(norm.as_str(), "story" | "stories") {
@@ -271,19 +630,24 @@ pub fn search_local_media_in(
         if pool.is_empty() {
             return None;
         }
-        let chosen = pool[pseudo_random_index(pool.len())];
-        return Some((
-            chosen.0.to_string_lossy().to_string(),
-            clean_media_title(&chosen.0),
-            chosen.2,
-        ));
+        if let Some(ref last) = progress.last_played {
+            if let Some(pos) = pool.iter().position(|(p, _, _)| p.to_string_lossy() == last.path) {
+                return if !last.completed {
+                    Some(build_selection(dirs, pool[pos], last.position_sec.max(0.0), false))
+                } else {
+                    let next = pool[(pos + 1) % pool.len()];
+                    Some(build_selection(dirs, next, 0.0, true))
+                };
+            }
+        }
+        return Some(build_selection(dirs, pool[0], 0.0, false));
     }
 
     let tokens = tokenize_media_query(&norm);
     if tokens.is_empty() {
         return None;
     }
-    let matches: Vec<_> = files
+    let matches: Vec<&(PathBuf, String, &'static str)> = files
         .iter()
         .filter(|(_, rel, _)| {
             let rel_lower = rel.to_lowercase();
@@ -293,20 +657,70 @@ pub fn search_local_media_in(
     if matches.is_empty() {
         return None;
     }
-    let chosen = if has_episode_marker(&norm) {
-        matches[0]
-    } else {
-        matches[pseudo_random_index(matches.len())]
-    };
-    Some((
-        chosen.0.to_string_lossy().to_string(),
-        clean_media_title(&chosen.0),
-        chosen.2,
-    ))
+    if has_episode_marker(&norm) {
+        let item = matches[0];
+        let p_str = item.0.to_string_lossy();
+        let resume = progress
+            .files
+            .get(p_str.as_ref())
+            .filter(|e| !e.completed)
+            .map(|e| e.position_sec.max(0.0))
+            .unwrap_or(0.0);
+        return Some(build_selection(dirs, item, resume, false));
+    }
+
+    let mut best_entry: Option<&MediaProgressEntry> = None;
+    for item in &matches {
+        if let Some(ck) = collection_key_for(dirs, &item.0) {
+            if let Some(e) = progress.collections.get(&ck) {
+                if best_entry
+                    .map(|cur| e.updated_at_ms > cur.updated_at_ms)
+                    .unwrap_or(true)
+                {
+                    best_entry = Some(e);
+                }
+            }
+        }
+    }
+    if best_entry.is_none() {
+        for item in &matches {
+            let p_str = item.0.to_string_lossy();
+            if let Some(e) = progress.files.get(p_str.as_ref()) {
+                if best_entry
+                    .map(|cur| e.updated_at_ms > cur.updated_at_ms)
+                    .unwrap_or(true)
+                {
+                    best_entry = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(entry) = best_entry {
+        if let Some(idx) = matches.iter().position(|(p, _, _)| p.to_string_lossy() == entry.path) {
+            return if !entry.completed {
+                Some(build_selection(dirs, matches[idx], entry.position_sec.max(0.0), false))
+            } else {
+                let next = matches[(idx + 1) % matches.len()];
+                Some(build_selection(dirs, next, 0.0, true))
+            };
+        }
+    }
+
+    Some(build_selection(dirs, matches[0], 0.0, false))
+}
+
+pub fn search_local_media_in(
+    dirs: &[PathBuf],
+    query: &str,
+) -> Option<(String, String, &'static str)> {
+    select_local_media_in(dirs, query, &MediaProgressStore::default())
+        .map(|s| (s.path, s.title, s.media_kind))
 }
 
 pub fn search_local_media(query: &str) -> Option<(String, String, &'static str)> {
-    search_local_media_in(&media_dirs(), query)
+    select_local_media_in(&media_dirs(), query, &load_media_progress())
+        .map(|s| (s.path, s.title, s.media_kind))
 }
 
 fn parse_ytdlp_output_line(line: &str) -> Option<(String, String)> {
@@ -520,7 +934,7 @@ pub async fn play_tts_locally_with_client(
     stop_local_audio().await;
     let (wav, _cache_hit) = cached_tts_wav(client, config, text, voice).await?;
 
-    let seq = TTS_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = TTS_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("mayphus-tts-{}-{seq}.wav", std::process::id()));
     tokio::fs::write(&tmp, &wav)
         .await
@@ -573,10 +987,59 @@ pub fn mpv_watch_later_dir() -> PathBuf {
 }
 
 pub async fn play_media_url(url: &str) -> Result<(), String> {
-    play_media_url_with_title(url, None).await
+    play_media_url_full(url, None, None, 0.0).await
 }
 
 pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result<(), String> {
+    play_media_url_full(url, title, None, 0.0).await
+}
+
+async fn query_mpv_pos_duration() -> Option<(f64, f64)> {
+    let cmds = [
+        json!(["get_property", "time-pos"]),
+        json!(["get_property", "duration"]),
+    ];
+    let results = mpv_ipc_batch(&cmds).await.ok()?;
+    let time_sec = results[0]
+        .as_ref()
+        .and_then(|v| v.get("data").and_then(|d| d.as_f64()))?;
+    let dur_sec = results[1]
+        .as_ref()
+        .and_then(|v| v.get("data").and_then(|d| d.as_f64()))
+        .unwrap_or(0.0);
+    Some((time_sec, dur_sec))
+}
+
+async fn snapshot_active_media_progress(force_completed: bool) {
+    let has_pid = ACTIVE_MEDIA_PID.lock().await.is_some();
+    if !has_pid {
+        return;
+    }
+    let live_pos = query_mpv_pos_duration().await;
+    let path = ACTIVE_MEDIA_PATH.lock().await.clone();
+    let title = ACTIVE_MEDIA_TITLE.lock().await.clone();
+    let col = ACTIVE_MEDIA_COLLECTION.lock().await.clone();
+    let kind = ACTIVE_MEDIA_KIND.lock().await.unwrap_or("video");
+    let cached_pos = *ACTIVE_MEDIA_POS.lock().await;
+    let (pos, dur) = match live_pos {
+        Some((p, d)) => {
+            *ACTIVE_MEDIA_POS.lock().await = (p, if d > 0.0 { d } else { cached_pos.1 });
+            (p, if d > 0.0 { d } else { cached_pos.1 })
+        }
+        None => cached_pos,
+    };
+    if let Some(p) = path {
+        let t = title.unwrap_or_else(|| p.clone());
+        record_media_progress(&p, &t, col.as_deref(), kind, pos, dur, force_completed);
+    }
+}
+
+pub async fn play_media_url_full(
+    url: &str,
+    title: Option<&str>,
+    collection_key: Option<String>,
+    start_sec: f64,
+) -> Result<(), String> {
     stop_local_media().await;
 
     #[cfg(target_os = "linux")]
@@ -603,6 +1066,12 @@ pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
 
+    let eff_start = if start_sec.is_finite() && start_sec >= 2.0 {
+        start_sec
+    } else {
+        0.0
+    };
+
     let mut cmd = tokio::process::Command::new("mpv");
     cmd.args([
         "--fs",
@@ -613,6 +1082,12 @@ pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result
         &watch_arg,
         &ipc_arg,
     ]);
+    if eff_start >= 2.0 {
+        cmd.arg("--no-resume-playback");
+        cmd.arg(format!("--start=+{eff_start:.1}"));
+    } else {
+        cmd.arg("--no-resume-playback");
+    }
     if let Some(cookies) = ytdlp_cookies_path() {
         cmd.arg(format!("--ytdl-raw-options=cookies={cookies}"));
     }
@@ -634,8 +1109,11 @@ pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result
         .to_string();
 
     *ACTIVE_MEDIA_PID.lock().await = pid;
-    *ACTIVE_MEDIA_TITLE.lock().await = Some(display_title);
+    *ACTIVE_MEDIA_TITLE.lock().await = Some(display_title.clone());
     *ACTIVE_MEDIA_KIND.lock().await = Some(media_kind);
+    *ACTIVE_MEDIA_PATH.lock().await = Some(url.to_string());
+    *ACTIVE_MEDIA_COLLECTION.lock().await = collection_key.clone();
+    *ACTIVE_MEDIA_POS.lock().await = (eff_start, 0.0);
 
     tokio::time::sleep(Duration::from_millis(350)).await;
     if let Ok(Some(status)) = child.try_wait() {
@@ -645,6 +1123,9 @@ pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result
             drop(guard);
             *ACTIVE_MEDIA_TITLE.lock().await = None;
             *ACTIVE_MEDIA_KIND.lock().await = None;
+            *ACTIVE_MEDIA_PATH.lock().await = None;
+            *ACTIVE_MEDIA_COLLECTION.lock().await = None;
+            *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
         }
         if !status.success() {
             let log_tail = tokio::fs::read_to_string(MPV_LOG_PATH)
@@ -661,23 +1142,174 @@ pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result
         return Ok(());
     }
 
+    record_media_progress(
+        url,
+        &display_title,
+        collection_key.as_deref(),
+        media_kind,
+        eff_start,
+        0.0,
+        false,
+    );
+
+    let bg_path = url.to_string();
+    let bg_title = display_title;
+    let bg_col = collection_key;
     tokio::spawn(async move {
-        let _ = child.wait().await;
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.tick().await;
+        let wait_fut = child.wait();
+        tokio::pin!(wait_fut);
+        let exit_status = loop {
+            tokio::select! {
+                res = &mut wait_fut => break res,
+                _ = tick.tick() => {
+                    if *ACTIVE_MEDIA_PID.lock().await != pid {
+                        continue;
+                    }
+                    if let Some((pos, dur)) = query_mpv_pos_duration().await {
+                        if *ACTIVE_MEDIA_PID.lock().await == pid && pos > 0.0 {
+                            let prev_dur = ACTIVE_MEDIA_POS.lock().await.1;
+                            let eff_dur = if dur > 0.0 { dur } else { prev_dur };
+                            *ACTIVE_MEDIA_POS.lock().await = (pos, eff_dur);
+                            record_media_progress(
+                                &bg_path,
+                                &bg_title,
+                                bg_col.as_deref(),
+                                media_kind,
+                                pos,
+                                eff_dur,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        };
         let mut guard = ACTIVE_MEDIA_PID.lock().await;
         if *guard == pid {
             *guard = None;
             drop(guard);
+            let (last_pos, last_dur) = *ACTIVE_MEDIA_POS.lock().await;
             *ACTIVE_MEDIA_TITLE.lock().await = None;
             *ACTIVE_MEDIA_KIND.lock().await = None;
+            *ACTIVE_MEDIA_PATH.lock().await = None;
+            *ACTIVE_MEDIA_COLLECTION.lock().await = None;
+            *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
+            if matches!(exit_status, Ok(s) if s.success()) && (last_dur > 0.0 || last_pos > 0.0) {
+                record_media_progress(
+                    &bg_path,
+                    &bg_title,
+                    bg_col.as_deref(),
+                    media_kind,
+                    if last_dur > 0.0 { last_dur } else { last_pos },
+                    last_dur,
+                    true,
+                );
+            }
         }
     });
     Ok(())
 }
 
+pub async fn resume_last_media() -> Result<Value, String> {
+    let dirs = media_dirs();
+    let progress = load_media_progress();
+    let Some(ref last) = progress.last_played else {
+        return Err("no previous media playback to resume".into());
+    };
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_media_files(dir, dir, 0, &mut files);
+    }
+    files.sort_by(|a, b| natural_cmp(&a.1, &b.1));
+
+    let Some(sel) = resume_or_advance_entry(&dirs, &files, last) else {
+        return Err("previous media file is no longer available".into());
+    };
+    play_media_url_full(&sel.path, Some(&sel.title), sel.collection_key, sel.resume_sec).await?;
+    Ok(json!({
+        "ok": true,
+        "playing": sel.path,
+        "title": sel.title,
+        "source": "local",
+        "mediaKind": sel.media_kind,
+        "resumedFromSec": sel.resume_sec,
+        "nextEpisode": sel.advanced_next,
+    }))
+}
+
+pub async fn play_next_media() -> Result<Value, String> {
+    let dirs = media_dirs();
+    let active_path = ACTIVE_MEDIA_PATH.lock().await.clone();
+    let active_title = ACTIVE_MEDIA_TITLE.lock().await.clone();
+    let active_col = ACTIVE_MEDIA_COLLECTION.lock().await.clone();
+    let active_kind = ACTIVE_MEDIA_KIND.lock().await.unwrap_or("video");
+    let (active_pos, active_dur) = *ACTIVE_MEDIA_POS.lock().await;
+
+    let current_entry = if let Some(path) = active_path {
+        let title = active_title.unwrap_or_else(|| path.clone());
+        let entry = MediaProgressEntry {
+            collection_key: active_col.clone().or_else(|| collection_key_for(&dirs, Path::new(&path))),
+            path: path.clone(),
+            title: title.clone(),
+            media_kind: active_kind.to_string(),
+            position_sec: active_pos,
+            duration_sec: active_dur,
+            completed: true,
+            updated_at_ms: now_unix_ms(),
+        };
+        record_media_progress(&path, &title, entry.collection_key.as_deref(), active_kind, active_pos, active_dur, true);
+        entry
+    } else if let Some(last) = load_media_progress().last_played {
+        record_media_progress(
+            &last.path,
+            &last.title,
+            last.collection_key.as_deref(),
+            &last.media_kind,
+            last.position_sec,
+            last.duration_sec,
+            true,
+        );
+        last
+    } else {
+        return Err("no active or previous TV show to advance".into());
+    };
+
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_media_files(dir, dir, 0, &mut files);
+    }
+    files.sort_by(|a, b| natural_cmp(&a.1, &b.1));
+
+    let Some(sel) = next_in_collection(&dirs, &files, &current_entry) else {
+        return Err("no next episode found in local library".into());
+    };
+    play_media_url_full(&sel.path, Some(&sel.title), sel.collection_key, 0.0).await?;
+    Ok(json!({
+        "ok": true,
+        "playing": sel.path,
+        "title": sel.title,
+        "source": "local",
+        "mediaKind": sel.media_kind,
+        "resumedFromSec": 0.0,
+        "nextEpisode": true,
+    }))
+}
+
 pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> {
     let raw_url = url.trim();
+    let dirs = media_dirs();
+    let progress = load_media_progress();
     if is_direct_media_url(raw_url) {
-        play_media_url_with_title(raw_url, None).await?;
+        let resume_sec = progress
+            .files
+            .get(raw_url)
+            .filter(|e| !e.completed && e.position_sec >= 2.0)
+            .map(|e| e.position_sec)
+            .unwrap_or(0.0);
+        let col_key = collection_key_for(&dirs, Path::new(raw_url));
+        play_media_url_full(raw_url, None, col_key, resume_sec).await?;
         let kind = if is_audio_file(raw_url) {
             "audio"
         } else {
@@ -689,6 +1321,7 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
             "title": raw_url,
             "source": "url",
             "mediaKind": kind,
+            "resumedFromSec": resume_sec,
         }));
     }
 
@@ -698,14 +1331,16 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
         raw_url
     };
 
-    if let Some((path, title, kind)) = search_local_media(effective_query) {
-        play_media_url_with_title(&path, Some(&title)).await?;
+    if let Some(sel) = select_local_media_in(&dirs, effective_query, &progress) {
+        play_media_url_full(&sel.path, Some(&sel.title), sel.collection_key, sel.resume_sec).await?;
         return Ok(json!({
             "ok": true,
-            "playing": path,
-            "title": title,
+            "playing": sel.path,
+            "title": sel.title,
             "source": "local",
-            "mediaKind": kind,
+            "mediaKind": sel.media_kind,
+            "resumedFromSec": sel.resume_sec,
+            "nextEpisode": sel.advanced_next,
         }));
     }
 
@@ -720,13 +1355,14 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
             return Err(format_media_search_error(effective_query, &err, &list_media_library()));
         }
     };
-    play_media_url_with_title(&resolved_url, Some(&title)).await?;
+    play_media_url_full(&resolved_url, Some(&title), None, 0.0).await?;
     Ok(json!({
         "ok": true,
         "playing": resolved_url,
         "title": title,
         "source": "youtube",
         "mediaKind": "video",
+        "resumedFromSec": 0.0,
     }))
 }
 
@@ -761,6 +1397,7 @@ fn format_media_search_error(query: &str, yt_err: &str, library: &Value) -> Stri
 }
 
 pub async fn stop_local_media() {
+    snapshot_active_media_progress(false).await;
     let pid = ACTIVE_MEDIA_PID.lock().await.take();
     if pid.is_some() {
         // Ask mpv to persist watch-later position cleanly before falling back to SIGTERM.
@@ -776,6 +1413,9 @@ pub async fn stop_local_media() {
     }
     *ACTIVE_MEDIA_TITLE.lock().await = None;
     *ACTIVE_MEDIA_KIND.lock().await = None;
+    *ACTIVE_MEDIA_PATH.lock().await = None;
+    *ACTIVE_MEDIA_COLLECTION.lock().await = None;
+    *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
     let _ = tokio::fs::remove_file(mpv_socket_path()).await;
 }
 
@@ -836,6 +1476,13 @@ pub fn mpv_action_command(action: &str) -> Result<Option<Value>, String> {
 }
 
 pub async fn mpv_control(action: &str) -> Result<Value, String> {
+    let norm = action.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), "resume" | "play" | "play_pause" | "toggle") {
+        let has_pid = ACTIVE_MEDIA_PID.lock().await.is_some();
+        if !has_pid {
+            return resume_last_media().await;
+        }
+    }
     match mpv_action_command(action)? {
         None => {
             stop_local_media().await;
@@ -843,6 +1490,9 @@ pub async fn mpv_control(action: &str) -> Result<Value, String> {
         }
         Some(cmd) => {
             let res = mpv_ipc(cmd).await?;
+            if matches!(norm.as_str(), "pause" | "play_pause" | "toggle") {
+                snapshot_active_media_progress(false).await;
+            }
             Ok(json!({ "ok": true, "action": action, "data": res.get("data") }))
         }
     }
@@ -1096,6 +1746,102 @@ mod tests {
         assert!(enriched.contains("MAYPHUS_YTDLP_COOKIES"));
         assert!(enriched.contains("Bluey"));
         assert!(enriched.contains("Raffi"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn natural_sort_and_progress_resume_next_logic() {
+        assert_eq!(natural_cmp("S01E02.mp4", "S01E10.mp4"), Ordering::Less);
+        assert_eq!(natural_cmp("S01E9.mp4", "S01E10.mp4"), Ordering::Less);
+        assert_eq!(natural_cmp("第2集.mp4", "第10集.mp4"), Ordering::Less);
+
+        let base = std::env::temp_dir().join(format!("mayphus-progress-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let videos = base.join("Videos");
+        let bluey = videos.join("Bluey").join("Season 01");
+        std::fs::create_dir_all(&bluey).unwrap();
+        let e1 = bluey.join("S01E01 Magic.mp4");
+        let e2 = bluey.join("S01E02 Hospital.mp4");
+        let e10 = bluey.join("S01E10 Hotel.mp4");
+        std::fs::write(&e1, b"1").unwrap();
+        std::fs::write(&e2, b"2").unwrap();
+        std::fs::write(&e10, b"10").unwrap();
+        let dirs = vec![videos];
+
+        // Never-watched show starts at Episode 1.
+        let empty = MediaProgressStore::default();
+        let first = select_local_media_in(&dirs, "Bluey", &empty).expect("first");
+        assert!(first.path.ends_with("S01E01 Magic.mp4"));
+        assert_eq!(first.resume_sec, 0.0);
+        assert!(!first.advanced_next);
+        assert_eq!(first.collection_key.as_deref(), Some("videos/bluey"));
+
+        // Save/load roundtrip with unfinished Episode 2 at 123.5s.
+        let store_path = base.join("media-progress.json");
+        let e2_str = e2.to_string_lossy().to_string();
+        record_media_progress_at(
+            &store_path,
+            &e2_str,
+            "S01E02 Hospital",
+            Some("videos/bluey"),
+            "video",
+            123.5,
+            420.0,
+            false,
+        );
+        let loaded = load_media_progress_from(&store_path);
+        assert_eq!(loaded.last_played.as_ref().unwrap().position_sec, 123.5);
+        assert!(!loaded.last_played.as_ref().unwrap().completed);
+
+        // Querying "Bluey", "something", or "continue" resumes S01E02 at 123.5s.
+        for q in ["Bluey", "something", "continue", "继续"] {
+            let sel = select_local_media_in(&dirs, q, &loaded).expect(q);
+            assert_eq!(sel.path, e2_str, "query={q}");
+            assert_eq!(sel.resume_sec, 123.5, "query={q}");
+            assert!(!sel.advanced_next, "query={q}");
+        }
+
+        // Next advances to S01E10 (natural sort: after E02, before E10 would be wrong if lex).
+        let nxt = select_local_media_in(&dirs, "next", &loaded).expect("next");
+        assert!(nxt.path.ends_with("S01E10 Hotel.mp4"));
+        assert_eq!(nxt.resume_sec, 0.0);
+        assert!(nxt.advanced_next);
+
+        // Completed S01E02 advances "Bluey" to S01E10 automatically.
+        record_media_progress_at(
+            &store_path,
+            &e2_str,
+            "S01E02 Hospital",
+            Some("videos/bluey"),
+            "video",
+            415.0,
+            420.0,
+            false,
+        );
+        let done_e2 = load_media_progress_from(&store_path);
+        assert!(done_e2.last_played.as_ref().unwrap().completed);
+        let auto_next = select_local_media_in(&dirs, "Bluey", &done_e2).expect("auto_next");
+        assert!(auto_next.path.ends_with("S01E10 Hotel.mp4"));
+        assert_eq!(auto_next.resume_sec, 0.0);
+        assert!(auto_next.advanced_next);
+
+        // Completed last episode wraps around to S01E01.
+        let e10_str = e10.to_string_lossy().to_string();
+        record_media_progress_at(
+            &store_path,
+            &e10_str,
+            "S01E10 Hotel",
+            Some("videos/bluey"),
+            "video",
+            420.0,
+            420.0,
+            true,
+        );
+        let wrapped = select_local_media_in(&dirs, "next", &load_media_progress_from(&store_path))
+            .expect("wrap");
+        assert!(wrapped.path.ends_with("S01E01 Magic.mp4"));
+        assert!(wrapped.advanced_next);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -2,7 +2,10 @@ use crate::led::{set_led, write_led_ring_frame};
 use mayphus_core::{
     audio::{mpv_control, mpv_status, play_tts_locally_with_client},
     config::NodeConfig,
-    node::{list_media_library, play_media_target, stop_local_audio, stop_local_media, ToolExecutor},
+    node::{
+        list_media_library, play_media_target, play_next_media, stop_local_audio, stop_local_media,
+        ToolExecutor,
+    },
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -115,17 +118,18 @@ pub fn media_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "tv_play",
-            "description": "Play video, shows, or music fullscreen on the TV (pi-tv) via mpv. Pass either a direct media url OR a search query (searches local TV media library first, then YouTube).",
+            "description": "Play video, shows, or music fullscreen on the TV (pi-tv) via mpv. Automatically remembers playback progress and resumes where you left off (or advances to the next episode if finished). Pass either a direct media url OR a search query (searches local TV media library first, then YouTube).",
             "parameters": {
                 "url": { "type": "string", "description": "Optional direct media URL (http/https/file)" },
                 "query": { "type": "string", "description": "Show, video, or music search query (searches local library first, then YouTube)" }
             }
         }),
         json!({ "name": "tv_library", "description": "List shows, music, and stories available in the local TV media library.", "parameters": {} }),
+        json!({ "name": "tv_next", "description": "Play the next episode or track in the current or last-watched TV show.", "parameters": {} }),
         json!({ "name": "tv_stop", "description": "Stop fullscreen media playback.", "parameters": {} }),
         json!({ "name": "tv_play_pause", "description": "Toggle play/pause on media playback.", "parameters": {} }),
         json!({ "name": "tv_pause", "description": "Pause media playback.", "parameters": {} }),
-        json!({ "name": "tv_resume", "description": "Resume media playback.", "parameters": {} }),
+        json!({ "name": "tv_resume", "description": "Resume paused media playback, or relaunch the last watched TV show where you left off.", "parameters": {} }),
         json!({ "name": "tv_mute", "description": "Toggle mute on media playback.", "parameters": {} }),
         json!({ "name": "tv_volume_up", "description": "Increase media volume.", "parameters": {} }),
         json!({ "name": "tv_volume_down", "description": "Decrease media volume.", "parameters": {} }),
@@ -274,6 +278,11 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                     play_media_target(url, query).await
                 }
                 "tv_library" => Ok(list_media_library()),
+                "tv_next" => {
+                    stop_local_audio().await;
+                    let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
+                    play_next_media().await
+                }
                 "tv_stop" => {
                     stop_local_media().await;
                     Ok(json!({ "stopped": true }))

@@ -70,6 +70,10 @@
   (match "tv volume down" "turn down the tv" "volume down tv" "quieter" "电视声音小一点" "声音小一点")
   (do (peer-call "tv_volume_down" (dict))))
 
+(reflex tv-next
+  (match "next episode" "next video" "next on [the] tv" "下一集" "下一个")
+  (do (peer-call "tv_next" (dict))))
+
 ; Recursive Self-Improvement Policy (GEPA traces + DGM archive + SAVER safety floor)
 ; Layer 0 (immutable in Rust): auth, output gates, eval harness, auto-rollback.
 ; Layer 1 (auto-apply after eval passes): prompt, reflex, fact, principle.

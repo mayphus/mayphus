@@ -1,6 +1,7 @@
 use crate::audio::{
-    cached_tts_wav, list_media_library, mpv_control, mpv_status, play_media_target,
-    play_tts_locally_with_client, stop_local_audio, stop_local_media,
+    cached_tts_wav, list_media_library, load_media_progress, mpv_control, mpv_status,
+    play_media_target, play_next_media, play_tts_locally_with_client, stop_local_audio,
+    stop_local_media,
 };
 use crate::devices::{ha_call_service, ha_get_states};
 use crate::mesh::{
@@ -144,6 +145,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/control", post(handle_media_control))
         .route("/media/status", get(handle_media_status))
         .route("/media/library", get(handle_media_library))
+        .route("/media/next", post(handle_media_next))
+        .route("/media/progress", get(handle_media_progress))
         .route("/mesh/ws", get(handle_mesh_ws))
         .route("/ws", get(handle_mesh_ws))
         .route("/voice/stream", get(handle_voice_ws));
@@ -807,6 +810,29 @@ async fn handle_media_library(
         return unauthorized_response();
     }
     (StatusCode::OK, Json(list_media_library())).into_response()
+}
+
+async fn handle_media_next(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match play_next_media().await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_media_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    (StatusCode::OK, Json(load_media_progress())).into_response()
 }
 
 async fn handle_media_stop(
