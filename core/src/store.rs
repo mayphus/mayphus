@@ -34,6 +34,95 @@ fn default_memory_strength() -> f64 {
     1.0
 }
 
+fn default_memory_tier() -> String {
+    "working".to_string()
+}
+
+pub fn normalize_memory_tier(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "preference" | "pref" => "preference",
+        "profile" | "people" | "person" | "fact" => "profile",
+        _ => "working",
+    }
+}
+
+fn memory_tier_rank(tier: &str) -> u8 {
+    match normalize_memory_tier(tier) {
+        "preference" => 2,
+        "profile" => 1,
+        _ => 0,
+    }
+}
+
+fn higher_memory_tier<'a>(a: &'a str, b: &'a str) -> &'static str {
+    if memory_tier_rank(a) >= memory_tier_rank(b) {
+        normalize_memory_tier(a)
+    } else {
+        normalize_memory_tier(b)
+    }
+}
+
+fn memory_tier_min_strength(tier: &str, source: &str) -> f64 {
+    match normalize_memory_tier(tier) {
+        "preference" => 3.0,
+        "profile" => {
+            if matches!(source, "scm" | "api") {
+                3.0
+            } else {
+                2.0
+            }
+        }
+        _ => {
+            if matches!(source, "scm" | "api") {
+                3.0
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+pub fn memory_recall_score_tiered(
+    tier: &str,
+    source: &str,
+    hits: u32,
+    strength: f64,
+    last_seen_ms: i64,
+    now_ms: i64,
+) -> f64 {
+    let eff_tier = normalize_memory_tier(tier);
+    let tau_days = match eff_tier {
+        "preference" => 730.0,
+        "profile" => {
+            if hits <= 1 {
+                180.0
+            } else {
+                730.0
+            }
+        }
+        _ => {
+            if matches!(source, "scm" | "api") {
+                if hits <= 1 {
+                    180.0
+                } else {
+                    730.0
+                }
+            } else {
+                match hits {
+                    0 | 1 => 10.0,
+                    2 => 30.0,
+                    3 => 90.0,
+                    4 => 180.0,
+                    _ => 730.0,
+                }
+            }
+        }
+    };
+    let dt_ms = now_ms.saturating_sub(last_seen_ms).max(0) as f64;
+    let tau_ms = tau_days * 86_400_000.0;
+    strength.max(0.1) * (-dt_ms / tau_ms).exp()
+}
+
 pub fn memory_recall_score(
     source: &str,
     hits: u32,
@@ -41,20 +130,12 @@ pub fn memory_recall_score(
     last_seen_ms: i64,
     now_ms: i64,
 ) -> f64 {
-    let tau_days = if matches!(source, "scm" | "api") {
-        if hits <= 1 { 180.0 } else { 730.0 }
+    let tier = if matches!(source, "scm" | "api") {
+        "profile"
     } else {
-        match hits {
-            0 | 1 => 10.0,
-            2 => 30.0,
-            3 => 90.0,
-            4 => 180.0,
-            _ => 730.0,
-        }
+        "working"
     };
-    let dt_ms = now_ms.saturating_sub(last_seen_ms).max(0) as f64;
-    let tau_ms = tau_days * 86_400_000.0;
-    strength.max(0.1) * (-dt_ms / tau_ms).exp()
+    memory_recall_score_tiered(tier, source, hits, strength, last_seen_ms, now_ms)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +167,8 @@ pub struct MemoryRecord {
     pub hits: u32,
     #[serde(default = "default_memory_strength")]
     pub strength: f64,
+    #[serde(default = "default_memory_tier")]
+    pub tier: String,
 }
 
 #[derive(Debug, Clone)]
@@ -244,7 +327,8 @@ impl NodeStore {
                deleted_at_ms INTEGER,
                last_seen_ms INTEGER NOT NULL DEFAULT 0,
                hits INTEGER NOT NULL DEFAULT 1,
-               strength REAL NOT NULL DEFAULT 1.0
+               strength REAL NOT NULL DEFAULT 1.0,
+               tier TEXT NOT NULL DEFAULT 'working'
              );
              CREATE TABLE IF NOT EXISTS kv (
                key TEXT PRIMARY KEY,
@@ -334,10 +418,12 @@ impl NodeStore {
         ensure_column(&conn, "memories", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "memories", "hits", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_column(&conn, "memories", "strength", "REAL NOT NULL DEFAULT 1.0")?;
+        ensure_column(&conn, "memories", "tier", "TEXT NOT NULL DEFAULT 'working'")?;
         conn.execute_batch(
             "UPDATE memories SET last_seen_ms = created_at_ms WHERE last_seen_ms <= 0;
              UPDATE memories SET hits = 1 WHERE hits < 1;
-             UPDATE memories SET strength = CASE WHEN source IN ('scm', 'api') THEN 3.0 ELSE 1.0 END WHERE strength <= 0.0;",
+             UPDATE memories SET strength = CASE WHEN source IN ('scm', 'api') THEN 3.0 ELSE 1.0 END WHERE strength <= 0.0;
+             UPDATE memories SET tier = 'profile' WHERE tier = 'working' AND source IN ('scm', 'api');",
         )
         .map_err(|e| e.to_string())?;
         conn.execute_batch(
@@ -645,17 +731,6 @@ impl NodeStore {
             }
             matched.reverse();
         }
-        let now = now_ms();
-        for (id, _) in &matched {
-            let _ = conn.execute(
-                "UPDATE memories
-                 SET last_seen_ms = ?1,
-                     hits = hits + 1,
-                     strength = MIN(5.0, strength + 0.25)
-                 WHERE id = ?2 AND deleted_at_ms IS NULL",
-                params![now, id],
-            );
-        }
         Ok(matched.into_iter().map(|(_, n)| n).collect())
     }
 
@@ -682,36 +757,42 @@ impl NodeStore {
     }
 
     pub fn add_memory(&self, note: &str, source: &str) -> Result<bool, String> {
+        let tier = if matches!(source, "scm" | "api") {
+            "profile"
+        } else {
+            "working"
+        };
+        self.add_memory_tiered(note, source, tier)
+    }
+
+    pub fn add_memory_tiered(&self, note: &str, source: &str, tier: &str) -> Result<bool, String> {
         let clean = note.trim();
         if clean.is_empty() {
             return Ok(false);
         }
+        let eff_tier = normalize_memory_tier(tier);
         let norm_key = clean.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
         let now = now_ms();
-        let init_strength = if matches!(source, "scm" | "api") {
-            3.0
-        } else {
-            1.0
-        };
+        let init_strength = memory_tier_min_strength(eff_tier, source);
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        let existing: Option<(i64, Option<i64>)> = conn
+        let existing: Option<(i64, Option<i64>, String)> = conn
             .query_row(
-                "SELECT id, deleted_at_ms FROM memories WHERE norm_key = ?1",
+                "SELECT id, deleted_at_ms, tier FROM memories WHERE norm_key = ?1",
                 params![norm_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
         match existing {
             None => {
                 conn.execute(
-                    "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength)
-                     VALUES (?1, ?2, ?3, ?4, NULL, ?4, 1, ?5)",
-                    params![clean, norm_key, source, now, init_strength],
+                    "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?4, 1, ?5, ?6)",
+                    params![clean, norm_key, source, now, init_strength, eff_tier],
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(true)
             }
-            Some((id, Some(_))) => {
+            Some((id, Some(_), _)) => {
                 conn.execute(
                     "UPDATE memories
                      SET note = ?1,
@@ -720,23 +801,26 @@ impl NodeStore {
                          deleted_at_ms = NULL,
                          last_seen_ms = ?3,
                          hits = hits + 1,
-                         strength = MAX(strength, ?4)
-                     WHERE id = ?5",
-                    params![clean, source, now, init_strength, id],
+                         strength = MAX(strength, ?4),
+                         tier = ?5
+                     WHERE id = ?6",
+                    params![clean, source, now, init_strength, eff_tier, id],
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(true)
             }
-            Some((id, None)) => {
+            Some((id, None, cur_tier)) => {
+                let next_tier = higher_memory_tier(&cur_tier, eff_tier);
                 if matches!(source, "scm" | "api") {
                     conn.execute(
                         "UPDATE memories
                          SET source = ?1,
                              last_seen_ms = ?2,
                              hits = hits + 1,
-                             strength = MIN(5.0, MAX(strength + 0.5, ?3))
-                         WHERE id = ?4",
-                        params![source, now, init_strength, id],
+                             strength = MIN(5.0, MAX(strength + 0.5, ?3)),
+                             tier = ?4
+                         WHERE id = ?5",
+                        params![source, now, init_strength, next_tier, id],
                     )
                     .map_err(|e| e.to_string())?;
                 } else {
@@ -744,15 +828,48 @@ impl NodeStore {
                         "UPDATE memories
                          SET last_seen_ms = ?1,
                              hits = hits + 1,
-                             strength = MIN(5.0, MAX(strength + 0.5, ?2))
-                         WHERE id = ?3",
-                        params![now, init_strength, id],
+                             strength = MIN(5.0, MAX(strength + 0.5, ?2)),
+                             tier = ?3
+                         WHERE id = ?4",
+                        params![now, init_strength, next_tier, id],
                     )
                     .map_err(|e| e.to_string())?;
                 }
                 Ok(false)
             }
         }
+    }
+
+    pub fn set_memory_tier(&self, query: &str, tier: &str) -> Result<usize, String> {
+        let q = query.trim();
+        if q.chars().count() < 2 {
+            return Ok(0);
+        }
+        let eff_tier = normalize_memory_tier(tier);
+        let min_strength = memory_tier_min_strength(eff_tier, "consolidation");
+        let norm_q = q.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let exact = conn
+            .execute(
+                "UPDATE memories
+                 SET tier = ?1, strength = MAX(strength, ?2)
+                 WHERE deleted_at_ms IS NULL AND norm_key = ?3",
+                params![eff_tier, min_strength, norm_q],
+            )
+            .map_err(|e| e.to_string())?;
+        if exact > 0 {
+            return Ok(exact);
+        }
+        let like = format!("%{}%", escape_like(&q.to_lowercase()));
+        let sub = conn
+            .execute(
+                "UPDATE memories
+                 SET tier = ?1, strength = MAX(strength, ?2)
+                 WHERE deleted_at_ms IS NULL AND LOWER(note) LIKE ?3 ESCAPE '\\'",
+                params![eff_tier, min_strength, like],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(sub)
     }
 
     pub fn reinforce_memory(&self, query: &str) -> Result<usize, String> {
@@ -795,7 +912,7 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, note, source, hits, strength, last_seen_ms
+                "SELECT id, note, source, hits, strength, last_seen_ms, tier
                  FROM memories
                  WHERE deleted_at_ms IS NULL",
             )
@@ -809,14 +926,15 @@ impl NodeStore {
                     r.get::<_, i64>(3)?.max(1) as u32,
                     r.get::<_, f64>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut scored: Vec<(f64, i64, i64, String)> = Vec::new();
         for row in rows {
-            let (id, note, source, hits, strength, last_seen_ms) =
+            let (id, note, source, hits, strength, last_seen_ms, tier) =
                 row.map_err(|e| e.to_string())?;
-            let score = memory_recall_score(&source, hits, strength, last_seen_ms, now);
+            let score = memory_recall_score_tiered(&tier, &source, hits, strength, last_seen_ms, now);
             if score >= MEMORY_VOICE_MIN_SCORE {
                 scored.push((score, last_seen_ms, id, note));
             }
@@ -925,7 +1043,7 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength
+                "SELECT note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier
                  FROM memories
                  WHERE deleted_at_ms IS NULL AND created_at_ms >= ?1
                  ORDER BY created_at_ms ASC, id ASC
@@ -943,6 +1061,7 @@ impl NodeStore {
                     last_seen_ms: row.get(5)?,
                     hits: row.get::<_, i64>(6)?.max(1) as u32,
                     strength: row.get(7)?,
+                    tier: row.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -957,7 +1076,7 @@ impl NodeStore {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength
+                "SELECT note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier
                  FROM memories
                  WHERE COALESCE(deleted_at_ms, created_at_ms) >= ?1
                  ORDER BY COALESCE(deleted_at_ms, created_at_ms) ASC, id ASC
@@ -975,6 +1094,7 @@ impl NodeStore {
                     last_seen_ms: row.get(5)?,
                     hits: row.get::<_, i64>(6)?.max(1) as u32,
                     strength: row.get(7)?,
+                    tier: row.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1018,35 +1138,40 @@ impl NodeStore {
                 ts
             };
             let hits = rec.hits.max(1);
-            let default_strength = if matches!(source, "scm" | "api") {
-                3.0
+            let tier = if rec.tier.trim().is_empty() {
+                if matches!(source, "scm" | "api") {
+                    "profile"
+                } else {
+                    "working"
+                }
             } else {
-                1.0
+                normalize_memory_tier(&rec.tier)
             };
+            let default_strength = memory_tier_min_strength(tier, source);
             let strength = if rec.strength > 0.0 {
                 rec.strength
             } else {
                 default_strength
             };
-            let existing: Option<(i64, i64, Option<i64>, i64, i64, f64)> = conn
+            let existing: Option<(i64, i64, Option<i64>, i64, i64, f64, String)> = conn
                 .query_row(
-                    "SELECT id, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength
+                    "SELECT id, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier
                      FROM memories WHERE norm_key = ?1",
                     params![norm_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
                 .ok();
             match existing {
                 None => {
                     conn.execute(
-                        "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![clean, norm_key, source, ts, rec.deleted_at_ms, last_seen, hits as i64, strength],
+                        "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![clean, norm_key, source, ts, rec.deleted_at_ms, last_seen, hits as i64, strength, tier],
                     )
                     .map_err(|e| e.to_string())?;
                     merged += 1;
                 }
-                Some((id, local_created, local_deleted, local_last_seen, local_hits, local_strength)) => {
+                Some((id, local_created, local_deleted, local_last_seen, local_hits, local_strength, local_tier)) => {
                     if let Some(dt) = rec.deleted_at_ms {
                         if local_deleted.is_none() && dt >= local_created {
                             conn.execute(
@@ -1066,24 +1191,26 @@ impl NodeStore {
                         // Only revive if explicitly re-created strictly after deletion.
                         if ts > ld {
                             conn.execute(
-                                "UPDATE memories SET note = ?1, source = ?2, created_at_ms = ?3, deleted_at_ms = NULL, last_seen_ms = ?4, hits = ?5, strength = ?6 WHERE id = ?7",
-                                params![clean, source, ts, last_seen.max(local_last_seen), hits.max(local_hits.max(1) as u32) as i64, strength.max(local_strength), id],
+                                "UPDATE memories SET note = ?1, source = ?2, created_at_ms = ?3, deleted_at_ms = NULL, last_seen_ms = ?4, hits = ?5, strength = ?6, tier = ?7 WHERE id = ?8",
+                                params![clean, source, ts, last_seen.max(local_last_seen), hits.max(local_hits.max(1) as u32) as i64, strength.max(local_strength), tier, id],
                             )
                             .map_err(|e| e.to_string())?;
                             merged += 1;
                         }
                     } else {
-                        // Monotonic merge of reinforcement metadata without triggering broadcast loops.
+                        // Monotonic merge of reinforcement metadata & durability tier without triggering broadcast loops.
                         let next_seen = local_last_seen.max(last_seen);
                         let next_hits = local_hits.max(hits as i64);
                         let next_strength = local_strength.max(strength);
+                        let next_tier = higher_memory_tier(&local_tier, tier);
                         if next_seen > local_last_seen
                             || next_hits > local_hits
                             || next_strength > local_strength
+                            || next_tier != local_tier
                         {
                             let _ = conn.execute(
-                                "UPDATE memories SET last_seen_ms = ?1, hits = ?2, strength = ?3 WHERE id = ?4",
-                                params![next_seen, next_hits, next_strength, id],
+                                "UPDATE memories SET last_seen_ms = ?1, hits = ?2, strength = ?3, tier = ?4 WHERE id = ?5",
+                                params![next_seen, next_hits, next_strength, next_tier, id],
                             );
                         }
                     }
@@ -1540,12 +1667,12 @@ fn prune_decayed_memories_conn(conn: &Connection) -> Result<usize, String> {
     let now = now_ms();
     let mut stmt = conn
         .prepare(
-            "SELECT id, source, hits, strength, last_seen_ms
+            "SELECT id, source, hits, strength, last_seen_ms, tier
              FROM memories
-             WHERE deleted_at_ms IS NULL AND source = 'voice_synthesis' AND hits <= 1",
+             WHERE deleted_at_ms IS NULL AND source = 'voice_synthesis' AND tier = 'working' AND hits <= 1",
         )
         .map_err(|e| e.to_string())?;
-    let rows: Vec<(i64, String, u32, f64, i64)> = stmt
+    let rows: Vec<(i64, String, u32, f64, i64, String)> = stmt
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -1553,14 +1680,16 @@ fn prune_decayed_memories_conn(conn: &Connection) -> Result<usize, String> {
                 r.get::<_, i64>(2)?.max(1) as u32,
                 r.get(3)?,
                 r.get(4)?,
+                r.get(5)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();
     let mut pruned = 0usize;
-    for (id, source, hits, strength, last_seen_ms) in rows {
-        if memory_recall_score(&source, hits, strength, last_seen_ms, now) < MEMORY_PRUNE_MIN_SCORE
+    for (id, source, hits, strength, last_seen_ms, tier) in rows {
+        if memory_recall_score_tiered(&tier, &source, hits, strength, last_seen_ms, now)
+            < MEMORY_PRUNE_MIN_SCORE
         {
             let n = conn
                 .execute(
@@ -2143,6 +2272,7 @@ mod tests {
                 last_seen_ms: 0,
                 hits: 1,
                 strength: 1.0,
+                tier: "working".into(),
             },
         ];
         assert_eq!(store.merge_memories(&incoming).expect("merge"), 1);
@@ -2381,22 +2511,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = NodeStore::open(&dir).expect("open store");
 
-        // Repeat add_memory and search_memories reinforce hits & strength.
+        // Repeat add_memory and explicit reinforce_memory bump hits & strength; search_memories must NOT inflate.
         assert!(store.add_memory("User likes green tea", "voice_synthesis").unwrap());
         assert!(!store.add_memory("User likes green tea", "voice_synthesis").unwrap());
         let _ = store.search_memories("green tea", 5).unwrap();
+        let recs_after_search = store.list_memory_records(0, 10).unwrap();
+        assert_eq!(recs_after_search[0].hits, 2);
+        assert_eq!(store.reinforce_memory("green tea").unwrap(), 1);
         let recs = store.list_memory_records(0, 10).unwrap();
         assert_eq!(recs[0].hits, 3);
         assert!(recs[0].strength >= 1.75);
 
-        // Add stale one-off auto memory (40 days old) and pinned scm memory (40 days old).
+        // Add stale working memory (40 days old), pinned preference (40 days old), and scm profile (40 days old).
         store.add_memory("Passing topic about Xiamen", "voice_synthesis").unwrap();
+        store
+            .add_memory_tiered("User prefers no apologies", "voice_synthesis", "preference")
+            .unwrap();
         store.add_memory("User lives in Hangzhou", "scm").unwrap();
         {
             let conn = store.conn.lock().unwrap();
             let old = now - 40 * day;
             conn.execute(
-                "UPDATE memories SET created_at_ms = ?1, last_seen_ms = ?1 WHERE note LIKE '%Xiamen%' OR note LIKE '%Hangzhou%'",
+                "UPDATE memories SET created_at_ms = ?1, last_seen_ms = ?1 WHERE note LIKE '%Xiamen%' OR note LIKE '%Hangzhou%' OR note LIKE '%apologies%'",
                 params![old],
             )
             .unwrap();
@@ -2404,12 +2540,13 @@ mod tests {
 
         let ranked = store.list_active_memories_ranked(10).unwrap();
         assert!(ranked.iter().any(|m| m.contains("Hangzhou")));
+        assert!(ranked.iter().any(|m| m.contains("apologies")));
         assert!(ranked.iter().any(|m| m.contains("green tea")));
         assert!(!ranked.iter().any(|m| m.contains("Xiamen")));
 
         let pruned = store.prune_decayed_memories().unwrap();
         assert_eq!(pruned, 1);
-        assert_eq!(store.count_memories().unwrap(), 2);
+        assert_eq!(store.count_memories().unwrap(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

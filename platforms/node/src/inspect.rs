@@ -2,7 +2,7 @@ use crate::status::{
     default_data_dir, env_or_fallback, format_age, load_node_env_fallbacks, now_ms,
     resolve_status_url, short_rev,
 };
-use mayphus_core::store::{memory_recall_score, MemoryRecord, MEMORY_VOICE_MIN_SCORE};
+use mayphus_core::store::{memory_recall_score_tiered, MemoryRecord, MEMORY_VOICE_MIN_SCORE};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -10,8 +10,9 @@ const MEMORY_USAGE: &str = "\
 Usage:
   mayphus memory [list] [--all] [--json] [--url URL] [URL]
   mayphus memory search <query...> [--json] [--url URL]
-  mayphus memory add <note...> [--json] [--url URL]
-  mayphus memory forget <query...> [--json] [--url URL]";
+  mayphus memory add [--tier preference|profile|working] <note...> [--json] [--url URL]
+  mayphus memory forget <query...> [--json] [--url URL]
+  mayphus memory consolidate [--apply] [--json] [--url URL]";
 
 const RSI_USAGE: &str = "\
 Usage:
@@ -119,11 +120,17 @@ enum MemoryCmd {
     },
     Add {
         note: String,
+        tier: Option<String>,
         url: Option<String>,
         json_mode: bool,
     },
     Forget {
         query: String,
+        url: Option<String>,
+        json_mode: bool,
+    },
+    Consolidate {
+        apply: bool,
         url: Option<String>,
         json_mode: bool,
     },
@@ -175,13 +182,69 @@ fn parse_memory_args(args: &[String]) -> Result<MemoryCmd, String> {
             })
         }
         "add" => {
-            let (terms, json_mode) = split_json_and_terms(&rest[1..], MEMORY_USAGE)?;
+            let mut tier: Option<String> = None;
+            let mut json_mode = false;
+            let mut terms = Vec::new();
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--tier" => {
+                        let t = rest
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for --tier\n{MEMORY_USAGE}"))?;
+                        tier = Some(mayphus_core::store::normalize_memory_tier(t).to_string());
+                        i += 2;
+                    }
+                    "--json" => {
+                        json_mode = true;
+                        i += 1;
+                    }
+                    other if other.starts_with("--tier=") => {
+                        let t = &other[7..];
+                        if t.is_empty() {
+                            return Err(format!("empty value for --tier\n{MEMORY_USAGE}"));
+                        }
+                        tier = Some(mayphus_core::store::normalize_memory_tier(t).to_string());
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag: {other}\n{MEMORY_USAGE}"));
+                    }
+                    other => {
+                        terms.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
             let note = terms.join(" ").trim().to_string();
             if note.is_empty() {
                 return Err(format!("add requires a note\n{MEMORY_USAGE}"));
             }
             Ok(MemoryCmd::Add {
                 note,
+                tier,
+                url,
+                json_mode,
+            })
+        }
+        "consolidate" => {
+            let mut apply = false;
+            let mut json_mode = false;
+            for arg in &rest[1..] {
+                if arg == "--apply" {
+                    apply = true;
+                } else if arg == "--json" {
+                    json_mode = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown flag: {arg}\n{MEMORY_USAGE}"));
+                } else if url.is_none() {
+                    url = Some(arg.clone());
+                } else {
+                    return Err(format!("unexpected argument: {arg}\n{MEMORY_USAGE}"));
+                }
+            }
+            Ok(MemoryCmd::Consolidate {
+                apply,
                 url,
                 json_mode,
             })
@@ -239,7 +302,14 @@ fn score_and_sort_memories(records: &[MemoryRecord], now_ms: i64) -> Vec<ScoredM
             } else {
                 rec.created_at_ms
             };
-            let score = memory_recall_score(&rec.source, rec.hits, rec.strength, seen_ms, now_ms);
+            let score = memory_recall_score_tiered(
+                &rec.tier,
+                &rec.source,
+                rec.hits,
+                rec.strength,
+                seen_ms,
+                now_ms,
+            );
             ScoredMemory {
                 rec,
                 score,
@@ -320,8 +390,8 @@ fn format_memory_table(
     }
 
     let mut out = format!(
-        "{:<6} {:<5} {:<9} {:<10} {}\n",
-        "SCORE", "HITS", "SOURCE", "SEEN", "NOTE"
+        "{:<6} {:<8} {:<5} {:<9} {:<10} {}\n",
+        "SCORE", "TIER", "HITS", "SOURCE", "SEEN", "NOTE"
     );
     for m in &scored {
         let note = if m.fading {
@@ -329,10 +399,15 @@ fn format_memory_table(
         } else {
             m.rec.note.clone()
         };
+        let tier_label = match m.rec.tier.as_str() {
+            "preference" => "pref",
+            "profile" => "profile",
+            _ => "working",
+        };
         let seen = format_age(Some(m.seen_ms), now_ms);
         out.push_str(&format!(
-            "{:<6.2} {:<5} {:<9} {:<10} {}\n",
-            m.score, m.rec.hits, m.rec.source, seen, note
+            "{:<6.2} {:<8} {:<5} {:<9} {:<10} {}\n",
+            m.score, tier_label, m.rec.hits, m.rec.source, seen, note
         ));
     }
     if hidden_fading > 0 {
@@ -426,13 +501,18 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
         }
         MemoryCmd::Add {
             note,
+            tier,
             url,
             json_mode,
         } => {
             let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
+            let payload = match tier {
+                Some(ref t) => json!({ "note": note, "tier": t }),
+                None => json!({ "note": note }),
+            };
             let mut req = client
                 .post(format!("{base}/api/memory"))
-                .json(&json!({ "note": note }));
+                .json(&payload);
             if !tok.is_empty() {
                 req = req.bearer_auth(&tok);
             }
@@ -458,6 +538,77 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
                 println!("Saved memory.");
             } else {
                 println!("Memory already present (reinforced).");
+            }
+        }
+        MemoryCmd::Consolidate {
+            apply,
+            url,
+            json_mode,
+        } => {
+            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 35)?;
+            let mut req = client
+                .post(format!("{base}/api/memory/consolidate"))
+                .json(&json!({ "apply": apply }));
+            if !tok.is_empty() {
+                req = req.bearer_auth(&tok);
+            }
+            let res = req
+                .send()
+                .await
+                .map_err(|e| format!("POST {base}/api/memory/consolidate failed: {e}"))?;
+            let status = res.status();
+            let body: Value = res
+                .json()
+                .await
+                .map_err(|e| format!("invalid /api/memory/consolidate JSON: {e}"))?;
+            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let err = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("request failed");
+                return Err(format!("POST {base}/api/memory/consolidate HTTP {status}: {err}"));
+            }
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+            } else {
+                let actions = body
+                    .get("actions")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if actions.is_empty() {
+                    println!("Memory is clean — no consolidation actions proposed.");
+                } else {
+                    let mode_label = if apply { "Applied" } else { "Proposed (dry-run; pass --apply)" };
+                    println!("{mode_label} {} consolidation action(s):", actions.len());
+                    for a in &actions {
+                        match a.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+                            "drop" => println!("  DROP:   {}", a.get("note").and_then(|v| v.as_str()).unwrap_or("")),
+                            "merge" => {
+                                let olds = a.get("olds").and_then(|v| v.as_array()).map(|arr| {
+                                    arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" | ")
+                                }).unwrap_or_default();
+                                let tier = a.get("tier").and_then(|v| v.as_str()).unwrap_or("working");
+                                let new = a.get("new").and_then(|v| v.as_str()).unwrap_or("");
+                                println!("  MERGE:  {olds} => [{tier}] {new}");
+                            }
+                            "retier" => {
+                                let note = a.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                                let tier = a.get("tier").and_then(|v| v.as_str()).unwrap_or("working");
+                                println!("  RETIER: {note} => [{tier}]");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(report) = body.get("report").filter(|v| v.is_object()) {
+                        println!(
+                            "Summary: dropped={} merged={} retiered={}",
+                            report.get("dropped").and_then(|v| v.as_u64()).unwrap_or(0),
+                            report.get("merged").and_then(|v| v.as_u64()).unwrap_or(0),
+                            report.get("retiered").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                    }
+                }
             }
         }
         MemoryCmd::Forget {
@@ -1005,6 +1156,74 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
+    let mut json_mode = false;
+    for arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else {
+            return Err(format!("unknown flag: {arg} (usage: mayphus eval-memory [--json])"));
+        }
+    }
+    let data_dir = default_data_dir();
+    let file_env = load_node_env_fallbacks(&data_dir);
+    let mut cfg = mayphus_core::config::NodeConfig::from_env();
+    if cfg.deepinfra_api_key.trim().is_empty() {
+        if let Some(k) = env_or_fallback("DEEPINFRA_API_KEY", &file_env) {
+            cfg.deepinfra_api_key = k;
+        }
+    }
+    if cfg.gemini_api_key.trim().is_empty() {
+        if let Some(k) = env_or_fallback("GEMINI_API_KEY", &file_env)
+            .or_else(|| env_or_fallback("GOOGLE_API_KEY", &file_env))
+        {
+            cfg.gemini_api_key = k;
+        }
+    }
+    if let Some(u) = env_or_fallback("MAYPHUS_DEEPINFRA_BASE_URL", &file_env) {
+        cfg.deepinfra_base_url = u;
+    }
+    if let Some(m) = env_or_fallback("MAYPHUS_DEEPINFRA_MODEL", &file_env) {
+        cfg.deepinfra_model = m;
+    }
+    if let Some(m) = env_or_fallback("MAYPHUS_GEMINI_MEMORY_MODEL", &file_env) {
+        cfg.gemini_memory_model = m;
+    }
+    let llm = mayphus_core::gemini::TextLlmConfig {
+        deepinfra_api_key: &cfg.deepinfra_api_key,
+        deepinfra_base_url: &cfg.deepinfra_base_url,
+        deepinfra_model: &cfg.deepinfra_model,
+        gemini_api_key: &cfg.gemini_api_key,
+        gemini_model: &cfg.gemini_memory_model,
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let report = mayphus_core::memory_eval::run_memory_eval(&client, llm).await?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!(
+            "Memory Eval: {}/{} passed   precision={:.0}%   recall={:.0}%   f1={:.0}%",
+            report.passed,
+            report.total,
+            report.precision * 100.0,
+            report.recall * 100.0,
+            report.f1 * 100.0
+        );
+        for c in &report.cases {
+            if !c.passed {
+                println!(
+                    "  [FAIL] {} ({}): {} | got={:?}",
+                    c.id, c.category, c.reason, c.raw_updates
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,8 +1270,26 @@ mod tests {
             parse_memory_args(&s(&["add", "Likes", "oolong", "tea"])).unwrap(),
             MemoryCmd::Add {
                 note: "Likes oolong tea".into(),
+                tier: None,
                 url: None,
                 json_mode: false,
+            }
+        );
+        assert_eq!(
+            parse_memory_args(&s(&["add", "--tier", "preference", "Never", "apologize"])).unwrap(),
+            MemoryCmd::Add {
+                note: "Never apologize".into(),
+                tier: Some("preference".into()),
+                url: None,
+                json_mode: false,
+            }
+        );
+        assert_eq!(
+            parse_memory_args(&s(&["consolidate", "--apply", "--json"])).unwrap(),
+            MemoryCmd::Consolidate {
+                apply: true,
+                url: None,
+                json_mode: true,
             }
         );
         assert_eq!(
@@ -1082,6 +1319,7 @@ mod tests {
                 last_seen_ms: now - 30 * 86_400_000,
                 hits: 1,
                 strength: 1.0,
+                tier: "working".into(),
             },
             MemoryRecord {
                 note: "Lives in Hangzhou".into(),
@@ -1092,6 +1330,7 @@ mod tests {
                 last_seen_ms: now - 3_600_000,
                 hits: 3,
                 strength: 3.0,
+                tier: "profile".into(),
             },
         ];
 

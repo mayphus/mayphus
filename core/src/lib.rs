@@ -10,6 +10,7 @@ pub mod gemini;
 pub mod http;
 #[cfg(feature = "jobs")]
 pub mod jobs;
+pub mod memory_eval;
 pub mod mesh;
 pub mod node;
 pub mod rsi;

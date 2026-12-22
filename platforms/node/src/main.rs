@@ -43,6 +43,7 @@ Commands:
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [URL]               Check local config, brain syntax, and daemon health
   eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
+  eval-memory [--json]       Run 20-case golden memory synthesis eval against LLM
   browser-login [URL] [--sync HOST]  Sign in to sites (optionally sync state to remote node)
   help, -h, --help           Show this help message
   version, -V, --version     Show version
@@ -112,6 +113,13 @@ async fn main() {
         Some("eval") => {
             if let Err(err) = status::run_eval_cli(args.get(1).map(String::as_str)) {
                 eprintln!("mayphus eval error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("eval-memory") => {
+            if let Err(err) = inspect::run_eval_memory_cli(&args[1..]).await {
+                eprintln!("mayphus eval-memory error: {err}");
                 std::process::exit(1);
             }
             return;

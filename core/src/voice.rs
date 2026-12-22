@@ -2636,10 +2636,20 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 gemini_api_key: &state_bg.config.gemini_api_key,
                 gemini_model: &state_bg.config.gemini_memory_model,
             };
-            let (mut existing, current_custom, current_rev) = {
+            let (mut existing, known_context, current_custom, current_rev) = {
                 let brain = state_bg.brain.read().await;
+                let mut known: Vec<String> = brain
+                    .program
+                    .facts
+                    .iter()
+                    .map(|(k, v)| format!("fact {k} = {v}"))
+                    .collect();
+                for r in &brain.program.auto_rules {
+                    known.push(format!("automation rule {} ({:?})", r.id, r.trigger));
+                }
                 (
                     brain.program.memories.clone(),
+                    known,
                     brain.custom_source.clone(),
                     brain.rev.clone(),
                 )
@@ -2652,24 +2662,29 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 llm,
                 &transcript,
                 &existing,
+                &known_context,
             )
             .await
             {
                 let mut mutated = false;
                 for u in updates {
                     match u {
-                        MemoryUpdate::Add(f) => {
-                            if state_bg.store.add_memory(&f, "voice_synthesis").unwrap_or(false) {
+                        MemoryUpdate::Add { tier, note } => {
+                            if state_bg
+                                .store
+                                .add_memory_tiered(&note, "voice_synthesis", &tier)
+                                .unwrap_or(false)
+                            {
                                 mutated = true;
                             }
-                            existing.push(f);
+                            existing.push(note);
                         }
                         MemoryUpdate::Reinforce(q) => {
                             if state_bg.store.reinforce_memory(&q).unwrap_or(0) > 0 {
                                 mutated = true;
                             }
                         }
-                        MemoryUpdate::Replace { old, new } => {
+                        MemoryUpdate::Replace { old, new, tier } => {
                             if !state_bg
                                 .store
                                 .forget_memory(&old)
@@ -2680,7 +2695,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             }
                             if state_bg
                                 .store
-                                .add_memory(&new, "voice_synthesis")
+                                .add_memory_tiered(&new, "voice_synthesis", &tier)
                                 .unwrap_or(false)
                             {
                                 mutated = true;

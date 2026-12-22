@@ -579,6 +579,67 @@ pub fn spawn_rsi_scheduler(state: AppState) {
                 continue;
             }
             let today = format!("{y:04}-{m:02}-{d:02}");
+            if state
+                .store
+                .kv_get("memory:last_consolidate_date")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(&today)
+            {
+                let records = state.store.list_memory_records(0, 200).unwrap_or_default();
+                if records.len() >= 8 {
+                    let known_context: Vec<String> = {
+                        let brain = state.brain.read().await;
+                        let mut ctx: Vec<String> = brain
+                            .program
+                            .facts
+                            .iter()
+                            .map(|(k, v)| format!("fact {k} = {v}"))
+                            .collect();
+                        for r in &brain.program.auto_rules {
+                            ctx.push(format!("automation rule {} ({:?})", r.id, r.trigger));
+                        }
+                        ctx
+                    };
+                    let llm = TextLlmConfig {
+                        deepinfra_api_key: &state.config.deepinfra_api_key,
+                        deepinfra_base_url: &state.config.deepinfra_base_url,
+                        deepinfra_model: &state.config.deepinfra_model,
+                        gemini_api_key: &state.config.gemini_api_key,
+                        gemini_model: &state.config.gemini_memory_model,
+                    };
+                    if llm.is_configured() {
+                        match crate::gemini::propose_memory_consolidation(
+                            &state.http,
+                            llm,
+                            &records,
+                            &known_context,
+                        )
+                        .await
+                        {
+                            Ok(actions) => {
+                                if !actions.is_empty() {
+                                    if let Ok(report) = crate::gemini::apply_consolidation_actions(
+                                        &state.store,
+                                        &actions,
+                                    ) {
+                                        info!("overnight memory consolidation applied: {report}");
+                                        let st_sync = state.clone();
+                                        tokio::spawn(async move {
+                                            crate::mesh::broadcast_and_sync_memories(st_sync).await;
+                                        });
+                                    }
+                                }
+                                let _ = state.store.kv_set("memory:last_consolidate_date", &today);
+                            }
+                            Err(err) => {
+                                warn!("overnight memory consolidation failed: {err}");
+                            }
+                        }
+                    }
+                }
+            }
             if state.store.kv_get("rsi:last_run_date").ok().flatten().as_deref() == Some(&today) {
                 continue;
             }

@@ -44,6 +44,14 @@ pub struct TtsRequest {
 #[derive(Deserialize)]
 pub struct MemoryWriteRequest {
     pub note: String,
+    #[serde(default)]
+    pub tier: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MemoryConsolidateRequest {
+    #[serde(default)]
+    pub apply: bool,
 }
 
 #[derive(Deserialize)]
@@ -223,6 +231,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(handle_memory_forget),
         )
         .route("/api/memory/forget", post(handle_memory_forget))
+        .route("/api/memory/consolidate", post(handle_memory_consolidate))
         .route("/api/memory/sync", post(handle_memory_sync))
         .route("/api/timers", get(handle_timers_list).post(handle_timers_create))
         .route("/api/timers/cancel", post(handle_timers_cancel))
@@ -582,11 +591,14 @@ async fn handle_memory_write(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    match state
-        .store
-        .append_message("memory", "system", &req.note)
-        .and_then(|_| state.store.add_memory(&req.note, "api"))
-    {
+    let add_res = state.store.append_message("memory", "system", &req.note).and_then(|_| {
+        if let Some(ref tier) = req.tier {
+            state.store.add_memory_tiered(&req.note, "api", tier)
+        } else {
+            state.store.add_memory(&req.note, "api")
+        }
+    });
+    match add_res {
         Ok(inserted) => {
             if inserted {
                 let st_bg = state.clone();
@@ -602,6 +614,101 @@ async fn handle_memory_write(
         )
             .into_response(),
     }
+}
+
+async fn handle_memory_consolidate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<MemoryConsolidateRequest>>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let apply = body.map(|b| b.apply).unwrap_or(false);
+    let records = match state.store.list_memory_records(0, 200) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let known_context: Vec<String> = {
+        let brain = state.brain.read().await;
+        let mut ctx: Vec<String> = brain
+            .program
+            .facts
+            .iter()
+            .map(|(k, v)| format!("fact {k} = {v}"))
+            .collect();
+        for r in &brain.program.auto_rules {
+            ctx.push(format!("automation rule {} ({:?})", r.id, r.trigger));
+        }
+        ctx
+    };
+    let llm = crate::gemini::TextLlmConfig {
+        deepinfra_api_key: &state.config.deepinfra_api_key,
+        deepinfra_base_url: &state.config.deepinfra_base_url,
+        deepinfra_model: &state.config.deepinfra_model,
+        gemini_api_key: &state.config.gemini_api_key,
+        gemini_model: &state.config.gemini_memory_model,
+    };
+    if !llm.is_configured() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "no LLM API key configured for memory consolidation" })),
+        )
+            .into_response();
+    }
+    let actions = match crate::gemini::propose_memory_consolidation(
+        &state.http,
+        llm,
+        &records,
+        &known_context,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let report = if apply && !actions.is_empty() {
+        match crate::gemini::apply_consolidation_actions(&state.store, &actions) {
+            Ok(r) => {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_and_sync_memories(st_bg).await;
+                });
+                Some(r)
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "applied": apply,
+            "actions": actions,
+            "report": report
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_memory_forget(
