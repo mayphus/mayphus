@@ -333,6 +333,35 @@ async fn play_earcon(kind: &str, vol: Option<u8>, skip_if_busy: bool) {
     .await;
 }
 
+#[cfg(unix)]
+fn send_sigterm(child: &tokio::process::Child) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Some(pid) = child.id() {
+        unsafe {
+            let _ = kill(pid as i32, 15);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn send_sigterm(_child: &tokio::process::Child) {}
+
+async fn mute_speaker_amp() {
+    let Ok(bin) = std::env::var("MAYPHUS_AUDIO_BIN") else { return };
+    let bin = bin.trim().to_string();
+    if bin.is_empty() {
+        return;
+    }
+    let _guard = earcon_lock().lock().await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        Command::new(&bin).arg("mute").status(),
+    )
+    .await;
+}
+
 async fn stop_wake_child(child: &mut Option<tokio::process::Child>) {
     if let Some(mut c) = child.take() {
         let _ = c.kill().await;
@@ -831,11 +860,13 @@ async fn reset_playback_pipeline(
     drop(old_tx);
     play_task.abort();
     if let Some(mut c) = play.take() {
-        if tokio::time::timeout(std::time::Duration::from_millis(300), c.wait())
+        send_sigterm(&c);
+        if tokio::time::timeout(std::time::Duration::from_millis(400), c.wait())
             .await
             .is_err()
         {
             let _ = c.kill().await;
+            mute_speaker_amp().await;
         }
     }
     let (np, ntx, ntask) = spawn_playback_pipeline(play_cmd);
@@ -1385,10 +1416,39 @@ async fn run_edge_voice_session(
     rec_task.abort();
     rec_err_task.abort();
     drop(play_tx);
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), play_task).await;
+    let graceful = exit_reason == "assistant_end_session" || exit_reason == "idle_timeout";
+    if graceful {
+        if tokio::time::timeout(std::time::Duration::from_millis(3000), &mut play_task)
+            .await
+            .is_err()
+        {
+            play_task.abort();
+        }
+    } else {
+        play_task.abort();
+    }
     if let Some(mut c) = play {
-        if tokio::time::timeout(std::time::Duration::from_millis(800), c.wait()).await.is_err() {
-            let _ = c.kill().await;
+        if graceful {
+            if tokio::time::timeout(std::time::Duration::from_millis(2500), c.wait())
+                .await
+                .is_err()
+            {
+                send_sigterm(&c);
+                if tokio::time::timeout(std::time::Duration::from_millis(400), c.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = c.kill().await;
+                }
+            }
+        } else {
+            send_sigterm(&c);
+            if tokio::time::timeout(std::time::Duration::from_millis(400), c.wait())
+                .await
+                .is_err()
+            {
+                let _ = c.kill().await;
+            }
         }
     }
     if let Some(mut c) = rec {
@@ -1396,6 +1456,8 @@ async fn run_edge_voice_session(
     }
     if exit_reason != "mute_stop" && exit_reason != "assistant_end_session" {
         play_earcon("end", None, false).await;
+    } else {
+        mute_speaker_amp().await;
     }
     update_led_state(&current_led, "idle");
 }

@@ -9,6 +9,8 @@ use tracing::info;
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
 pub const FRAME_10MS_SAMPLES: usize = 160;
 pub const STEREO_FRAME_BYTES: usize = FRAME_10MS_SAMPLES * 4; // 160 * (mic i16 + ref i16)
+const RAW_DUPLEX_MIC_SCALE: f32 = 2.0;
+const RNNOISE_PRE_GAIN: f32 = 16.0;
 
 struct Rnnoise16k {
     st: Box<DenoiseState<'static>>,
@@ -26,9 +28,10 @@ impl Rnnoise16k {
     fn process_10ms(&mut self, buf: &mut [f32; FRAME_10MS_SAMPLES]) -> f32 {
         let mut up = [0.0f32; 480];
         let mut out48 = [0.0f32; 480];
-        let mut prev = self.prev_in * 32768.0;
+        let scale = 32768.0 * RNNOISE_PRE_GAIN;
+        let mut prev = (self.prev_in * scale).clamp(-32767.0, 32767.0);
         for i in 0..FRAME_10MS_SAMPLES {
-            let cur = buf[i] * 32768.0;
+            let cur = (buf[i] * scale).clamp(-32767.0, 32767.0);
             up[i * 3] = prev + (cur - prev) * (1.0 / 3.0);
             up[i * 3 + 1] = prev + (cur - prev) * (2.0 / 3.0);
             up[i * 3 + 2] = cur;
@@ -36,9 +39,10 @@ impl Rnnoise16k {
         }
         self.prev_in = buf[FRAME_10MS_SAMPLES - 1];
         let vad = self.st.process_frame(&mut out48, &up);
+        let inv_scale = 1.0 / scale;
         for i in 0..FRAME_10MS_SAMPLES {
             let avg = (out48[i * 3] + out48[i * 3 + 1] + out48[i * 3 + 2]) / 3.0;
-            buf[i] = avg / 32768.0;
+            buf[i] = avg * inv_scale;
         }
         vad
     }
@@ -55,6 +59,7 @@ pub struct EchoDsp {
     rnn: Option<Rnnoise16k>,
     carry: Vec<u8>,
     ref_hangover: u32,
+    speech_hangover: u32,
     playback_frames: u32,
     barge_streak: u32,
     local_cooldown: u32,
@@ -116,6 +121,7 @@ impl EchoDsp {
             rnn: if use_rnnoise { Some(Rnnoise16k::new()) } else { None },
             carry: Vec::with_capacity(STEREO_FRAME_BYTES * 2),
             ref_hangover: 0,
+            speech_hangover: 0,
             playback_frames: 0,
             barge_streak: 0,
             local_cooldown: 0,
@@ -143,7 +149,8 @@ impl EchoDsp {
             let mut mic_sq = 0.0f64;
             for i in 0..FRAME_10MS_SAMPLES {
                 let b = off + i * 4;
-                let mic_i = i16::from_le_bytes([self.carry[b], self.carry[b + 1]]) as f32;
+                let mic_i = i16::from_le_bytes([self.carry[b], self.carry[b + 1]]) as f32
+                    / RAW_DUPLEX_MIC_SCALE;
                 let ref_i = i16::from_le_bytes([self.carry[b + 2], self.carry[b + 3]]) as f32;
                 mic_sq += (mic_i * mic_i) as f64;
                 ref_sq += (ref_i * ref_i) as f64;
@@ -199,11 +206,16 @@ impl EchoDsp {
                 }
                 g.max(0.5)
             } else {
-                let is_voice = vad_prob >= 0.25 || clean_rms >= 22.0;
+                if vad_prob >= 0.20 || clean_rms >= 14.0 {
+                    self.speech_hangover = 40; // 400 ms hangover preserves soft consonants
+                } else {
+                    self.speech_hangover = self.speech_hangover.saturating_sub(1);
+                }
+                let is_voice = self.speech_hangover > 0;
                 let (target_rms, eff_max) = if is_voice {
                     (2400.0f32, 100.0f32)
                 } else {
-                    (80.0f32, 6.0f32)
+                    (80.0f32, 15.0f32)
                 };
                 let desired = if clean_rms > 1.0 {
                     (target_rms / clean_rms).clamp(0.5, eff_max)
@@ -328,8 +340,8 @@ mod tests {
                 let t = (blk * FRAME_10MS_SAMPLES + i) as f32 / SAMPLE_RATE_HZ as f32;
                 let r = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 8000.0
                     + (2.0 * std::f32::consts::PI * 1000.0 * t).sin() * 4000.0;
-                // Simulate 1-sample acoustic delay + 0.35 gain
-                let m = prev_ref * 0.35;
+                // Simulate 1-sample acoustic delay + 0.35 gain (mic scaled by RAW_DUPLEX_MIC_SCALE)
+                let m = prev_ref * 0.35 * RAW_DUPLEX_MIC_SCALE;
                 prev_ref = r;
                 buf.extend_from_slice(&(m as i16).to_le_bytes());
                 buf.extend_from_slice(&(r as i16).to_le_bytes());
@@ -359,5 +371,28 @@ mod tests {
             last_rms = pcm_rms(&out.pcm_mono);
         }
         assert!(last_rms < 150.0, "quiet room rms too high: {last_rms}");
+    }
+
+    #[test]
+    fn preserves_quiet_speech_without_crushing_gain() {
+        let mut dsp = EchoDsp::new(true);
+        let mut buf = Vec::with_capacity(STEREO_FRAME_BYTES);
+        let mut max_rms = 0.0f32;
+        for blk in 0..80usize {
+            buf.clear();
+            for i in 0..FRAME_10MS_SAMPLES {
+                let t = (blk * FRAME_10MS_SAMPLES + i) as f32 / SAMPLE_RATE_HZ as f32;
+                let f = 220.0 + 180.0 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
+                let s = (2.0 * std::f32::consts::PI * f * t).sin() * 25.0 * RAW_DUPLEX_MIC_SCALE
+                    + (2.0 * std::f32::consts::PI * f * 2.0 * t).sin() * 12.0 * RAW_DUPLEX_MIC_SCALE;
+                buf.extend_from_slice(&(s as i16).to_le_bytes());
+                buf.extend_from_slice(&0i16.to_le_bytes());
+            }
+            let out = dsp.process_stereo_bytes(&buf);
+            if blk >= 20 {
+                max_rms = max_rms.max(pcm_rms(&out.pcm_mono));
+            }
+        }
+        assert!(max_rms >= 800.0, "quiet speech rms crushed: {max_rms}");
     }
 }

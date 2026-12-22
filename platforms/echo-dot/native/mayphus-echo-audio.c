@@ -44,6 +44,8 @@ int cmd_sync_clock(int argc, char **argv);
 #define PLAY_RATE       48000u
 #define PLAY_PERIOD     1024u
 #define PLAY_COUNT      2u
+#define RAW_DUPLEX_MIC_SCALE 2.0f
+#define WAKE_PREROLL_PERIODS 16u /* 16 * 256 = 4096 frames = 256 ms @ 16 kHz */
 
 struct pcm;
 struct mixer;
@@ -1287,7 +1289,7 @@ static int run_capture_loop(struct tinyalsa_api *api, struct pcm *pcm,
                 float ref_raw = extract_s24_3le_f(frame + 7u * 3u);
                 ref_sq += ref_raw * ref_raw;
                 if (raw_duplex) {
-                    raw_stereo[i * 2u] = clamp_i16(mic_raw);
+                    raw_stereo[i * 2u] = clamp_i16(mic_raw * RAW_DUPLEX_MIC_SCALE);
                     raw_stereo[i * 2u + 1u] = clamp_i16(ref_raw);
                 } else {
                     mic_hp[i] = bq_hpf_step(&hpf_mic, mic_raw);
@@ -1311,7 +1313,7 @@ static int run_capture_loop(struct tinyalsa_api *api, struct pcm *pcm,
                 float mic_raw = extract_s24_3le_f(frame + (size_t)ch * 3u);
                 float ref_raw = extract_s24_3le_f(frame + 7u * 3u);
                 if (raw_duplex) {
-                    raw_stereo[i * 2u] = clamp_i16(mic_raw);
+                    raw_stereo[i * 2u] = clamp_i16(mic_raw * RAW_DUPLEX_MIC_SCALE);
                     raw_stereo[i * 2u + 1u] = clamp_i16(ref_raw);
                 } else {
                     mic_hp[i] = bq_hpf_step(&hpf_mic, mic_raw);
@@ -2424,6 +2426,16 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
     struct agc_state agcs[7];
     for (int i = 0; i < 7; i++) agc_init(&agcs[i]);
 
+    const char *raw_env = getenv("MAYPHUS_RAW_DUPLEX");
+    int raw_duplex = (raw_env && (strcmp(raw_env, "1") == 0 || strcmp(raw_env, "true") == 0 || strcmp(raw_env, "yes") == 0));
+    int16_t *preroll_buf = NULL;
+    unsigned int preroll_idx = 0;
+    unsigned int preroll_count = 0;
+    const size_t preroll_period_elems = (size_t)CAPTURE_PERIOD * 2u;
+    if (continue_capture && raw_duplex) {
+        preroll_buf = calloc(WAKE_PREROLL_PERIODS * preroll_period_elems, sizeof(int16_t));
+    }
+
     float beams[NUM_BEAMS][CAPTURE_PERIOD];
     float ch6_buf[CAPTURE_PERIOD];
     int16_t s16_buf[CAPTURE_PERIOD];
@@ -2435,6 +2447,34 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
             fprintf(stderr, "pcm_read wake failed: %s\n", api->pcm_get_error(pcm));
             rc = 1;
             break;
+        }
+        if (preroll_buf) {
+            int16_t *slot = preroll_buf + (size_t)preroll_idx * preroll_period_elems;
+            if (ch == 6) {
+                for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
+                    const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
+                    float sum = 0.0f;
+                    for (unsigned int c = 0; c < 7u; c++) {
+                        sum += extract_s24_3le_f(frame + (size_t)c * 3u) * g_mic_weights[c];
+                    }
+                    float mic_raw = sum / 7.0f;
+                    float ref_raw = extract_s24_3le_f(frame + 7u * 3u);
+                    slot[i * 2u] = clamp_i16(mic_raw * RAW_DUPLEX_MIC_SCALE);
+                    slot[i * 2u + 1u] = clamp_i16(ref_raw);
+                }
+            } else {
+                for (unsigned int i = 0; i < CAPTURE_PERIOD; i++) {
+                    const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
+                    float mic_raw = extract_s24_3le_f(frame + (size_t)ch * 3u);
+                    float ref_raw = extract_s24_3le_f(frame + 7u * 3u);
+                    slot[i * 2u] = clamp_i16(mic_raw * RAW_DUPLEX_MIC_SCALE);
+                    slot[i * 2u + 1u] = clamp_i16(ref_raw);
+                }
+            }
+            preroll_idx = (preroll_idx + 1u) % WAKE_PREROLL_PERIODS;
+            if (preroll_count < WAKE_PREROLL_PERIODS) {
+                preroll_count++;
+            }
         }
         double sum_sq[7];
         memset(sum_sq, 0, sizeof(sum_sq));
@@ -2518,10 +2558,21 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
     }
 
     if (continue_capture && rc == 0 && g_running) {
+        if (preroll_buf && preroll_count > 0) {
+            unsigned int start = (preroll_idx + WAKE_PREROLL_PERIODS - preroll_count) % WAKE_PREROLL_PERIODS;
+            size_t slot_bytes = preroll_period_elems * sizeof(int16_t);
+            for (unsigned int p = 0; p < preroll_count; p++) {
+                const int16_t *slot = preroll_buf + (size_t)((start + p) % WAKE_PREROLL_PERIODS) * preroll_period_elems;
+                if (write_all(STDOUT_FILENO, slot, slot_bytes) < 0) {
+                    break;
+                }
+            }
+        }
         if (mb) mb->active_beam = -1;
         rc = run_capture_loop(api, pcm, frame_bytes, ch, mb, aec, in_buf);
     }
 
+    free(preroll_buf);
     api->pcm_close(pcm);
     free(aec);
     if (multi) {
@@ -2673,14 +2724,20 @@ static void usage(const char *prog) {
             "  %s wake-capture <model.tflite> [cutoff] [window] [channel] # seamless wake->capture on one ALSA handle\n"
             "  %s wake-test <model.tflite> [cutoff] [window]        # test model against S16_LE 16k mono stdin\n"
             "  %s barge-watch <name=path[:cut[:win]]> ...           # watch mono S16_LE 16k stdin for barge keywords\n"
+            "  %s mute                                              # disable speaker amp and mute DAC\n"
             "  %s sync-clock [ntp_host ...]                         # sync UTC clock via SNTP (UDP 123)\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, handle_sig);
-    signal(SIGTERM, handle_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     if (argc < 2) {
         usage(argv[0]);
@@ -2719,6 +2776,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[1], "play") == 0) {
         int vol = (argc >= 3) ? atoi(argv[2]) : -1;
         rc = cmd_play(&api, vol);
+    } else if (strcmp(argv[1], "mute") == 0) {
+        set_speaker_amp(&api, 0);
+        rc = 0;
     } else if (strcmp(argv[1], "tone") == 0) {
         int freq = (argc >= 3) ? atoi(argv[2]) : 660;
         int ms = (argc >= 4) ? atoi(argv[3]) : 150;
