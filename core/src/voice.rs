@@ -211,7 +211,10 @@ impl MediaDuckGuard {
                     duck_timeout,
                 )
                 .await;
-                let data = status.get("result").unwrap_or(&status);
+                let data = status
+                    .get("output")
+                    .or_else(|| status.get("result"))
+                    .unwrap_or(&status);
                 let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
                 let paused = data.get("paused").and_then(|v| v.as_bool()) == Some(true);
                 if playing && !paused {

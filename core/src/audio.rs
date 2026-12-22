@@ -11,7 +11,366 @@ use tokio::sync::Mutex;
 static ACTIVE_AUDIO_PID: Mutex<Option<u32>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_PID: Mutex<Option<u32>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_TITLE: Mutex<Option<String>> = Mutex::const_new(None);
+static ACTIVE_MEDIA_KIND: Mutex<Option<&'static str>> = Mutex::const_new(None);
 static TTS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts"];
+const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "ogg", "opus", "wav", "aac"];
+const DEFAULT_MPV_YTDL_FORMAT: &str =
+    "bestvideo[height<=1080][vcodec^=avc1]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best";
+const MAX_MEDIA_SCAN_DEPTH: usize = 4;
+const MAX_MEDIA_SCAN_FILES: usize = 10_000;
+const MPV_LOG_PATH: &str = "/tmp/mayphus-mpv.log";
+
+pub fn media_dirs() -> Vec<PathBuf> {
+    std::env::var("MAYPHUS_MEDIA_DIRS")
+        .unwrap_or_default()
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+pub fn ytdlp_bin() -> String {
+    std::env::var("MAYPHUS_YTDLP_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "yt-dlp".into())
+}
+
+pub fn mpv_ytdl_format() -> String {
+    std::env::var("MAYPHUS_MPV_YTDL_FORMAT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MPV_YTDL_FORMAT.into())
+}
+
+fn path_ext_lower(path: &str) -> String {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub fn is_audio_file(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    let ext = path_ext_lower(clean);
+    AUDIO_EXTS.contains(&ext.as_str())
+}
+
+pub fn is_video_file(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    let ext = path_ext_lower(clean);
+    VIDEO_EXTS.contains(&ext.as_str())
+}
+
+pub fn is_media_file(path: &str) -> bool {
+    is_video_file(path) || is_audio_file(path)
+}
+
+fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
+}
+
+fn collect_media_files(
+    dir: &std::path::Path,
+    base: &std::path::Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, String, &'static str)>,
+) {
+    if depth > MAX_MEDIA_SCAN_DEPTH || out.len() >= MAX_MEDIA_SCAN_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= MAX_MEDIA_SCAN_FILES {
+            break;
+        }
+        let name = entry.file_name();
+        if is_hidden_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_media_files(&path, base, depth + 1, out);
+        } else if ft.is_file() {
+            let p_str = path.to_string_lossy();
+            let kind = if is_audio_file(&p_str) {
+                "audio"
+            } else if is_video_file(&p_str) {
+                "video"
+            } else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            out.push((path, rel, kind));
+        }
+    }
+}
+
+fn pseudo_random_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (nanos as usize) % len
+}
+
+fn clean_media_title(path: &std::path::Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Media")
+        .replace(['_', '.'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tokenize_media_query(raw: &str) -> Vec<String> {
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn has_episode_marker(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if (bytes[i] == b's' || bytes[i] == b'e') && bytes[i + 1].is_ascii_digit() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn list_media_library_in(dirs: &[PathBuf]) -> Value {
+    let mut collections = Vec::new();
+    for dir in dirs {
+        let category = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media")
+            .to_string();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            if is_hidden_name(&fname) {
+                continue;
+            }
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                subdirs.push((fname.to_string_lossy().to_string(), entry.path()));
+            }
+        }
+        subdirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        for (name, path) in subdirs {
+            let mut files = Vec::new();
+            collect_media_files(&path, &path, 0, &mut files);
+            if !files.is_empty() {
+                collections.push(json!({
+                    "category": category,
+                    "name": name,
+                    "count": files.len(),
+                }));
+            }
+        }
+    }
+    json!({ "ok": true, "collections": collections })
+}
+
+pub fn list_media_library() -> Value {
+    list_media_library_in(&media_dirs())
+}
+
+pub fn search_local_media_in(
+    dirs: &[PathBuf],
+    query: &str,
+) -> Option<(String, String, &'static str)> {
+    if dirs.is_empty() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_media_files(dir, dir, 0, &mut files);
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let norm = query.trim().to_lowercase();
+    let is_generic = matches!(
+        norm.as_str(),
+        "" | "something" | "anything" | "random" | "video" | "show" | "tv" | "cartoon"
+    );
+    if is_generic {
+        let pool: Vec<_> = files.iter().filter(|f| f.2 == "video").collect();
+        let chosen = if !pool.is_empty() {
+            pool[pseudo_random_index(pool.len())]
+        } else {
+            &files[pseudo_random_index(files.len())]
+        };
+        return Some((
+            chosen.0.to_string_lossy().to_string(),
+            clean_media_title(&chosen.0),
+            chosen.2,
+        ));
+    }
+
+    if matches!(norm.as_str(), "music" | "song" | "songs") {
+        let pool: Vec<_> = files.iter().filter(|f| f.2 == "audio").collect();
+        if pool.is_empty() {
+            return None;
+        }
+        let chosen = pool[pseudo_random_index(pool.len())];
+        return Some((
+            chosen.0.to_string_lossy().to_string(),
+            clean_media_title(&chosen.0),
+            chosen.2,
+        ));
+    }
+
+    if matches!(norm.as_str(), "story" | "stories") {
+        let story_pool: Vec<_> = files
+            .iter()
+            .filter(|f| f.0.to_string_lossy().to_lowercase().contains("stories"))
+            .collect();
+        let pool: Vec<_> = if !story_pool.is_empty() {
+            story_pool
+        } else {
+            files.iter().filter(|f| f.2 == "audio").collect()
+        };
+        if pool.is_empty() {
+            return None;
+        }
+        let chosen = pool[pseudo_random_index(pool.len())];
+        return Some((
+            chosen.0.to_string_lossy().to_string(),
+            clean_media_title(&chosen.0),
+            chosen.2,
+        ));
+    }
+
+    let tokens = tokenize_media_query(&norm);
+    if tokens.is_empty() {
+        return None;
+    }
+    let matches: Vec<_> = files
+        .iter()
+        .filter(|(_, rel, _)| {
+            let rel_lower = rel.to_lowercase();
+            tokens.iter().all(|t| rel_lower.contains(t.as_str()))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let chosen = if has_episode_marker(&norm) {
+        matches[0]
+    } else {
+        matches[pseudo_random_index(matches.len())]
+    };
+    Some((
+        chosen.0.to_string_lossy().to_string(),
+        clean_media_title(&chosen.0),
+        chosen.2,
+    ))
+}
+
+pub fn search_local_media(query: &str) -> Option<(String, String, &'static str)> {
+    search_local_media_in(&media_dirs(), query)
+}
+
+fn parse_ytdlp_output_line(line: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = line.trim().split('\t').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let title = parts[0].trim();
+    let id = parts.get(1).map(|s| s.trim()).unwrap_or("");
+    let url = parts
+        .iter()
+        .skip(2)
+        .map(|s| s.trim())
+        .find(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(String::from)
+        .or_else(|| {
+            if !id.is_empty() && id != "NA" {
+                Some(format!("https://www.youtube.com/watch?v={id}"))
+            } else {
+                None
+            }
+        })?;
+    let final_title = if !title.is_empty() && title != "NA" {
+        title.to_string()
+    } else {
+        url.clone()
+    };
+    Some((url, final_title))
+}
+
+async fn resolve_ytdlp_search(query: &str) -> Result<(String, String), String> {
+    let bin = ytdlp_bin();
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "--no-playlist",
+        "--flat-playlist",
+        "--no-warnings",
+        "--print",
+        "%(title)s\t%(id)s\t%(webpage_url)s\t%(url)s",
+        &format!("ytsearch1:{query}"),
+    ])
+    .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| format!("yt-dlp search timed out for '{query}'"))?
+        .map_err(|e| format!("failed to run {bin}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let snippet: String = stderr.trim().chars().take(300).collect();
+        return Err(format!("yt-dlp search failed: {snippet}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(parse_ytdlp_output_line)
+        .ok_or_else(|| format!("no YouTube results found for '{query}'"))
+}
+
+fn is_direct_media_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ytdl://")
+        || lower.starts_with("file://")
+        || std::path::Path::new(trimmed).is_file()
+}
 
 pub fn mpv_socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("MAYPHUS_MPV_SOCKET") {
@@ -204,27 +563,91 @@ pub fn mpv_watch_later_dir() -> PathBuf {
 }
 
 pub async fn play_media_url(url: &str) -> Result<(), String> {
+    play_media_url_with_title(url, None).await
+}
+
+pub async fn play_media_url_with_title(url: &str, title: Option<&str>) -> Result<(), String> {
     stop_local_media().await;
+
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/dev/cec0").exists() {
+        tokio::spawn(async {
+            let _ = tokio::process::Command::new("cec-ctl")
+                .args(["-d", "/dev/cec0", "--to", "0", "--image-view-on"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        });
+    }
+
     let sock = mpv_socket_path();
     let _ = tokio::fs::remove_file(&sock).await;
     let watch_dir = mpv_watch_later_dir();
     let _ = tokio::fs::create_dir_all(&watch_dir).await;
     let ipc_arg = format!("--input-ipc-server={}", sock.display());
     let watch_arg = format!("--watch-later-directory={}", watch_dir.display());
-    let mut child = tokio::process::Command::new("mpv")
-        .args([
-            "--fs",
-            "--no-terminal",
-            "--save-position-on-quit",
-            &watch_arg,
-            &ipc_arg,
-            url,
-        ])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let ytdl_fmt_arg = format!("--ytdl-format={}", mpv_ytdl_format());
+
+    let log_stdio = std::fs::File::create(MPV_LOG_PATH)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+
+    let mut cmd = tokio::process::Command::new("mpv");
+    cmd.args([
+        "--fs",
+        "--no-terminal",
+        "--hwdec=auto-safe",
+        &ytdl_fmt_arg,
+        "--save-position-on-quit",
+        &watch_arg,
+        &ipc_arg,
+    ]);
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("--force-media-title={t}"));
+    }
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log_stdio);
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
+    let media_kind: &'static str = if is_audio_file(url) { "audio" } else { "video" };
+    let display_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(url)
+        .to_string();
+
     *ACTIVE_MEDIA_PID.lock().await = pid;
-    *ACTIVE_MEDIA_TITLE.lock().await = Some(url.to_string());
+    *ACTIVE_MEDIA_TITLE.lock().await = Some(display_title);
+    *ACTIVE_MEDIA_KIND.lock().await = Some(media_kind);
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    if let Ok(Some(status)) = child.try_wait() {
+        let mut guard = ACTIVE_MEDIA_PID.lock().await;
+        if *guard == pid {
+            *guard = None;
+            drop(guard);
+            *ACTIVE_MEDIA_TITLE.lock().await = None;
+            *ACTIVE_MEDIA_KIND.lock().await = None;
+        }
+        if !status.success() {
+            let log_tail = tokio::fs::read_to_string(MPV_LOG_PATH)
+                .await
+                .unwrap_or_default();
+            let chars: Vec<char> = log_tail.trim().chars().collect();
+            let tail: String = if chars.len() > 500 {
+                chars[chars.len() - 500..].iter().collect()
+            } else {
+                chars.into_iter().collect()
+            };
+            return Err(format!("mpv exited immediately ({status}): {tail}"));
+        }
+        return Ok(());
+    }
+
     tokio::spawn(async move {
         let _ = child.wait().await;
         let mut guard = ACTIVE_MEDIA_PID.lock().await;
@@ -232,9 +655,61 @@ pub async fn play_media_url(url: &str) -> Result<(), String> {
             *guard = None;
             drop(guard);
             *ACTIVE_MEDIA_TITLE.lock().await = None;
+            *ACTIVE_MEDIA_KIND.lock().await = None;
         }
     });
     Ok(())
+}
+
+pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> {
+    let raw_url = url.trim();
+    if is_direct_media_url(raw_url) {
+        play_media_url_with_title(raw_url, None).await?;
+        let kind = if is_audio_file(raw_url) {
+            "audio"
+        } else {
+            "video"
+        };
+        return Ok(json!({
+            "ok": true,
+            "playing": raw_url,
+            "title": raw_url,
+            "source": "url",
+            "mediaKind": kind,
+        }));
+    }
+
+    let effective_query = if !query.trim().is_empty() {
+        query.trim()
+    } else {
+        raw_url
+    };
+
+    if let Some((path, title, kind)) = search_local_media(effective_query) {
+        play_media_url_with_title(&path, Some(&title)).await?;
+        return Ok(json!({
+            "ok": true,
+            "playing": path,
+            "title": title,
+            "source": "local",
+            "mediaKind": kind,
+        }));
+    }
+
+    let yt_query = if effective_query.is_empty() {
+        "relaxing 4k nature"
+    } else {
+        effective_query
+    };
+    let (resolved_url, title) = resolve_ytdlp_search(yt_query).await?;
+    play_media_url_with_title(&resolved_url, Some(&title)).await?;
+    Ok(json!({
+        "ok": true,
+        "playing": resolved_url,
+        "title": title,
+        "source": "youtube",
+        "mediaKind": "video",
+    }))
 }
 
 pub async fn stop_local_media() {
@@ -252,6 +727,7 @@ pub async fn stop_local_media() {
             .await;
     }
     *ACTIVE_MEDIA_TITLE.lock().await = None;
+    *ACTIVE_MEDIA_KIND.lock().await = None;
     let _ = tokio::fs::remove_file(mpv_socket_path()).await;
 }
 
@@ -412,9 +888,10 @@ pub async fn mpv_status() -> Value {
         .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(String::from))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback_title);
+    let media_kind = ACTIVE_MEDIA_KIND.lock().await.unwrap_or("video");
     json!({
         "active": true,
-        "mediaKind": "video",
+        "mediaKind": media_kind,
         "title": title,
         "playing": !is_paused,
         "timeSec": time_sec,
@@ -496,5 +973,73 @@ mod tests {
         assert_eq!(remaining, TTS_CACHE_MAX_FILES);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_library_list_search_and_url_detection() {
+        let base = std::env::temp_dir().join(format!("mayphus-media-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let videos = base.join("Videos");
+        let music = base.join("Music");
+        let stories = base.join("Stories");
+        let bluey_s01 = videos.join("Bluey").join("Season 01");
+        let hidden = videos.join(".trash");
+        let raffi = music.join("Raffi");
+        let pooh = stories.join("Winnie the Pooh");
+        for d in [&bluey_s01, &hidden, &raffi, &pooh] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(bluey_s01.join("Bluey.S01E01.Magic.Xylophone.mp4"), b"v").unwrap();
+        std::fs::write(bluey_s01.join("Bluey.S01E02.Hospital.mkv"), b"v").unwrap();
+        std::fs::write(hidden.join("ignored.mp4"), b"v").unwrap();
+        std::fs::write(raffi.join("Baby_Beluga.mp3"), b"a").unwrap();
+        std::fs::write(pooh.join("Chapter01.m4a"), b"a").unwrap();
+
+        let dirs = vec![videos, music, stories];
+        let lib = list_media_library_in(&dirs);
+        assert_eq!(lib["ok"], true);
+        let cols = lib["collections"].as_array().expect("collections");
+        assert_eq!(cols.len(), 3);
+        assert!(cols.iter().any(|c| c["name"] == "Bluey" && c["count"] == 2 && c["category"] == "Videos"));
+        assert!(cols.iter().any(|c| c["name"] == "Raffi" && c["count"] == 1 && c["category"] == "Music"));
+        assert!(cols.iter().any(|c| c["name"] == "Winnie the Pooh" && c["count"] == 1 && c["category"] == "Stories"));
+
+        let (ep_path, ep_title, ep_kind) =
+            search_local_media_in(&dirs, "bluey s01e01").expect("bluey s01e01");
+        assert!(ep_path.ends_with("Bluey.S01E01.Magic.Xylophone.mp4"));
+        assert_eq!(ep_title, "Bluey S01E01 Magic Xylophone");
+        assert_eq!(ep_kind, "video");
+
+        let (song_path, _, song_kind) = search_local_media_in(&dirs, "music").expect("music");
+        assert!(song_path.ends_with("Baby_Beluga.mp3"));
+        assert_eq!(song_kind, "audio");
+
+        let (story_path, _, story_kind) = search_local_media_in(&dirs, "stories").expect("stories");
+        assert!(story_path.ends_with("Chapter01.m4a"));
+        assert_eq!(story_kind, "audio");
+
+        let (_, _, any_kind) = search_local_media_in(&dirs, "something").expect("something");
+        assert_eq!(any_kind, "video");
+
+        assert!(search_local_media_in(&dirs, "nonexistent show xyz").is_none());
+
+        assert!(is_audio_file("/mnt/media/Music/song.mp3"));
+        assert!(is_video_file("/mnt/media/Videos/show.mkv"));
+        assert!(!is_audio_file("/mnt/media/Videos/show.mkv"));
+        assert!(is_direct_media_url("https://www.youtube.com/watch?v=abc"));
+        assert!(is_direct_media_url("http://example.com/v.mp4"));
+        assert!(!is_direct_media_url("Bluey"));
+        assert!(!is_direct_media_url("lofi hip hop"));
+
+        let parsed = parse_ytdlp_output_line("Lofi Girl\tabc123\thttps://www.youtube.com/watch?v=abc123\tNA")
+            .expect("ytdlp parse");
+        assert_eq!(parsed.0, "https://www.youtube.com/watch?v=abc123");
+        assert_eq!(parsed.1, "Lofi Girl");
+
+        let fallback = parse_ytdlp_output_line("Test Video\txyz789\tNA\tNA").expect("id fallback");
+        assert_eq!(fallback.0, "https://www.youtube.com/watch?v=xyz789");
+        assert_eq!(fallback.1, "Test Video");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

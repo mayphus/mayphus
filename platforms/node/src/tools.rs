@@ -2,7 +2,7 @@ use crate::led::{set_led, write_led_ring_frame};
 use mayphus_core::{
     audio::{mpv_control, mpv_status, play_tts_locally_with_client},
     config::NodeConfig,
-    node::{play_media_url, stop_local_audio, stop_local_media, ToolExecutor},
+    node::{list_media_library, play_media_target, stop_local_audio, stop_local_media, ToolExecutor},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -113,7 +113,15 @@ pub fn speaker_tool_decls() -> Vec<Value> {
 
 pub fn media_tool_decls() -> Vec<Value> {
     vec![
-        json!({ "name": "tv_play", "description": "Play a media URL fullscreen via mpv.", "parameters": { "url": { "type": "string" } } }),
+        json!({
+            "name": "tv_play",
+            "description": "Play video, shows, or music fullscreen on the TV (pi-tv) via mpv. Pass either a direct media url OR a search query (searches local TV media library first, then YouTube).",
+            "parameters": {
+                "url": { "type": "string", "description": "Optional direct media URL (http/https/file)" },
+                "query": { "type": "string", "description": "Show, video, or music search query (searches local library first, then YouTube)" }
+            }
+        }),
+        json!({ "name": "tv_library", "description": "List shows, music, and stories available in the local TV media library.", "parameters": {} }),
         json!({ "name": "tv_stop", "description": "Stop fullscreen media playback.", "parameters": {} }),
         json!({ "name": "tv_play_pause", "description": "Toggle play/pause on media playback.", "parameters": {} }),
         json!({ "name": "tv_pause", "description": "Pause media playback.", "parameters": {} }),
@@ -262,9 +270,10 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                     stop_local_audio().await;
                     let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    play_media_url(url).await?;
-                    Ok(json!({ "playing": url }))
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    play_media_target(url, query).await
                 }
+                "tv_library" => Ok(list_media_library()),
                 "tv_stop" => {
                     stop_local_media().await;
                     Ok(json!({ "stopped": true }))

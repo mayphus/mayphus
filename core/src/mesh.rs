@@ -35,7 +35,7 @@ pub fn peer_tool_timeout(tool_name: &str) -> Duration {
         "browser_open" | "browser_snapshot" | "browser_act" | "browser_close" => {
             Duration::from_secs(45)
         }
-        "file_read" | "file_write" => Duration::from_secs(30),
+        "file_read" | "file_write" | "tv_play" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
 }
