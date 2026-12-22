@@ -755,6 +755,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(vec![]),
             tool_executor: None,
+            display_tx: tokio::sync::broadcast::channel(16).0,
         };
         let res = run_reflection_cycle(&state, false).await.expect("reflect");
         assert_eq!(res.get("status").and_then(|v| v.as_str()), Some("disabled"));
@@ -788,6 +789,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(vec![]),
             tool_executor: None,
+            display_tx: tokio::sync::broadcast::channel(16).0,
         };
 
         let evo_id = store

@@ -21,6 +21,7 @@ pub mod store;
 pub mod timers;
 pub mod voice;
 pub mod web;
+pub mod web_ui;
 
 use config::NodeConfig;
 use node::{build_router, run_peer_connectors, spawn_scm_scheduler, AppState, NodeDiagnostics, ToolExecutor};
@@ -90,6 +91,7 @@ pub async fn run_node_with_tools(
         let _ = js.recover_interrupted();
         js
     };
+    let (display_tx, _) = tokio::sync::broadcast::channel(32);
     let state = AppState {
         config: config.clone(),
         store,
@@ -103,6 +105,7 @@ pub async fn run_node_with_tools(
         diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
         local_tools: Arc::new(local_tools),
         tool_executor,
+        display_tx,
     };
 
     let (keep_msgs, keep_eps, keep_bus) = if config.self_evolve {

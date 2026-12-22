@@ -570,6 +570,12 @@ fn pick_display_peer_from_map(peers: &HashMap<String, Value>, preferred: Option<
 }
 
 pub(crate) fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
+    let event = if tool == "tv_clear_card" {
+        json!({ "type": "clear_card" })
+    } else {
+        args.clone()
+    };
+    let _ = state.display_tx.send(event);
     let state = state.clone();
     tokio::spawn(async move {
         let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
@@ -2900,6 +2906,7 @@ mod tests {
             )),
             local_tools: Arc::new(vec![]),
             tool_executor: None,
+            display_tx: tokio::sync::broadcast::channel(16).0,
         };
         let res = execute_live_tool(&state, &[], &HashMap::new(), "scm_read", &json!({})).await;
         assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
@@ -2937,6 +2944,7 @@ mod tests {
             )),
             local_tools: Arc::new(vec![]),
             tool_executor: None,
+            display_tx: tokio::sync::broadcast::channel(16).0,
         };
         // Register peer tools including voice:false internal/dev tools and ensure only voice-eligible ones appear.
         state.peers.write().await.insert(

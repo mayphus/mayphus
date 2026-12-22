@@ -214,7 +214,18 @@ pub struct MediaControlRequest {
 
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
+        .route("/", get(crate::web_ui::handle_index))
         .route("/health", get(handle_health))
+        .route("/api/display/events", get(crate::web_ui::handle_display_events))
+        .route("/api/display/card", post(crate::web_ui::handle_display_push))
+        .route(
+            "/api/config",
+            get(crate::web_ui::handle_config_get).post(crate::web_ui::handle_config_save),
+        )
+        .route(
+            "/api/mcp/config",
+            get(crate::web_ui::handle_mcp_config_get).post(crate::web_ui::handle_mcp_config_save),
+        )
         .route("/api/auth/enroll", post(handle_enroll))
         .route("/api/auth/status", get(handle_auth_status))
         .route("/api/rules", get(handle_rules))
@@ -1119,6 +1130,11 @@ async fn handle_a2ui_action(
         return unauthorized_response();
     }
     let res = crate::a2ui::execute_a2ui_action(&state, &req.name, &req.context).await;
+    if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
+        spawn_display_forward(&state, "tv_clear_card", json!({}));
+    } else if let Some(card) = res.get("card").cloned() {
+        spawn_display_forward(&state, "tv_show_card", card);
+    }
     let status = if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         StatusCode::OK
     } else {

@@ -25,7 +25,7 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio_tungstenite::tungstenite::Message as TgMessage;
 
 pub type ToolExecutor = Arc<
@@ -69,6 +69,7 @@ pub struct AppState {
     pub diagnostics: Arc<RwLock<NodeDiagnostics>>,
     pub local_tools: Arc<Vec<Value>>,
     pub tool_executor: Option<ToolExecutor>,
+    pub display_tx: broadcast::Sender<Value>,
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -282,6 +283,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(vec![]),
             tool_executor: None,
+            display_tx: broadcast::channel(16).0,
         };
         let empty = HeaderMap::new();
         assert!(is_authorized(&state, &empty));
