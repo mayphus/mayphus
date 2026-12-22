@@ -884,13 +884,7 @@ async fn announce_job_completion(state: &crate::node::AppState, title: &str, sta
     crate::voice::spawn_display_forward(
         state,
         "tv_show_card",
-        serde_json::json!({
-            "kind": "job",
-            "state": "calm",
-            "title": "Job Complete",
-            "body": text,
-            "ttlSecs": 12
-        }),
+        crate::a2ui::build_notice_surface("job", "JOB COMPLETE", title, status, "#30D158", 12),
     );
     let gate = crate::node::check_node_gate(state, "speaker", "normal").await;
     if !gate.allowed {

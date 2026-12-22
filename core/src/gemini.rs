@@ -100,25 +100,6 @@ pub fn build_gemini_live_setup(
     voice: &str,
     instructions: &str,
     tools: &[Value],
-) -> Value {
-    build_gemini_live_setup_with_resumption(model, voice, instructions, tools, None)
-}
-
-pub fn build_gemini_live_setup_with_resumption(
-    model: &str,
-    voice: &str,
-    instructions: &str,
-    tools: &[Value],
-    resumption_handle: Option<&str>,
-) -> Value {
-    build_gemini_live_setup_ex(model, voice, instructions, tools, resumption_handle, false)
-}
-
-pub fn build_gemini_live_setup_ex(
-    model: &str,
-    voice: &str,
-    instructions: &str,
-    tools: &[Value],
     resumption_handle: Option<&str>,
     enable_google_search: bool,
 ) -> Value {
@@ -668,7 +649,7 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + 480);
 
-        let setup = build_gemini_live_setup("gemini-live-1", "Charon", "Be concise.", &[]);
+        let setup = build_gemini_live_setup("gemini-live-1", "Charon", "Be concise.", &[], None, false);
         assert_eq!(setup["setup"]["model"], "models/gemini-live-1");
         assert_eq!(setup["setup"]["sessionResumption"], json!({}));
         assert_eq!(
@@ -684,12 +665,13 @@ mod tests {
             "Charon"
         );
 
-        let resumed = build_gemini_live_setup_with_resumption(
+        let resumed = build_gemini_live_setup(
             "gemini-live-1",
             "Charon",
             "Be concise.",
             &[],
             Some("tok-123"),
+            false,
         );
         assert_eq!(resumed["setup"]["sessionResumption"]["handle"], "tok-123");
     }
@@ -775,9 +757,9 @@ Unprefixed note to ignore
     }
 
     #[test]
-    fn build_gemini_live_setup_ex_combines_google_search_and_functions() {
+    fn build_gemini_live_setup_combines_google_search_and_functions() {
         let fns = vec![json!({ "name": "timer_set" })];
-        let with_search = build_gemini_live_setup_ex(
+        let with_search = build_gemini_live_setup(
             "gemini-live-1",
             "Aoede",
             "Be concise.",
@@ -790,12 +772,13 @@ Unprefixed note to ignore
         assert_eq!(tools[0], json!({ "googleSearch": {} }));
         assert_eq!(tools[1]["functionDeclarations"], json!(fns));
 
-        let without_search = build_gemini_live_setup_with_resumption(
+        let without_search = build_gemini_live_setup(
             "gemini-live-1",
             "Aoede",
             "Be concise.",
             &fns,
             Some("tok-1"),
+            false,
         );
         let tools2 = without_search["setup"]["tools"].as_array().unwrap();
         assert_eq!(tools2.len(), 1);

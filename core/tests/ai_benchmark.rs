@@ -3,7 +3,7 @@ use mayphus_core::audio::natural_cmp;
 use mayphus_core::devices::{
     ha_get_states, invalidate_ha_state_cache, seed_ha_state_cache, update_ha_state_cache,
 };
-use mayphus_core::gemini::build_gemini_live_setup_ex;
+use mayphus_core::gemini::build_gemini_live_setup;
 use mayphus_core::rsi::{evaluate_scm_candidate, ProposalLayer};
 use mayphus_core::scm::{
     check_output_gate, default_scm_source, match_reflex, merge_scm_three_way, parse_program,
@@ -20,7 +20,7 @@ use mayphus_core::voice::{
     should_suppress_tv_duck_restore_reflex, should_suppress_tv_duck_restore_tool,
     voice_mode_directive,
 };
-use mayphus_core::web::{parse_duckduckgo_results, validate_public_http_url};
+use mayphus_core::web::validate_public_http_url;
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,7 +39,7 @@ fn now_ms() -> i64 {
 }
 
 #[test]
-fn bench_01_weather_card_a2ui_and_fallback_fields() {
+fn bench_01_weather_card_pure_a2ui() {
     let res = json!({
         "ok": true,
         "result": {
@@ -56,36 +56,35 @@ fn bench_01_weather_card_a2ui_and_fallback_fields() {
     assert_eq!(card["type"], "show_card");
     assert_eq!(card["kind"], "weather");
     assert_eq!(card["a2ui"]["version"], "0.8");
-    assert!(card["title"].as_str().unwrap().contains("18°"));
-    assert!(card["body"].as_str().unwrap().contains("Hangzhou & West Lake"));
-    assert!(card["items"].as_array().unwrap().iter().any(|v| v == "Rain 70%"));
+    assert!(card.get("title").is_none());
+    assert!(card.get("svg").is_none());
+    let comps = card["a2ui"]["components"].as_array().unwrap();
+    assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "18°"));
+    assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"]["Text"]["text"].as_str().unwrap().contains("Hangzhou & West Lake")));
+    assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "Rain 70%"));
 }
 
 #[test]
-fn bench_02_web_search_card_a2ui_ddg_parse_and_ssrf_guard() {
-    let html = r#"
-    <div class="result">
-      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fnews&amp;rut=1">Breaking &amp; Live Update</a>
-      <a class="result__snippet">Key numbers &lt;confirmed&gt; today.</a>
-    </div>"#;
-    let parsed = parse_duckduckgo_results(html, 5);
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0]["url"], "https://example.com/news");
-
-    let card = build_tool_card(
-        "web_search",
-        &json!({
-            "ok": true,
-            "query": "今天杭州亚运会新闻 & 动态",
-            "answer": "Hangzhou announced new transit lines opening next quarter with expanded night service.",
-            "results": parsed
-        }),
+fn bench_02_grounding_a2ui_and_ssrf_guard() {
+    let grounding = json!({
+        "webSearchQueries": ["今天杭州亚运会新闻 & 动态"],
+        "groundingChunks": [
+            { "web": { "title": "Example News", "uri": "https://www.example.com/news" } }
+        ]
+    });
+    let card = build_search_surface_from_grounding(
+        "fallback",
+        "Hangzhou announced new transit lines opening next quarter with expanded night service.",
+        &grounding,
     )
     .expect("search card");
     assert_eq!(card["kind"], "search");
-    assert_eq!(card["title"], "今天杭州亚运会新闻 & 动态");
     assert_eq!(card["a2ui"]["version"], "0.8");
-    assert!(card["items"].as_array().unwrap().iter().any(|v| v == "example.com"));
+    assert!(card.get("title").is_none());
+    assert!(card.get("svg").is_none());
+    let comps = card["a2ui"]["components"].as_array().unwrap();
+    assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "今天杭州亚运会新闻 & 动态"));
+    assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "example.com"));
 
     assert!(validate_public_http_url("http://127.0.0.1:9123/health", false).is_err());
     assert!(validate_public_http_url("http://192.168.1.5/admin", false).is_err());
@@ -104,13 +103,11 @@ fn bench_03_timer_set_countdown_card_and_fire_lifecycle() {
 
     let card = build_timer_card(&rec, now, 28_800, false);
     assert_eq!(card["kind"], "timer");
-    assert_eq!(card["body"], "Brew Tea");
+    assert!(card.get("title").is_none());
     assert_eq!(card["a2ui"]["version"], "0.8");
-    assert!(card["a2ui"]["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["component"]["Button"]["action"]["name"] == "timer_cancel"));
+    let comps = card["a2ui"]["components"].as_array().unwrap();
+    assert!(comps.iter().any(|c| c["id"] == "label" && c["component"]["Text"]["text"] == "Brew Tea"));
+    assert!(comps.iter().any(|c| c["component"]["Button"]["action"]["name"] == "timer_cancel"));
 
     assert!(store.due_timers(now).unwrap().is_empty());
     assert_eq!(store.due_timers(fire_at + 1).unwrap().len(), 1);
@@ -334,7 +331,7 @@ fn bench_15_scm_three_way_merge_offline_edits_and_deletions() {
 
 #[test]
 fn bench_16_native_google_search_and_grounding_a2ui_card() {
-    let setup = build_gemini_live_setup_ex(
+    let setup = build_gemini_live_setup(
         "gemini-live-1",
         "Aoede",
         "Be warm and concise.",
@@ -355,9 +352,11 @@ fn bench_16_native_google_search_and_grounding_a2ui_card() {
     let card = build_search_surface_from_grounding("weather", "Sunny and cool.", &grounding)
         .expect("grounding card");
     assert_eq!(card["kind"], "search");
-    assert_eq!(card["title"], "hangzhou weather weekend");
-    assert_eq!(card["items"], json!(["weather.com"]));
     assert_eq!(card["a2ui"]["version"], "0.8");
+    assert!(card.get("title").is_none());
+    let comps = card["a2ui"]["components"].as_array().unwrap();
+    assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "hangzhou weather weekend"));
+    assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "weather.com"));
 }
 
 #[test]
@@ -371,7 +370,7 @@ fn bench_17_standalone_profile_gates_google_search() {
     assert!(old_man_prog.tool_allowed("timer_set"));
 
     let allow_flag = |prog: &mayphus_core::scm::ScmProgram| prog.tool_allowed("web_search");
-    let setup = build_gemini_live_setup_ex(
+    let setup = build_gemini_live_setup(
         "gemini-live-1",
         "Aoede",
         "Hi",

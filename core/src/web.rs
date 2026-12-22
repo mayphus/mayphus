@@ -344,111 +344,6 @@ pub async fn web_fetch(
     }))
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn from_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(10 + b - b'a'),
-        b'A'..=b'F' => Some(10 + b - b'A'),
-        _ => None,
-    }
-}
-
-fn unwrap_ddg_href(href: &str) -> String {
-    let decoded_entities = decode_html_entities(href.trim());
-    if let Some(pos) = decoded_entities.find("uddg=") {
-        let val = &decoded_entities[pos + 5..];
-        let end = val.find('&').unwrap_or(val.len());
-        return percent_decode(&val[..end]);
-    }
-    if decoded_entities.starts_with("//") {
-        return format!("https:{decoded_entities}");
-    }
-    decoded_entities
-}
-
-pub fn parse_duckduckgo_results(html: &str, max_results: usize) -> Vec<Value> {
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pos = 0;
-
-    while pos < html.len() && results.len() < max_results {
-        let Some(rel_anchor) = html[pos..].find("class=\"result__a\"") else {
-            break;
-        };
-        let marker = pos + rel_anchor;
-        let tag_start = html[..marker].rfind("<a").unwrap_or(marker);
-        let Some(rel_tag_end) = html[marker..].find('>') else {
-            break;
-        };
-        let tag_end = marker + rel_tag_end;
-        let open_tag = &html[tag_start..=tag_end];
-        let Some(rel_close) = html[tag_end + 1..].find("</a>") else {
-            break;
-        };
-        let close_pos = tag_end + 1 + rel_close;
-        let raw_title = &html[tag_end + 1..close_pos];
-        let (_, title) = extract_readable_html(raw_title);
-        let href = open_tag
-            .find("href=\"")
-            .and_then(|i| {
-                let s = &open_tag[i + 6..];
-                s.find('"').map(|e| unwrap_ddg_href(&s[..e]))
-            })
-            .unwrap_or_default();
-
-        // Look ahead for snippet before the next result__a marker
-        let next_anchor = html[close_pos + 4..]
-            .find("class=\"result__a\"")
-            .map(|n| close_pos + 4 + n)
-            .unwrap_or(html.len());
-        let chunk = &html[close_pos + 4..next_anchor];
-        let snippet = chunk
-            .find("class=\"result__snippet\"")
-            .and_then(|i| {
-                let rest = &chunk[i..];
-                let gt = rest.find('>')?;
-                let inner = &rest[gt + 1..];
-                let end = inner.find("</a>").or_else(|| inner.find("</div>")).unwrap_or(inner.len());
-                Some(extract_readable_html(&inner[..end]).1)
-            })
-            .unwrap_or_default();
-
-        pos = close_pos + 4;
-        if href.is_empty() || title.is_empty() || !seen.insert(href.clone()) {
-            continue;
-        }
-        results.push(json!({
-            "title": title,
-            "url": href,
-            "snippet": snippet
-        }));
-    }
-
-    results
-}
-
 async fn search_gemini_grounded(
     client: &reqwest::Client,
     api_key: &str,
@@ -542,46 +437,18 @@ pub async fn web_search(
     }
     let started = std::time::Instant::now();
 
-    if !gemini_api_key.trim().is_empty() {
-        if let Ok(mut grounded) =
-            search_gemini_grounded(client, gemini_api_key, gemini_model, q, limit).await
-        {
-            let elapsed = started.elapsed().as_millis() as u64;
-            if let Some(obj) = grounded.as_object_mut() {
-                obj.insert("latencyMs".into(), json!(elapsed));
-                obj.insert("cached".into(), json!(false));
-            }
-            search_cache_put(cache_key, grounded.clone());
-            return Ok(grounded);
-        }
+    if gemini_api_key.trim().is_empty() {
+        return Err("GEMINI_API_KEY is required for web_search".into());
     }
-
-    let res = client
-        .get("https://html.duckduckgo.com/html/")
-        .query(&[("q", q)])
-        .header("User-Agent", USER_AGENT)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|e| format!("duckduckgo search failed: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("duckduckgo HTTP {}", res.status()));
-    }
-    let html = res.text().await.map_err(|e| e.to_string())?;
-    let results = parse_duckduckgo_results(&html, limit);
+    let mut grounded =
+        search_gemini_grounded(client, gemini_api_key, gemini_model, q, limit).await?;
     let elapsed = started.elapsed().as_millis() as u64;
-    let payload = json!({
-        "ok": true,
-        "source": "duckduckgo",
-        "query": q,
-        "results": results,
-        "latencyMs": elapsed,
-        "cached": false
-    });
-    if !results.is_empty() {
-        search_cache_put(cache_key, payload.clone());
+    if let Some(obj) = grounded.as_object_mut() {
+        obj.insert("latencyMs".into(), json!(elapsed));
+        obj.insert("cached".into(), json!(false));
     }
-    Ok(payload)
+    search_cache_put(cache_key, grounded.clone());
+    Ok(grounded)
 }
 
 #[cfg(test)]
@@ -621,25 +488,6 @@ mod tests {
         assert!(!text.contains("alert"));
         assert!(!text.contains("color:red"));
         assert!(!text.contains("secret comment"));
-    }
-
-    #[test]
-    fn parses_duckduckgo_html_results() {
-        let sample = r#"
-        <div class="result">
-          <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&amp;rut=abc">Example <b>Docs</b></a>
-          <a class="result__snippet">Read the &amp; complete guide.</a>
-        </div>
-        <div class="result">
-          <a rel="nofollow" class="result__a" href="https://rust-lang.org">Rust Lang</a>
-          <a class="result__snippet">Fast and reliable.</a>
-        </div>"#;
-        let res = parse_duckduckgo_results(sample, 5);
-        assert_eq!(res.len(), 2);
-        assert_eq!(res[0]["title"], "Example Docs");
-        assert_eq!(res[0]["url"], "https://example.com/docs");
-        assert_eq!(res[0]["snippet"], "Read the & complete guide.");
-        assert_eq!(res[1]["url"], "https://rust-lang.org");
     }
 
     #[test]

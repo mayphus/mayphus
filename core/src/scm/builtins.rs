@@ -192,13 +192,14 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
                 if !decision.allowed {
                     if decision.redirect.as_deref() == Some("ui_mosaic") {
                         if let Some(ref caller) = ctx.peer_caller {
-                            let card = json!({
-                                "kind": "notice",
-                                "state": "calm",
-                                "title": "Mayphus",
-                                "body": text,
-                                "ttlSecs": 15
-                            });
+                            let card = crate::a2ui::build_notice_surface(
+                                "notice",
+                                "MAYPHUS",
+                                "Mayphus",
+                                &text,
+                                "#4E8FD9",
+                                15,
+                            );
                             let _ = caller(None, "tv_show_card".into(), card).await;
                         }
                     }
@@ -335,7 +336,14 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
         "web-search" => {
             let query = args.first().map(Val::as_str).unwrap_or_default();
             let max_results = args.get(1).map(|v| v.as_num() as usize).unwrap_or(5);
-            let res = crate::web::web_search(&ctx.http, "", "", &query, max_results).await?;
+            let res = crate::web::web_search(
+                &ctx.http,
+                &ctx.gemini_api_key,
+                &ctx.gemini_memory_model,
+                &query,
+                max_results,
+            )
+            .await?;
             Ok(Val::Str(res.to_string()))
         }
         "http-post" => {

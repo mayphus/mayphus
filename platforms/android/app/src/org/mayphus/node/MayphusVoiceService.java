@@ -622,13 +622,12 @@ public final class MayphusVoiceService extends Service {
                     new JSONObject().put("percent", new JSONObject().put("type", "number"))));
             tools.put(makeTool(
                     "mi8_show_card",
-                    "Show an ephemeral minimal card on Mi 8's screen for Android interaction only (auto-dismisses to pure black).",
-                    new String[]{"title"},
+                    "Show an ephemeral pure A2UI v0.8 surface on Mi 8's #000000 screen (auto-dismisses unless sticky).",
+                    new String[]{"a2ui"},
                     new JSONObject()
                             .put("kind", new JSONObject().put("type", "string"))
-                            .put("title", new JSONObject().put("type", "string"))
-                            .put("body", new JSONObject().put("type", "string"))
-                            .put("items", new JSONObject().put("type", "array").put("items", new JSONObject().put("type", "string")))
+                            .put("a2ui", new JSONObject().put("type", "object"))
+                            .put("sticky", new JSONObject().put("type", "boolean"))
                             .put("ttlSecs", new JSONObject().put("type", "number"))));
             tools.put(makeTool(
                     "mi8_clear_card",

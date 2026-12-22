@@ -198,10 +198,6 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
     Some(json!({
         "type": "show_card",
         "kind": "weather",
-        "title": format!("{big_temp}  {location}"),
-        "body": subtitle,
-        "items": metrics,
-        "urgency": "normal",
         "sticky": false,
         "ttlSecs": 25,
         "a2ui": a2ui_surface(accent, "root", components)
@@ -297,10 +293,6 @@ pub fn build_timer_surface(
         "kind": "timer",
         "timerId": rec.id,
         "fired": fired,
-        "title": headline,
-        "body": rec.label,
-        "items": [meta],
-        "urgency": if fired { "urgent" } else { "normal" },
         "sticky": false,
         "ttlSecs": if fired { 45 } else { 25 },
         "a2ui": a2ui_surface(accent, "root", components)
@@ -368,54 +360,13 @@ pub fn build_search_surface(
     }
     components.push(comp_column("inner", inner_children, "md"));
 
-    let fallback_title = if !q.is_empty() { q } else { "Search" };
     Some(json!({
         "type": "show_card",
         "kind": "search",
-        "title": fallback_title,
-        "body": a,
-        "items": source_labels,
-        "urgency": "normal",
         "sticky": false,
         "ttlSecs": 25,
         "a2ui": a2ui_surface(accent, "root", components)
     }))
-}
-
-pub fn build_search_card_from_result(res: &Value) -> Option<Value> {
-    let data = res.get("result").unwrap_or(res);
-    let query = data.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let mut body_text = data
-        .get("answer")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let results = data
-        .get("results")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if body_text.is_empty() {
-        if let Some(first) = results.first() {
-            let t = first.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let s = first.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-            body_text = if !s.is_empty() {
-                format!("{t} — {s}")
-            } else {
-                t.to_string()
-            };
-        }
-    }
-    let sources: Vec<(String, String)> = results
-        .iter()
-        .map(|r| {
-            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            (title, url)
-        })
-        .collect();
-    build_search_surface(query, &body_text, &sources)
 }
 
 pub fn build_search_surface_from_grounding(
@@ -494,12 +445,38 @@ pub fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool
     json!({
         "type": "show_card",
         "kind": "nav",
-        "title": title,
-        "body": body,
-        "items": items,
-        "urgency": "normal",
         "sticky": active,
         "ttlSecs": if active { 0 } else { 10 },
+        "a2ui": a2ui_surface(accent, "root", components)
+    })
+}
+
+pub fn build_notice_surface(
+    kind: &str,
+    badge: &str,
+    title: &str,
+    body: &str,
+    accent: &str,
+    ttl_secs: u64,
+) -> Value {
+    let mut components = vec![
+        comp_column("root", vec!["card"], "md"),
+        comp_card("card", "inner", accent),
+        comp_badge("badge", badge, accent),
+        comp_text("title", title, "h1", Some("#FFFFFF")),
+    ];
+    let mut inner_children = vec!["badge", "title"];
+    if !body.trim().is_empty() {
+        components.push(comp_text("body", body, "body", Some("#D1D5DB")));
+        inner_children.push("body");
+    }
+    components.push(comp_column("inner", inner_children, "md"));
+
+    json!({
+        "type": "show_card",
+        "kind": kind,
+        "sticky": false,
+        "ttlSecs": ttl_secs,
         "a2ui": a2ui_surface(accent, "root", components)
     })
 }
@@ -596,7 +573,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_weather_a2ui_with_fallback_fields() {
+    fn builds_weather_a2ui_pure_surface() {
         let res = json!({
             "ok": true,
             "result": {
@@ -613,11 +590,14 @@ mod tests {
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "weather");
         assert_eq!(card["a2ui"]["version"], "0.8");
-        assert!(card["title"].as_str().unwrap().contains("18°"));
-        assert!(card["body"].as_str().unwrap().contains("Hangzhou & West Lake"));
-        assert!(card["items"].as_array().unwrap().iter().any(|v| v == "Rain 70%"));
+        assert!(card.get("title").is_none());
+        assert!(card.get("body").is_none());
+        assert!(card.get("items").is_none());
+        assert!(card.get("svg").is_none());
         let comps = card["a2ui"]["components"].as_array().unwrap();
         assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "18°"));
+        assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"]["Text"]["text"].as_str().unwrap().contains("Hangzhou & West Lake")));
+        assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "Rain 70%"));
     }
 
     #[test]
@@ -635,7 +615,9 @@ mod tests {
         };
         let fired = build_timer_surface(&rec, 1_700_000_600_000, 28_800, true);
         assert_eq!(fired["timerId"], "t-1");
-        assert_eq!(fired["urgency"], "urgent");
+        assert_eq!(fired["fired"], true);
+        assert!(fired.get("title").is_none());
+        assert!(fired.get("svg").is_none());
         let comps = fired["a2ui"]["components"].as_array().unwrap();
         assert!(comps
             .iter()
@@ -664,9 +646,22 @@ mod tests {
         let card = build_search_surface_from_grounding("fallback", "Latest release shipped.", &grounding)
             .expect("grounding card");
         assert_eq!(card["kind"], "search");
-        assert_eq!(card["title"], "rust 2026 release");
-        assert_eq!(card["items"], json!(["rust-lang.org", "lwn.net"]));
         assert_eq!(card["a2ui"]["version"], "0.8");
+        assert!(card.get("title").is_none());
+        assert!(card.get("items").is_none());
+        let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "rust 2026 release"));
+        assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "rust-lang.org"));
+        assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "lwn.net"));
+    }
+
+    #[test]
+    fn builds_notice_a2ui_surface() {
+        let card = build_notice_surface("job", "JOB COMPLETE", "Deploy", "ok", "#30D158", 12);
+        assert_eq!(card["kind"], "job");
+        assert_eq!(card["ttlSecs"], 12);
+        assert!(card.get("title").is_none());
+        assert_eq!(card["a2ui"]["styles"]["primaryColor"], "#30D158");
     }
 
     #[test]

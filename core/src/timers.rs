@@ -331,9 +331,11 @@ mod tests {
         let card = build_timer_card(&rec, 1_700_000_000_000, 28_800, false);
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "timer");
-        assert_eq!(card["title"], "10:00");
-        assert_eq!(card["body"], "Tea & Toast");
+        assert!(card.get("title").is_none());
         assert_eq!(card["a2ui"]["version"], "0.8");
         assert_eq!(card["a2ui"]["styles"]["primaryColor"], "#FF9F0A");
+        let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(comps.iter().any(|c| c["id"] == "headline" && c["component"]["Text"]["text"] == "10:00"));
+        assert!(comps.iter().any(|c| c["id"] == "label" && c["component"]["Text"]["text"] == "Tea & Toast"));
     }
 }

@@ -5,16 +5,11 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -24,13 +19,6 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
-import android.widget.LinearLayout;
-import android.widget.TextView;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class BlackHomeActivity extends Activity {
@@ -101,15 +89,7 @@ public final class BlackHomeActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable hideCardRunnable = this::hideCard;
 
-    private FrameLayout root;
-    private LinearLayout cardView;
-    private ImageView imageView;
-    private WebView svgView;
-    private TextView captionView;
-    private TextView titleView;
-    private TextView bodyView;
-    private LinearLayout itemsView;
-    private int imageRequestSeq = 0;
+    private WebView a2uiView;
 
     private final BroadcastReceiver cardReceiver = new BroadcastReceiver() {
         @Override
@@ -130,34 +110,26 @@ public final class BlackHomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        root = new FrameLayout(this);
+        FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         root.setOnClickListener(v -> hideCard());
 
-        imageView = new ImageView(this);
-        imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        imageView.setBackgroundColor(Color.BLACK);
-        imageView.setVisibility(View.GONE);
-        root.addView(imageView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
-
-        svgView = new WebView(this);
-        svgView.setBackgroundColor(Color.BLACK);
-        svgView.setVerticalScrollBarEnabled(false);
-        svgView.setHorizontalScrollBarEnabled(false);
-        WebSettings ws = svgView.getSettings();
-        ws.setJavaScriptEnabled(false);
+        a2uiView = new WebView(this);
+        a2uiView.setBackgroundColor(Color.BLACK);
+        a2uiView.setVerticalScrollBarEnabled(false);
+        a2uiView.setHorizontalScrollBarEnabled(false);
+        WebSettings ws = a2uiView.getSettings();
+        ws.setJavaScriptEnabled(true);
         ws.setAllowFileAccess(false);
         ws.setAllowContentAccess(false);
         ws.setDomStorageEnabled(false);
-        svgView.setWebViewClient(new WebViewClient() {
+        a2uiView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return true;
             }
         });
-        svgView.addJavascriptInterface(new Object() {
+        a2uiView.addJavascriptInterface(new Object() {
             @JavascriptInterface
             public void onAction(String actionJson) {
                 if (actionJson == null || actionJson.trim().isEmpty()) return;
@@ -175,35 +147,10 @@ public final class BlackHomeActivity extends Activity {
                 }
             }
         }, "MayphusA2UI");
-        svgView.setClickable(false);
-        svgView.setFocusable(false);
-        svgView.setVisibility(View.GONE);
-        root.addView(svgView, new FrameLayout.LayoutParams(
+        a2uiView.setVisibility(View.GONE);
+        root.addView(a2uiView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
-
-        captionView = new TextView(this);
-        captionView.setTextColor(Color.parseColor("#F5F5F5"));
-        captionView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        captionView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-        captionView.setVisibility(View.GONE);
-        FrameLayout.LayoutParams capLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.START);
-        capLp.setMargins(dp(24), dp(24), dp(24), dp(36));
-        root.addView(captionView, capLp);
-
-        cardView = buildCardView();
-        cardView.setVisibility(View.GONE);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL | Gravity.START);
-        int marginH = dp(24);
-        int marginV = dp(32);
-        lp.setMargins(marginH, marginV, marginH, marginV);
-        root.addView(cardView, lp);
 
         setContentView(root);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -226,8 +173,7 @@ public final class BlackHomeActivity extends Activity {
 
     private void handleCardIntent(Intent intent) {
         if (intent == null) return;
-        String action = intent.getAction();
-        if (ACTION_CLEAR_CARD.equals(action)) {
+        if (ACTION_CLEAR_CARD.equals(intent.getAction())) {
             hideCard();
         } else {
             String raw = intent.getStringExtra(EXTRA_CARD_JSON);
@@ -254,45 +200,13 @@ public final class BlackHomeActivity extends Activity {
         super.onDestroy();
     }
 
-    private LinearLayout buildCardView() {
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setGravity(Gravity.START);
-
-        titleView = new TextView(this);
-        titleView.setTextColor(Color.WHITE);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
-        titleView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        titleView.setLineSpacing(dp(2), 1.0f);
-        column.addView(titleView);
-
-        bodyView = new TextView(this);
-        bodyView.setTextColor(Color.parseColor("#C8C8C8"));
-        bodyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        bodyView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-        bodyView.setLineSpacing(dp(6), 1.0f);
-        bodyView.setPadding(0, dp(20), 0, 0);
-        column.addView(bodyView);
-
-        itemsView = new LinearLayout(this);
-        itemsView.setOrientation(LinearLayout.VERTICAL);
-        itemsView.setPadding(0, dp(24), 0, 0);
-        column.addView(itemsView);
-
-        return column;
-    }
-
     private void showCardJson(String raw) {
         try {
             JSONObject obj = new JSONObject(raw);
-            String kind = obj.optString("kind", "").trim();
-            String title = obj.optString("title", "").trim();
-            String body = obj.optString("body", "").trim();
-            String svg = obj.optString("svg", "").trim();
-            String image = obj.optString("image", "").trim();
-            if (image.isEmpty()) image = obj.optString("imageUrl", "").trim();
-            if (image.isEmpty()) image = obj.optString("image_url", "").trim();
-            JSONArray items = obj.optJSONArray("items");
+            JSONObject a2ui = obj.optJSONObject("a2ui");
+            if (a2ui == null) {
+                return;
+            }
             boolean sticky = obj.optBoolean("sticky", false);
             int ttlSecs = obj.optInt("ttlSecs", 15);
             if (!sticky) {
@@ -300,98 +214,23 @@ public final class BlackHomeActivity extends Activity {
                 if (ttlSecs > 120) ttlSecs = 120;
             }
 
-            // Reset layers — strictly one visual content at a time
-            imageRequestSeq++;
-            cardView.setVisibility(View.GONE);
-            imageView.setVisibility(View.GONE);
-            svgView.setVisibility(View.GONE);
-            captionView.setVisibility(View.GONE);
-
-            JSONObject a2ui = obj.optJSONObject("a2ui");
-            if (a2ui != null) {
-                final String a2uiJson = a2ui.toString();
-                svgView.getSettings().setJavaScriptEnabled(true);
-                svgView.setClickable(true);
-                svgView.setFocusable(true);
-                svgView.setWebViewClient(new WebViewClient() {
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                        return true;
-                    }
-
-                    @Override
-                    public void onPageFinished(WebView view, String url) {
-                        String safeArg = JSONObject.quote(a2uiJson);
-                        view.evaluateJavascript(
-                                "try{renderA2UI(JSON.parse(" + safeArg + "));}catch(e){}",
-                                null);
-                    }
-                });
-                svgView.loadDataWithBaseURL(null, A2UI_RENDERER_HTML, "text/html", "UTF-8", null);
-                svgView.setVisibility(View.VISIBLE);
-            } else if (!svg.isEmpty()) {
-                svgView.getSettings().setJavaScriptEnabled(false);
-                svgView.setClickable(false);
-                svgView.setFocusable(false);
-                svgView.setWebViewClient(new WebViewClient() {
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                        return true;
-                    }
-                });
-                String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                        + "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;"
-                        + "display:flex;align-items:center;justify-content:center;}"
-                        + "svg{width:100vw;height:100vh;object-fit:contain;}</style></head><body>"
-                        + svg + "</body></html>";
-                svgView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
-                svgView.setVisibility(View.VISIBLE);
-                if (!title.isEmpty()) {
-                    captionView.setText(title);
-                    captionView.setVisibility(View.VISIBLE);
+            final String a2uiJson = a2ui.toString();
+            a2uiView.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    return true;
                 }
-            } else if (!image.isEmpty()) {
-                loadImageAsync(image, imageRequestSeq, title);
-            } else {
-                boolean urgent = "urgent".equals(obj.optString("urgency", ""));
-                if ("nav".equals(kind)) {
-                    titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 56);
-                } else {
-                    titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    String safeArg = JSONObject.quote(a2uiJson);
+                    view.evaluateJavascript(
+                            "try{renderA2UI(JSON.parse(" + safeArg + "));}catch(e){}",
+                            null);
                 }
-                titleView.setTextColor(urgent ? Color.parseColor("#FF6B57") : Color.WHITE);
-
-                titleView.setText(title);
-                titleView.setVisibility(title.isEmpty() ? View.GONE : View.VISIBLE);
-
-                bodyView.setText(body);
-                bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
-
-                itemsView.removeAllViews();
-                if (items != null && items.length() > 0) {
-                    itemsView.setVisibility(View.VISIBLE);
-                    int added = 0;
-                    for (int i = 0; i < items.length() && i < 12; i++) {
-                        String line = items.optString(i, "").trim();
-                        if (line.isEmpty()) continue;
-                        TextView tv = new TextView(this);
-                        tv.setText(line);
-                        tv.setTextColor(Color.parseColor("#E8E8E8"));
-                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-                        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-                        tv.setLineSpacing(dp(4), 1.0f);
-                        tv.setPadding(0, dp(12), 0, dp(12));
-                        itemsView.addView(tv);
-                        added++;
-                    }
-                    if (added == 0) {
-                        itemsView.setVisibility(View.GONE);
-                    }
-                } else {
-                    itemsView.setVisibility(View.GONE);
-                }
-                cardView.setVisibility(View.VISIBLE);
-            }
+            });
+            a2uiView.loadDataWithBaseURL(null, A2UI_RENDERER_HTML, "text/html", "UTF-8", null);
+            a2uiView.setVisibility(View.VISIBLE);
 
             handler.removeCallbacks(hideCardRunnable);
             if (!sticky && ttlSecs > 0) {
@@ -401,56 +240,12 @@ public final class BlackHomeActivity extends Activity {
         }
     }
 
-    private void loadImageAsync(String source, int seq, String caption) {
-        new Thread(() -> {
-            Bitmap bmp = null;
-            HttpURLConnection conn = null;
-            try {
-                if (source.startsWith("http://") || source.startsWith("https://")) {
-                    conn = (HttpURLConnection) new URL(source).openConnection();
-                    conn.setConnectTimeout(5000);
-                    conn.setReadTimeout(8000);
-                    try (InputStream in = conn.getInputStream()) {
-                        bmp = BitmapFactory.decodeStream(in);
-                    }
-                } else {
-                    bmp = BitmapFactory.decodeFile(source);
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-            Bitmap finalBmp = bmp;
-            handler.post(() -> {
-                if (seq != imageRequestSeq || finalBmp == null) return;
-                imageView.setImageBitmap(finalBmp);
-                imageView.setVisibility(View.VISIBLE);
-                if (caption != null && !caption.isEmpty()) {
-                    captionView.setText(caption);
-                    captionView.setVisibility(View.VISIBLE);
-                }
-            });
-        }).start();
-    }
-
     private void hideCard() {
-        imageRequestSeq++;
         handler.removeCallbacks(hideCardRunnable);
-        if (cardView != null) cardView.setVisibility(View.GONE);
-        if (imageView != null) {
-            imageView.setImageBitmap(null);
-            imageView.setVisibility(View.GONE);
+        if (a2uiView != null) {
+            a2uiView.loadUrl("about:blank");
+            a2uiView.setVisibility(View.GONE);
         }
-        if (svgView != null) {
-            svgView.loadUrl("about:blank");
-            svgView.setVisibility(View.GONE);
-        }
-        if (captionView != null) captionView.setVisibility(View.GONE);
-    }
-
-    private int dp(int val) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, val, getResources().getDisplayMetrics()));
     }
 
     private void registerCardReceiver() {

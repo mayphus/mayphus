@@ -141,15 +141,11 @@ pub fn display_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "tv_show_card",
-            "description": "Display one chromeless visual on this node's #000000 canvas. Prefer composed SVG posters (svg, 1920x1080, big bold numbers/charts/diagrams, zero boxes or borders) or images (image) over plain text memos. Never send raw voice transcripts. Auto-dismisses after ttlSecs.",
+            "description": "Display a pure A2UI v0.8 surface on this node's #000000 OLED canvas. Auto-dismisses after ttlSecs unless sticky is true.",
             "parameters": {
                 "kind": { "type": "string" },
-                "svg": { "type": "string", "description": "Preferred: raw 1920x1080 SVG visual on #000000 background" },
-                "image": { "type": "string", "description": "Optional image URL (http/https) or local file path" },
-                "title": { "type": "string", "description": "Short key text only (or caption alongside image/svg)" },
-                "body": { "type": "string" },
-                "items": { "type": "array", "items": { "type": "string" } },
-                "urgency": { "type": "string" },
+                "a2ui": { "type": "object", "description": "A2UI v0.8 surface object ({ version, surfaceId, root, styles, components })" },
+                "sticky": { "type": "boolean" },
                 "ttlSecs": { "type": "integer" }
             }
         }),

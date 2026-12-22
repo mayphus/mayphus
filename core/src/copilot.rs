@@ -678,13 +678,13 @@ mod tests {
         let card = build_nav_card(&wrapped);
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "nav");
-        assert_eq!(card["title"], "↑  West Lake · 18 min");
-        assert_eq!(card["items"].as_array().unwrap().len(), 3);
         assert_eq!(card["sticky"], true);
+        assert!(card.get("title").is_none());
         assert_eq!(card["a2ui"]["version"], "0.8");
-        assert!(card["a2ui"]["components"]
-            .as_array()
-            .unwrap()
+        let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(comps.iter().any(|c| c["id"] == "title" && c["component"]["Text"]["text"] == "↑  West Lake · 18 min"));
+        assert!(comps.iter().any(|c| c["id"] == "it2"));
+        assert!(comps
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
         assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");

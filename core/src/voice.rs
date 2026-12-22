@@ -1,7 +1,7 @@
 use crate::devices::ha_call_service;
 use crate::gemini::{
-    build_gemini_live_setup_ex, synthesize_session_memory_updates, MemoryUpdate,
-    TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
+    build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate, TextLlmConfig,
+    DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{
     broadcast_and_sync_episodes, broadcast_and_sync_memories, broadcast_and_sync_messages,
@@ -528,9 +528,6 @@ pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     if name == "copilot_trip" || name == "copilot_status" {
         return Some(crate::copilot::build_nav_card(res));
     }
-    if name == "web_search" {
-        return crate::a2ui::build_search_card_from_result(res);
-    }
     if name == "timer_set" || name == "timer_snooze" {
         let timer_val = res.get("timer").cloned()?;
         let rec: crate::store::TimerRecord = serde_json::from_value(timer_val).ok()?;
@@ -565,24 +562,7 @@ fn pick_display_peer_from_map(peers: &HashMap<String, Value>, preferred: Option<
         .map(|(id, _)| id.as_str())
         .collect();
     display_peers.sort();
-    if let Some(first) = display_peers.first() {
-        return Some((*first).to_string());
-    }
-    // Fallback for legacy peers that expose `tv_show_card` without the `display` feature tag.
-    for (id, meta) in peers {
-        if let Some(tools) = meta.get("tools").and_then(|v| v.as_array()) {
-            if tools
-                .iter()
-                .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("tv_show_card"))
-            {
-                return Some(id.clone());
-            }
-        }
-    }
-    if peers.contains_key("pi-tv") {
-        return Some("pi-tv".to_string());
-    }
-    None
+    display_peers.first().map(|s| (*s).to_string())
 }
 
 pub(crate) fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
@@ -715,18 +695,6 @@ async fn build_live_tools(
     }
 
     if dev_tools {
-        decls.push(json!({
-            "name": "web_search",
-            "description": "Search the live web for current facts, news, documentation, or URLs. Returns concise results with URLs.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "query": { "type": "STRING", "description": "Search query" },
-                    "maxResults": { "type": "INTEGER", "description": "Max results (1-10, default 5)" }
-                },
-                "required": ["query"]
-            }
-        }));
         decls.push(json!({
             "name": "scm_read",
             "description": "Read the current mayphus.scm source defining rules, memory, prompts, and tools.",
@@ -1429,7 +1397,7 @@ async fn finish_gemini_setup(
     resumption_handle: Option<&str>,
     enable_google_search: bool,
 ) -> Result<GeminiWs, (&'static str, String)> {
-    let setup = build_gemini_live_setup_ex(
+    let setup = build_gemini_live_setup(
         model,
         voice,
         instructions,
@@ -2678,10 +2646,11 @@ mod tests {
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "weather");
         assert_eq!(card["a2ui"]["version"], "0.8");
-        assert!(card["title"].as_str().unwrap().contains("3°"));
-        assert!(card["body"].as_str().unwrap().contains("Hangzhou, China"));
-        assert!(card["body"].as_str().unwrap().contains("Overcast"));
-        assert!(card["items"].as_array().unwrap().iter().any(|v| v == "Rain 10%"));
+        assert!(card.get("title").is_none());
+        let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "3°"));
+        assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"]["Text"]["text"].as_str().unwrap().contains("Hangzhou, China")));
+        assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "Rain 10%"));
         assert!(build_tool_card("memory_write", &wrapped).is_none());
     }
 

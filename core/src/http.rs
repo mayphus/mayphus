@@ -1283,13 +1283,7 @@ async fn handle_local_speak(
             spawn_display_forward(
                 &state,
                 "tv_show_card",
-                json!({
-                    "kind": "notice",
-                    "state": "calm",
-                    "title": "Mayphus",
-                    "body": req.text,
-                    "ttlSecs": 15
-                }),
+                crate::a2ui::build_notice_surface("notice", "MAYPHUS", "Mayphus", &req.text, "#4E8FD9", 15),
             );
         }
         return (
