@@ -1466,7 +1466,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         });
 
         let mut tts_started = false;
-        let mut showed_tool_card_this_turn = false;
         let mut reflex_fired_this_turn = false;
         let mut pending_go_away_resume = false;
         let mut turn_tools: Vec<Value> = Vec::new();
@@ -1535,7 +1534,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             spawn_display_forward(&state, "tv_clear_card", json!({}));
                         }
                         if let Some(card) = build_tool_card(&name, &res) {
-                            showed_tool_card_this_turn = true;
                             let _ = c_tx
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
@@ -1844,21 +1842,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 .write()
                                 .await
                                 .push(format!("User: {u}\nMayphus: {a}"));
-                            if !a.is_empty() && !showed_tool_card_this_turn {
-                                spawn_display_forward(
-                                    &state,
-                                    "tv_show_card",
-                                    json!({
-                                        "kind": "voice",
-                                        "state": "calm",
-                                        "title": if u.is_empty() { "Mayphus" } else { &u },
-                                        "body": a,
-                                        "ttlSecs": 12
-                                    }),
-                                );
-                            }
                         }
-                        showed_tool_card_this_turn = false;
                         reflex_fired_this_turn = false;
                         turn_tools.clear();
                         turn_tool_errors = 0;
