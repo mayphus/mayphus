@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -16,9 +18,14 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.webkit.WebView;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -32,9 +39,13 @@ public final class BlackHomeActivity extends Activity {
 
     private FrameLayout root;
     private LinearLayout cardView;
+    private ImageView imageView;
+    private WebView svgView;
+    private TextView captionView;
     private TextView titleView;
     private TextView bodyView;
     private LinearLayout itemsView;
+    private int imageRequestSeq = 0;
 
     private final BroadcastReceiver cardReceiver = new BroadcastReceiver() {
         @Override
@@ -58,6 +69,38 @@ public final class BlackHomeActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         root.setOnClickListener(v -> hideCard());
+
+        imageView = new ImageView(this);
+        imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        imageView.setBackgroundColor(Color.BLACK);
+        imageView.setVisibility(View.GONE);
+        root.addView(imageView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        svgView = new WebView(this);
+        svgView.setBackgroundColor(Color.BLACK);
+        svgView.setVerticalScrollBarEnabled(false);
+        svgView.setHorizontalScrollBarEnabled(false);
+        svgView.getSettings().setJavaScriptEnabled(false);
+        svgView.setClickable(false);
+        svgView.setFocusable(false);
+        svgView.setVisibility(View.GONE);
+        root.addView(svgView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        captionView = new TextView(this);
+        captionView.setTextColor(Color.parseColor("#F5F5F5"));
+        captionView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        captionView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        captionView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams capLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        capLp.setMargins(dp(24), dp(24), dp(24), dp(36));
+        root.addView(captionView, capLp);
 
         cardView = buildCardView();
         cardView.setVisibility(View.GONE);
@@ -153,6 +196,10 @@ public final class BlackHomeActivity extends Activity {
             String kind = obj.optString("kind", "").trim();
             String title = obj.optString("title", "").trim();
             String body = obj.optString("body", "").trim();
+            String svg = obj.optString("svg", "").trim();
+            String image = obj.optString("image", "").trim();
+            if (image.isEmpty()) image = obj.optString("imageUrl", "").trim();
+            if (image.isEmpty()) image = obj.optString("image_url", "").trim();
             JSONArray items = obj.optJSONArray("items");
             boolean sticky = obj.optBoolean("sticky", false);
             int ttlSecs = obj.optInt("ttlSecs", 15);
@@ -160,45 +207,69 @@ public final class BlackHomeActivity extends Activity {
                 if (ttlSecs < 3) ttlSecs = 3;
                 if (ttlSecs > 120) ttlSecs = 120;
             }
-            boolean urgent = "urgent".equals(obj.optString("urgency", ""));
-            if ("nav".equals(kind)) {
-                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 56);
-            } else {
-                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
-            }
-            titleView.setTextColor(urgent ? Color.parseColor("#FF6B57") : Color.WHITE);
 
-            titleView.setText(title);
-            titleView.setVisibility(title.isEmpty() ? View.GONE : View.VISIBLE);
+            // Reset layers — strictly one visual content at a time
+            imageRequestSeq++;
+            cardView.setVisibility(View.GONE);
+            imageView.setVisibility(View.GONE);
+            svgView.setVisibility(View.GONE);
+            captionView.setVisibility(View.GONE);
 
-            bodyView.setText(body);
-            bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
-
-            itemsView.removeAllViews();
-            if (items != null && items.length() > 0) {
-                itemsView.setVisibility(View.VISIBLE);
-                int added = 0;
-                for (int i = 0; i < items.length() && i < 12; i++) {
-                    String line = items.optString(i, "").trim();
-                    if (line.isEmpty()) continue;
-                    TextView tv = new TextView(this);
-                    tv.setText(line);
-                    tv.setTextColor(Color.parseColor("#E8E8E8"));
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-                    tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-                    tv.setLineSpacing(dp(4), 1.0f);
-                    tv.setPadding(0, dp(12), 0, dp(12));
-                    itemsView.addView(tv);
-                    added++;
+            if (!svg.isEmpty()) {
+                String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                        + "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;"
+                        + "display:flex;align-items:center;justify-content:center;}"
+                        + "svg{width:100vw;height:100vh;object-fit:contain;}</style></head><body>"
+                        + svg + "</body></html>";
+                svgView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                svgView.setVisibility(View.VISIBLE);
+                if (!title.isEmpty()) {
+                    captionView.setText(title);
+                    captionView.setVisibility(View.VISIBLE);
                 }
-                if (added == 0) {
+            } else if (!image.isEmpty()) {
+                loadImageAsync(image, imageRequestSeq, title);
+            } else {
+                boolean urgent = "urgent".equals(obj.optString("urgency", ""));
+                if ("nav".equals(kind)) {
+                    titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 56);
+                } else {
+                    titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
+                }
+                titleView.setTextColor(urgent ? Color.parseColor("#FF6B57") : Color.WHITE);
+
+                titleView.setText(title);
+                titleView.setVisibility(title.isEmpty() ? View.GONE : View.VISIBLE);
+
+                bodyView.setText(body);
+                bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
+
+                itemsView.removeAllViews();
+                if (items != null && items.length() > 0) {
+                    itemsView.setVisibility(View.VISIBLE);
+                    int added = 0;
+                    for (int i = 0; i < items.length() && i < 12; i++) {
+                        String line = items.optString(i, "").trim();
+                        if (line.isEmpty()) continue;
+                        TextView tv = new TextView(this);
+                        tv.setText(line);
+                        tv.setTextColor(Color.parseColor("#E8E8E8"));
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+                        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+                        tv.setLineSpacing(dp(4), 1.0f);
+                        tv.setPadding(0, dp(12), 0, dp(12));
+                        itemsView.addView(tv);
+                        added++;
+                    }
+                    if (added == 0) {
+                        itemsView.setVisibility(View.GONE);
+                    }
+                } else {
                     itemsView.setVisibility(View.GONE);
                 }
-            } else {
-                itemsView.setVisibility(View.GONE);
+                cardView.setVisibility(View.VISIBLE);
             }
 
-            cardView.setVisibility(View.VISIBLE);
             handler.removeCallbacks(hideCardRunnable);
             if (!sticky && ttlSecs > 0) {
                 handler.postDelayed(hideCardRunnable, ttlSecs * 1000L);
@@ -207,11 +278,51 @@ public final class BlackHomeActivity extends Activity {
         }
     }
 
+    private void loadImageAsync(String source, int seq, String caption) {
+        new Thread(() -> {
+            Bitmap bmp = null;
+            HttpURLConnection conn = null;
+            try {
+                if (source.startsWith("http://") || source.startsWith("https://")) {
+                    conn = (HttpURLConnection) new URL(source).openConnection();
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(8000);
+                    try (InputStream in = conn.getInputStream()) {
+                        bmp = BitmapFactory.decodeStream(in);
+                    }
+                } else {
+                    bmp = BitmapFactory.decodeFile(source);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            Bitmap finalBmp = bmp;
+            handler.post(() -> {
+                if (seq != imageRequestSeq || finalBmp == null) return;
+                imageView.setImageBitmap(finalBmp);
+                imageView.setVisibility(View.VISIBLE);
+                if (caption != null && !caption.isEmpty()) {
+                    captionView.setText(caption);
+                    captionView.setVisibility(View.VISIBLE);
+                }
+            });
+        }).start();
+    }
+
     private void hideCard() {
+        imageRequestSeq++;
         handler.removeCallbacks(hideCardRunnable);
-        if (cardView != null) {
-            cardView.setVisibility(View.GONE);
+        if (cardView != null) cardView.setVisibility(View.GONE);
+        if (imageView != null) {
+            imageView.setImageBitmap(null);
+            imageView.setVisibility(View.GONE);
         }
+        if (svgView != null) {
+            svgView.loadUrl("about:blank");
+            svgView.setVisibility(View.GONE);
+        }
+        if (captionView != null) captionView.setVisibility(View.GONE);
     }
 
     private int dp(int val) {

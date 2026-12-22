@@ -141,12 +141,15 @@ pub fn display_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "tv_show_card",
-            "description": "Show an ephemeral minimal card on this node's display (auto-dismisses after ttlSecs).",
+            "description": "Display a single chromeless visual on this node's canvas (text/list, image URL/path, or raw SVG poster). Auto-dismisses after ttlSecs.",
             "parameters": {
                 "kind": { "type": "string" },
                 "title": { "type": "string" },
                 "body": { "type": "string" },
                 "items": { "type": "array", "items": { "type": "string" } },
+                "image": { "type": "string", "description": "Optional image URL (http/https) or local file path" },
+                "svg": { "type": "string", "description": "Optional raw SVG markup composed for the canvas" },
+                "urgency": { "type": "string" },
                 "state": { "type": "string" },
                 "source": { "type": "string" },
                 "ttlSecs": { "type": "integer" }
