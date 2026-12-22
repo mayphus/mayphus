@@ -287,6 +287,20 @@ pub fn mpv_ytdl_format() -> String {
         .unwrap_or_else(|| DEFAULT_MPV_YTDL_FORMAT.into())
 }
 
+pub fn mpv_hwdec() -> String {
+    std::env::var("MAYPHUS_MPV_HWDEC")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                "v4l2m2m,drm,v4l2m2m-copy,drm-copy,auto-safe".into()
+            } else {
+                "auto-safe".into()
+            }
+        })
+}
+
 fn path_ext_lower(path: &str) -> String {
     std::path::Path::new(path)
         .extension()
@@ -1073,10 +1087,13 @@ pub async fn play_media_url_full(
     };
 
     let mut cmd = tokio::process::Command::new("mpv");
+    let hwdec_arg = format!("--hwdec={}", mpv_hwdec());
     cmd.args([
         "--fs",
         "--no-terminal",
-        "--hwdec=auto-safe",
+        "--profile=fast",
+        "--vo=gpu",
+        &hwdec_arg,
         &ytdl_fmt_arg,
         "--save-position-on-quit",
         &watch_arg,
@@ -1747,6 +1764,8 @@ mod tests {
         assert!(enriched.contains("Bluey"));
         assert!(enriched.contains("Raffi"));
 
+        assert!(!mpv_hwdec().is_empty());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1842,6 +1861,8 @@ mod tests {
             .expect("wrap");
         assert!(wrapped.path.ends_with("S01E01 Magic.mp4"));
         assert!(wrapped.advanced_next);
+
+        assert!(!mpv_hwdec().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }
