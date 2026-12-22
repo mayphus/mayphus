@@ -29,7 +29,7 @@ pub const DEFAULT_TOOLS_SCM: &str = r#"
 (tool ha_service "Call a Home Assistant service to control smart-home devices (e.g. domain='light', service='turn_on', entity_id='light.desk_lamp', optional data='{\"brightness_pct\":1}')." (params (domain "HA domain") (service "HA service") (entity_id "Entity ID") (data "Optional JSON object string for extra parameters like brightness_pct"))
   (ha-call domain service entity_id data))
 
-(tool weather "Get current weather, today/tomorrow high/low, rain probability, and sunrise/sunset for a city." (params (city "City name, e.g. Hangzhou"))
+(tool weather "Get current weather, today/tomorrow high/low, rain probability, and sunrise/sunset for a city. If the user does not name a city, use their city from Context directly without asking." (params (city "City name, e.g. Hangzhou"))
   (weather city))
 "#;
 
@@ -1333,7 +1333,7 @@ pub fn build_voice_instructions_with_context(
         .get("voice")
         .cloned()
         .unwrap_or_else(|| {
-            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use ha_states/ha_service for smart-home control, weather for forecasts and sunrise/sunset times, rule_add/rule_list/rule_remove for automations and schedules, memory_write only for durable personal facts, and memory_search for earlier conversations. Never claim an automation, alarm, or schedule was created unless rule_add returned ok.".into()
+            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use ha_states/ha_service for smart-home control, weather for forecasts and sunrise/sunset times, rule_add/rule_list/rule_remove for automations and schedules, memory_write only for durable personal facts, and memory_search for earlier conversations. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim an automation, alarm, or schedule was created unless rule_add returned ok.".into()
         });
     let mut out = format!("{base_prompt}\n");
 

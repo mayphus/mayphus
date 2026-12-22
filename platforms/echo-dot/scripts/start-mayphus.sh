@@ -308,7 +308,7 @@ if [ -f "$WAKE_MODEL" ]; then
 fi
 BARGE_SPECS=""
 [ -f "$WAKE_MODEL" ] && BARGE_SPECS="alexa=$WAKE_MODEL:0.55:4"
-[ -f "$BASE/stop.tflite" ] && BARGE_SPECS="${BARGE_SPECS:+$BARGE_SPECS }stop=$BASE/stop.tflite:0.50:5"
+[ -f "$BASE/stop.tflite" ] && BARGE_SPECS="${BARGE_SPECS:+$BARGE_SPECS }stop=$BASE/stop.tflite:0.50:4"
 if [ -n "$BARGE_SPECS" ]; then
   export MAYPHUS_BARGE_WATCH_CMD="${MAYPHUS_BARGE_WATCH_CMD:-$BASE/mayphus-echo-audio barge-watch $BARGE_SPECS}"
 fi

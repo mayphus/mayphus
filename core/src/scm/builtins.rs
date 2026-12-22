@@ -172,6 +172,11 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
         }
         "weather" => {
             let city = args.first().map(Val::as_str).unwrap_or_default();
+            let city = if city.trim().is_empty() {
+                "Hangzhou".to_string()
+            } else {
+                city
+            };
             let res = fetch_weather(&ctx.http, &city).await?;
             Ok(Val::from_json(&res))
         }

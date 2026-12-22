@@ -1,8 +1,12 @@
+use crate::devices::ha_call_service;
 use crate::gemini::{
     build_gemini_live_setup_with_resumption, propose_scm_evolution, summarize_session_memory,
     TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
 };
-use crate::mesh::{broadcast_and_sync_memories, broadcast_brain_updated, call_peer_tool};
+use crate::mesh::{
+    broadcast_and_sync_memories, broadcast_brain_updated, call_peer_tool,
+    call_peer_tool_with_timeout,
+};
 use crate::node::{
     is_authorized, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json, AppState,
     NodeDiagnostics,
@@ -73,6 +77,285 @@ impl Drop for VoiceSessionGuard {
                 g.active_voice_sessions = g.active_voice_sessions.saturating_sub(1);
             });
         }
+    }
+}
+
+const HA_FEATURE_PAUSE: u64 = 1;
+const HA_FEATURE_VOLUME_SET: u64 = 4;
+const HA_FEATURE_VOLUME_MUTE: u64 = 8;
+
+fn media_duck_enabled() -> bool {
+    match std::env::var("MAYPHUS_DUCK_MEDIA") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum HaMediaDuckAction {
+    DuckVolume {
+        entity_id: String,
+        target: f64,
+        prev: f64,
+    },
+    Mute {
+        entity_id: String,
+    },
+    Pause {
+        entity_id: String,
+    },
+}
+
+fn plan_ha_media_ducks(states: &[Value]) -> Vec<HaMediaDuckAction> {
+    let mut actions = Vec::new();
+    for s in states {
+        let Some(entity_id) = s.get("entity_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !entity_id.starts_with("media_player.") {
+            continue;
+        }
+        if s.get("state").and_then(|v| v.as_str()) != Some("playing") {
+            continue;
+        }
+        let attrs = s.get("attributes");
+        if attrs
+            .and_then(|a| a.get("is_volume_muted"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            continue;
+        }
+        let sf = attrs
+            .and_then(|a| a.get("supported_features"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let vol = attrs
+            .and_then(|a| a.get("volume_level"))
+            .and_then(|v| v.as_f64());
+
+        if (sf & HA_FEATURE_VOLUME_SET) != 0 {
+            if let Some(prev) = vol.filter(|v| *v > 0.15) {
+                let target = (prev * 0.25).clamp(0.05, 0.15);
+                actions.push(HaMediaDuckAction::DuckVolume {
+                    entity_id: entity_id.to_string(),
+                    target,
+                    prev,
+                });
+                continue;
+            }
+        }
+        if (sf & HA_FEATURE_VOLUME_MUTE) != 0 {
+            actions.push(HaMediaDuckAction::Mute {
+                entity_id: entity_id.to_string(),
+            });
+        } else if (sf & HA_FEATURE_PAUSE) != 0 {
+            actions.push(HaMediaDuckAction::Pause {
+                entity_id: entity_id.to_string(),
+            });
+        }
+    }
+    actions
+}
+
+struct MediaDuckState {
+    paused_peers: Vec<String>,
+    ha_actions: Vec<HaMediaDuckAction>,
+}
+
+struct MediaDuckGuard {
+    task: Option<tokio::task::JoinHandle<MediaDuckState>>,
+    state: Option<AppState>,
+}
+
+impl MediaDuckGuard {
+    fn start(state: AppState) -> Self {
+        if !media_duck_enabled() {
+            return Self {
+                task: None,
+                state: None,
+            };
+        }
+        let s = state.clone();
+        let task = tokio::spawn(async move {
+            let mut paused_peers = Vec::new();
+            let mut ha_actions = Vec::new();
+            let duck_timeout = Duration::from_millis(1200);
+
+            let tv_peers: Vec<String> = {
+                let peers = s.peers.read().await;
+                peers
+                    .iter()
+                    .filter_map(|(id, meta)| {
+                        let tools = meta.get("tools")?.as_array()?;
+                        let has = |want: &str| {
+                            tools
+                                .iter()
+                                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(want))
+                        };
+                        if has("tv_status") && has("tv_pause") && has("tv_resume") {
+                            Some(id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+
+            for peer_id in tv_peers {
+                let status = call_peer_tool_with_timeout(
+                    &s,
+                    &peer_id,
+                    "tv_status",
+                    &json!({}),
+                    duck_timeout,
+                )
+                .await;
+                let data = status.get("result").unwrap_or(&status);
+                let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
+                let paused = data.get("paused").and_then(|v| v.as_bool()) == Some(true);
+                if playing && !paused {
+                    let res = call_peer_tool_with_timeout(
+                        &s,
+                        &peer_id,
+                        "tv_pause",
+                        &json!({}),
+                        duck_timeout,
+                    )
+                    .await;
+                    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        paused_peers.push(peer_id);
+                    }
+                }
+            }
+
+            let ha_url = s.config.ha_url.trim().trim_end_matches('/');
+            let ha_token = s.config.ha_token.trim();
+            if !ha_url.is_empty() && !ha_token.is_empty() {
+                let resp = s
+                    .http
+                    .get(format!("{ha_url}/api/states"))
+                    .bearer_auth(ha_token)
+                    .timeout(duck_timeout)
+                    .send()
+                    .await;
+                if let Ok(r) = resp {
+                    if r.status().is_success() {
+                        if let Ok(states) = r.json::<Vec<Value>>().await {
+                            for action in plan_ha_media_ducks(&states) {
+                                let (service, entity_id, data) = match &action {
+                                    HaMediaDuckAction::DuckVolume {
+                                        entity_id, target, ..
+                                    } => (
+                                        "volume_set",
+                                        entity_id.as_str(),
+                                        Some(json!({ "volume_level": target })),
+                                    ),
+                                    HaMediaDuckAction::Mute { entity_id } => (
+                                        "volume_mute",
+                                        entity_id.as_str(),
+                                        Some(json!({ "is_volume_muted": true })),
+                                    ),
+                                    HaMediaDuckAction::Pause { entity_id } => {
+                                        ("media_pause", entity_id.as_str(), None)
+                                    }
+                                };
+                                let call = ha_call_service(
+                                    &s.http,
+                                    ha_url,
+                                    ha_token,
+                                    "media_player",
+                                    service,
+                                    Some(entity_id),
+                                    data.as_ref(),
+                                );
+                                if matches!(tokio::time::timeout(duck_timeout, call).await, Ok(Ok(_))) {
+                                    ha_actions.push(action);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !paused_peers.is_empty() || !ha_actions.is_empty() {
+                tracing::info!(
+                    "voice media duck: peers={:?} ha={:?}",
+                    paused_peers,
+                    ha_actions
+                );
+            }
+            MediaDuckState {
+                paused_peers,
+                ha_actions,
+            }
+        });
+        Self {
+            task: Some(task),
+            state: Some(state),
+        }
+    }
+}
+
+impl Drop for MediaDuckGuard {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else { return };
+        let Some(s) = self.state.take() else { return };
+        tokio::spawn(async move {
+            let Ok(ducked) = task.await else { return };
+            if ducked.paused_peers.is_empty() && ducked.ha_actions.is_empty() {
+                return;
+            }
+            let restore_timeout = Duration::from_millis(1500);
+            for peer_id in &ducked.paused_peers {
+                let _ = call_peer_tool_with_timeout(
+                    &s,
+                    peer_id,
+                    "tv_resume",
+                    &json!({}),
+                    restore_timeout,
+                )
+                .await;
+            }
+            let ha_url = s.config.ha_url.trim().trim_end_matches('/');
+            let ha_token = s.config.ha_token.trim();
+            if !ha_url.is_empty() && !ha_token.is_empty() {
+                for action in &ducked.ha_actions {
+                    let (service, entity_id, data) = match action {
+                        HaMediaDuckAction::DuckVolume {
+                            entity_id, prev, ..
+                        } => (
+                            "volume_set",
+                            entity_id.as_str(),
+                            Some(json!({ "volume_level": prev })),
+                        ),
+                        HaMediaDuckAction::Mute { entity_id } => (
+                            "volume_mute",
+                            entity_id.as_str(),
+                            Some(json!({ "is_volume_muted": false })),
+                        ),
+                        HaMediaDuckAction::Pause { entity_id } => {
+                            ("media_play", entity_id.as_str(), None)
+                        }
+                    };
+                    let call = ha_call_service(
+                        &s.http,
+                        ha_url,
+                        ha_token,
+                        "media_player",
+                        service,
+                        Some(entity_id),
+                        data.as_ref(),
+                    );
+                    let _ = tokio::time::timeout(restore_timeout, call).await;
+                }
+            }
+            tracing::info!(
+                "voice media restore: peers={:?} ha={}",
+                ducked.paused_peers,
+                ducked.ha_actions.len()
+            );
+        });
     }
 }
 
@@ -936,6 +1219,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     if !started {
         return;
     }
+
+    let _media_duck = MediaDuckGuard::start(state.clone());
 
     if state.config.gemini_api_key.trim().is_empty() {
         let _ = client_ws
@@ -1805,6 +2090,85 @@ mod tests {
         assert_eq!(full["properties"]["state"]["type"], "string");
         assert_eq!(full["properties"]["items"]["items"]["type"], "string");
         assert!(full["properties"].get("properties").is_none());
+    }
+
+    #[test]
+    fn plans_ha_media_duck_for_playing_players_only() {
+        let states = vec![
+            json!({
+                "entity_id": "media_player.speaker",
+                "state": "playing",
+                "attributes": {
+                    "supported_features": 152461,
+                    "volume_level": 0.6,
+                    "is_volume_muted": false
+                }
+            }),
+            json!({
+                "entity_id": "media_player.living_room_streaming_stick_4k",
+                "state": "playing",
+                "attributes": {
+                    "supported_features": 151481,
+                    "is_volume_muted": false
+                }
+            }),
+            json!({
+                "entity_id": "media_player.muted_tv",
+                "state": "playing",
+                "attributes": {
+                    "supported_features": 152461,
+                    "volume_level": 0.8,
+                    "is_volume_muted": true
+                }
+            }),
+            json!({
+                "entity_id": "media_player.pause_only",
+                "state": "playing",
+                "attributes": {
+                    "supported_features": 1
+                }
+            }),
+            json!({
+                "entity_id": "media_player.idle_tv",
+                "state": "idle",
+                "attributes": {
+                    "supported_features": 152461,
+                    "volume_level": 0.5
+                }
+            }),
+            json!({
+                "entity_id": "media_player.off_tv",
+                "state": "off",
+                "attributes": {
+                    "supported_features": 152461,
+                    "volume_level": 0.5
+                }
+            }),
+            json!({
+                "entity_id": "light.living_room",
+                "state": "on",
+                "attributes": {
+                    "supported_features": 152461
+                }
+            }),
+        ];
+        let plan = plan_ha_media_ducks(&states);
+        assert_eq!(
+            plan,
+            vec![
+                HaMediaDuckAction::DuckVolume {
+                    entity_id: "media_player.speaker".into(),
+                    target: 0.15,
+                    prev: 0.6,
+                },
+                HaMediaDuckAction::Mute {
+                    entity_id: "media_player.living_room_streaming_stick_4k".into(),
+                },
+                HaMediaDuckAction::Pause {
+                    entity_id: "media_player.pause_only".into(),
+                },
+            ]
+        );
     }
 
     #[test]

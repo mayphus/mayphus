@@ -134,7 +134,7 @@ pub fn build_gemini_live_setup_with_resumption(
                 "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                 "prefixPaddingMs": 120,
-                "silenceDurationMs": 800
+                "silenceDurationMs": 600
             }
         },
         "inputAudioTranscription": {},
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(setup["setup"]["sessionResumption"], json!({}));
         assert_eq!(
             setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
-            800
+            600
         );
         assert_eq!(
             setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
