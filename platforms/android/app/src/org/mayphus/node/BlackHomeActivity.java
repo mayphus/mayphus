@@ -7,7 +7,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -33,7 +32,6 @@ public final class BlackHomeActivity extends Activity {
 
     private FrameLayout root;
     private LinearLayout cardView;
-    private TextView kindView;
     private TextView titleView;
     private TextView bodyView;
     private LinearLayout itemsView;
@@ -66,9 +64,10 @@ public final class BlackHomeActivity extends Activity {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER);
-        int margin = dp(28);
-        lp.setMargins(margin, margin, margin, margin);
+                Gravity.CENTER_VERTICAL | Gravity.START);
+        int marginH = dp(24);
+        int marginV = dp(32);
+        lp.setMargins(marginH, marginV, marginH, marginV);
         root.addView(cardView, lp);
 
         setContentView(root);
@@ -121,44 +120,31 @@ public final class BlackHomeActivity extends Activity {
     }
 
     private LinearLayout buildCardView() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(24);
-        box.setPadding(pad, pad, pad, pad);
-
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#141416"));
-        bg.setCornerRadius(dp(20));
-        bg.setStroke(dp(1), Color.parseColor("#2A2A2E"));
-        box.setBackground(bg);
-
-        kindView = new TextView(this);
-        kindView.setTextColor(Color.parseColor("#8A8A94"));
-        kindView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        kindView.setAllCaps(true);
-        kindView.setLetterSpacing(0.12f);
-        box.addView(kindView);
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.START);
 
         titleView = new TextView(this);
-        titleView.setTextColor(Color.parseColor("#F2F2F5"));
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
         titleView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        titleView.setPadding(0, dp(8), 0, 0);
-        box.addView(titleView);
+        titleView.setLineSpacing(dp(2), 1.0f);
+        column.addView(titleView);
 
         bodyView = new TextView(this);
-        bodyView.setTextColor(Color.parseColor("#C7C7CF"));
-        bodyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        bodyView.setLineSpacing(dp(4), 1.0f);
-        bodyView.setPadding(0, dp(10), 0, 0);
-        box.addView(bodyView);
+        bodyView.setTextColor(Color.parseColor("#C8C8C8"));
+        bodyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        bodyView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        bodyView.setLineSpacing(dp(6), 1.0f);
+        bodyView.setPadding(0, dp(20), 0, 0);
+        column.addView(bodyView);
 
         itemsView = new LinearLayout(this);
         itemsView.setOrientation(LinearLayout.VERTICAL);
-        itemsView.setPadding(0, dp(10), 0, 0);
-        box.addView(itemsView);
+        itemsView.setPadding(0, dp(24), 0, 0);
+        column.addView(itemsView);
 
-        return box;
+        return column;
     }
 
     private void showCardJson(String raw) {
@@ -174,14 +160,13 @@ public final class BlackHomeActivity extends Activity {
                 if (ttlSecs < 3) ttlSecs = 3;
                 if (ttlSecs > 120) ttlSecs = 120;
             }
+            boolean urgent = "urgent".equals(obj.optString("urgency", ""));
             if ("nav".equals(kind)) {
-                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32);
+                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 56);
             } else {
-                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
             }
-
-            kindView.setText(kind);
-            kindView.setVisibility(kind.isEmpty() ? View.GONE : View.VISIBLE);
+            titleView.setTextColor(urgent ? Color.parseColor("#FF6B57") : Color.WHITE);
 
             titleView.setText(title);
             titleView.setVisibility(title.isEmpty() ? View.GONE : View.VISIBLE);
@@ -192,15 +177,22 @@ public final class BlackHomeActivity extends Activity {
             itemsView.removeAllViews();
             if (items != null && items.length() > 0) {
                 itemsView.setVisibility(View.VISIBLE);
+                int added = 0;
                 for (int i = 0; i < items.length() && i < 12; i++) {
                     String line = items.optString(i, "").trim();
                     if (line.isEmpty()) continue;
                     TextView tv = new TextView(this);
-                    tv.setText("• " + line);
-                    tv.setTextColor(Color.parseColor("#D8D8DF"));
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-                    tv.setPadding(0, dp(4), 0, dp(4));
+                    tv.setText(line);
+                    tv.setTextColor(Color.parseColor("#E8E8E8"));
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+                    tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+                    tv.setLineSpacing(dp(4), 1.0f);
+                    tv.setPadding(0, dp(12), 0, dp(12));
                     itemsView.addView(tv);
+                    added++;
+                }
+                if (added == 0) {
+                    itemsView.setVisibility(View.GONE);
                 }
             } else {
                 itemsView.setVisibility(View.GONE);
