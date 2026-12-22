@@ -8,8 +8,8 @@ use crate::mesh::{
     broadcast_brain_updated, call_peer_tool, call_peer_tool_with_timeout,
 };
 use crate::node::{
-    is_authorized, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json, AppState,
-    NodeDiagnostics,
+    is_authorized, now_unix_ms, reload_brain, scm_ctx, unauthorized_response, ws_msg_to_json,
+    AppState, NodeDiagnostics,
 };
 use crate::scm::{
     build_voice_instructions_with_context, eval_scm_block_with_prog, eval_scm_string_with_prog,
@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio_tungstenite::{
     connect_async, tungstenite::Message as TgMessage, MaybeTlsStream, WebSocketStream,
 };
@@ -160,14 +160,14 @@ fn plan_ha_media_ducks(states: &[Value]) -> Vec<HaMediaDuckAction> {
     actions
 }
 
-fn should_suppress_tv_duck_restore_tool(name: &str) -> bool {
+pub fn should_suppress_tv_duck_restore_tool(name: &str) -> bool {
     matches!(
         name,
         "tv_stop" | "tv_pause" | "tv_play_pause" | "tv_calm" | "tv_play" | "tv_next" | "tv_resume"
     )
 }
 
-fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
+pub fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
     matches!(
         id,
         "tv-stop" | "tv-pause" | "tv-resume" | "tv-play-pause" | "tv-next"
@@ -449,12 +449,212 @@ impl Drop for MediaDuckGuard {
     }
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+pub fn voice_mode_directive(mode: &str) -> Option<(&'static str, &'static str)> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "default" | "normal" | "assistant" => Some(("default", "")),
+        "brief" | "concise" | "short" => Some((
+            "brief",
+            "Reply in a single ultra-concise spoken sentence with direct facts and zero filler.",
+        )),
+        "storyteller" | "story" => Some((
+            "storyteller",
+            "Adopt a warm, vivid, imaginative storytelling tone. Take your time with flowing spoken paragraphs.",
+        )),
+        "tutor" | "teacher" | "explain" => Some((
+            "tutor",
+            "Act as a patient, encouraging teacher. Break concepts down step by step and check understanding naturally.",
+        )),
+        "playful" | "fun" | "witty" => Some((
+            "playful",
+            "Be witty, warm, and light-hearted with natural banter while staying accurate and helpful.",
+        )),
+        "calm" | "gentle" | "soothing" => Some((
+            "calm",
+            "Speak gently, softly, and unhurriedly in a soothing, reassuring tone.",
+        )),
+        _ => None,
+    }
+}
+
+pub fn resolve_voice_speed(speed_arg: Option<&Value>, current: f32) -> Option<f32> {
+    let val = speed_arg?;
+    if let Some(n) = val.as_f64() {
+        if n.is_finite() {
+            return Some((n as f32).clamp(0.65, 1.4));
+        }
+    }
+    if let Some(s) = val.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        if let Ok(n) = lower.parse::<f32>() {
+            if n.is_finite() {
+                return Some(n.clamp(0.65, 1.4));
+            }
+        }
+        return match lower.as_str() {
+            "slower" | "slow" => Some((current - 0.12).clamp(0.65, 1.4)),
+            "normal" | "default" | "reset" => Some(0.85),
+            "faster" | "fast" => Some((current + 0.12).clamp(0.65, 1.4)),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub fn encode_realtime_image_frame(data_b64: &str, mime_type: &str) -> Result<String, String> {
+    let clean_mime = mime_type.trim().to_ascii_lowercase();
+    if !matches!(clean_mime.as_str(), "image/jpeg" | "image/png") {
+        return Err(format!("unsupported image mimeType '{mime_type}' (use image/jpeg or image/png)"));
+    }
+    let clean_data = data_b64.trim();
+    if clean_data.is_empty() {
+        return Err("image data is empty".into());
+    }
+    if clean_data.len() > 2_800_000 {
+        return Err("image payload exceeds 2 MB limit".into());
+    }
+    Ok(json!({
+        "realtimeInput": {
+            "video": {
+                "mimeType": clean_mime,
+                "data": clean_data
+            }
+        }
+    })
+    .to_string())
+}
+
+fn wrap_svg_lines(text: &str, max_width_units: usize, max_lines: usize) -> Vec<String> {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() || max_lines == 0 {
+        return vec![];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut width = 0usize;
+    let char_w = |c: char| if c.is_ascii() { 1 } else { 2 };
+
+    for ch in clean.chars() {
+        let w = char_w(ch);
+        if width + w > max_width_units && !current.is_empty() {
+            if let Some(sp) = current.rfind(' ') {
+                if sp > current.len() / 2 {
+                    let tail = current[sp + 1..].to_string();
+                    current.truncate(sp);
+                    lines.push(current.trim_end().to_string());
+                    if lines.len() == max_lines {
+                        if let Some(last) = lines.last_mut() {
+                            last.push_str("...");
+                        }
+                        return lines;
+                    }
+                    width = tail.chars().map(char_w).sum();
+                    current = tail;
+                    if !(ch == ' ' && current.is_empty()) {
+                        current.push(ch);
+                        width += w;
+                    }
+                    continue;
+                }
+            }
+            lines.push(current.trim_end().to_string());
+            if lines.len() == max_lines {
+                if let Some(last) = lines.last_mut() {
+                    last.push_str("...");
+                }
+                return lines;
+            }
+            current.clear();
+            width = 0;
+            if ch == ' ' {
+                continue;
+            }
+        }
+        current.push(ch);
+        width += w;
+    }
+    if !current.trim().is_empty() && lines.len() < max_lines {
+        lines.push(current.trim().to_string());
+    }
+    lines
+}
+
+fn build_search_card(res: &Value) -> Option<Value> {
+    let data = res.get("result").unwrap_or(res);
+    let query = data.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mut body_text = data
+        .get("answer")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let results = data
+        .get("results")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if body_text.is_empty() {
+        if let Some(first) = results.first() {
+            let t = first.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let s = first.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+            body_text = if !s.is_empty() {
+                format!("{t} — {s}")
+            } else {
+                t.to_string()
+            };
+        }
+    }
+    if query.is_empty() && body_text.is_empty() {
+        return None;
+    }
+    let query_line = wrap_svg_lines(query, 44, 1).into_iter().next().unwrap_or_default();
+    let answer_lines = wrap_svg_lines(&body_text, 48, 4);
+    let mut sources = Vec::new();
+    for r in results.iter().take(3) {
+        let label = r
+            .get("url")
+            .and_then(|v| v.as_str())
+            .and_then(|u| reqwest::Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+            .or_else(|| r.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        if !label.is_empty() && !sources.contains(&label) {
+            sources.push(label);
+        }
+    }
+    let source_line = sources.join("   ·   ");
+    let mut tspans = String::new();
+    for (idx, line) in answer_lines.iter().enumerate() {
+        let y = 410 + idx * 92;
+        tspans.push_str(&format!(
+            r##"  <text x="132" y="{y}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="60" font-weight="500" fill="#FFFFFF">{}</text>
+"##,
+            xml_escape(line)
+        ));
+    }
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <rect width="1920" height="1080" fill="#000000"/>
+  <rect x="92" y="190" width="10" height="620" rx="5" fill="#3B82F6"/>
+  <text x="132" y="255" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="44" font-weight="400" fill="#93C5FD">{}</text>
+{tspans}  <text x="132" y="920" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="34" font-weight="400" fill="#7A7A7A">{}</text>
+</svg>"##,
+        xml_escape(&query_line),
+        xml_escape(&source_line),
+    );
+    Some(json!({
+        "type": "show_card",
+        "kind": "search",
+        "svg": svg,
+        "ttlSecs": 25
+    }))
 }
 
 fn weather_accent_color(cond: &str, temp_c: Option<f64>) -> &'static str {
@@ -472,10 +672,23 @@ fn weather_accent_color(cond: &str, temp_c: Option<f64>) -> &'static str {
     }
 }
 
-fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
+pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     #[cfg(feature = "copilot")]
     if name == "copilot_trip" || name == "copilot_status" {
         return Some(crate::copilot::build_nav_card(res));
+    }
+    if name == "web_search" {
+        return build_search_card(res);
+    }
+    if name == "timer_set" || name == "timer_snooze" {
+        let timer_val = res.get("timer").cloned()?;
+        let rec: crate::store::TimerRecord = serde_json::from_value(timer_val).ok()?;
+        return Some(crate::timers::build_timer_card(
+            &rec,
+            now_unix_ms(),
+            crate::config::tz_offset_secs(),
+            false,
+        ));
     }
     if name != "weather" {
         return None;
@@ -605,6 +818,7 @@ fn voice_dev_tools_enabled() -> bool {
 async fn build_live_tools(
     state: &AppState,
     scm_tools: &[ScmTool],
+    has_camera: bool,
 ) -> (Vec<Value>, HashMap<String, String>) {
     let mut decls = vec![
         json!({
@@ -668,6 +882,57 @@ async fn build_live_tools(
                     "maxChars": { "type": "INTEGER", "description": "Max extracted chars (500-24000, default 8000)" }
                 },
                 "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "timer_set",
+            "description": "Set a one-shot timer, alarm, or reminder synced across all Mayphus devices. Use inMinutes/inSeconds for countdowns or at ('HH:MM' or 'YYYY-MM-DD HH:MM') for clock times.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "kind": { "type": "STRING", "description": "One of: timer, alarm, reminder" },
+                    "label": { "type": "STRING", "description": "Short label, e.g. Tea, Wake up, Take medicine" },
+                    "inMinutes": { "type": "NUMBER", "description": "Relative duration in minutes (e.g. 10 or 0.5)" },
+                    "inSeconds": { "type": "INTEGER", "description": "Relative duration in seconds (e.g. 90)" },
+                    "at": { "type": "STRING", "description": "Local wall-clock time 'HH:MM' (auto rolls to tomorrow if passed) or 'YYYY-MM-DD HH:MM'" }
+                }
+            }
+        }),
+        json!({
+            "name": "timer_list",
+            "description": "List all active timers, alarms, and reminders with remaining time.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }),
+        json!({
+            "name": "timer_cancel",
+            "description": "Cancel active timer(s), alarm(s), or reminder(s) matching a label, kind, id, or 'all'.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Label, kind ('timer'/'alarm'/'reminder'), id, or 'all' (optional if only one is active)" }
+                }
+            }
+        }),
+        json!({
+            "name": "timer_snooze",
+            "description": "Snooze a recently fired or active timer/alarm/reminder by a number of minutes (default 5).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Optional label, kind, or id" },
+                    "minutes": { "type": "INTEGER", "description": "Minutes to snooze (default 5)" }
+                }
+            }
+        }),
+        json!({
+            "name": "voice_mode",
+            "description": "Switch the assistant's speaking mode/mood or playback speed on the fly (e.g. 'be brief', 'storyteller mode', 'speak slower/faster').",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "mode": { "type": "STRING", "description": "One of: default, brief, storyteller, tutor, playful, calm" },
+                    "speed": { "type": "STRING", "description": "Optional speed: 'slower', 'normal', 'faster', or number between 0.65 and 1.4" }
+                }
             }
         }),
         json!({
@@ -771,6 +1036,19 @@ async fn build_live_tools(
             "name": "copilot_stop",
             "description": "Cancel active driving navigation and clear the nav card back to pure black.",
             "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+    }
+
+    if has_camera {
+        decls.push(json!({
+            "name": "camera_look",
+            "description": "Take a single snapshot with the device camera and inspect it directly. Use when the user says 'look at this', 'what is this', or asks you to read/identify something visually.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" }
+                }
+            }
         }));
     }
 
@@ -963,6 +1241,145 @@ async fn execute_live_tool(
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         }
+        "timer_set" => {
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
+            let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            let at = args.get("at").and_then(|v| v.as_str());
+            let in_seconds = args
+                .get("inSeconds")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+            let in_minutes = args
+                .get("inMinutes")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+            let now = now_unix_ms();
+            let tz = crate::config::tz_offset_secs();
+            match crate::timers::parse_timer_schedule(kind, at, in_seconds, in_minutes, now, tz) {
+                Ok((fire_at_ms, duration_ms)) => match state.store.create_timer(
+                    kind,
+                    label,
+                    fire_at_ms,
+                    duration_ms,
+                    &state.config.node_id,
+                ) {
+                    Ok(timer) => {
+                        let st_bg = state.clone();
+                        tokio::spawn(async move {
+                            crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                        });
+                        json!({
+                            "ok": true,
+                            "timer": timer,
+                            "fireAtLocal": crate::timers::format_local_hhmm(fire_at_ms, tz),
+                            "remaining": crate::timers::format_remaining(duration_ms),
+                        })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                },
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "timer_list" => {
+            let now = now_unix_ms();
+            let tz = crate::config::tz_offset_secs();
+            match state.store.list_timers(false) {
+                Ok(list) => {
+                    let items: Vec<Value> = list
+                        .into_iter()
+                        .map(|t| {
+                            json!({
+                                "id": t.id,
+                                "kind": t.kind,
+                                "label": t.label,
+                                "fireAtLocal": crate::timers::format_local_hhmm(t.fire_at_ms, tz),
+                                "remaining": crate::timers::format_remaining(t.fire_at_ms - now),
+                            })
+                        })
+                        .collect();
+                    json!({ "ok": true, "timers": items, "count": items.len() })
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "timer_cancel" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            match state.store.cancel_timers(query) {
+                Ok(cancelled) => {
+                    if !cancelled.is_empty() {
+                        let st_bg = state.clone();
+                        tokio::spawn(async move {
+                            crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                        });
+                    }
+                    json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len() })
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "timer_snooze" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let minutes = args
+                .get("minutes")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(5);
+            let tz = crate::config::tz_offset_secs();
+            match state.store.snooze_timer(query, minutes) {
+                Ok(Some(timer)) => {
+                    let st_bg = state.clone();
+                    tokio::spawn(async move {
+                        crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                    });
+                    json!({
+                        "ok": true,
+                        "timer": timer,
+                        "fireAtLocal": crate::timers::format_local_hhmm(timer.fire_at_ms, tz),
+                    })
+                }
+                Ok(None) => json!({ "ok": false, "error": "no matching timer to snooze" }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "voice_mode" => {
+            let cur_mode = state
+                .store
+                .kv_get("voice:mode")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "default".into());
+            let cur_speed = state
+                .store
+                .kv_get("voice:speed")
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(state.config.playback_speed);
+
+            let mut next_mode = cur_mode;
+            let mut directive = "";
+            if let Some(raw_mode) = args.get("mode").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let Some((canonical, dir)) = voice_mode_directive(raw_mode) else {
+                    return json!({
+                        "ok": false,
+                        "error": format!("unknown voice mode '{raw_mode}' (use default, brief, storyteller, tutor, playful, calm)")
+                    });
+                };
+                next_mode = canonical.to_string();
+                directive = dir;
+                let _ = state.store.kv_set("voice:mode", &next_mode);
+            }
+            let next_speed = if let Some(sp) = resolve_voice_speed(args.get("speed"), cur_speed) {
+                let _ = state.store.kv_set("voice:speed", &format!("{sp:.2}"));
+                sp
+            } else {
+                cur_speed
+            };
+            json!({
+                "ok": true,
+                "mode": next_mode,
+                "playbackSpeed": (next_speed * 100.0).round() / 100.0,
+                "directive": directive,
+                "note": "Applied immediately; match this mode and tone starting with this reply."
+            })
+        }
         "end_session" => {
             let reason = args
                 .get("reason")
@@ -1120,6 +1537,12 @@ const RESUME_PCM_MAX_BYTES: usize = 64 * 1024;
 
 enum ClientInput {
     Pcm(Vec<u8>),
+    Image {
+        id: Option<String>,
+        mime_type: String,
+        data_b64: String,
+        error: Option<String>,
+    },
     Stop,
 }
 
@@ -1285,12 +1708,15 @@ fn append_pending_decisions_context(
 
 async fn build_initial_voice_context(
     state: &AppState,
+    has_camera: bool,
 ) -> (
     Arc<ScmProgram>,
     String,
     Arc<Vec<ScmTool>>,
     Vec<Value>,
     Arc<HashMap<String, String>>,
+    String,
+    f32,
 ) {
     let prog = state.brain.read().await.program.clone();
     let store_mems = state.store.list_active_memories_ranked(30).unwrap_or_default();
@@ -1315,13 +1741,48 @@ async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
+    let active_mode = state
+        .store
+        .kv_get("voice:mode")
+        .ok()
+        .flatten()
+        .and_then(|m| voice_mode_directive(&m).map(|(c, _)| c.to_string()))
+        .unwrap_or_else(|| "default".into());
+    if let Some((_, dir)) = voice_mode_directive(&active_mode) {
+        if !dir.is_empty() {
+            instructions.push_str(&format!("\n\nActive voice mode ({active_mode}): {dir}\n"));
+        }
+    }
+    let effective_speed = state
+        .store
+        .kv_get("voice:speed")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|s| s.clamp(0.65, 1.4))
+        .unwrap_or(state.config.playback_speed);
+    if let Ok(active_timers) = state.store.list_timers(false) {
+        if !active_timers.is_empty() {
+            let now_ms = now_unix_ms();
+            instructions.push_str("\n\nActive timers/alarms/reminders:\n");
+            for t in active_timers.iter().take(10) {
+                let hhmm = crate::timers::format_local_hhmm(t.fire_at_ms, tz_offset_secs);
+                let rem = crate::timers::format_remaining(t.fire_at_ms - now_ms);
+                instructions.push_str(&format!(
+                    "- [{}] {} (at {hhmm}, {rem} left)\n",
+                    t.kind, t.label
+                ));
+            }
+        }
+    }
     #[cfg(feature = "jobs")]
     {
         let pending = state.jobs.list_pending_decisions(5).unwrap_or_default();
         append_pending_decisions_context(&mut instructions, &pending);
     }
     let scm_tools = Arc::new(prog.tools.clone());
-    let (mut tool_decls, tool_owners_map) = build_live_tools(state, &scm_tools).await;
+    let (mut tool_decls, tool_owners_map) =
+        build_live_tools(state, &scm_tools, has_camera).await;
     tool_decls.retain(|decl| {
         decl.get("name")
             .and_then(|v| v.as_str())
@@ -1334,17 +1795,25 @@ async fn build_initial_voice_context(
         scm_tools,
         tool_decls,
         Arc::new(tool_owners_map),
+        active_mode,
+        effective_speed,
     )
 }
 
 async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     let mut started = false;
+    let mut has_camera = false;
     while let Some(Ok(msg)) = client_ws.next().await {
         let Message::Text(txt) = msg else { continue };
         let Ok(frame) = serde_json::from_str::<Value>(&txt) else {
             continue;
         };
         if frame.get("type").and_then(|v| v.as_str()) == Some("start") {
+            has_camera = frame
+                .get("capabilities")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|c| c.as_str() == Some("camera")))
+                .unwrap_or(false);
             started = true;
             break;
         }
@@ -1376,9 +1845,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     );
 
     // Overlap TLS/WebSocket handshake with local brain/SQLite/tools assembly.
-    let (conn_res, (prog, instructions, scm_tools, tool_decls, tool_owners)) = tokio::join!(
+    let (conn_res, (prog, instructions, scm_tools, tool_decls, tool_owners, active_mode, effective_speed)) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
-        build_initial_voice_context(&state),
+        build_initial_voice_context(&state, has_camera),
     );
 
     let initial_ws = match conn_res {
@@ -1446,14 +1915,15 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 "omniModel": state.config.gemini_live_model,
                 "voice": state.config.voice,
                 "ttsSampleRate": 24000,
-                "playbackSpeed": state.config.playback_speed,
+                "playbackSpeed": effective_speed,
+                "voiceMode": active_mode,
                 "volume": state.config.volume
             })
             .to_string()
             .into(),
         ))
         .await;
-    tracing::info!("voice session ready (tools={})", tool_decls.len());
+    tracing::info!("voice session ready (tools={}, mode={active_mode}, camera={has_camera})", tool_decls.len());
     let _session_guard = VoiceSessionGuard::enter(state.diagnostics.clone()).await;
 
     let (c_in_tx, mut c_in_rx) = mpsc::unbounded_channel::<ClientInput>();
@@ -1467,9 +1937,33 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 }
                 Message::Text(txt) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                        if v.get("type").and_then(|t| t.as_str()) == Some("stop") {
-                            let _ = c_in_tx.send(ClientInput::Stop);
-                            break;
+                        match v.get("type").and_then(|t| t.as_str()) {
+                            Some("stop") => {
+                                let _ = c_in_tx.send(ClientInput::Stop);
+                                break;
+                            }
+                            Some("image") => {
+                                let id = v.get("id").and_then(|x| x.as_str()).map(String::from);
+                                let mime_type = v
+                                    .get("mimeType")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("image/jpeg")
+                                    .to_string();
+                                let data_b64 = v
+                                    .get("data")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let error =
+                                    v.get("error").and_then(|x| x.as_str()).map(String::from);
+                                let _ = c_in_tx.send(ClientInput::Image {
+                                    id,
+                                    mime_type,
+                                    data_b64,
+                                    error,
+                                });
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1482,6 +1976,10 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
         let _ = c_in_tx.send(ClientInput::Stop);
     });
+
+    let pending_camera: Arc<
+        tokio::sync::Mutex<HashMap<String, oneshot::Sender<Result<(String, String), String>>>>,
+    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let session_turns = Arc::new(RwLock::new(Vec::<String>::new()));
     let mut last_resumption_handle: Option<String> = None;
@@ -1548,6 +2046,37 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 };
                             }
                         }
+                        Some(ClientInput::Image {
+                            id,
+                            mime_type,
+                            data_b64,
+                            error,
+                        }) => {
+                            let waiter = if let Some(req_id) = id.as_deref() {
+                                pending_camera.lock().await.remove(req_id)
+                            } else {
+                                None
+                            };
+                            if let Some(err_msg) = error {
+                                if let Some(tx) = waiter {
+                                    let _ = tx.send(Err(err_msg));
+                                }
+                            } else {
+                                match encode_realtime_image_frame(&data_b64, &mime_type) {
+                                    Ok(frame) => {
+                                        let _ = g_out_tx.send(frame);
+                                        if let Some(tx) = waiter {
+                                            let _ = tx.send(Ok((mime_type, data_b64)));
+                                        }
+                                    }
+                                    Err(err_msg) => {
+                                        if let Some(tx) = waiter {
+                                            let _ = tx.send(Err(err_msg));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Some(ClientInput::Stop) | None => {
                             break SessionLoopExit::ClientClosed;
                         }
@@ -1581,6 +2110,19 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
                             spawn_display_forward(&state, "tv_show_card", card);
+                        }
+                        if name == "voice_mode" {
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({
+                                        "type": "voice_config",
+                                        "mode": res.get("mode").cloned().unwrap_or(Value::Null),
+                                        "playbackSpeed": res.get("playbackSpeed").cloned().unwrap_or(Value::Null),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
                         }
                         if name == "end_session" {
                             let reason = res
@@ -1738,10 +2280,69 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let done_tx = tool_done_tx.clone();
                             let cid = call_id.clone();
                             let name_bg = name.clone();
-                            let handle = tokio::spawn(async move {
-                                let res = execute_live_tool(&st, &tools_arc, &owners_arc, &name_bg, &args).await;
-                                let _ = done_tx.send((cid, name_bg, res));
-                            });
+                            let handle = if name_bg == "camera_look" {
+                                if !has_camera {
+                                    tokio::spawn(async move {
+                                        let _ = done_tx.send((
+                                            cid,
+                                            name_bg,
+                                            json!({ "ok": false, "error": "client has no camera capability" }),
+                                        ));
+                                    })
+                                } else {
+                                    let facing = args
+                                        .get("facing")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("back");
+                                    let (img_tx, img_rx) = oneshot::channel();
+                                    let req_id = if cid.is_empty() {
+                                        format!("cam-{}", now_unix_ms())
+                                    } else {
+                                        cid.clone()
+                                    };
+                                    pending_camera.lock().await.insert(req_id.clone(), img_tx);
+                                    let _ = c_tx
+                                        .send(Message::Text(
+                                            json!({
+                                                "type": "capture_image",
+                                                "id": req_id,
+                                                "facing": facing,
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                    let pending_bg = pending_camera.clone();
+                                    tokio::spawn(async move {
+                                        let res = match tokio::time::timeout(
+                                            Duration::from_secs(6),
+                                            img_rx,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(Ok((mime, b64)))) => json!({
+                                                "ok": true,
+                                                "captured": true,
+                                                "mimeType": mime,
+                                                "bytes": (b64.len() * 3) / 4,
+                                                "note": "Image frame sent to your vision input; describe what you see directly."
+                                            }),
+                                            Ok(Ok(Err(e))) => json!({ "ok": false, "error": e }),
+                                            Ok(Err(_)) => json!({ "ok": false, "error": "camera capture cancelled" }),
+                                            Err(_) => {
+                                                pending_bg.lock().await.remove(&req_id);
+                                                json!({ "ok": false, "error": "camera capture timed out" })
+                                            }
+                                        };
+                                        let _ = done_tx.send((cid, name_bg, res));
+                                    })
+                                }
+                            } else {
+                                tokio::spawn(async move {
+                                    let res = execute_live_tool(&st, &tools_arc, &owners_arc, &name_bg, &args).await;
+                                    let _ = done_tx.send((cid, name_bg, res));
+                                })
+                            };
                             if !call_id.is_empty() {
                                 in_flight_tools.insert(call_id, handle);
                             }
@@ -1969,6 +2570,16 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                         pcm,
                                         RESUME_PCM_MAX_BYTES,
                                     );
+                                }
+                                Some(ClientInput::Image { id, .. }) => {
+                                    if let Some(req_id) = id.as_deref() {
+                                        if let Some(tx) = pending_camera.lock().await.remove(req_id)
+                                        {
+                                            let _ = tx.send(Err(
+                                                "voice session reconnecting".into(),
+                                            ));
+                                        }
+                                    }
                                 }
                                 Some(ClientInput::Stop) | None => {
                                     client_stopped = true;

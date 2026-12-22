@@ -38,6 +38,7 @@ Commands:
   status [--json] [URL]      Show live fleet status
   decisions [review|approve|reject]  Review or resolve pending human decisions
   memory [list|search|add|forget]    Inspect, add, or forget synced living memories
+  timers [list|set|cancel|snooze]    Manage synced timers, alarms, and reminders
   rsi [status|reflect|rollback]      Inspect friction traces, evolutions, or trigger RSI
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [URL]               Check local config, brain syntax, and daemon health
@@ -76,6 +77,13 @@ async fn main() {
         Some("memory") => {
             if let Err(err) = inspect::run_memory_cli(&args[1..]).await {
                 eprintln!("mayphus memory error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("timers") => {
+            if let Err(err) = inspect::run_timers_cli(&args[1..]).await {
+                eprintln!("mayphus timers error: {err}");
                 std::process::exit(1);
             }
             return;

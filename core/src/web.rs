@@ -6,6 +6,52 @@ use std::time::Duration;
 
 const MAX_FETCH_BYTES: usize = 512 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; Mayphus/0.1)";
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 32;
+
+fn search_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn normalize_search_cache_key(query: &str, max_results: usize) -> String {
+    let norm = query
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{limit}:{norm}", limit = max_results.clamp(1, 10))
+}
+
+fn search_cache_get(key: &str) -> Option<Value> {
+    let mut map = search_cache().lock().ok()?;
+    let (ts, val) = map.get(key)?;
+    if ts.elapsed() <= SEARCH_CACHE_TTL {
+        return Some(val.clone());
+    }
+    map.remove(key);
+    None
+}
+
+fn search_cache_put(key: String, val: Value) {
+    let Ok(mut map) = search_cache().lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    map.retain(|_, (ts, _)| now.duration_since(*ts) <= SEARCH_CACHE_TTL);
+    if map.len() >= SEARCH_CACHE_MAX_ENTRIES {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(key, (now, val));
+}
 
 pub fn is_private_or_local_host(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
@@ -414,12 +460,12 @@ async fn search_gemini_grounded(
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{clean_model}:generateContent");
     let res = client
         .post(&url)
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(10))
         .header("x-goog-api-key", api_key.trim())
         .json(&json!({
             "contents": [{
                 "role": "user",
-                "parts": [{ "text": format!("Answer concisely using current web search results: {query}") }]
+                "parts": [{ "text": format!("Answer in 2 crisp factual sentences using current web search results, with concrete dates or numbers and no markdown or URLs: {query}") }]
             }],
             "tools": [{ "google_search": {} }]
         }))
@@ -486,9 +532,26 @@ pub async fn web_search(
         return Err("query is required".into());
     }
     let limit = max_results.clamp(1, 10);
+    let cache_key = normalize_search_cache_key(q, limit);
+    if let Some(mut cached) = search_cache_get(&cache_key) {
+        if let Some(obj) = cached.as_object_mut() {
+            obj.insert("cached".into(), json!(true));
+            obj.insert("latencyMs".into(), json!(0));
+        }
+        return Ok(cached);
+    }
+    let started = std::time::Instant::now();
 
     if !gemini_api_key.trim().is_empty() {
-        if let Ok(grounded) = search_gemini_grounded(client, gemini_api_key, gemini_model, q, limit).await {
+        if let Ok(mut grounded) =
+            search_gemini_grounded(client, gemini_api_key, gemini_model, q, limit).await
+        {
+            let elapsed = started.elapsed().as_millis() as u64;
+            if let Some(obj) = grounded.as_object_mut() {
+                obj.insert("latencyMs".into(), json!(elapsed));
+                obj.insert("cached".into(), json!(false));
+            }
+            search_cache_put(cache_key, grounded.clone());
             return Ok(grounded);
         }
     }
@@ -497,7 +560,7 @@ pub async fn web_search(
         .get("https://html.duckduckgo.com/html/")
         .query(&[("q", q)])
         .header("User-Agent", USER_AGENT)
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(8))
         .send()
         .await
         .map_err(|e| format!("duckduckgo search failed: {e}"))?;
@@ -506,12 +569,19 @@ pub async fn web_search(
     }
     let html = res.text().await.map_err(|e| e.to_string())?;
     let results = parse_duckduckgo_results(&html, limit);
-    Ok(json!({
+    let elapsed = started.elapsed().as_millis() as u64;
+    let payload = json!({
         "ok": true,
         "source": "duckduckgo",
         "query": q,
-        "results": results
-    }))
+        "results": results,
+        "latencyMs": elapsed,
+        "cached": false
+    });
+    if !results.is_empty() {
+        search_cache_put(cache_key, payload.clone());
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -570,5 +640,15 @@ mod tests {
         assert_eq!(res[0]["url"], "https://example.com/docs");
         assert_eq!(res[0]["snippet"], "Read the & complete guide.");
         assert_eq!(res[1]["url"], "https://rust-lang.org");
+    }
+
+    #[test]
+    fn search_cache_normalizes_and_hits() {
+        let k1 = normalize_search_cache_key("  Rust   Release Notes ", 5);
+        let k2 = normalize_search_cache_key("rust release notes", 5);
+        assert_eq!(k1, k2);
+        search_cache_put(k1.clone(), json!({ "ok": true, "query": "rust release notes" }));
+        let hit = search_cache_get(&k2).expect("cache hit");
+        assert_eq!(hit["ok"], true);
     }
 }

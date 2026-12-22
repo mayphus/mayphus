@@ -1,6 +1,6 @@
 use crate::node::{is_authorized, now_unix_ms, unauthorized_response, ws_msg_to_json, AppState};
 use crate::scm::{sync_scm_with_peer_merged, CompiledBrain};
-use crate::store::{EpisodeRecord, MemoryRecord, MessageSyncRecord};
+use crate::store::{EpisodeRecord, MemoryRecord, MessageSyncRecord, TimerRecord};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -220,6 +220,51 @@ pub async fn broadcast_messages_updated(state: &AppState) {
     let senders: Vec<_> = state.peer_senders.read().await.values().cloned().collect();
     for tx in senders {
         let _ = tx.send(frame.clone());
+    }
+}
+
+pub async fn broadcast_timers_updated(state: &AppState) {
+    let frame = json!({ "type": "timers.updated", "from": state.config.node_id }).to_string();
+    let senders: Vec<_> = state.peer_senders.read().await.values().cloned().collect();
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
+}
+
+pub async fn sync_timers_with_peer(state: &AppState, peer_url: &str) -> Result<usize, String> {
+    let base = peer_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(0);
+    }
+    let local_records = state.store.list_timers_for_sync(0, 500).unwrap_or_default();
+    let mut req = state
+        .http
+        .post(format!("{base}/api/timers/sync"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({ "records": local_records, "sinceMs": 0 }));
+    let tok = state.config.admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("peer /api/timers/sync HTTP {}", res.status()));
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let Some(arr) = body.get("records") else {
+        return Ok(0);
+    };
+    let remote_records: Vec<TimerRecord> =
+        serde_json::from_value(arr.clone()).unwrap_or_default();
+    state.store.merge_timers(&remote_records)
+}
+
+pub async fn broadcast_and_sync_timers(state: AppState) {
+    broadcast_timers_updated(&state).await;
+    for peer_url in state.config.peers.clone() {
+        if let Err(err) = sync_timers_with_peer(&state, &peer_url).await {
+            warn!("timer sync with {peer_url} failed: {err}");
+        }
     }
 }
 
@@ -690,6 +735,9 @@ pub async fn run_peer_connectors(state: AppState) {
                         if let Err(err) = sync_messages_with_peer(&state, &peer_url).await {
                             warn!("initial message sync with {peer_url} failed: {err}");
                         }
+                        if let Err(err) = sync_timers_with_peer(&state, &peer_url).await {
+                            warn!("initial timer sync with {peer_url} failed: {err}");
+                        }
                         if let Err(err) =
                             sync_episodes_with_peer(&state, &peer_url, state.config.self_evolve)
                                 .await
@@ -805,6 +853,13 @@ pub async fn run_peer_connectors(state: AppState) {
                                             let url = peer_url.clone();
                                             tokio::spawn(async move {
                                                 let _ = sync_messages_with_peer(&st, &url).await;
+                                            });
+                                        }
+                                        "timers.updated" => {
+                                            let st = state.clone();
+                                            let url = peer_url.clone();
+                                            tokio::spawn(async move {
+                                                let _ = sync_timers_with_peer(&st, &url).await;
                                             });
                                         }
                                         "episodes.updated" => {

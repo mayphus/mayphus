@@ -3,10 +3,12 @@ use crate::audio::{
     play_media_target, play_next_media, play_tts_locally_with_client, stop_local_audio,
     stop_local_media,
 };
+use crate::config::tz_offset_secs;
 use crate::devices::{ha_call_service, ha_get_states};
 use crate::mesh::{
-    broadcast_and_sync_memories, broadcast_brain_updated, broadcast_memory_updated,
-    broadcast_messages_updated, handle_mesh_ws,
+    broadcast_and_sync_memories, broadcast_and_sync_timers, broadcast_brain_updated,
+    broadcast_memory_updated, broadcast_messages_updated, broadcast_timers_updated,
+    handle_mesh_ws,
 };
 use crate::node::{
     check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms, reload_brain,
@@ -52,6 +54,54 @@ pub struct MemoryForgetRequest {
 #[derive(Deserialize)]
 pub struct MemoryQuery {
     pub since: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimerCreateRequest {
+    #[serde(default = "default_timer_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    pub at: Option<String>,
+    pub in_seconds: Option<u64>,
+    pub in_minutes: Option<f64>,
+}
+
+fn default_timer_kind() -> String {
+    "timer".into()
+}
+
+#[derive(Deserialize)]
+pub struct TimerCancelRequest {
+    #[serde(default)]
+    pub query: String,
+}
+
+#[derive(Deserialize)]
+pub struct TimerSnoozeRequest {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default = "default_snooze_minutes")]
+    pub minutes: u64,
+}
+
+fn default_snooze_minutes() -> u64 {
+    5
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimerSyncRequest {
+    #[serde(default)]
+    pub since_ms: i64,
+    #[serde(default)]
+    pub records: Vec<crate::store::TimerRecord>,
+}
+
+#[derive(Deserialize)]
+pub struct TimerListQuery {
+    pub all: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +224,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/memory/forget", post(handle_memory_forget))
         .route("/api/memory/sync", post(handle_memory_sync))
+        .route("/api/timers", get(handle_timers_list).post(handle_timers_create))
+        .route("/api/timers/cancel", post(handle_timers_cancel))
+        .route("/api/timers/snooze", post(handle_timers_snooze))
+        .route("/api/timers/sync", post(handle_timers_sync))
         .route("/api/messages/sync", post(handle_messages_sync))
         .route("/api/episodes/sync", post(handle_episodes_sync))
         .route("/api/nodes", get(handle_nodes))
@@ -603,6 +657,163 @@ async fn handle_memory_sync(
             let local_records = state
                 .store
                 .list_memory_records_for_sync(req.since_ms, 500)
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "merged": merged, "records": local_records })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_timers_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TimerListQuery>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let include_finished = query.all.unwrap_or(0) != 0;
+    match state.store.list_timers(include_finished) {
+        Ok(timers) => (StatusCode::OK, Json(json!({ "ok": true, "timers": timers }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_timers_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TimerCreateRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let now = now_unix_ms();
+    let (fire_at_ms, duration_ms) = match crate::timers::parse_timer_schedule(
+        &req.kind,
+        req.at.as_deref(),
+        req.in_seconds,
+        req.in_minutes,
+        now,
+        tz_offset_secs(),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+    match state
+        .store
+        .create_timer(&req.kind, &req.label, fire_at_ms, duration_ms, &state.config.node_id)
+    {
+        Ok(timer) => {
+            let st_bg = state.clone();
+            tokio::spawn(async move {
+                broadcast_and_sync_timers(st_bg).await;
+            });
+            (StatusCode::OK, Json(json!({ "ok": true, "timer": timer }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_timers_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TimerCancelRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.cancel_timers(&req.query) {
+        Ok(cancelled) => {
+            if !cancelled.is_empty() {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_and_sync_timers(st_bg).await;
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len() })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_timers_snooze(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TimerSnoozeRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.snooze_timer(&req.query, req.minutes) {
+        Ok(Some(timer)) => {
+            let st_bg = state.clone();
+            tokio::spawn(async move {
+                broadcast_and_sync_timers(st_bg).await;
+            });
+            (StatusCode::OK, Json(json!({ "ok": true, "timer": timer }))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "no matching timer to snooze" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_timers_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TimerSyncRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.merge_timers(&req.records) {
+        Ok(merged) => {
+            if merged > 0 {
+                let st_bg = state.clone();
+                tokio::spawn(async move {
+                    broadcast_timers_updated(&st_bg).await;
+                });
+            }
+            let local_records = state
+                .store
+                .list_timers_for_sync(req.since_ms, 500)
                 .unwrap_or_default();
             (
                 StatusCode::OK,

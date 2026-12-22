@@ -132,6 +132,7 @@ pm grant org.mayphus.node android.permission.RECORD_AUDIO 2>/dev/null || true
 pm grant org.mayphus.node android.permission.POST_NOTIFICATIONS 2>/dev/null || true
 pm grant org.mayphus.node android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
 pm grant org.mayphus.node android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
+pm grant org.mayphus.node android.permission.CAMERA 2>/dev/null || true
 dumpsys deviceidle whitelist +org.mayphus.node >/dev/null 2>&1 || true
 appops set org.mayphus.node RUN_IN_BACKGROUND allow 2>/dev/null || true
 appops set org.mayphus.node RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
