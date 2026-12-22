@@ -3103,9 +3103,18 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
+        let mut max_tools = 12usize;
+        #[cfg(feature = "jobs")]
+        {
+            max_tools += 3;
+        }
+        #[cfg(feature = "copilot")]
+        {
+            max_tools += 4;
+        }
         assert!(
-            names.len() <= 12,
-            "default voice toolset bloated ({} tools): {names:?}",
+            names.len() <= max_tools,
+            "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
             names.len()
         );
         for dev_only in ["scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule_add"] {
