@@ -211,6 +211,8 @@ static void set_speaker_amp(struct tinyalsa_api *api, int enable) {
                 fprintf(stderr, "failed to disable Ext_Speaker_Amp_Switch (rc=%d)\n", rc);
             }
         }
+        /* Let Class-D amp settle before muting DAC to prevent shutdown pop. */
+        usleep(5000);
         if (dac && api->mixer_ctl_set_value) {
             (void)api->mixer_ctl_set_value(dac, 0, 0);
             (void)api->mixer_ctl_set_value(dac, 1, 0);
@@ -1587,8 +1589,11 @@ static void write_silent_periods(struct tinyalsa_api *api, struct pcm *pcm,
 static void write_upsampled_period(struct tinyalsa_api *api, struct pcm *pcm,
                                    const int16_t *in_buf, size_t got_samples,
                                    size_t in_samples, int16_t *out_buf,
-                                   int16_t hist[3], float prev_gain, float cur_gain) {
+                                   int16_t hist[3], float prev_gain, float cur_gain,
+                                   int fade_in, int16_t *last_out) {
     float inv_n = (in_samples > 0) ? (1.0f / (float)in_samples) : 0.0f;
+    const size_t fade_in_samples = 96u; /* 4 ms @ 24 kHz */
+    int16_t tail = 0;
     for (size_t i = 0; i < in_samples; i++) {
         int16_t s0 = hist[0];
         int16_t s1 = hist[1];
@@ -1597,30 +1602,56 @@ static void write_upsampled_period(struct tinyalsa_api *api, struct pcm *pcm,
         /* 4-tap Catmull-Rom cubic half-sample interpolation between s1 and s2 */
         int32_t mid_i = (-(int32_t)s0 + 9 * (int32_t)s1 + 9 * (int32_t)s2 - (int32_t)s3 + 8) >> 4;
         float g = prev_gain + (cur_gain - prev_gain) * ((float)(i + 1) * inv_n);
-        int16_t out0 = clamp_i16((float)mid_i * g);
-        int16_t out1 = clamp_i16((float)s2 * g);
+        float env = (fade_in && i < fade_in_samples)
+            ? ((float)i / (float)fade_in_samples)
+            : 1.0f;
+        float ge = g * env;
+        int16_t out0 = clamp_i16((float)mid_i * ge);
+        int16_t out1 = clamp_i16((float)s2 * ge);
         out_buf[i * 4u + 0u] = out0;
         out_buf[i * 4u + 1u] = out0;
         out_buf[i * 4u + 2u] = out1;
         out_buf[i * 4u + 3u] = out1;
+        tail = out1;
         hist[0] = s1;
         hist[1] = s2;
         hist[2] = s3;
+    }
+    if (last_out) *last_out = tail;
+    (void)api->pcm_write(pcm, out_buf, PLAY_PERIOD * PLAY_CHANS * sizeof(int16_t));
+}
+
+static void write_fade_out_period(struct tinyalsa_api *api, struct pcm *pcm,
+                                  int16_t *out_buf, int16_t start_sample) {
+    if (start_sample == 0) return;
+    const size_t fade_frames = 480u; /* 10 ms @ 48 kHz */
+    for (size_t i = 0; i < PLAY_PERIOD; i++) {
+        int16_t s = 0;
+        if (i < fade_frames) {
+            float env = 0.5f * (1.0f + cosf((float)M_PI * (float)i / (float)fade_frames));
+            s = clamp_i16((float)start_sample * env);
+        }
+        out_buf[i * 2u + 0u] = s;
+        out_buf[i * 2u + 1u] = s;
     }
     (void)api->pcm_write(pcm, out_buf, PLAY_PERIOD * PLAY_CHANS * sizeof(int16_t));
 }
 
 static void close_playback_muted(struct tinyalsa_api *api, struct pcm **pcm,
-                                 int16_t *out_buf, int16_t hist[3]) {
+                                 int16_t *out_buf, int16_t hist[3],
+                                 int16_t *last_out) {
     if (*pcm) {
-        memset(out_buf, 0, PLAY_PERIOD * PLAY_CHANS * sizeof(int16_t));
-        (void)api->pcm_write(*pcm, out_buf, PLAY_PERIOD * PLAY_CHANS * sizeof(int16_t));
+        if (last_out && *last_out != 0) {
+            write_fade_out_period(api, *pcm, out_buf, *last_out);
+        }
+        write_silent_periods(api, *pcm, out_buf, PLAY_COUNT + 1);
         set_speaker_amp(api, 0);
         api->pcm_close(*pcm);
         *pcm = NULL;
     } else {
         set_speaker_amp(api, 0);
     }
+    if (last_out) *last_out = 0;
     hist[0] = 0;
     hist[1] = 0;
     hist[2] = 0;
@@ -1661,6 +1692,8 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
     int16_t in_buf[PLAY_PERIOD / 2u];
     int16_t out_buf[PLAY_PERIOD * PLAY_CHANS];
     int16_t hist[3] = {0, 0, 0};
+    int16_t last_out = 0;
+    int need_fade_in = 1;
     size_t got_bytes = 0;
     int idle_ms = 0;
     int eof = 0;
@@ -1700,13 +1733,16 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
                 memset(out_buf, 0, sizeof(out_buf));
                 (void)api->pcm_write(pcm, out_buf, sizeof(out_buf));
                 set_speaker_amp(api, 1);
+                need_fade_in = 1;
+                last_out = 0;
             }
 
             if (pcm && got_bytes == need) {
                 if (follow_live && (++period_count % 10u == 0u)) {
                     target_gain = refresh_live_gain(vol_path, &last_mtime, &last_size, target_gain, 0);
                 }
-                write_upsampled_period(api, pcm, in_buf, in_samples, in_samples, out_buf, hist, gain, target_gain);
+                write_upsampled_period(api, pcm, in_buf, in_samples, in_samples, out_buf, hist, gain, target_gain, need_fade_in, &last_out);
+                need_fade_in = 0;
                 gain = target_gain;
                 got_bytes = 0;
             }
@@ -1714,7 +1750,8 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
             if (got_bytes >= sizeof(int16_t)) {
                 size_t got_samples = got_bytes / sizeof(int16_t);
                 size_t rem = got_bytes & 1u;
-                write_upsampled_period(api, pcm, in_buf, got_samples, in_samples, out_buf, hist, gain, target_gain);
+                write_upsampled_period(api, pcm, in_buf, got_samples, in_samples, out_buf, hist, gain, target_gain, need_fade_in, &last_out);
+                need_fade_in = 0;
                 gain = target_gain;
                 if (rem) {
                     uint8_t *raw = (uint8_t *)in_buf;
@@ -1724,11 +1761,16 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
                 hist[0] = hist[1] = hist[2] = 0;
                 idle_ms = 0;
             } else {
-                memset(out_buf, 0, sizeof(out_buf));
-                (void)api->pcm_write(pcm, out_buf, sizeof(out_buf));
+                if (last_out != 0) {
+                    write_fade_out_period(api, pcm, out_buf, last_out);
+                    last_out = 0;
+                } else {
+                    memset(out_buf, 0, sizeof(out_buf));
+                    (void)api->pcm_write(pcm, out_buf, sizeof(out_buf));
+                }
                 idle_ms += 22;
                 if (idle_ms >= 500) {
-                    close_playback_muted(api, &pcm, out_buf, hist);
+                    close_playback_muted(api, &pcm, out_buf, hist, &last_out);
                     got_bytes = 0;
                     idle_ms = 0;
                 }
@@ -1736,17 +1778,8 @@ static int cmd_play(struct tinyalsa_api *api, int explicit_vol) {
         }
     }
 
-    if (pcm && got_bytes >= sizeof(int16_t)) {
-        size_t got_samples = got_bytes / sizeof(int16_t);
-        size_t rem = got_bytes & 1u;
-        write_upsampled_period(api, pcm, in_buf, got_samples, in_samples, out_buf, hist, gain, target_gain);
-        if (rem) {
-            uint8_t *raw = (uint8_t *)in_buf;
-            raw[0] = raw[got_bytes - 1u];
-        }
-        got_bytes = rem;
-    }
-    close_playback_muted(api, &pcm, out_buf, hist);
+    /* Discard partial un-faded tail on EOF/stop; fade out smoothly from last_out and drain DMA. */
+    close_playback_muted(api, &pcm, out_buf, hist, &last_out);
     return 0;
 }
 
@@ -1903,6 +1936,7 @@ static int play_wav_file(struct tinyalsa_api *api, const char *path, int vol_pct
     int16_t out_buf[PLAY_PERIOD * PLAY_CHANS];
     float gain = volume_pct_to_gain(vol_pct);
     const size_t fade_in_frames = 96u; /* 2 ms @ 48 kHz */
+    const size_t fade_out_frames = 240u; /* 5 ms @ 48 kHz */
     size_t out_frame = 0;
     int rc = 0;
 
@@ -1911,6 +1945,7 @@ static int play_wav_file(struct tinyalsa_api *api, const char *path, int vol_pct
 
     if (sample_rate == PLAY_RATE) {
         const size_t frame_bytes = (size_t)channels * sizeof(int16_t);
+        const size_t total_frames = (size_t)data_bytes / frame_bytes;
         int16_t in_buf[PLAY_PERIOD * 2u];
         size_t bytes_left = (size_t)data_bytes;
         while (bytes_left >= frame_bytes && g_running) {
@@ -1926,9 +1961,12 @@ static int play_wav_file(struct tinyalsa_api *api, const char *path, int vol_pct
             for (size_t i = 0; i < PLAY_PERIOD; i++) {
                 int16_t l = 0, r = 0;
                 if (i < got_frames) {
-                    float env = (out_frame < fade_in_frames)
-                        ? ((float)out_frame / (float)fade_in_frames)
-                        : 1.0f;
+                    float env = 1.0f;
+                    if (out_frame < fade_in_frames) {
+                        env = (float)out_frame / (float)fade_in_frames;
+                    } else if (total_frames > fade_out_frames && out_frame >= total_frames - fade_out_frames) {
+                        env = (float)(total_frames - 1u - out_frame) / (float)fade_out_frames;
+                    }
                     float g = gain * env;
                     if (channels == 1u) {
                         l = clamp_i16((float)in_buf[i] * g);
@@ -1974,9 +2012,12 @@ static int play_wav_file(struct tinyalsa_api *api, const char *path, int vol_pct
                         if (idx >= in_frames) idx = in_frames - 1u;
                         size_t idx2 = (idx + 1u < in_frames) ? (idx + 1u) : idx;
                         float frac = (float)(pos - (double)idx);
-                        float env = (out_frame < fade_in_frames)
-                            ? ((float)out_frame / (float)fade_in_frames)
-                            : 1.0f;
+                        float env = 1.0f;
+                        if (out_frame < fade_in_frames) {
+                            env = (float)out_frame / (float)fade_in_frames;
+                        } else if (total_out > fade_out_frames && out_frame >= total_out - fade_out_frames) {
+                            env = (float)(total_out - 1u - out_frame) / (float)fade_out_frames;
+                        }
                         float g = gain * env;
                         if (channels == 1u) {
                             float s = (float)src[idx] + ((float)src[idx2] - (float)src[idx]) * frac;
@@ -2005,7 +2046,7 @@ static int play_wav_file(struct tinyalsa_api *api, const char *path, int vol_pct
         }
     }
 
-    write_silent_periods(api, pcm, out_buf, 2);
+    write_silent_periods(api, pcm, out_buf, PLAY_COUNT + 1);
     set_speaker_amp(api, 0);
     api->pcm_close(pcm);
     fclose(f);
@@ -2121,6 +2162,7 @@ static int cmd_earcon(struct tinyalsa_api *api, const char *name, int vol_pct) {
     if (vol_pct < 0) vol_pct = read_saved_volume(70);
     if (vol_pct < 0) vol_pct = 0;
     if (vol_pct > 100) vol_pct = 100;
+    if (strcmp(name, "end") == 0 && vol_pct > 50) vol_pct = 50;
     int quiet = (strcmp(name, "volume") == 0) ? 1 : 0;
 
     char path[512];

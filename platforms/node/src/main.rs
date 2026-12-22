@@ -831,7 +831,7 @@ async fn reset_playback_pipeline(
     drop(old_tx);
     play_task.abort();
     if let Some(mut c) = play.take() {
-        if tokio::time::timeout(std::time::Duration::from_millis(150), c.wait())
+        if tokio::time::timeout(std::time::Duration::from_millis(300), c.wait())
             .await
             .is_err()
         {
@@ -1394,7 +1394,7 @@ async fn run_edge_voice_session(
     if let Some(mut c) = rec {
         let _ = c.kill().await;
     }
-    if exit_reason != "mute_stop" {
+    if exit_reason != "mute_stop" && exit_reason != "assistant_end_session" {
         play_earcon("end", None, false).await;
     }
     update_led_state(&current_led, "idle");
