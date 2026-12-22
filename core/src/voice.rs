@@ -1,7 +1,7 @@
 use crate::devices::ha_call_service;
 use crate::gemini::{
-    build_gemini_live_setup_with_resumption, propose_scm_evolution, summarize_session_memory,
-    TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
+    build_gemini_live_setup_with_resumption, propose_scm_evolution,
+    synthesize_session_memory_updates, MemoryUpdate, TextLlmConfig, DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{
     broadcast_and_sync_episodes, broadcast_and_sync_memories, broadcast_and_sync_messages,
@@ -1171,7 +1171,7 @@ async fn build_initial_voice_context(
     Arc<HashMap<String, String>>,
 ) {
     let prog = state.brain.read().await.program.clone();
-    let store_mems = state.store.list_memories(30).unwrap_or_default();
+    let store_mems = state.store.list_active_memories_ranked(30).unwrap_or_default();
     let recent_msgs = state
         .store
         .list_recent_messages("general", 8, 4 * 3600 * 1000)
@@ -1915,7 +1915,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             if let Ok(dynamic) = state_bg.store.list_memories(50) {
                 existing.extend(dynamic);
             }
-            if let Ok(facts) = summarize_session_memory(
+            if let Ok(updates) = synthesize_session_memory_updates(
                 &state_bg.http,
                 llm,
                 &transcript,
@@ -1923,19 +1923,56 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             )
             .await
             {
-                let mut added_any = false;
-                for f in &facts {
-                    if state_bg.store.add_memory(f, "voice_synthesis").unwrap_or(false) {
-                        added_any = true;
+                let mut mutated = false;
+                for u in updates {
+                    match u {
+                        MemoryUpdate::Add(f) => {
+                            if state_bg.store.add_memory(&f, "voice_synthesis").unwrap_or(false) {
+                                mutated = true;
+                            }
+                            existing.push(f);
+                        }
+                        MemoryUpdate::Reinforce(q) => {
+                            if state_bg.store.reinforce_memory(&q).unwrap_or(0) > 0 {
+                                mutated = true;
+                            }
+                        }
+                        MemoryUpdate::Replace { old, new } => {
+                            if !state_bg
+                                .store
+                                .forget_memory(&old)
+                                .unwrap_or_default()
+                                .is_empty()
+                            {
+                                mutated = true;
+                            }
+                            if state_bg
+                                .store
+                                .add_memory(&new, "voice_synthesis")
+                                .unwrap_or(false)
+                            {
+                                mutated = true;
+                            }
+                            existing.push(new);
+                        }
+                        MemoryUpdate::Forget(q) => {
+                            if !state_bg
+                                .store
+                                .forget_memory(&q)
+                                .unwrap_or_default()
+                                .is_empty()
+                            {
+                                mutated = true;
+                            }
+                        }
                     }
                 }
-                if added_any {
+                if mutated {
                     let st_sync = state_bg.clone();
                     tokio::spawn(async move {
                         broadcast_and_sync_memories(st_sync).await;
                     });
                 }
-                existing.extend(facts);
             }
 
             if !state_bg.config.self_evolve {

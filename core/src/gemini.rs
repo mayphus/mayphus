@@ -231,12 +231,69 @@ fn parse_rate_from_mime(mime: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|r| *r >= 8_000)
 }
 
-pub async fn summarize_session_memory(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryUpdate {
+    Add(String),
+    Reinforce(String),
+    Replace { old: String, new: String },
+    Forget(String),
+}
+
+pub fn parse_memory_updates(raw: &str) -> Vec<MemoryUpdate> {
+    let text = raw.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("NONE") {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cleaned = line.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NONE") {
+            continue;
+        }
+        let upper = cleaned.to_uppercase();
+        if let Some(rest) = cleaned.strip_prefix("ADD:").or_else(|| upper.starts_with("ADD:").then(|| &cleaned[4..])) {
+            let fact = rest.trim();
+            if !fact.is_empty() {
+                out.push(MemoryUpdate::Add(fact.to_string()));
+            }
+        } else if let Some(rest) = cleaned.strip_prefix("REINFORCE:").or_else(|| upper.starts_with("REINFORCE:").then(|| &cleaned[10..])) {
+            let q = rest.trim();
+            if !q.is_empty() {
+                out.push(MemoryUpdate::Reinforce(q.to_string()));
+            }
+        } else if let Some(rest) = cleaned.strip_prefix("REPLACE:").or_else(|| upper.starts_with("REPLACE:").then(|| &cleaned[8..])) {
+            let pair = rest.split_once("=>").or_else(|| rest.split_once("->"));
+            if let Some((old, new)) = pair {
+                let o = old.trim();
+                let n = new.trim();
+                if !o.is_empty() && !n.is_empty() {
+                    out.push(MemoryUpdate::Replace {
+                        old: o.to_string(),
+                        new: n.to_string(),
+                    });
+                }
+            }
+        } else if let Some(rest) = cleaned.strip_prefix("FORGET:").or_else(|| upper.starts_with("FORGET:").then(|| &cleaned[7..])) {
+            let q = rest.trim();
+            if !q.is_empty() {
+                out.push(MemoryUpdate::Forget(q.to_string()));
+            }
+        } else {
+            out.push(MemoryUpdate::Add(cleaned.to_string()));
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn synthesize_session_memory_updates(
     client: &reqwest::Client,
     llm: TextLlmConfig<'_>,
     transcript: &str,
     existing_memories: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<MemoryUpdate>, String> {
     if !llm.is_configured() || transcript.trim().len() < 12 {
         return Ok(vec![]);
     }
@@ -249,18 +306,36 @@ pub async fn summarize_session_memory(
         .collect::<Vec<_>>()
         .join("\n- ");
     let prompt = format!(
-        "Extract 0 to 3 durable personal facts, preferences, routines, smart-home devices, or ongoing projects from this voice conversation that are NOT already in Existing Memory. Skip transient questions, trivia, stories, time checks, or one-off light toggles. Do NOT infer language preferences, nationality, or location from a single short, ambiguous, or stray foreign-language ASR snippet (which may be a speech-recognition mishearing). Only record language preferences if the user explicitly states them or sustains clear multi-turn conversation in that language. Return ONLY one concise bullet per line (no numbering, no markdown). If nothing durable was learned, return NONE.\n\nExisting Memory:\n- {existing}\n\nConversation:\n{transcript}"
+        "Maintain Mayphus's living personal memory from this voice conversation.\n\
+         Return 0 to 4 lines using ONLY these prefixes (no numbering, no markdown):\n\
+         - ADD: <new durable fact, preference, routine, device, or ongoing project>\n\
+         - REINFORCE: <exact existing memory that was clearly confirmed or relevant again>\n\
+         - REPLACE: <old conflicting existing memory> => <updated fact>\n\
+         - FORGET: <existing memory the user explicitly asked to forget or said is wrong>\n\
+         Skip transient questions, trivia, stories, time checks, or one-off light toggles. \
+         Do NOT infer language preferences, nationality, or location from a single short, ambiguous, or stray foreign-language ASR snippet (which may be a speech-recognition mishearing). \
+         Only record language preferences if the user explicitly states them or sustains clear multi-turn conversation in that language. \
+         If nothing should change, reply with exactly: NONE\n\n\
+         Existing Memory:\n- {existing}\n\n\
+         Conversation:\n{transcript}"
     );
     let text = call_text_llm(client, llm, &prompt, 15).await?;
-    let text = text.trim();
-    if text.is_empty() || text.eq_ignore_ascii_case("NONE") {
-        return Ok(vec![]);
-    }
-    Ok(text
-        .lines()
-        .map(|l| l.trim().trim_start_matches(['-', '*', '•', ' ']).trim().to_string())
-        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("NONE"))
-        .take(3)
+    Ok(parse_memory_updates(&text))
+}
+
+pub async fn summarize_session_memory(
+    client: &reqwest::Client,
+    llm: TextLlmConfig<'_>,
+    transcript: &str,
+    existing_memories: &[String],
+) -> Result<Vec<String>, String> {
+    let updates = synthesize_session_memory_updates(client, llm, transcript, existing_memories).await?;
+    Ok(updates
+        .into_iter()
+        .filter_map(|u| match u {
+            MemoryUpdate::Add(f) | MemoryUpdate::Replace { new: f, .. } => Some(f),
+            _ => None,
+        })
         .collect())
 }
 
@@ -388,6 +463,31 @@ mod tests {
         assert_eq!(
             extract_scm_evolution("(prompt voice \"Be warm\")").as_deref(),
             Some("(prompt voice \"Be warm\")")
+        );
+    }
+
+    #[test]
+    fn parses_memory_updates_for_add_reinforce_replace_and_forget() {
+        assert!(parse_memory_updates("NONE").is_empty());
+        assert!(parse_memory_updates("   ").is_empty());
+        let raw = "\
+- ADD: User drinks oolong tea in the afternoon.
+- REINFORCE: User is in Hangzhou.
+- REPLACE: User communicates in both Chinese and Korean. => User communicates in Chinese and English.
+- FORGET: Passing topic about Xiamen.
+";
+        let updates = parse_memory_updates(raw);
+        assert_eq!(
+            updates,
+            vec![
+                MemoryUpdate::Add("User drinks oolong tea in the afternoon.".into()),
+                MemoryUpdate::Reinforce("User is in Hangzhou.".into()),
+                MemoryUpdate::Replace {
+                    old: "User communicates in both Chinese and Korean.".into(),
+                    new: "User communicates in Chinese and English.".into(),
+                },
+                MemoryUpdate::Forget("Passing topic about Xiamen.".into()),
+            ]
         );
     }
 }
