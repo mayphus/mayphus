@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     std::env::var("MAYPHUS_DATA_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -51,14 +51,14 @@ fn parse_env_file(content: &str) -> HashMap<String, String> {
     map
 }
 
-fn load_node_env_fallbacks(data_dir: &Path) -> HashMap<String, String> {
+pub(crate) fn load_node_env_fallbacks(data_dir: &Path) -> HashMap<String, String> {
     let path = data_dir.join("node.env");
     std::fs::read_to_string(path)
         .map(|s| parse_env_file(&s))
         .unwrap_or_default()
 }
 
-fn env_or_fallback(key: &str, file_env: &HashMap<String, String>) -> Option<String> {
+pub(crate) fn env_or_fallback(key: &str, file_env: &HashMap<String, String>) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         let t = v.trim();
         if !t.is_empty() {
@@ -92,7 +92,7 @@ fn parse_status_args(args: &[String]) -> Result<(Option<String>, bool), String> 
     parse_url_json_args(args, "mayphus status [--json] [URL]")
 }
 
-fn resolve_status_url(arg_url: Option<&str>, file_env: &HashMap<String, String>) -> String {
+pub(crate) fn resolve_status_url(arg_url: Option<&str>, file_env: &HashMap<String, String>) -> String {
     if let Some(u) = arg_url.map(str::trim).filter(|s| !s.is_empty()) {
         return u.trim_end_matches('/').to_string();
     }
@@ -110,7 +110,7 @@ fn resolve_status_url(arg_url: Option<&str>, file_env: &HashMap<String, String>)
     format!("http://127.0.0.1:{port}")
 }
 
-fn short_rev(rev: &str) -> &str {
+pub(crate) fn short_rev(rev: &str) -> &str {
     if rev.len() > 8 {
         &rev[..8]
     } else {
@@ -118,7 +118,7 @@ fn short_rev(rev: &str) -> &str {
     }
 }
 
-fn format_age(ts_ms: Option<i64>, now_ms: i64) -> String {
+pub(crate) fn format_age(ts_ms: Option<i64>, now_ms: i64) -> String {
     let Some(ts) = ts_ms else {
         return "-".into();
     };

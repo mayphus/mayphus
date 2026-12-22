@@ -1,4 +1,5 @@
 mod init;
+mod inspect;
 #[cfg(feature = "echo-dsp")]
 mod echo_dsp;
 mod led;
@@ -36,6 +37,8 @@ Commands:
   init                       Interactive setup wizard for ~/.mayphus/
   status [--json] [URL]      Show live fleet status
   decisions [review|approve|reject]  Review or resolve pending human decisions
+  memory [list|search|add|forget]    Inspect, add, or forget synced living memories
+  rsi [status|reflect|rollback]      Inspect friction traces, evolutions, or trigger RSI
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [URL]               Check local config, brain syntax, and daemon health
   eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
@@ -66,6 +69,20 @@ async fn main() {
         Some("decisions") => {
             if let Err(err) = status::run_decisions_cli(&args[1..]).await {
                 eprintln!("mayphus decisions error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("memory") => {
+            if let Err(err) = inspect::run_memory_cli(&args[1..]).await {
+                eprintln!("mayphus memory error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("rsi") => {
+            if let Err(err) = inspect::run_rsi_cli(&args[1..]).await {
+                eprintln!("mayphus rsi error: {err}");
                 std::process::exit(1);
             }
             return;

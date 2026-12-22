@@ -419,15 +419,26 @@ async fn handle_rsi_status(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    let (rev, policy) = {
+    let (rev, policy, self_evolve) = {
         let brain = state.brain.read().await;
-        (brain.rev.clone(), brain.program.rsi.clone())
+        (
+            brain.rev.clone(),
+            brain.program.rsi.clone(),
+            brain
+                .program
+                .effective_self_evolve(state.config.self_evolve),
+        )
     };
     let since_24h = now_unix_ms().saturating_sub(86_400_000);
+    let since_48h = now_unix_ms().saturating_sub(2 * 86_400_000);
     let (episodes_24h, avg_friction_24h) = state
         .store
         .recent_episode_summary(since_24h)
         .unwrap_or((0, 0.0));
+    let friction_episodes = state
+        .store
+        .list_friction_episodes(since_48h, 0.20, 10)
+        .unwrap_or_default();
     let rev_stats = state.store.brain_rev_stats(&rev).ok();
     let evolutions = state.store.list_evolutions(20).unwrap_or_default();
     (
@@ -435,10 +446,12 @@ async fn handle_rsi_status(
         Json(json!({
             "ok": true,
             "brainRev": rev,
+            "selfEvolve": self_evolve,
             "policy": policy,
             "episodes24h": episodes_24h,
             "avgFriction24h": avg_friction_24h,
             "revStats": rev_stats,
+            "frictionEpisodes": friction_episodes,
             "evolutions": evolutions,
         })),
     )
