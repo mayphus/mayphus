@@ -141,17 +141,15 @@ pub fn display_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "tv_show_card",
-            "description": "Display a single chromeless visual on this node's canvas (text/list, image URL/path, or raw SVG poster). Auto-dismisses after ttlSecs.",
+            "description": "Display one chromeless visual on this node's #000000 canvas. Prefer composed SVG posters (svg, 1920x1080, big bold numbers/charts/diagrams, zero boxes or borders) or images (image) over plain text memos. Never send raw voice transcripts. Auto-dismisses after ttlSecs.",
             "parameters": {
                 "kind": { "type": "string" },
-                "title": { "type": "string" },
+                "svg": { "type": "string", "description": "Preferred: raw 1920x1080 SVG visual on #000000 background" },
+                "image": { "type": "string", "description": "Optional image URL (http/https) or local file path" },
+                "title": { "type": "string", "description": "Short key text only (or caption alongside image/svg)" },
                 "body": { "type": "string" },
                 "items": { "type": "array", "items": { "type": "string" } },
-                "image": { "type": "string", "description": "Optional image URL (http/https) or local file path" },
-                "svg": { "type": "string", "description": "Optional raw SVG markup composed for the canvas" },
                 "urgency": { "type": "string" },
-                "state": { "type": "string" },
-                "source": { "type": "string" },
                 "ttlSecs": { "type": "integer" }
             }
         }),

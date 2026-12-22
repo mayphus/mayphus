@@ -449,6 +449,29 @@ impl Drop for MediaDuckGuard {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn weather_accent_color(cond: &str, temp_c: Option<f64>) -> &'static str {
+    let lower = cond.to_ascii_lowercase();
+    if lower.contains("rain") || lower.contains("drizzle") || lower.contains("shower") || lower.contains("storm") {
+        "#4E8FD9"
+    } else if lower.contains("snow") || lower.contains("ice") || lower.contains("sleet") {
+        "#CFD8E3"
+    } else if lower.contains("cloud") || lower.contains("overcast") || lower.contains("fog") || lower.contains("mist") {
+        "#7E8794"
+    } else if temp_c.unwrap_or(18.0) <= 5.0 {
+        "#6FA8DC"
+    } else {
+        "#F25C43"
+    }
+}
+
 fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     #[cfg(feature = "copilot")]
     if name == "copilot_trip" || name == "copilot_status" {
@@ -464,15 +487,17 @@ fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     let feels = data.get("feels_like_c").and_then(|v| v.as_f64());
     let hum = data.get("humidity_pct").and_then(|v| v.as_f64());
     let wind = data.get("wind_kmh").and_then(|v| v.as_f64());
-    let title = match temp {
-        Some(t) => format!("{location}  {t:.0}°C"),
-        None => location.to_string(),
+
+    let big_temp = match temp {
+        Some(t) => format!("{t:.0}°"),
+        None => "--°".to_string(),
     };
-    let body = match feels {
-        Some(f) if !cond.is_empty() => format!("{cond} · Feels like {f:.0}°C"),
-        _ => cond.to_string(),
+    let subtitle = match (cond.is_empty(), feels) {
+        (false, Some(f)) => format!("{cond}  ·  {location}  ·  Feels {f:.0}°"),
+        (false, None) => format!("{cond}  ·  {location}"),
+        (true, _) => location.to_string(),
     };
-    let mut items = Vec::new();
+    let mut metrics = Vec::new();
     if let (Some(lo), Some(hi)) = (
         data.pointer("/today/low_c").and_then(|v| v.as_f64()),
         data.pointer("/today/high_c").and_then(|v| v.as_f64()),
@@ -480,31 +505,37 @@ fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
         let rain = data
             .pointer("/today/rain_prob_pct")
             .and_then(|v| v.as_f64())
-            .map(|r| format!(" · Rain {r:.0}%"))
+            .map(|r| format!("  ·  Rain {r:.0}%"))
             .unwrap_or_default();
-        items.push(format!("Today: {lo:.0}–{hi:.0}°C{rain}"));
+        metrics.push(format!("{lo:.0}°–{hi:.0}°{rain}"));
     }
-    if let (Some(lo), Some(hi)) = (
-        data.pointer("/tomorrow/low_c").and_then(|v| v.as_f64()),
-        data.pointer("/tomorrow/high_c").and_then(|v| v.as_f64()),
-    ) {
-        let rain = data
-            .pointer("/tomorrow/rain_prob_pct")
-            .and_then(|v| v.as_f64())
-            .map(|r| format!(" · Rain {r:.0}%"))
-            .unwrap_or_default();
-        items.push(format!("Tomorrow: {lo:.0}–{hi:.0}°C{rain}"));
+    if let Some(h) = hum {
+        metrics.push(format!("Humidity {h:.0}%"));
     }
-    if let (Some(h), Some(w)) = (hum, wind) {
-        items.push(format!("Humidity {h:.0}% · Wind {w:.0} km/h"));
+    if let Some(w) = wind {
+        metrics.push(format!("Wind {w:.0} km/h"));
     }
+    let meta_line = metrics.join("   ·   ");
+    let accent = weather_accent_color(cond, temp);
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <rect width="1920" height="1080" fill="#000000"/>
+  <circle cx="1440" cy="490" r="280" fill="{accent}"/>
+  <text x="120" y="560" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="320" font-weight="700" fill="#FFFFFF">{}</text>
+  <text x="132" y="672" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="52" font-weight="400" fill="#C4C4C4">{}</text>
+  <text x="132" y="920" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="38" font-weight="400" fill="#767676">{}</text>
+</svg>"##,
+        xml_escape(&big_temp),
+        xml_escape(&subtitle),
+        xml_escape(&meta_line),
+    );
+
     Some(json!({
         "type": "show_card",
         "kind": "weather",
-        "title": title,
-        "body": body,
-        "items": items,
-        "ttlSecs": 20
+        "svg": svg,
+        "ttlSecs": 25
     }))
 }
 
@@ -2163,9 +2194,12 @@ mod tests {
         let card = build_tool_card("weather", &wrapped).expect("weather card");
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "weather");
-        assert_eq!(card["title"], "Hangzhou, China  3°C");
-        assert_eq!(card["body"], "Overcast · Feels like 1°C");
-        assert_eq!(card["items"].as_array().unwrap().len(), 3);
+        let svg = card["svg"].as_str().expect("weather svg");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("3°"));
+        assert!(svg.contains("Hangzhou, China"));
+        assert!(svg.contains("Overcast"));
+        assert!(svg.contains("Rain 10%"));
         assert!(build_tool_card("memory_write", &wrapped).is_none());
     }
 
