@@ -5,6 +5,7 @@ use crate::config::{
 };
 use crate::scm::{
     build_voice_instructions_with_context, build_voice_tool_guidance, match_reflex, ScmProgram,
+    ScmReflex, Sexp,
 };
 use crate::timers::TimerRecord;
 use crate::types::ThreadMessage;
@@ -25,6 +26,8 @@ pub struct PipelineConfig {
     pub llm_model: String,
     pub tts_model: String,
     pub voice: String,
+    pub peer_url: String,
+    pub peer_token: String,
     pub enable_search: bool,
     pub max_history: usize,
 }
@@ -38,6 +41,8 @@ impl Default for PipelineConfig {
             llm_model: DEFAULT_PIPELINE_LLM_MODEL.into(),
             tts_model: DEFAULT_PIPELINE_TTS_MODEL.into(),
             voice: DEFAULT_PIPELINE_VOICE.into(),
+            peer_url: String::new(),
+            peer_token: String::new(),
             enable_search: false,
             max_history: 12,
         }
@@ -271,7 +276,7 @@ pub fn parse_asr_response(body: &str) -> Result<String, String> {
         .to_string())
 }
 
-pub fn standalone_tool_decls(prog: &ScmProgram) -> (Value, Vec<&'static str>) {
+pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&'static str>) {
     let mut tools = Vec::new();
     let mut names = Vec::new();
     if prog.tool_allowed("timer") {
@@ -328,7 +333,146 @@ pub fn standalone_tool_decls(prog: &ScmProgram) -> (Value, Vec<&'static str>) {
             }
         }));
     }
+    if has_peer && prog.tool_allowed("tv_control") {
+        names.push("tv_control");
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "tv_control",
+                "description": "Control TV power (CEC), media playback, volume, or query status/library on pi-tv.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "pause", "resume", "play_pause", "stop", "next",
+                                "mute", "volume_up", "volume_down",
+                                "power_on", "power_off", "status", "library"
+                            ]
+                        }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+    }
+    if has_peer && prog.tool_allowed("tv_play") {
+        names.push("tv_play");
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "tv_play",
+                "description": "Play video, shows, or music fullscreen on the TV (pi-tv). Searches local library first, then YouTube.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Show, video, or music search query" },
+                        "url": { "type": "string", "description": "Optional direct media URL" }
+                    }
+                }
+            }
+        }));
+    }
     (Value::Array(tools), names)
+}
+
+/// Extract a direct `(peer-call "tool" (dict "k" "v" ...))` action from a `.scm` reflex body.
+pub fn extract_reflex_peer_call(reflex: &ScmReflex) -> Option<(String, Value)> {
+    fn walk(expr: &Sexp) -> Option<(String, Value)> {
+        let Sexp::List(items) = expr else {
+            return None;
+        };
+        if let Some(Sexp::Atom(head)) = items.first() {
+            if head == "peer-call" {
+                let tool = match items.get(1) {
+                    Some(Sexp::Str(s)) | Some(Sexp::Atom(s)) => s.clone(),
+                    _ => return None,
+                };
+                let mut map = serde_json::Map::new();
+                if let Some(Sexp::List(dict_items)) = items.get(2) {
+                    if matches!(dict_items.first(), Some(Sexp::Atom(d)) if d == "dict") {
+                        let mut i = 1;
+                        while i + 1 < dict_items.len() {
+                            let k = match &dict_items[i] {
+                                Sexp::Str(s) | Sexp::Atom(s) => s.clone(),
+                                _ => break,
+                            };
+                            let v = match &dict_items[i + 1] {
+                                Sexp::Str(s) => Value::String(s.clone()),
+                                Sexp::Atom(a) => {
+                                    if a == "true" {
+                                        Value::Bool(true)
+                                    } else if a == "false" {
+                                        Value::Bool(false)
+                                    } else if let Ok(n) = a.parse::<i64>() {
+                                        Value::Number(n.into())
+                                    } else {
+                                        Value::String(a.clone())
+                                    }
+                                }
+                                _ => Value::Null,
+                            };
+                            map.insert(k, v);
+                            i += 2;
+                        }
+                    }
+                }
+                return Some((tool, Value::Object(map)));
+            }
+        }
+        for sub in items {
+            if let Some(found) = walk(sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    for expr in &reflex.body {
+        if let Some(found) = walk(expr) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Invoke a tool on a Mayphus hub peer via `POST {peer_url}/api/tools/call`.
+pub fn call_peer_tool<T: HttpTransport>(
+    http: &mut T,
+    peer_url: &str,
+    peer_token: &str,
+    tool: &str,
+    args: &Value,
+) -> Value {
+    let base = peer_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return json!({ "ok": false, "error": "no peer_url configured" });
+    }
+    let url = format!("{base}/api/tools/call");
+    let body = json!({ "tool": tool, "args": args }).to_string();
+    let tok = peer_token.trim();
+    let auth_header;
+    let headers: Vec<(&str, &str)> = if tok.is_empty() {
+        vec![("Content-Type", "application/json")]
+    } else {
+        auth_header = format!("Bearer {tok}");
+        vec![
+            ("Content-Type", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ]
+    };
+    match http.post_json(&url, &headers, &body) {
+        Ok((status, resp)) if (200..300).contains(&status) => {
+            serde_json::from_str::<Value>(&resp).unwrap_or_else(|e| {
+                json!({ "ok": false, "error": format!("peer json error: {e}") })
+            })
+        }
+        Ok((status, resp)) => {
+            json!({ "ok": false, "error": format!("peer HTTP {status}: {}", truncate_utf8(&resp, 160)) })
+        }
+        Err(e) => json!({ "ok": false, "error": format!("peer request failed: {e}") }),
+    }
 }
 
 /// Convert Mayphus/Gemini-style uppercase JSON schema tool declarations into OpenAI `tools` format.
@@ -875,11 +1019,25 @@ pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
     if user_text.is_empty() {
         return Ok(String::new());
     }
+    let has_peer = !cfg.peer_url.trim().is_empty();
     if let Some(reflex) = match_reflex(prog, user_text) {
         host.on_log(&format!("reflex matched: {}", reflex.id));
+        if has_peer {
+            if let Some((tool, args)) = extract_reflex_peer_call(reflex) {
+                if prog.tool_allowed(&tool) {
+                    let res = host.exec_tool(&tool, &args);
+                    host.on_log(&format!(
+                        "reflex_exec {} ({tool}) -> {}",
+                        reflex.id,
+                        truncate_utf8(&res.to_string(), 160)
+                    ));
+                    return Ok(format!("reflex:{}", reflex.id));
+                }
+            }
+        }
     }
 
-    let (tool_decls, tool_names) = standalone_tool_decls(prog);
+    let (tool_decls, tool_names) = standalone_tool_decls(prog, has_peer);
     let sys_prompt =
         build_standalone_system_prompt(prog, node_id, local_time, memories, &[], &tool_names);
 
@@ -1003,12 +1161,63 @@ mod tests {
         let old_man = include_str!("../../profiles/old-man.scm");
         let prog = parse_program(&format!("{life}\n\n{old_man}"));
         assert_eq!(prog.facts.get("language").map(String::as_str), Some("zh"));
-        assert!(match_reflex(&prog, "Pause the TV!").is_some());
+        let r_pause = match_reflex(&prog, "Pause the TV!").expect("tv-pause EN");
+        assert_eq!(
+            extract_reflex_peer_call(r_pause),
+            Some(("tv_control".into(), json!({ "action": "pause" })))
+        );
+        let r_vol = match_reflex(&prog, "电视声音大一点").expect("tv-volume-up ZH");
+        assert_eq!(
+            extract_reflex_peer_call(r_vol),
+            Some(("tv_control".into(), json!({ "action": "volume_up" })))
+        );
         assert!(match_reflex(&prog, "暂停电视").is_some());
-        let (_decls, names) = standalone_tool_decls(&prog);
-        assert!(names.contains(&"weather"));
-        assert!(names.contains(&"timer"));
-        assert!(!names.contains(&"memory_write"));
+        let (_decls, names_no_peer) = standalone_tool_decls(&prog, false);
+        assert!(names_no_peer.contains(&"weather"));
+        assert!(names_no_peer.contains(&"timer"));
+        assert!(!names_no_peer.contains(&"memory_write"));
+        assert!(!names_no_peer.contains(&"tv_control"));
+        assert!(!names_no_peer.contains(&"tv_play"));
+
+        let (_decls_p, names_peer) = standalone_tool_decls(&prog, true);
+        assert!(names_peer.contains(&"tv_control"));
+        assert!(names_peer.contains(&"tv_play"));
+
+        struct MockHttp;
+        impl HttpTransport for MockHttp {
+            fn get_text(&mut self, _url: &str) -> Result<String, String> {
+                unreachable!()
+            }
+            fn post_json(
+                &mut self,
+                url: &str,
+                _headers: &[(&str, &str)],
+                body: &str,
+            ) -> Result<(u16, String), String> {
+                assert_eq!(url, "http://192.168.66.170:9123/api/tools/call");
+                assert!(body.contains(r#""tool":"tv_control""#));
+                Ok((200, r#"{"ok":true,"status":"idle"}"#.into()))
+            }
+            fn post_sse(
+                &mut self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+                _body: &str,
+                _on_data: &mut dyn FnMut(&str) -> Result<bool, String>,
+            ) -> Result<u16, String> {
+                unreachable!()
+            }
+        }
+        let mut mock = MockHttp;
+        let peer_res = call_peer_tool(
+            &mut mock,
+            "http://192.168.66.170:9123",
+            "",
+            "tv_control",
+            &json!({ "action": "status" }),
+        );
+        assert_eq!(peer_res["ok"], true);
+        assert_eq!(peer_res["status"], "idle");
 
         let wx = json!({
             "ok": true,

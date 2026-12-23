@@ -16,8 +16,8 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_sys as sys;
 use mayphus_core::a2ui::{build_notice_surface, build_timer_surface};
 use mayphus_core::pipeline::{
-    encode_wav_16k_mono, run_text_turn, speak_text, transcribe_wav, ChatMsg, PipelineHost,
-    PipelineState,
+    call_peer_tool, encode_wav_16k_mono, run_text_turn, speak_text, transcribe_wav, ChatMsg,
+    PipelineHost, PipelineState,
 };
 use mayphus_core::scm::{format_local_time, load_embedded_program, ScmProgram, BUILD_PROFILE};
 use mayphus_core::timers::LocalTimerStore;
@@ -168,6 +168,16 @@ impl<'a> PipelineHost for EspHost<'a> {
                 let _ = self.store.save_memories(&self.cfg.memories);
                 json!({ "ok": true, "saved": note })
             }
+            "tv_control" | "tv_play" => {
+                let mut peer_http = EspHttpTransport::new();
+                call_peer_tool(
+                    &mut peer_http,
+                    &self.cfg.peer_url,
+                    &self.cfg.peer_token,
+                    name,
+                    args,
+                )
+            }
             other => json!({ "ok": false, "error": format!("unknown tool: {other}") }),
         }
     }
@@ -227,12 +237,13 @@ fn print_status(cfg: &RuntimeConfig, ip: &str, muted: bool, timers: &LocalTimerS
     let wifi_ok = if ip.is_empty() { 0 } else { 1 };
     let card = display.active_card_kind().unwrap_or("none");
     write_usb_line(&format!(
-        "MAYPHUS_ESP32;core=unified;profile={};wifi={};ip={};ssid={};api_key={};asr={};llm={};tts={};voice={};city={};muted={};card={};mem={};timers={};heap_int={};heap={};psram={}",
+        "MAYPHUS_ESP32;core=unified;profile={};wifi={};ip={};ssid={};api_key={};peer={};asr={};llm={};tts={};voice={};city={};muted={};card={};mem={};timers={};heap_int={};heap={};psram={}",
         BUILD_PROFILE,
         wifi_ok,
         ip,
         cfg.ssid,
         key_set,
+        cfg.peer_url,
         cfg.asr_model,
         cfg.llm_model,
         cfg.tts_model,
@@ -460,7 +471,7 @@ fn handle_serial_cmd(
         SerialCmd::Status => print_status(cfg, ip, muted, timers, display),
         SerialCmd::Set { key, value } => match store.set_field(cfg, &key, &value) {
             Ok(true) => {
-                let safe = if matches!(key.as_str(), "api_key" | "pass") {
+                let safe = if matches!(key.as_str(), "api_key" | "pass" | "peer_token") {
                     "***"
                 } else {
                     &value
@@ -540,6 +551,10 @@ fn handle_serial_cmd(
             ) {
                 Ok(reply) => {
                     let ms = t0.elapsed().as_millis();
+                    if let Some(rid) = reply.strip_prefix("reflex:") {
+                        audio.play_chime(1046.0, 70);
+                        write_usb_line(&format!("EVT;reflex={rid}"));
+                    }
                     write_usb_line(&format!("OK;say_ms={ms};reply={reply}"));
                 }
                 Err(e) => {
@@ -638,6 +653,10 @@ fn run_voice_turn(
     ) {
         Ok(reply) => {
             let total_ms = t0.elapsed().as_millis();
+            if let Some(rid) = reply.strip_prefix("reflex:") {
+                audio.play_chime(1046.0, 70);
+                write_usb_line(&format!("EVT;reflex={rid}"));
+            }
             write_usb_line(&format!("EVT;turn_ms={total_ms};reply={reply}"));
             display.set_state(IndicatorState::Idle);
         }

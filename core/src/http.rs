@@ -176,6 +176,16 @@ pub struct SpeakRequest {
     pub urgency: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub node_id: Option<String>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .route("/", get(crate::web_ui::handle_index))
@@ -219,6 +229,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/speak", post(handle_local_speak))
         .route("/audio/stop", post(handle_audio_stop))
         .route("/api/a2ui/action", post(handle_a2ui_action))
+        .route("/api/tools/call", post(handle_tool_call))
         .route("/mesh/ws", get(handle_mesh_ws))
         .route("/voice/stream", get(handle_voice_ws));
 
@@ -1138,6 +1149,33 @@ async fn handle_audio_stop(
     }
     stop_local_audio().await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn handle_tool_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ToolCallRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let tool = req.tool.trim();
+    if tool.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "tool is required" })),
+        )
+            .into_response();
+    }
+    let args = if req.args.is_object() {
+        req.args
+    } else {
+        json!({})
+    };
+    let res = state
+        .invoke_tool(req.node_id.as_deref(), tool, &args, None)
+        .await;
+    (StatusCode::OK, Json(res)).into_response()
 }
 
 async fn handle_tts(

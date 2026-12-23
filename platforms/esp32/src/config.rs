@@ -17,6 +17,8 @@ pub struct RuntimeConfig {
     pub tts_model: String,
     pub voice: String,
     pub city: String,
+    pub peer_url: String,
+    pub peer_token: String,
     pub enable_search: bool,
     pub memories: Vec<String>,
 }
@@ -30,6 +32,8 @@ impl RuntimeConfig {
             llm_model: self.llm_model.clone(),
             tts_model: self.tts_model.clone(),
             voice: self.voice.clone(),
+            peer_url: self.peer_url.clone(),
+            peer_token: self.peer_token.clone(),
             enable_search: self.enable_search,
             max_history: 12,
         }
@@ -48,6 +52,8 @@ impl Default for RuntimeConfig {
             tts_model: DEFAULT_PIPELINE_TTS_MODEL.into(),
             voice: DEFAULT_PIPELINE_VOICE.into(),
             city: String::new(),
+            peer_url: String::new(),
+            peer_token: String::new(),
             enable_search: false,
             memories: Vec::new(),
         }
@@ -118,6 +124,10 @@ impl ConfigStore {
         };
         let search_s = Self::get_str_from(&self.nvs, "search", 8);
         cfg.enable_search = matches!(search_s.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        cfg.peer_url = Self::get_str_from(&self.nvs, "peer_url", 192)
+            .trim_end_matches('/')
+            .to_string();
+        cfg.peer_token = Self::get_str_from(&self.nvs, "peer_token", 256);
 
         let mem_raw = Self::get_str_from(&self.nvs, "memories_json", 2048);
         if !mem_raw.is_empty() {
@@ -172,6 +182,15 @@ impl ConfigStore {
                 let on = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
                 self.nvs.set_str("search", if on { "1" } else { "0" })?;
                 cfg.enable_search = on;
+            }
+            "peer_url" => {
+                let clean = v.trim_end_matches('/');
+                self.nvs.set_str("peer_url", clean)?;
+                cfg.peer_url = clean.to_string();
+            }
+            "peer_token" => {
+                self.nvs.set_str("peer_token", v)?;
+                cfg.peer_token = v.to_string();
             }
             _ => return Ok(false),
         }

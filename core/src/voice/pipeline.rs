@@ -34,6 +34,8 @@ fn pipeline_cfg_from_state(state: &AppState) -> PipelineConfig {
         llm_model: state.config.pipeline_llm_model.clone(),
         tts_model: state.config.pipeline_tts_model.clone(),
         voice: state.config.pipeline_voice.clone(),
+        peer_url: String::new(),
+        peer_token: String::new(),
         enable_search,
         max_history: 12,
     }
