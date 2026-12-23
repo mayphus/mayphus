@@ -7,34 +7,26 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
-import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Properties;
-import org.json.JSONObject;
 
 public final class BlackHomeActivity extends Activity {
     public static final String ACTION_STAGE_EMPTY = "org.mayphus.node.STAGE_EMPTY";
-    private static final String DISPLAY_URL = "http://127.0.0.1:9123/";
 
-    private final Handler handler = new Handler(Looper.getMainLooper());
     private WebView a2uiView;
     private String authToken = "";
-    private final Runnable retryLoadRunnable = () -> {
-        if (a2uiView != null) {
-            a2uiView.loadUrl(DISPLAY_URL);
-        }
-    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -60,6 +52,11 @@ public final class BlackHomeActivity extends Activity {
                 b.setPackage(getPackageName());
                 sendBroadcast(b);
             }
+
+            @JavascriptInterface
+            public String getToken() {
+                return authToken == null ? "" : authToken;
+            }
         }, "MayphusDisplay");
         a2uiView.setWebViewClient(new WebViewClient() {
             @Override
@@ -67,40 +64,6 @@ public final class BlackHomeActivity extends Activity {
                 Uri uri = request != null ? request.getUrl() : null;
                 String host = uri != null ? uri.getHost() : null;
                 return !"127.0.0.1".equals(host);
-            }
-
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) {
-                    handler.removeCallbacks(retryLoadRunnable);
-                    handler.postDelayed(retryLoadRunnable, 1000L);
-                }
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                String tokLiteral = JSONObject.quote(authToken == null ? "" : authToken);
-                String js = "(function(){"
-                        + "var tok=" + tokLiteral + ";"
-                        + "if(tok){try{"
-                        + "if(localStorage.getItem('mayphus_token')!==tok){"
-                        + "localStorage.setItem('mayphus_token',tok);"
-                        + "if(!sessionStorage.getItem('mayphus_tok_reloaded')){"
-                        + "sessionStorage.setItem('mayphus_tok_reloaded','1');"
-                        + "location.reload();return;}"
-                        + "}}catch(e){}}"
-                        + "var c=document.getElementById('corner');if(c)c.style.display='none';"
-                        + "var s=document.getElementById('stage');"
-                        + "if(s&&window.MutationObserver&&!window.__mayphusStageObs){"
-                        + "window.__mayphusStageObs=true;"
-                        + "var had=s.childNodes.length>0;"
-                        + "new MutationObserver(function(){"
-                        + "var now=s.childNodes.length>0;"
-                        + "if(had&&!now&&window.MayphusDisplay){window.MayphusDisplay.onStageEmpty();}"
-                        + "had=now;"
-                        + "}).observe(s,{childList:true});}"
-                        + "})();";
-                view.evaluateJavascript(js, null);
             }
         });
         root.addView(a2uiView, new FrameLayout.LayoutParams(
@@ -114,7 +77,12 @@ public final class BlackHomeActivity extends Activity {
         }
         hideSystemBars();
         startMayphusService();
-        a2uiView.loadUrl(DISPLAY_URL);
+        a2uiView.loadDataWithBaseURL(
+                "http://127.0.0.1:9123/",
+                loadDisplayHtml(),
+                "text/html",
+                "utf-8",
+                null);
     }
 
     @Override
@@ -137,10 +105,18 @@ public final class BlackHomeActivity extends Activity {
         startMayphusService();
     }
 
-    @Override
-    protected void onDestroy() {
-        handler.removeCallbacks(retryLoadRunnable);
-        super.onDestroy();
+    private String loadDisplayHtml() {
+        try (InputStream in = getResources().openRawResource(R.raw.display);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "<!doctype html><html><body style='margin:0;background:#000'></body></html>";
+        }
     }
 
     private String loadAuthToken() {

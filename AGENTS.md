@@ -2,7 +2,7 @@
 
 Mayphus is a unified **Rust + `.scm`** personal assistant monorepo:
 
-- `core/` (`mayphus-core`) — Shared immutable peer core (server + client, Gemini Live `models/gemini-live-1` with native `googleSearch`, `gemini-3.8-flash-tts`, `/voice/stream`, `/mesh/ws`, `/api/sync/{kind}`, embedded single-file `web_ui` + `/api/display/events` SSE for pure A2UI v0.8 surfaces, SQLite, optional MCP client, `.scm` evaluator + async memory synthesis, and optional feature-gated `jobs`).
+- `core/` (`mayphus-core`) — Shared immutable peer core (server + client, Gemini Live `models/gemini-live-1` with native `googleSearch`, `gemini-3.8-flash-tts`, `/voice/stream`, `/mesh/ws`, `/api/sync/{kind}`, embedded single-file setup `web_ui` + `/api/display/events` SSE for pure A2UI v0.8 surfaces, SQLite, optional MCP client, `.scm` evaluator + async memory synthesis, and optional feature-gated `jobs`).
 - `core/life.scm` — Default Scheme brain/rules embedded into `mayphus-core`.
 - `platforms/node/` (`mayphus-node` package, `mayphus` CLI/daemon binary) — Uniform CLI/daemon binary configured by `MAYPHUS_FEATURES` (`display`, `media`, `speaker`, `led`, `shell`, etc.; plus `init` wizard, CLI commands, and edge ALSA/`evdev`/LED I/O). Optional Cargo features: `media`, `eval-memory`, `jobs`, `echo-dsp`.
 - `platforms/android/` — `jni/` (`mayphus-android` → `libmayphus_core.so`, `arm64-v8a` JNI with driving copilot) + `org.mayphus.node` headless Java APK + `native/mayphus-hw.c` + WebView A2UI display.

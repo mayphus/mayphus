@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mayphus</title>
 <style>
   :root {
@@ -11,86 +11,17 @@
     --line: #232327;
     --text: #f5f5f7;
     --muted: #8e8e93;
-    --accent: #4e8fd9;
     --danger: #dc2626;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
-    margin: 0; padding: 0; width: 100%; height: 100%;
+    margin: 0; padding: 0; min-height: 100%;
     background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    overflow: hidden;
   }
-  #stage {
-    position: fixed; inset: 0;
-    display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
-    padding: clamp(20px, 5vw, 56px);
-    overflow-y: auto; scrollbar-width: none;
-  }
-  #stage::-webkit-scrollbar { display: none; }
-  .surface {
-    width: 100%; max-width: 720px; margin: auto 0;
-    animation: surfaceIn 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-  @keyframes surfaceIn {
-    from { opacity: 0; transform: translateY(8px); }
-    to { opacity: 1; transform: translateY(0); }
-  }
-  .col { display: flex; flex-direction: column; align-items: flex-start; width: 100%; }
-  .row { display: flex; flex-direction: row; align-items: center; width: 100%; }
-  .row.wrap { flex-wrap: wrap; }
-  .gap-sm { gap: 10px; } .gap-md { gap: 18px; } .gap-lg { gap: 28px; }
-  .card { width: 100%; }
-  .hero { font-size: clamp(44px, 9vw, 88px); font-weight: 700; line-height: 1.04; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
-  .h1 { font-size: clamp(26px, 4vw, 40px); font-weight: 600; line-height: 1.18; letter-spacing: -0.02em; }
-  .h2 { font-size: clamp(19px, 2.4vw, 26px); font-weight: 450; line-height: 1.35; color: #d1d1d6; }
-  .h3 { font-size: 18px; font-weight: 500; line-height: 1.35; }
-  .body { font-size: clamp(16px, 2vw, 21px); font-weight: 400; line-height: 1.55; color: #e5e5ea; white-space: pre-wrap; }
-  .caption { font-size: 14px; font-weight: 500; letter-spacing: 0.02em; color: var(--muted); }
-  .badge {
-    display: inline-flex; align-items: center; align-self: flex-start;
-    padding: 4px 10px; border-radius: 999px;
-    font-size: 13px; font-weight: 500;
-    background: rgba(255, 255, 255, 0.07); border: none; color: #a1a1aa;
-  }
-  .divider { height: 1px; width: 100%; background: rgba(255, 255, 255, 0.1); margin: 4px 0; }
-  .img { max-width: 100%; max-height: 50vh; border-radius: 12px; object-fit: contain; }
-  .btn {
-    align-self: flex-start;
-    border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.08); color: #f5f5f7;
-    font-size: 15px; font-weight: 500; padding: 10px 18px; border-radius: 10px;
-    cursor: pointer; transition: background 0.15s, opacity 0.15s;
-  }
-  .btn:hover { background: rgba(255, 255, 255, 0.15); }
-  .btn:disabled { opacity: 0.45; cursor: default; }
-  .btn-primary { background: #2563eb; border-color: transparent; color: #fff; }
-  .btn-primary:hover { background: #1d4ed8; }
-  .btn-danger { background: rgba(220, 38, 38, 0.22); border-color: rgba(248, 113, 113, 0.35); color: #fca5a5; }
-  .btn-danger:hover { background: rgba(220, 38, 38, 0.34); }
-  .btn-sm { padding: 7px 12px; font-size: 13px; border-radius: 9px; }
-
-  #corner {
-    position: fixed; right: 16px; bottom: 16px; z-index: 20;
-    display: flex; align-items: center; gap: 8px;
-    padding: 8px 12px; border-radius: 999px;
-    background: rgba(20, 20, 24, 0.72); border: 1px solid rgba(255, 255, 255, 0.08);
-    color: rgba(255, 255, 255, 0.45); font-size: 12px;
-    cursor: pointer; opacity: 0.35; transition: opacity 0.2s;
-  }
-  #corner.idle { opacity: 0; pointer-events: auto; }
-  #corner:hover, #corner:focus-visible { opacity: 0.95; color: #fff; }
-  #dot { width: 7px; height: 7px; border-radius: 50%; background: #52525b; }
-  #dot.live { background: #30d158; }
-
-  .overlay {
-    position: fixed; inset: 0; z-index: 30;
-    background: rgba(0, 0, 0, 0.94);
-    display: flex; align-items: center; justify-content: center;
-    padding: 20px;
-  }
-  .hidden { display: none !important; }
+  .page { padding: 20px; }
   .sheet {
-    width: 100%; max-width: 720px; max-height: 90vh; overflow-y: auto;
+    width: 100%; max-width: 720px; margin: 32px auto;
     background: var(--panel); border: 1px solid var(--line); border-radius: 18px;
     padding: 24px;
   }
@@ -99,6 +30,33 @@
     margin-bottom: 18px;
   }
   .sheet-title { font-size: 20px; font-weight: 600; }
+  .caption { font-size: 14px; font-weight: 500; letter-spacing: 0.02em; color: var(--muted); }
+  .badge {
+    display: inline-flex; align-items: center;
+    padding: 4px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+    background: rgba(255, 255, 255, 0.07); color: #a1a1aa;
+  }
+  .divider { height: 1px; width: 100%; background: rgba(255, 255, 255, 0.1); margin: 16px 0; }
+  .btn {
+    border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.08); color: #f5f5f7;
+    font-size: 15px; font-weight: 500; padding: 10px 18px; border-radius: 10px;
+    cursor: pointer; transition: background 0.15s, opacity 0.15s;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.15); }
+  .btn-primary { background: #2563eb; border-color: transparent; color: #fff; }
+  .btn-primary:hover { background: #1d4ed8; }
+  .btn-danger { background: rgba(220, 38, 38, 0.22); border-color: rgba(248, 113, 113, 0.35); color: #fca5a5; }
+  .btn-danger:hover { background: rgba(220, 38, 38, 0.34); }
+  .btn-sm { padding: 7px 12px; font-size: 13px; border-radius: 9px; }
+
+  .overlay {
+    position: fixed; inset: 0; z-index: 30;
+    background: rgba(0, 0, 0, 0.94);
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px;
+  }
+  .hidden { display: none !important; }
   .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
   .tab {
     background: transparent; color: var(--muted); border: 1px solid transparent;
@@ -127,31 +85,10 @@
 </style>
 </head>
 <body>
-  <div id="stage"></div>
-  <button id="corner" type="button" title="Settings">
-    <span id="dot"></span>
-    <span id="corner-label">Mayphus</span>
-  </button>
-
-  <div id="auth-overlay" class="overlay hidden">
-    <div class="sheet" style="max-width:400px">
-      <div class="sheet-head"><div class="sheet-title">Unlock Node</div></div>
-      <div class="field">
-        <label for="auth-token">Access Token</label>
-        <input id="auth-token" type="password" placeholder="mnd_...">
-      </div>
-      <div class="actions">
-        <button id="auth-submit" class="btn btn-primary" type="button">Unlock</button>
-      </div>
-      <div id="auth-msg" class="msg"></div>
-    </div>
-  </div>
-
-  <div id="panel-overlay" class="overlay hidden">
+  <div class="page">
     <div class="sheet">
       <div class="sheet-head">
         <div id="panel-title" class="sheet-title">Mayphus</div>
-        <button id="panel-close" class="btn btn-sm" type="button">Close</button>
       </div>
       <div id="tabs" class="tabs">
         <button class="tab" data-tab="setup" type="button">Config</button>
@@ -165,27 +102,32 @@
     </div>
   </div>
 
+  <div id="auth-overlay" class="overlay hidden">
+    <div class="sheet" style="max-width:400px;margin:0">
+      <div class="sheet-head"><div class="sheet-title">Unlock Node</div></div>
+      <div class="field">
+        <label for="auth-token">Access Token</label>
+        <input id="auth-token" type="password" placeholder="mnd_...">
+      </div>
+      <div class="actions">
+        <button id="auth-submit" class="btn btn-primary" type="button">Unlock</button>
+      </div>
+      <div id="auth-msg" class="msg"></div>
+    </div>
+  </div>
+
 <script>
 (function () {
   var TOKEN_KEY = 'mayphus_token';
-  var cardTimer = null;
-  var countdownTimer = null;
-  var cornerIdleTimer = null;
-  var eventSource = null;
   var currentTab = 'setup';
   var isOnboarding = false;
+  var nodeTitle = 'Mayphus';
 
-  var stage = document.getElementById('stage');
-  var dot = document.getElementById('dot');
-  var corner = document.getElementById('corner');
-  var cornerLabel = document.getElementById('corner-label');
   var authOverlay = document.getElementById('auth-overlay');
   var authTokenInput = document.getElementById('auth-token');
   var authSubmit = document.getElementById('auth-submit');
   var authMsg = document.getElementById('auth-msg');
-  var panelOverlay = document.getElementById('panel-overlay');
   var panelTitle = document.getElementById('panel-title');
-  var panelClose = document.getElementById('panel-close');
   var panelBody = document.getElementById('panel-body');
   var panelMsg = document.getElementById('panel-msg');
   var tabsBar = document.getElementById('tabs');
@@ -228,147 +170,6 @@
     return data;
   }
 
-  function formatRemaining(ms) {
-    var diffSec = Math.max(0, Math.round(ms / 1000));
-    var h = Math.floor(diffSec / 3600);
-    var m = Math.floor((diffSec % 3600) / 60);
-    var s = diffSec % 60;
-    return h > 0 ? (h + 'h ' + String(m).padStart(2, '0') + 'm') : (String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0'));
-  }
-
-  function clearCard() {
-    if (cardTimer) { clearTimeout(cardTimer); cardTimer = null; }
-    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-    stage.textContent = '';
-  }
-
-  function renderA2UI(envelope) {
-    var surface = envelope && envelope.a2ui;
-    if (!surface || !Array.isArray(surface.components)) return;
-    clearCard();
-    var map = {};
-    for (var i = 0; i < surface.components.length; i++) {
-      var c = surface.components[i];
-      if (c && c.id && c.component) map[c.id] = c.component;
-    }
-
-    function mk(id) {
-      var def = map[id];
-      if (!def) return null;
-      var node = null;
-      if (def.Column) {
-        node = el('div', 'col gap-' + (def.Column.gap || 'md'));
-        var kids = def.Column.children || [];
-        for (var j = 0; j < kids.length; j++) { var ch = mk(kids[j]); if (ch) node.appendChild(ch); }
-      } else if (def.Row) {
-        node = el('div', 'row gap-' + (def.Row.gap || 'md') + (def.Row.wrap ? ' wrap' : ''));
-        var rkids = def.Row.children || [];
-        for (var r = 0; r < rkids.length; r++) { var rch = mk(rkids[r]); if (rch) node.appendChild(rch); }
-      } else if (def.Card) {
-        node = el('div', 'card');
-        var cch = mk(def.Card.child);
-        if (cch) node.appendChild(cch);
-      } else if (def.Text) {
-        node = el('div', def.Text.usageHint || 'body', def.Text.text || '');
-        if (def.Text.color) node.style.color = def.Text.color;
-      } else if (def.Badge) {
-        node = el('span', 'badge', def.Badge.text || '');
-      } else if (def.Divider) {
-        node = el('div', 'divider');
-      } else if (def.Image) {
-        node = document.createElement('img');
-        node.className = 'img';
-        node.src = def.Image.url || '';
-        node.alt = def.Image.alt || '';
-      } else if (def.Button) {
-        var btn = el('button', 'btn btn-' + (def.Button.variant || 'secondary'), def.Button.label || 'OK');
-        btn.type = 'button';
-        btn.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          var act = def.Button.action || {};
-          if (!act.name || btn.disabled) return;
-          if (act.name === 'dismiss') { clearCard(); return; }
-          btn.disabled = true;
-          api('/api/a2ui/action', {
-            method: 'POST',
-            body: JSON.stringify({ name: act.name, context: act.context || {} })
-          }).then(function (resp) {
-            if (resp.clearCard) clearCard();
-            else if (resp.card) renderA2UI(resp.card);
-            else btn.disabled = false;
-          }).catch(function () { btn.disabled = false; });
-        });
-        node = btn;
-      }
-      if (node) node.dataset.a2uiId = id;
-      return node;
-    }
-
-    var root = mk(surface.root || 'root');
-    if (root) {
-      var wrap = el('div', 'surface');
-      wrap.appendChild(root);
-      stage.appendChild(wrap);
-    }
-
-    var fireAtMs = Number(envelope.fireAtMs || 0);
-    if (envelope.countdown && fireAtMs > 0) {
-      var headlineEl = stage.querySelector('[data-a2ui-id="headline"]');
-      if (headlineEl) {
-        var tick = function () {
-          var rem = fireAtMs - Date.now();
-          headlineEl.textContent = formatRemaining(rem);
-          if (rem <= 0 && countdownTimer) {
-            clearInterval(countdownTimer);
-            countdownTimer = null;
-          }
-        };
-        tick();
-        countdownTimer = setInterval(tick, 1000);
-      }
-    }
-
-    var sticky = !!envelope.sticky;
-    var ttl = Number(envelope.ttlSecs || 20);
-    if (!sticky && ttl > 0) {
-      cardTimer = setTimeout(clearCard, Math.max(3, Math.min(120, ttl)) * 1000);
-    }
-  }
-
-  stage.addEventListener('click', function () {
-    if (stage.childNodes.length > 0) clearCard();
-  });
-
-  function scheduleCornerIdle() {
-    if (cornerIdleTimer) { clearTimeout(cornerIdleTimer); cornerIdleTimer = null; }
-    corner.classList.remove('idle');
-    if (dot.className === 'live') {
-      cornerIdleTimer = setTimeout(function () {
-        if (dot.className === 'live') corner.classList.add('idle');
-      }, 3000);
-    }
-  }
-
-  ['pointermove', 'touchstart', 'keydown'].forEach(function (evName) {
-    window.addEventListener(evName, scheduleCornerIdle, { passive: true });
-  });
-
-  function connectDisplayStream() {
-    if (eventSource) { eventSource.close(); eventSource = null; }
-    var tok = getToken();
-    var url = '/api/display/events' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
-    eventSource = new EventSource(url);
-    eventSource.onopen = function () { dot.className = 'live'; scheduleCornerIdle(); };
-    eventSource.onerror = function () { dot.className = ''; scheduleCornerIdle(); };
-    eventSource.onmessage = function (ev) {
-      try {
-        var msg = JSON.parse(ev.data);
-        if (msg.type === 'clear_card') clearCard();
-        else if (msg.a2ui) renderA2UI(msg);
-      } catch (e) {}
-    };
-  }
-
   function makeField(labelText, inputEl) {
     var wrap = el('div', 'field');
     wrap.appendChild(el('label', '', labelText));
@@ -381,7 +182,8 @@
     setMsg('Loading config...');
     var cfg = await api('/api/config');
     setMsg('');
-    cornerLabel.textContent = cfg.nodeId || 'Mayphus';
+    nodeTitle = cfg.nodeId || 'Mayphus';
+    panelTitle.textContent = isOnboarding ? 'Mayphus Setup' : nodeTitle;
 
     var fNode = el('input'); fNode.value = cfg.nodeId || '';
     var fKey = el('input'); fKey.type = 'password';
@@ -430,42 +232,15 @@
         var r = await api('/api/config', { method: 'POST', body: JSON.stringify(payload) });
         if (isOnboarding) {
           isOnboarding = false;
-          closePanel();
+          tabsBar.classList.remove('hidden');
+          await renderSetupTab();
+          setMsg('Saved.');
           return;
         }
         setMsg(r.restartRecommended ? 'Saved. Restart node to apply env/key changes.' : 'Saved and hot-reloaded.');
       } catch (e) { setMsg(e.message, true); }
     });
     actions.appendChild(saveBtn);
-
-    if (!isOnboarding) {
-      var testBtn = el('button', 'btn', 'Test A2UI Display');
-      testBtn.type = 'button';
-      testBtn.addEventListener('click', async function () {
-        try {
-          await api('/api/display/card', {
-            method: 'POST',
-            body: JSON.stringify({
-              kind: 'notice',
-              ttlSecs: 10,
-              a2ui: {
-                version: '0.8',
-                surfaceId: 'main',
-                root: 'root',
-                styles: { primaryColor: '#30d158', background: '#000000' },
-                components: [
-                  { id: 'root', component: { Column: { children: ['title', 'hint'], gap: 'sm' } } },
-                  { id: 'title', component: { Text: { text: 'Display ready', usageHint: 'hero' } } },
-                  { id: 'hint', component: { Text: { text: 'Tap anywhere to dismiss', usageHint: 'caption' } } }
-                ]
-              }
-            })
-          });
-          closePanel();
-        } catch (e) { setMsg(e.message, true); }
-      });
-      actions.appendChild(testBtn);
-    }
     panelBody.appendChild(actions);
   }
 
@@ -614,12 +389,11 @@
     });
   }
 
-  function openPanel(tab, onboarding) {
+  function showTab(tab, onboarding) {
     isOnboarding = !!onboarding;
     currentTab = tab || 'setup';
-    panelTitle.textContent = isOnboarding ? 'Mayphus Setup' : 'Mayphus Settings';
+    panelTitle.textContent = isOnboarding ? 'Mayphus Setup' : nodeTitle;
     tabsBar.classList.toggle('hidden', isOnboarding);
-    panelOverlay.classList.remove('hidden');
     var btns = tabsBar.querySelectorAll('.tab');
     for (var i = 0; i < btns.length; i++) {
       btns[i].classList.toggle('active', btns[i].getAttribute('data-tab') === currentTab);
@@ -634,29 +408,12 @@
     fn().catch(function (e) { setMsg(e.message, true); });
   }
 
-  function closePanel() {
-    panelOverlay.classList.add('hidden');
-    if (location.hash === '#settings' || location.hash === '#setup') {
-      history.replaceState(null, '', '/');
-    }
-  }
-
-  corner.addEventListener('click', function () { openPanel('setup', false); });
-  panelClose.addEventListener('click', closePanel);
-  panelOverlay.addEventListener('click', function (ev) {
-    if (ev.target === panelOverlay && !isOnboarding) closePanel();
-  });
-  window.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Escape' && !panelOverlay.classList.contains('hidden') && !isOnboarding) {
-      closePanel();
-    }
-  });
   tabsBar.addEventListener('click', function (ev) {
     var t = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-tab');
-    if (t) openPanel(t, false);
+    if (t) showTab(t, false);
   });
 
-  authSubmit.addEventListener('click', async function () {
+  async function submitAuth() {
     setToken(authTokenInput.value.trim());
     authMsg.textContent = '';
     try {
@@ -666,17 +423,17 @@
       authMsg.textContent = 'Invalid token';
       authMsg.className = 'msg err';
     }
+  }
+
+  authSubmit.addEventListener('click', submitAuth);
+  authTokenInput.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') submitAuth();
   });
 
   async function boot() {
     var cfg = await api('/api/config');
-    cornerLabel.textContent = cfg.nodeId || 'Mayphus';
-    connectDisplayStream();
-    if (cfg.needsSetup || location.hash === '#setup') {
-      openPanel('setup', !!cfg.needsSetup);
-    } else if (location.hash === '#settings') {
-      openPanel('setup', false);
-    }
+    nodeTitle = cfg.nodeId || 'Mayphus';
+    showTab('setup', !!cfg.needsSetup);
   }
 
   boot().catch(function () {});
