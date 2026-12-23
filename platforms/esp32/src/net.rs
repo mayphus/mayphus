@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
+use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::http::client::{Configuration as HttpConfig, EspHttpConnection};
 use esp_idf_svc::http::Method;
-use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::EspSntp;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
@@ -39,7 +39,11 @@ pub fn connect_wifi(
 
     let mut wifi = BlockingWifi::wrap(esp_wifi, sysloop)?;
     wifi.start()?;
-    log::info!("connecting to Wi-Fi SSID '{ssid}'...");
+    // Eliminate modem sleep jitter (100-300 ms per packet) for low-latency TLS/SSE.
+    unsafe {
+        let _ = sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE);
+    }
+    log::info!("connecting to Wi-Fi SSID '{ssid}' (PS_NONE)...");
     wifi.connect()?;
     wifi.wait_netif_up()?;
 
@@ -54,10 +58,41 @@ pub fn connect_wifi(
     })
 }
 
-pub struct EspHttpTransport;
+fn url_origin(url: &str) -> &str {
+    let after_scheme = url
+        .find("://")
+        .map(|i| i + 3)
+        .unwrap_or(0);
+    match url[after_scheme..].find('/') {
+        Some(rel) => &url[..after_scheme + rel],
+        None => url,
+    }
+}
+
+/// Persistent keep-alive HTTPS transport for ESP-IDF.
+/// Reuses one warm TLS connection per origin and transparently reconnects once if stale.
+pub struct EspHttpTransport {
+    conn: Option<EspHttpConnection>,
+    last_origin: String,
+    had_sse_header: bool,
+}
+
+impl Default for EspHttpTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl EspHttpTransport {
-    fn open() -> Result<EspHttpConnection, String> {
+    pub fn new() -> Self {
+        Self {
+            conn: None,
+            last_origin: String::new(),
+            had_sse_header: false,
+        }
+    }
+
+    fn open_new() -> Result<EspHttpConnection, String> {
         let cfg = HttpConfig {
             use_global_ca_store: true,
             crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
@@ -68,11 +103,140 @@ impl EspHttpTransport {
         };
         EspHttpConnection::new(&cfg).map_err(|e| format!("http init: {e}"))
     }
+
+    fn ensure_conn(&mut self, url: &str) -> Result<bool, String> {
+        let origin = url_origin(url);
+        let reused = self.conn.is_some() && self.last_origin == origin;
+        if !reused {
+            self.conn = Some(Self::open_new()?);
+            self.last_origin = origin.to_string();
+            self.had_sse_header = false;
+        }
+        Ok(reused)
+    }
+
+    fn drop_conn(&mut self) {
+        self.conn = None;
+        self.last_origin.clear();
+        self.had_sse_header = false;
+    }
+
+    fn build_headers<'a>(
+        headers: &[(&'a str, &'a str)],
+        len_s: &'a str,
+        need_sse_disable: bool,
+    ) -> (Vec<(&'a str, &'a str)>, bool) {
+        let mut all = Vec::with_capacity(headers.len() + 3);
+        let mut has_sse = false;
+        for &(k, v) in headers {
+            if k.eq_ignore_ascii_case("X-DashScope-SSE") {
+                has_sse = v.eq_ignore_ascii_case("enable");
+            }
+            all.push((k, v));
+        }
+        if need_sse_disable && !has_sse {
+            all.push(("X-DashScope-SSE", "disable"));
+        }
+        all.push(("Connection", "keep-alive"));
+        all.push(("Content-Length", len_s));
+        (all, has_sse)
+    }
+
+    fn drain_remaining(conn: &mut EspHttpConnection) {
+        let mut drain = [0u8; 512];
+        for _ in 0..8 {
+            match conn.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn post_json_once(
+        &mut self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<(u16, String), String> {
+        let len_s = body.len().to_string();
+        let (all_hdrs, has_sse) = Self::build_headers(headers, &len_s, self.had_sse_header);
+        let conn = self.conn.as_mut().ok_or("missing http conn")?;
+        conn.initiate_request(Method::Post, url, &all_hdrs)
+            .map_err(|e| format!("POST init: {e}"))?;
+        self.had_sse_header = has_sse;
+        conn.write_all(body.as_bytes())
+            .map_err(|e| format!("POST write: {e}"))?;
+        conn.initiate_response()
+            .map_err(|e| format!("POST resp: {e}"))?;
+        let status = conn.status();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = conn.read(&mut buf).map_err(|e| format!("POST read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.len() > 64 * 1024 {
+                break;
+            }
+        }
+        Ok((status, String::from_utf8_lossy(&out).to_string()))
+    }
+
+    fn post_sse_once(
+        &mut self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        on_data: &mut dyn FnMut(&str) -> Result<bool, String>,
+    ) -> Result<(u16, bool), String> {
+        let len_s = body.len().to_string();
+        let (all_hdrs, has_sse) = Self::build_headers(headers, &len_s, self.had_sse_header);
+        let conn = self.conn.as_mut().ok_or("missing http conn")?;
+        conn.initiate_request(Method::Post, url, &all_hdrs)
+            .map_err(|e| format!("SSE init: {e}"))?;
+        self.had_sse_header = has_sse;
+        conn.write_all(body.as_bytes())
+            .map_err(|e| format!("SSE write: {e}"))?;
+        conn.initiate_response()
+            .map_err(|e| format!("SSE resp: {e}"))?;
+        let status = conn.status();
+        if !(200..300).contains(&status) {
+            Self::drain_remaining(conn);
+            return Ok((status, false));
+        }
+
+        let mut decoder = SseLineDecoder::default();
+        let mut buf = [0u8; 2048];
+        let mut emitted_any = false;
+        loop {
+            let n = conn.read(&mut buf).map_err(|e| format!("SSE read: {e}"))?;
+            let lines = if n == 0 {
+                decoder.flush()
+            } else {
+                decoder.push_str(&String::from_utf8_lossy(&buf[..n]))
+            };
+            for line in lines {
+                emitted_any = true;
+                if !on_data(&line)? {
+                    if n > 0 {
+                        Self::drain_remaining(conn);
+                    }
+                    return Ok((status, true));
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        Ok((status, emitted_any))
+    }
 }
 
 impl HttpTransport for EspHttpTransport {
     fn get_text(&mut self, url: &str) -> Result<String, String> {
-        let mut conn = Self::open()?;
+        let mut conn = Self::open_new()?;
         conn.initiate_request(Method::Get, url, &[])
             .map_err(|e| format!("GET init: {e}"))?;
         conn.initiate_response()
@@ -103,31 +267,20 @@ impl HttpTransport for EspHttpTransport {
         headers: &[(&str, &str)],
         body: &str,
     ) -> Result<(u16, String), String> {
-        let mut conn = Self::open()?;
-        let len_s = body.len().to_string();
-        let mut all_hdrs = Vec::with_capacity(headers.len() + 1);
-        all_hdrs.extend_from_slice(headers);
-        all_hdrs.push(("Content-Length", len_s.as_str()));
-        conn.initiate_request(Method::Post, url, &all_hdrs)
-            .map_err(|e| format!("POST init: {e}"))?;
-        conn.write_all(body.as_bytes())
-            .map_err(|e| format!("POST write: {e}"))?;
-        conn.initiate_response()
-            .map_err(|e| format!("POST resp: {e}"))?;
-        let status = conn.status();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 1024];
-        loop {
-            let n = conn.read(&mut buf).map_err(|e| format!("POST read: {e}"))?;
-            if n == 0 {
-                break;
+        let reused = self.ensure_conn(url)?;
+        match self.post_json_once(url, headers, body) {
+            Ok(res) => Ok(res),
+            Err(e) if reused => {
+                log::warn!("keep-alive POST retry after: {e}");
+                self.drop_conn();
+                self.ensure_conn(url)?;
+                self.post_json_once(url, headers, body)
             }
-            out.extend_from_slice(&buf[..n]);
-            if out.len() > 64 * 1024 {
-                break;
+            Err(e) => {
+                self.drop_conn();
+                Err(e)
             }
         }
-        Ok((status, String::from_utf8_lossy(&out).to_string()))
     }
 
     fn post_sse(
@@ -137,41 +290,20 @@ impl HttpTransport for EspHttpTransport {
         body: &str,
         on_data: &mut dyn FnMut(&str) -> Result<bool, String>,
     ) -> Result<u16, String> {
-        let mut conn = Self::open()?;
-        let len_s = body.len().to_string();
-        let mut all_hdrs = Vec::with_capacity(headers.len() + 1);
-        all_hdrs.extend_from_slice(headers);
-        all_hdrs.push(("Content-Length", len_s.as_str()));
-        conn.initiate_request(Method::Post, url, &all_hdrs)
-            .map_err(|e| format!("SSE init: {e}"))?;
-        conn.write_all(body.as_bytes())
-            .map_err(|e| format!("SSE write: {e}"))?;
-        conn.initiate_response()
-            .map_err(|e| format!("SSE resp: {e}"))?;
-        let status = conn.status();
-        if !(200..300).contains(&status) {
-            return Ok(status);
-        }
-
-        let mut decoder = SseLineDecoder::default();
-        let mut buf = [0u8; 2048];
-        loop {
-            let n = conn.read(&mut buf).map_err(|e| format!("SSE read: {e}"))?;
-            let lines = if n == 0 {
-                decoder.flush()
-            } else {
-                decoder.push_str(&String::from_utf8_lossy(&buf[..n]))
-            };
-            for line in lines {
-                if !on_data(&line)? {
-                    return Ok(status);
-                }
+        let reused = self.ensure_conn(url)?;
+        match self.post_sse_once(url, headers, body, on_data) {
+            Ok((status, _)) => Ok(status),
+            Err(e) if reused => {
+                log::warn!("keep-alive SSE retry after: {e}");
+                self.drop_conn();
+                self.ensure_conn(url)?;
+                self.post_sse_once(url, headers, body, on_data).map(|(st, _)| st)
             }
-            if n == 0 {
-                break;
+            Err(e) => {
+                self.drop_conn();
+                Err(e)
             }
         }
-        Ok(status)
     }
 }
 

@@ -9,7 +9,7 @@ use crate::node::{scm_ctx, spawn_display_forward, AppState};
 use crate::pipeline::{
     build_asr_request, build_llm_request, build_tts_request, encode_wav_16k_mono,
     openai_tools_from_decls, parse_asr_response, parse_llm_sse_data, parse_tts_sse_data,
-    ChatMsg, LlmStreamEvent, PipelineConfig, SentenceChunker, SseLineDecoder,
+    split_tts_chunks, ChatMsg, LlmStreamEvent, PipelineConfig, SseLineDecoder,
     ToolCallAccumulator, VadState, VadTracker, FRAME_SAMPLES_20MS, MAX_UTTERANCE_SAMPLES,
 };
 use crate::scm::{eval_scm_block_with_prog, match_reflex};
@@ -19,6 +19,14 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 fn pipeline_cfg_from_state(state: &AppState) -> PipelineConfig {
+    let enable_search = matches!(
+        std::env::var("MAYPHUS_PIPELINE_SEARCH")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
     PipelineConfig {
         base_url: state.config.dashscope_base_url.clone(),
         api_key: state.config.dashscope_api_key.clone(),
@@ -26,7 +34,7 @@ fn pipeline_cfg_from_state(state: &AppState) -> PipelineConfig {
         llm_model: state.config.pipeline_llm_model.clone(),
         tts_model: state.config.pipeline_tts_model.clone(),
         voice: state.config.pipeline_voice.clone(),
-        enable_search: true,
+        enable_search,
         max_history: 12,
     }
 }
@@ -254,12 +262,7 @@ pub(super) async fn run_pipeline_ws_loop(
                                 .into(),
                         ))
                         .await;
-                    let mut chunker = SentenceChunker::new(10);
-                    let mut sentences = chunker.push(&reply_clean);
-                    if let Some(tail) = chunker.flush() {
-                        sentences.push(tail);
-                    }
-                    for sentence in sentences {
+                    for sentence in split_tts_chunks(&reply_clean, 180) {
                         if let Err(e) = tts_sse_stream(&state.http, &cfg, &sentence, &mut c_tx).await
                         {
                             tracing::warn!("pipeline TTS failed: {e}");

@@ -153,7 +153,7 @@ impl<'a> PipelineHost for EspHost<'a> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&self.cfg.city);
-                let mut wx_http = EspHttpTransport;
+                let mut wx_http = EspHttpTransport::new();
                 match fetch_weather_with(&mut wx_http, city) {
                     Ok(v) => v,
                     Err(e) => json!({ "ok": false, "city": city, "error": e }),
@@ -271,6 +271,7 @@ fn main() -> Result<()> {
     let mut cfg = store.load(default_city);
     let mut timers = LocalTimerStore::new(NODE_ID);
     let mut history: Vec<ChatMsg> = Vec::new();
+    let mut dashscope_http = EspHttpTransport::new();
     let mut muted = false;
 
     let mut _wifi_handle: Option<net::WifiHandle> = None;
@@ -333,6 +334,7 @@ fn main() -> Result<()> {
                             &mut timers,
                             &mut audio,
                             &mut display,
+                            &mut dashscope_http,
                             &ip,
                             muted,
                         );
@@ -375,6 +377,7 @@ fn main() -> Result<()> {
                 &mut timers,
                 &mut audio,
                 &mut display,
+                &mut dashscope_http,
                 &ip,
             );
         }
@@ -394,7 +397,6 @@ fn main() -> Result<()> {
                 CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
                 let msg = format!("时间到了，{}。", rec.label);
                 let p_cfg = cfg.pipeline_config();
-                let mut http = EspHttpTransport;
                 let mut host = EspHost {
                     cfg: &mut cfg,
                     store: &mut store,
@@ -403,7 +405,7 @@ fn main() -> Result<()> {
                     display: &mut display,
                     now_ms,
                 };
-                let _ = speak_text(&mut http, &p_cfg, &msg, &mut host);
+                let _ = speak_text(&mut dashscope_http, &p_cfg, &msg, &mut host);
             }
         }
 
@@ -445,6 +447,7 @@ fn handle_serial_cmd(
     timers: &mut LocalTimerStore,
     audio: &mut AudioIo,
     display: &mut Display,
+    http: &mut EspHttpTransport,
     ip: &str,
     muted: bool,
 ) {
@@ -490,7 +493,6 @@ fn handle_serial_cmd(
             }
             CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
             let p_cfg = cfg.pipeline_config();
-            let mut http = EspHttpTransport;
             let mut host = EspHost {
                 cfg,
                 store,
@@ -499,7 +501,7 @@ fn handle_serial_cmd(
                 display,
                 now_ms,
             };
-            match speak_text(&mut http, &p_cfg, &text, &mut host) {
+            match speak_text(http, &p_cfg, &text, &mut host) {
                 Ok(done) => write_usb_line(&format!("OK;tts={}", if done { "done" } else { "cancelled" })),
                 Err(e) => write_usb_line(&format!("ERR;tts={e}")),
             }
@@ -515,7 +517,6 @@ fn handle_serial_cmd(
             let p_cfg = cfg.pipeline_config();
             let memories = cfg.memories.clone();
             let local_time = current_local_time_label();
-            let mut http = EspHttpTransport;
             let mut host = EspHost {
                 cfg,
                 store,
@@ -525,7 +526,7 @@ fn handle_serial_cmd(
                 now_ms,
             };
             match run_text_turn(
-                &mut http,
+                http,
                 &p_cfg,
                 prog,
                 NODE_ID,
@@ -565,6 +566,7 @@ fn run_voice_turn(
     timers: &mut LocalTimerStore,
     audio: &mut AudioIo,
     display: &mut Display,
+    http: &mut EspHttpTransport,
     ip: &str,
 ) {
     if ip.is_empty() || cfg.api_key.is_empty() {
@@ -595,8 +597,7 @@ fn run_voice_turn(
     let t0 = Instant::now();
     let wav = encode_wav_16k_mono(&pcm);
     let p_cfg = cfg.pipeline_config();
-    let mut http = EspHttpTransport;
-    let text = match transcribe_wav(&mut http, &p_cfg, &wav) {
+    let text = match transcribe_wav(http, &p_cfg, &wav) {
         Ok(t) => t,
         Err(e) => {
             write_usb_line(&format!("ERR;asr={e}"));
@@ -623,7 +624,7 @@ fn run_voice_turn(
         now_ms,
     };
     match run_text_turn(
-        &mut http,
+        http,
         &p_cfg,
         prog,
         NODE_ID,

@@ -17,6 +17,7 @@ pub struct RuntimeConfig {
     pub tts_model: String,
     pub voice: String,
     pub city: String,
+    pub enable_search: bool,
     pub memories: Vec<String>,
 }
 
@@ -29,7 +30,7 @@ impl RuntimeConfig {
             llm_model: self.llm_model.clone(),
             tts_model: self.tts_model.clone(),
             voice: self.voice.clone(),
-            enable_search: true,
+            enable_search: self.enable_search,
             max_history: 12,
         }
     }
@@ -47,6 +48,7 @@ impl Default for RuntimeConfig {
             tts_model: DEFAULT_PIPELINE_TTS_MODEL.into(),
             voice: DEFAULT_PIPELINE_VOICE.into(),
             city: String::new(),
+            enable_search: false,
             memories: Vec::new(),
         }
     }
@@ -114,6 +116,8 @@ impl ConfigStore {
         } else {
             city
         };
+        let search_s = Self::get_str_from(&self.nvs, "search", 8);
+        cfg.enable_search = matches!(search_s.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
 
         let mem_raw = Self::get_str_from(&self.nvs, "memories_json", 2048);
         if !mem_raw.is_empty() {
@@ -163,6 +167,11 @@ impl ConfigStore {
             "city" => {
                 self.nvs.set_str("city", v)?;
                 cfg.city = v.to_string();
+            }
+            "search" => {
+                let on = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                self.nvs.set_str("search", if on { "1" } else { "0" })?;
+                cfg.enable_search = on;
             }
             _ => return Ok(false),
         }

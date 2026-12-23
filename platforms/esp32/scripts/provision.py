@@ -64,7 +64,7 @@ def main():
     ap.add_argument("--set", nargs=2, metavar=("KEY", "VALUE"), action="append", default=[])
     ap.add_argument("--mic", action="store_true")
     ap.add_argument("--tts", metavar="TEXT")
-    ap.add_argument("--say", metavar="TEXT")
+    ap.add_argument("--say", metavar="TEXT", action="append", default=[])
     ap.add_argument("--card", metavar="TEXT")
     ap.add_argument("--reboot", action="store_true")
     ap.add_argument("--timeout", type=float, default=35.0)
@@ -87,8 +87,8 @@ def main():
             send_and_wait(ser, f"CARD {args.card}", wait_secs=3.0, prefix=("OK;card=", "ERR;"))
         if args.tts:
             send_and_wait(ser, f"TTS {args.tts}", wait_secs=args.timeout, prefix=("OK;tts=", "ERR;"))
-        if args.say:
-            send_and_wait(ser, f"SAY {args.say}", wait_secs=args.timeout, prefix=("OK;say_ms=", "ERR;"))
+        for say_text in args.say:
+            send_and_wait(ser, f"SAY {say_text}", wait_secs=args.timeout, prefix=("OK;say_ms=", "ERR;"))
         if args.status:
             send_and_wait(ser, "STATUS", wait_secs=3.0, prefix=("MAYPHUS_ESP32;",))
         if args.reboot:

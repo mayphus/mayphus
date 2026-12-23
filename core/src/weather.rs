@@ -190,6 +190,33 @@ fn geo_label(geo: &CachedGeo) -> String {
     }
 }
 
+/// Fast offline lookup for common cities to skip the geocoding TLS roundtrip.
+pub fn known_city_coords(city: &str) -> Option<CachedGeo> {
+    let key = city.trim().to_lowercase();
+    let (lat, lon, name, country) = match key.as_str() {
+        "hangzhou" | "杭州" => (30.2741, 120.1551, "Hangzhou", "China"),
+        "beijing" | "北京" => (39.9042, 116.4074, "Beijing", "China"),
+        "shanghai" | "上海" => (31.2304, 121.4737, "Shanghai", "China"),
+        "shenzhen" | "深圳" => (22.5431, 114.0579, "Shenzhen", "China"),
+        "guangzhou" | "广州" => (23.1291, 113.2644, "Guangzhou", "China"),
+        "chengdu" | "成都" => (30.5728, 104.0668, "Chengdu", "China"),
+        "hong kong" | "hongkong" | "香港" => (22.3193, 114.1694, "Hong Kong", "China"),
+        "taipei" | "台北" => (25.0330, 121.5654, "Taipei", "Taiwan"),
+        "tokyo" | "东京" => (35.6762, 139.6503, "Tokyo", "Japan"),
+        "singapore" | "新加坡" => (1.3521, 103.8198, "Singapore", "Singapore"),
+        "san francisco" | "sf" => (37.7749, -122.4194, "San Francisco", "United States"),
+        "new york" | "nyc" => (40.7128, -74.0060, "New York", "United States"),
+        "london" => (51.5074, -0.1278, "London", "United Kingdom"),
+        _ => return None,
+    };
+    Some(CachedGeo {
+        lat,
+        lon,
+        name: name.into(),
+        country: country.into(),
+    })
+}
+
 /// Portable synchronous weather fetch using any `HttpTransport` (used on ESP32-S3 and embedded targets).
 pub fn fetch_weather_with<T: crate::pipeline::HttpTransport>(
     http: &mut T,
@@ -205,6 +232,9 @@ pub fn fetch_weather_with<T: crate::pipeline::HttpTransport>(
     }
     let geo = if let Some(cached_geo) = geocode_cache_get(&city_key) {
         cached_geo
+    } else if let Some(known) = known_city_coords(&city_key) {
+        geocode_cache_put(&city_key, known.clone());
+        known
     } else {
         let body = http.get_text(&geocode_url(q))?;
         let parsed = parse_geocode_response(&body, q)?;
@@ -271,6 +301,9 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
 
     let geo = if let Some(cached_geo) = geocode_cache_get(&city_key) {
         cached_geo
+    } else if let Some(known) = known_city_coords(&city_key) {
+        geocode_cache_put(&city_key, known.clone());
+        known
     } else {
         let geo_resp = client
             .get(geocode_url(q))
@@ -318,5 +351,14 @@ mod tests {
             json!(18.0)
         );
         assert!(weather_cache_get(key, Duration::from_secs(0)).is_none());
+    }
+
+    #[test]
+    fn known_cities_resolve_without_geocoding() {
+        let hz = known_city_coords("Hangzhou").expect("Hangzhou");
+        assert_eq!(hz.name, "Hangzhou");
+        let hz_zh = known_city_coords("杭州").expect("杭州");
+        assert_eq!(hz_zh.name, "Hangzhou");
+        assert!(known_city_coords("SomeNonExistentTown123").is_none());
     }
 }

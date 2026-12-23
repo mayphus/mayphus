@@ -38,7 +38,7 @@ impl Default for PipelineConfig {
             llm_model: DEFAULT_PIPELINE_LLM_MODEL.into(),
             tts_model: DEFAULT_PIPELINE_TTS_MODEL.into(),
             voice: DEFAULT_PIPELINE_VOICE.into(),
-            enable_search: true,
+            enable_search: false,
             max_history: 12,
         }
     }
@@ -134,7 +134,7 @@ impl Default for VadTracker {
         Self {
             rms_threshold: 450,
             onset_frames_required: 3,
-            silence_hangover_frames: 40,
+            silence_hangover_frames: 25,
             no_speech_timeout_frames: 200,
             max_frames: 500,
             total_frames: 0,
@@ -386,8 +386,9 @@ pub fn build_llm_request(
         "model": model,
         "messages": messages,
         "stream": true,
+        "enable_thinking": false,
         "temperature": 0.4,
-        "max_tokens": 512,
+        "max_tokens": 180,
     });
     if enable_search {
         payload["enable_search"] = json!(true);
@@ -607,6 +608,43 @@ impl SentenceChunker {
     }
 }
 
+/// Keep short/normal replies in ONE streaming TTS SSE request (`max_chars`, default 180)
+/// to avoid per-sentence TLS/HTTP roundtrips and inter-sentence gaps.
+pub fn split_tts_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chars.max(16);
+    if clean.chars().count() <= limit {
+        return vec![clean.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut last_boundary: Option<usize> = None;
+    for ch in clean.chars() {
+        cur.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '\n') {
+            last_boundary = Some(cur.len());
+        }
+        if cur.chars().count() >= limit {
+            let cut = last_boundary.unwrap_or(cur.len());
+            let head = cur[..cut].trim().to_string();
+            let tail = cur[cut..].trim_start().to_string();
+            if !head.is_empty() {
+                out.push(head);
+            }
+            cur = tail;
+            last_boundary = None;
+        }
+    }
+    let rest = cur.trim();
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
 pub fn build_tts_request(model: &str, text: &str, voice: &str) -> String {
     json!({
         "model": model,
@@ -735,6 +773,8 @@ pub fn speak_text<T: HttpTransport, H: PipelineHost>(
     ];
 
     host.on_state(PipelineState::Speaking);
+    let t0 = std::time::Instant::now();
+    let mut ttfa_ms: Option<u128> = None;
     let mut pcm_carry: Option<u8> = None;
     let mut samples: Vec<i16> = Vec::with_capacity(8192);
     let mut cancelled = false;
@@ -747,6 +787,9 @@ pub fn speak_text<T: HttpTransport, H: PipelineHost>(
         }
         match parse_tts_sse_data(data) {
             Ok((Some(pcm_bytes), is_done)) => {
+                if ttfa_ms.is_none() {
+                    ttfa_ms = Some(t0.elapsed().as_millis());
+                }
                 samples.clear();
                 decode_pcm16_le(&pcm_bytes, &mut pcm_carry, &mut samples);
                 chunks += 1;
@@ -767,7 +810,11 @@ pub fn speak_text<T: HttpTransport, H: PipelineHost>(
         return Err(format!("TTS HTTP {status}"));
     }
     host.flush_audio();
-    host.on_log(&format!("TTS finished ({chunks} chunks)"));
+    host.on_log(&format!(
+        "TTS finished ({chunks} chunks, ttfa={}ms, total={}ms)",
+        ttfa_ms.unwrap_or(0),
+        t0.elapsed().as_millis()
+    ));
     Ok(!cancelled)
 }
 
@@ -854,6 +901,7 @@ pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
     ];
 
     let mut reply_text = String::new();
+    let t_llm = std::time::Instant::now();
     for round in 0..2 {
         host.on_state(PipelineState::Thinking);
         let tools_opt = if round == 0 { Some(&tool_decls) } else { None };
@@ -909,19 +957,15 @@ pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
             msgs.push(ChatMsg::tool_result(tc.id, tc.name, res.to_string()));
         }
     }
+    host.on_log(&format!("LLM done in {}ms", t_llm.elapsed().as_millis()));
 
     let reply_clean = reply_text.trim().to_string();
     if !reply_clean.is_empty() {
         history.push(ChatMsg::assistant(&reply_clean));
         trim_history(history, cfg.max_history);
 
-        let mut chunker = SentenceChunker::new(10);
-        let mut sentences = chunker.push(&reply_clean);
-        if let Some(tail) = chunker.flush() {
-            sentences.push(tail);
-        }
-        for sentence in sentences {
-            if !speak_text(http, cfg, &sentence, host)? {
+        for chunk in split_tts_chunks(&reply_clean, 180) {
+            if !speak_text(http, cfg, &chunk, host)? {
                 break;
             }
         }
@@ -1040,5 +1084,17 @@ mod tests {
         decode_pcm16_le(&[0x34, 0x12, 0x78], &mut carry, &mut samples);
         decode_pcm16_le(&[0x56], &mut carry, &mut samples);
         assert_eq!(samples, vec![0x1234, 0x5678]);
+
+        // Latency defaults & single-stream TTS chunking
+        let cfg = PipelineConfig::default();
+        assert!(!cfg.enable_search);
+        assert_eq!(VadTracker::default().silence_hangover_frames, 25);
+        let llm_req = build_llm_request("qwen-flash", &[ChatMsg::user("hi")], false, None);
+        assert!(llm_req.contains(r#""enable_thinking":false"#));
+        assert!(llm_req.contains(r#""max_tokens":180"#));
+        assert!(!llm_req.contains(r#""enable_search""#));
+        assert_eq!(split_tts_chunks("你好。今天杭州晴。", 180), vec!["你好。今天杭州晴。"]);
+        let multi = split_tts_chunks("第一句话比较长。第二句话也比较长。", 12);
+        assert_eq!(multi, vec!["第一句话比较长。", "第二句话也比较长。"]);
     }
 }
