@@ -9,7 +9,7 @@ use anyhow::Result;
 use audio::AudioIo;
 use board::{BUTTON_MUTE, BUTTON_PTT, BUTTON_UNMUTE};
 use config::{ConfigStore, RuntimeConfig};
-use display::{Display, FaceState};
+use display::{Display, IndicatorState};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
@@ -83,8 +83,8 @@ struct EspHost<'a> {
 impl<'a> PipelineHost for EspHost<'a> {
     fn on_state(&mut self, state: PipelineState) {
         match state {
-            PipelineState::Thinking => self.display.set_state(FaceState::Think),
-            PipelineState::Speaking => self.display.set_state(FaceState::Speak(0)),
+            PipelineState::Thinking => self.display.set_state(IndicatorState::Think),
+            PipelineState::Speaking => self.display.set_state(IndicatorState::Speak(0)),
         }
     }
 
@@ -100,7 +100,7 @@ impl<'a> PipelineHost for EspHost<'a> {
         self.audio
             .write_pcm24k(samples, &CANCEL_PLAYBACK, |lv| {
                 if !has_card {
-                    disp.set_state(FaceState::Speak(lv));
+                    disp.set_state(IndicatorState::Speak(lv));
                 }
             })
             .unwrap_or(false)
@@ -129,7 +129,7 @@ impl<'a> PipelineHost for EspHost<'a> {
                     "cancel" => {
                         let q = args.get("query").and_then(Value::as_str).unwrap_or("all");
                         let removed = self.timers.cancel(q);
-                        self.display.clear_card(FaceState::Idle);
+                        self.display.clear_card(IndicatorState::Idle);
                         json!({ "ok": true, "removed": removed })
                     }
                     _ => {
@@ -286,16 +286,16 @@ fn main() -> Result<()> {
             Ok(wh) => {
                 ip = wh.ip.clone();
                 _wifi_handle = Some(wh);
-                display.set_state(FaceState::Idle);
+                display.set_state(IndicatorState::Idle);
             }
             Err(e) => {
                 log::error!("Wi-Fi connect failed: {e}");
-                display.set_state(FaceState::Error);
+                display.set_state(IndicatorState::Error);
             }
         }
     } else {
         log::warn!("No Wi-Fi SSID configured; send 'SET ssid <name>' and 'SET pass <pw>' over USB");
-        display.set_state(FaceState::Setup);
+        display.set_state(IndicatorState::Setup);
     }
 
     print_status(&cfg, &ip, muted, &timers, &display);
@@ -353,16 +353,16 @@ fn main() -> Result<()> {
         if mute_btn && !last_mute {
             muted = true;
             CANCEL_PLAYBACK.store(true, Ordering::Relaxed);
-            display.set_state(FaceState::Muted);
+            display.set_state(IndicatorState::Muted);
             write_usb_line("EVT;muted=1");
         }
         if unmute_btn && !last_unmute {
             muted = false;
             CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
             display.clear_card(if ip.is_empty() {
-                FaceState::Setup
+                IndicatorState::Setup
             } else {
-                FaceState::Idle
+                IndicatorState::Idle
             });
             write_usb_line("EVT;muted=0");
         }
@@ -407,13 +407,13 @@ fn main() -> Result<()> {
             }
         }
 
-        // 4. Refresh live A2UI countdown timer / auto-expire cards back to quiet Idle eyes.
+        // 4. Refresh live A2UI countdown timer / auto-expire cards back to quiet black Idle.
         let fallback = if muted {
-            FaceState::Muted
+            IndicatorState::Muted
         } else if ip.is_empty() {
-            FaceState::Setup
+            IndicatorState::Setup
         } else {
-            FaceState::Idle
+            IndicatorState::Idle
         };
         display.tick(now_ms, fallback);
 
@@ -471,7 +471,7 @@ fn handle_serial_cmd(
             history.clear();
             let _ = store.clear_memories(cfg);
             timers.cancel("all");
-            display.clear_card(if muted { FaceState::Muted } else { FaceState::Idle });
+            display.clear_card(if muted { IndicatorState::Muted } else { IndicatorState::Idle });
             write_usb_line("OK;cleared");
         }
         SerialCmd::Card(text) => {
@@ -503,7 +503,7 @@ fn handle_serial_cmd(
                 Ok(done) => write_usb_line(&format!("OK;tts={}", if done { "done" } else { "cancelled" })),
                 Err(e) => write_usb_line(&format!("ERR;tts={e}")),
             }
-            display.set_state(if muted { FaceState::Muted } else { FaceState::Idle });
+            display.set_state(if muted { IndicatorState::Muted } else { IndicatorState::Idle });
         }
         SerialCmd::Say(text) => {
             if ip.is_empty() || cfg.api_key.is_empty() {
@@ -542,11 +542,11 @@ fn handle_serial_cmd(
                     write_usb_line(&format!("OK;say_ms={ms};reply={reply}"));
                 }
                 Err(e) => {
-                    display.set_state(FaceState::Error);
+                    display.set_state(IndicatorState::Error);
                     write_usb_line(&format!("ERR;say={e}"));
                 }
             }
-            display.set_state(if muted { FaceState::Muted } else { FaceState::Idle });
+            display.set_state(if muted { IndicatorState::Muted } else { IndicatorState::Idle });
         }
         SerialCmd::Reboot => {
             write_usb_line("OK;rebooting");
@@ -569,29 +569,29 @@ fn run_voice_turn(
 ) {
     if ip.is_empty() || cfg.api_key.is_empty() {
         write_usb_line("ERR;voice_not_ready");
-        display.set_state(FaceState::Error);
+        display.set_state(IndicatorState::Error);
         return;
     }
 
     CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
     audio.play_chime(660.0, 90);
-    display.set_state(FaceState::Listen);
+    display.set_state(IndicatorState::Listen);
 
     let pcm = match audio.record_utterance(&CANCEL_PLAYBACK) {
         Ok(p) => p,
         Err(e) => {
             write_usb_line(&format!("ERR;record={e}"));
-            display.set_state(FaceState::Error);
+            display.set_state(IndicatorState::Error);
             return;
         }
     };
     if pcm.is_empty() {
         write_usb_line("EVT;no_speech");
-        display.set_state(FaceState::Idle);
+        display.set_state(IndicatorState::Idle);
         return;
     }
 
-    display.set_state(FaceState::Think);
+    display.set_state(IndicatorState::Think);
     let t0 = Instant::now();
     let wav = encode_wav_16k_mono(&pcm);
     let p_cfg = cfg.pipeline_config();
@@ -600,14 +600,14 @@ fn run_voice_turn(
         Ok(t) => t,
         Err(e) => {
             write_usb_line(&format!("ERR;asr={e}"));
-            display.set_state(FaceState::Error);
+            display.set_state(IndicatorState::Error);
             return;
         }
     };
     let asr_ms = t0.elapsed().as_millis();
     write_usb_line(&format!("EVT;asr_ms={asr_ms};text={text}"));
     if text.trim().is_empty() {
-        display.set_state(FaceState::Idle);
+        display.set_state(IndicatorState::Idle);
         return;
     }
 
@@ -638,11 +638,11 @@ fn run_voice_turn(
         Ok(reply) => {
             let total_ms = t0.elapsed().as_millis();
             write_usb_line(&format!("EVT;turn_ms={total_ms};reply={reply}"));
-            display.set_state(FaceState::Idle);
+            display.set_state(IndicatorState::Idle);
         }
         Err(e) => {
             write_usb_line(&format!("ERR;llm={e}"));
-            display.set_state(FaceState::Error);
+            display.set_state(IndicatorState::Error);
         }
     }
 }

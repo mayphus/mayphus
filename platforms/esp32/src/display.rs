@@ -8,9 +8,12 @@ use serde_json::Value;
 use std::ptr;
 
 const BAND_ROWS: i32 = 16;
+const IND_BAND_Y0: i32 = 204;
+const IND_BAND_Y1: i32 = 232;
+const IND_BAR_Y: i32 = 216;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FaceState {
+pub enum IndicatorState {
     Setup,
     Idle,
     Listen,
@@ -29,9 +32,10 @@ struct ActiveCard {
 pub struct Display {
     panel: sys::esp_lcd_panel_handle_t,
     buf: Vec<u16>,
-    last_state: Option<FaceState>,
+    last_state: Option<IndicatorState>,
     active_card: Option<ActiveCard>,
     card_rendered: bool,
+    screen_dirty: bool,
 }
 
 fn check_esp(err: sys::esp_err_t, what: &str) -> Result<()> {
@@ -134,33 +138,40 @@ impl Display {
                 last_state: None,
                 active_card: None,
                 card_rendered: false,
+                screen_dirty: true,
             };
-            disp.set_state(FaceState::Setup);
+            disp.set_state(IndicatorState::Setup);
             sys::gpio_set_level(LCD_BACKLIGHT, 1);
             Ok(disp)
         }
     }
 
-    pub fn set_state(&mut self, state: FaceState) {
+    pub fn set_state(&mut self, state: IndicatorState) {
         let qstate = match state {
-            FaceState::Speak(lv) => FaceState::Speak((lv / 32) * 32),
+            IndicatorState::Speak(lv) => IndicatorState::Speak((lv / 16) * 16),
             other => other,
         };
-        if self.active_card.is_some() && matches!(qstate, FaceState::Idle) {
+        if self.active_card.is_some() && matches!(qstate, IndicatorState::Idle) {
             return; // keep active A2UI card visible until ttl expires or cleared
         }
-        if self.active_card.is_some() && matches!(qstate, FaceState::Listen | FaceState::Muted) {
+        if self.active_card.is_some() && matches!(qstate, IndicatorState::Listen | IndicatorState::Muted)
+        {
             self.active_card = None;
             self.card_rendered = false;
+            self.screen_dirty = true;
             self.last_state = None;
         }
-        if self.last_state == Some(qstate) && !self.card_rendered {
+        if self.last_state == Some(qstate) && !self.card_rendered && !self.screen_dirty {
             return;
         }
-        let full = self.last_state.is_none() || self.card_rendered;
+        let full_clear = self.screen_dirty
+            || self.card_rendered
+            || matches!(self.last_state, Some(IndicatorState::Setup))
+            || matches!(qstate, IndicatorState::Setup);
         self.last_state = Some(qstate);
         self.card_rendered = false;
-        self.render_face(qstate, full);
+        self.screen_dirty = false;
+        self.render_indicator(qstate, full_clear);
     }
 
     pub fn show_a2ui_card(&mut self, card: &Value, now_ms: i64) -> Option<String> {
@@ -184,9 +195,10 @@ impl Display {
         Some(kind)
     }
 
-    pub fn clear_card(&mut self, fallback: FaceState) {
+    pub fn clear_card(&mut self, fallback: IndicatorState) {
         if self.active_card.take().is_some() {
             self.card_rendered = false;
+            self.screen_dirty = true;
             self.last_state = None;
             self.set_state(fallback);
         }
@@ -196,7 +208,7 @@ impl Display {
         self.active_card.as_ref().map(|c| c.summary.kind.as_str())
     }
 
-    pub fn tick(&mut self, now_ms: i64, fallback: FaceState) {
+    pub fn tick(&mut self, now_ms: i64, fallback: IndicatorState) {
         let mut expired = false;
         let mut redraw = false;
         if let Some(card) = &mut self.active_card {
@@ -220,6 +232,113 @@ impl Display {
         } else if redraw {
             self.render_card(now_ms);
         }
+    }
+
+    fn flush_band(&mut self, y0: i32, y1: i32, pixels: &[u16]) {
+        let mut row = y0;
+        while row < y1 {
+            let rows = (y1 - row).min(BAND_ROWS);
+            let src_start = ((row - y0) * LCD_WIDTH) as usize;
+            let len = (rows * LCD_WIDTH) as usize;
+            self.buf[..len].copy_from_slice(&pixels[src_start..src_start + len]);
+            unsafe {
+                let _ = sys::esp_lcd_panel_draw_bitmap(
+                    self.panel,
+                    0,
+                    row,
+                    LCD_WIDTH,
+                    row + rows,
+                    self.buf.as_ptr() as *const _,
+                );
+            }
+            row += rows;
+        }
+    }
+
+    fn clear_full_black(&mut self) {
+        self.buf.fill(0);
+        let mut row = 0;
+        while row < LCD_HEIGHT {
+            let rows = (LCD_HEIGHT - row).min(BAND_ROWS);
+            unsafe {
+                let _ = sys::esp_lcd_panel_draw_bitmap(
+                    self.panel,
+                    0,
+                    row,
+                    LCD_WIDTH,
+                    row + rows,
+                    self.buf.as_ptr() as *const _,
+                );
+            }
+            row += rows;
+        }
+    }
+
+    /// Minimal quiet-default indicator: pure black when Idle, thin status bar when active.
+    fn render_indicator(&mut self, state: IndicatorState, full_clear: bool) {
+        if full_clear {
+            self.clear_full_black();
+        }
+        if state == IndicatorState::Idle {
+            if !full_clear {
+                let band_h = IND_BAND_Y1 - IND_BAND_Y0;
+                let black = vec![0u16; (LCD_WIDTH * band_h) as usize];
+                self.flush_band(IND_BAND_Y0, IND_BAND_Y1, &black);
+            }
+            return;
+        }
+
+        if state == IndicatorState::Setup {
+            let mut fb = vec![0u16; (LCD_WIDTH * LCD_HEIGHT) as usize];
+            let gray = rgb565_be(0x6b, 0x72, 0x80);
+            draw_text(&mut fb, (LCD_WIDTH - 5 * 12) / 2, 112, "SETUP", 2, gray);
+            fill_rect(&mut fb, (LCD_WIDTH - 60) / 2, IND_BAR_Y, 60, 4, gray);
+            self.flush_band(0, LCD_HEIGHT, &fb);
+            return;
+        }
+
+        let band_h = IND_BAND_Y1 - IND_BAND_Y0;
+        let mut band = vec![0u16; (LCD_WIDTH * band_h) as usize];
+        let local_bar_y = IND_BAR_Y - IND_BAND_Y0;
+        let draw_band_rect = |buf: &mut [u16], x: i32, y: i32, w: i32, h: i32, color: u16| {
+            let x0 = x.max(0);
+            let y0 = y.max(0);
+            let x1 = (x + w).min(LCD_WIDTH);
+            let y1 = (y + h).min(band_h);
+            for py in y0..y1 {
+                let row = (py * LCD_WIDTH) as usize;
+                for px in x0..x1 {
+                    buf[row + px as usize] = color;
+                }
+            }
+        };
+
+        match state {
+            IndicatorState::Listen => {
+                let c = rgb565_be(0x38, 0xbd, 0xf8);
+                draw_band_rect(&mut band, (LCD_WIDTH - 110) / 2, local_bar_y, 110, 6, c);
+                draw_band_rect(&mut band, (LCD_WIDTH - 6) / 2, local_bar_y - 10, 6, 6, c);
+            }
+            IndicatorState::Think => {
+                let c = rgb565_be(0xf5, 0x9e, 0x0b);
+                draw_band_rect(&mut band, (LCD_WIDTH - 72) / 2, local_bar_y, 72, 6, c);
+            }
+            IndicatorState::Speak(lv) => {
+                let c = rgb565_be(0xff, 0xff, 0xff);
+                let w = 36 + ((lv as i32) * 164) / 255;
+                draw_band_rect(&mut band, (LCD_WIDTH - w) / 2, local_bar_y, w, 6, c);
+            }
+            IndicatorState::Muted => {
+                let c = rgb565_be(0xb9, 0x1c, 0x1c);
+                draw_band_rect(&mut band, (LCD_WIDTH - 28) / 2, local_bar_y, 28, 4, c);
+            }
+            IndicatorState::Error => {
+                let c = rgb565_be(0xef, 0x44, 0x44);
+                draw_band_rect(&mut band, (LCD_WIDTH - 96) / 2, local_bar_y, 96, 6, c);
+            }
+            IndicatorState::Idle | IndicatorState::Setup => {}
+        }
+        self.flush_band(IND_BAND_Y0, IND_BAND_Y1, &band);
     }
 
     fn render_card(&mut self, now_ms: i64) {
@@ -259,7 +378,6 @@ impl Display {
 
         let mut fb = vec![bg; (LCD_WIDTH * LCD_HEIGHT) as usize];
 
-        // Top accent bar (A2UI primaryColor)
         fill_rect(&mut fb, 0, 0, LCD_WIDTH, 6, accent);
         draw_text(&mut fb, 16, 18, &kind_label, 2, accent);
 
@@ -307,97 +425,8 @@ impl Display {
             }
         }
 
-        // Flush full frame in BAND_ROWS DMA strips
-        let mut row = 0;
-        while row < LCD_HEIGHT {
-            let rows = (LCD_HEIGHT - row).min(BAND_ROWS);
-            let start = (row * LCD_WIDTH) as usize;
-            let len = (rows * LCD_WIDTH) as usize;
-            self.buf[..len].copy_from_slice(&fb[start..start + len]);
-            unsafe {
-                let _ = sys::esp_lcd_panel_draw_bitmap(
-                    self.panel,
-                    0,
-                    row,
-                    LCD_WIDTH,
-                    row + rows,
-                    self.buf.as_ptr() as *const _,
-                );
-            }
-            row += rows;
-        }
+        self.flush_band(0, LCD_HEIGHT, &fb);
         self.card_rendered = true;
-    }
-
-    fn render_face(&mut self, state: FaceState, full: bool) {
-        let w = LCD_WIDTH;
-        let h = LCD_HEIGHT;
-        let mut ew = (w * 13) / 100;
-        let mut eh = (h * 30) / 100;
-        let gap = ew;
-
-        let (r, g, b) = match state {
-            FaceState::Setup => {
-                eh = 4;
-                (140, 140, 140)
-            }
-            FaceState::Error => {
-                eh = 4;
-                (255, 80, 80)
-            }
-            FaceState::Muted => {
-                eh = 4;
-                (120, 120, 120)
-            }
-            FaceState::Idle => (255, 255, 255),
-            FaceState::Listen => {
-                ew = ew * 135 / 100;
-                eh = eh * 145 / 100;
-                (120, 220, 255)
-            }
-            FaceState::Think => {
-                eh = 22;
-                (255, 210, 110)
-            }
-            FaceState::Speak(lv) => {
-                ew = 40;
-                eh = 42 + (lv as i32) / 8;
-                (255, 255, 255)
-            }
-        };
-
-        let c_eye = rgb565_be(r, g, b);
-        let c_bg = rgb565_be(0, 0, 0);
-        let cx = w / 2;
-        let cy = h / 2;
-        let half = gap / 2 + ew / 2;
-        let y0 = if full { 0 } else { (cy - 64).max(0) };
-        let y1 = if full { h } else { (cy + 64).min(h) };
-
-        let mut y = y0;
-        while y < y1 {
-            let rows = (y1 - y).min(BAND_ROWS);
-            for rr in 0..rows {
-                let ly = y + rr - cy;
-                let row_off = (rr * w) as usize;
-                for x in 0..w {
-                    let dx = x - cx;
-                    let on = in_capsule(dx + half, ly, ew, eh) || in_capsule(dx - half, ly, ew, eh);
-                    self.buf[row_off + x as usize] = if on { c_eye } else { c_bg };
-                }
-            }
-            unsafe {
-                let _ = sys::esp_lcd_panel_draw_bitmap(
-                    self.panel,
-                    0,
-                    y,
-                    w,
-                    y + rows,
-                    self.buf.as_ptr() as *const _,
-                );
-            }
-            y += rows;
-        }
     }
 }
 
@@ -474,16 +503,4 @@ fn wrap_chars(s: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
 fn rgb565_be(r: u8, g: u8, b: u8) -> u16 {
     let c = (((r & 0xf8) as u16) << 8) | (((g & 0xfc) as u16) << 3) | ((b as u16) >> 3);
     c.swap_bytes()
-}
-
-#[inline]
-fn in_capsule(lx: i32, ly: i32, ew: i32, eh: i32) -> bool {
-    let hw = (ew / 2).max(1);
-    let hh = (eh / 2).max(1);
-    let rad = hw.min(hh);
-    let ax = lx.abs();
-    let ay = ly.abs();
-    let dx = (ax - (hw - rad)).max(0);
-    let dy = (ay - (hh - rad)).max(0);
-    dx * dx + dy * dy <= rad * rad
 }
