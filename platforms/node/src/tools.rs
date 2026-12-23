@@ -2,7 +2,7 @@ use crate::led::{set_led, write_led_ring_frame};
 #[cfg(feature = "media")]
 use crate::media::{
     list_media_library, mpv_control, mpv_status, play_media_target, play_next_media,
-    stop_local_media,
+    stop_local_media, tv_cec_power,
 };
 use mayphus_core::{
     audio::play_tts_locally_with_client,
@@ -134,13 +134,13 @@ pub fn media_tool_decls() -> Vec<Value> {
         }),
         json!({
             "name": "tv_control",
-            "description": "Control TV media playback or query the local media library.",
+            "description": "Control TV power (CEC), media playback, or query the local media library.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "One of: pause, resume, play_pause, stop, next, mute, volume_up, volume_down, status, library"
+                        "description": "One of: pause, resume, play_pause, stop, next, mute, volume_up, volume_down, power_on, power_off, status, library"
                     }
                 },
                 "required": ["action"]
@@ -286,6 +286,11 @@ pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor
                         "stop" => {
                             stop_local_media().await;
                             Ok(json!({ "stopped": true }))
+                        }
+                        "power_on" | "on" => tv_cec_power(true).await,
+                        "power_off" | "off" | "standby" => {
+                            stop_local_media().await;
+                            tv_cec_power(false).await
                         }
                         "status" => Ok(mpv_status().await),
                         "play_pause" | "pause" | "resume" | "mute" | "volume_up"

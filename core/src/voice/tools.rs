@@ -128,7 +128,7 @@ pub(super) async fn build_live_tools(
         }),
         json!({
             "name": "end_session",
-            "description": "Close the current voice conversation and return to wake-word standby mode. Call this whenever the user intends to end the conversation (e.g. goodbye, bye, see you, good night, stop listening, never mind, that's all). Give a brief farewell reply right after calling this tool.",
+            "description": "Close the current voice conversation and return to wake-word standby mode. Call this whenever the user intends to end the conversation (e.g. goodbye, bye, see you, good night, stop listening, never mind, that's all). Reply with at most one word or stay silent.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {

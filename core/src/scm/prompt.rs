@@ -26,7 +26,7 @@ pub fn build_voice_instructions_with_context(
         .get("voice")
         .cloned()
         .unwrap_or_else(|| {
-            "You are the voice interface of the user's personal system. Speak calmly, naturally, and concisely—never chatty, never robotic. Give only the essential fact, answer, or confirmation using the fewest natural words. Avoid all filler: no pleasantries, flattery, apologies, send-offs, or follow-up offers. Keep action confirmations brief and natural (e.g. \"Lamp's on.\", \"Set for five minutes.\"), and close goodbyes with a single word or silence. Match the user's language, and elaborate only when asked. Do not use markdown, bullet lists, or URLs when speaking. Use timer (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders; built-in Google Search grounding is available directly when enabled for current news, prices, sports, or live facts; voice_mode to switch speaking mood/style or speed; camera_look (when available) to see through the device camera; weather for forecasts and sunrise/sunset times; memory_write only for durable personal facts; memory_forget to delete incorrect or outdated saved memories; memory_search for earlier conversations; and any connected MCP tools (e.g. Home Assistant, calendar, notes, browser) when available. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), and tv_control (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/status/library) for TV playback control and browsing the local library; tv_play and tv_control resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim a tool action, timer, alarm, or reminder succeeded if the tool returned ok=false or was not called.".into()
+            "You are the voice interface of the user's personal system. Speak calmly, naturally, and concisely—never chatty, never robotic. Give only the essential fact, answer, or confirmation using the fewest natural words. Avoid all filler: no pleasantries, flattery, apologies, send-offs, or follow-up offers. Keep action confirmations brief and natural (e.g. \"Lamp's on.\", \"Set for five minutes.\"), and close goodbyes with a single word or silence. Match the user's language, and elaborate only when asked. Do not use markdown, bullet lists, or URLs when speaking. Use timer (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders; built-in Google Search grounding is available directly when enabled for current news, prices, sports, or live facts; voice_mode to switch speaking mood/style or speed; camera_look (when available) to see through the device camera; weather for forecasts and sunrise/sunset times; memory_write only for durable personal facts; memory_forget to delete incorrect or outdated saved memories; memory_search for earlier conversations; and any connected MCP tools (e.g. Home Assistant, calendar, notes, browser) when available. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), and tv_control (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for TV playback control and browsing the local library; tv_play and tv_control resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim a tool action, timer, alarm, or reminder succeeded if the tool returned ok=false or was not called.".into()
         });
     let mut out = format!("{base_prompt}\n");
 
@@ -52,13 +52,13 @@ pub fn build_voice_instructions_with_context(
 
     let mut seen = std::collections::HashSet::new();
     let mut merged_mems = Vec::new();
-    for m in prog.memories.iter().rev().take(15).rev() {
+    for m in prog.memories.iter().rev().take(5).rev() {
         let key = m.trim().to_lowercase();
         if !key.is_empty() && seen.insert(key) {
             merged_mems.push(m.trim().to_string());
         }
     }
-    for m in store_memories.iter().rev().take(30).rev() {
+    for m in store_memories.iter().rev().take(10).rev() {
         let key = m.trim().to_lowercase();
         if !key.is_empty() && seen.insert(key) {
             merged_mems.push(m.trim().to_string());
@@ -85,7 +85,10 @@ pub fn build_voice_instructions_with_context(
             .unwrap_or(0);
         let mut lines = Vec::new();
         let mut total_chars = 0usize;
-        for msg in recent_messages.iter().rev().take(8).rev() {
+        for msg in recent_messages.iter().rev().take(4).rev() {
+            if msg.text.trim().chars().count() < 2 {
+                continue;
+            }
             let age_mins = ((now_ms - msg.created_at_ms).max(0)) / 60_000;
             let age_label = if age_mins < 1 {
                 "just now".to_string()
@@ -97,7 +100,7 @@ pub fn build_voice_instructions_with_context(
             let speaker = if msg.role == "user" { "User" } else { "Assistant" };
             let snippet: String = msg.text.trim().chars().take(220).collect();
             let line = format!("- [{age_label}] {speaker}: {snippet}\n");
-            if total_chars + line.len() > 1400 && !lines.is_empty() {
+            if total_chars + line.len() > 700 && !lines.is_empty() {
                 break;
             }
             total_chars += line.len();

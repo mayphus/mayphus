@@ -201,6 +201,27 @@ async fn snapshot_active_media_progress(force_completed: bool) {
     }
 }
 
+pub async fn tv_cec_power(on: bool) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/dev/cec0").exists() {
+        let flag = if on { "--image-view-on" } else { "--standby" };
+        let status = tokio::process::Command::new("cec-ctl")
+            .args(["-d", "/dev/cec0", "--to", "0", flag])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| format!("cec-ctl failed: {e}"))?;
+        return Ok(json!({
+            "ok": status.success(),
+            "power": if on { "on" } else { "off" },
+            "cec": status.success()
+        }));
+    }
+    let _ = on;
+    Err("CEC device /dev/cec0 not available".into())
+}
+
 pub async fn play_media_url_full(
     url: &str,
     title: Option<&str>,

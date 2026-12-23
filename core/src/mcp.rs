@@ -33,6 +33,43 @@ pub struct McpServerConfig {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default, alias = "allowTools")]
+    pub allow_tools: Vec<String>,
+    #[serde(default, alias = "denyTools")]
+    pub deny_tools: Vec<String>,
+}
+
+pub fn mcp_pattern_matches(pattern: &str, name: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    let n = name.trim().to_ascii_lowercase();
+    if p.is_empty() || n.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = p.strip_suffix('*') {
+        n.starts_with(prefix)
+    } else {
+        n == p
+    }
+}
+
+pub fn mcp_tool_allowed(scfg: &McpServerConfig, remote_name: &str, full_name: &str) -> bool {
+    if !scfg.allow_tools.is_empty() {
+        let matched = scfg
+            .allow_tools
+            .iter()
+            .any(|p| mcp_pattern_matches(p, remote_name) || mcp_pattern_matches(p, full_name));
+        if !matched {
+            return false;
+        }
+    }
+    if scfg
+        .deny_tools
+        .iter()
+        .any(|p| mcp_pattern_matches(p, remote_name) || mcp_pattern_matches(p, full_name))
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -597,11 +634,16 @@ impl McpManager {
             };
             server_count += 1;
             let mut added = 0usize;
+            let mut filtered = 0usize;
             for rt in remote_tools {
                 let Some(remote_name) = rt.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
                 let full_name = namespaced_mcp_tool_name(&server_name, remote_name);
+                if !mcp_tool_allowed(&scfg, remote_name, &full_name) {
+                    filtered += 1;
+                    continue;
+                }
                 if !seen.insert(full_name.clone()) {
                     continue;
                 }
@@ -625,7 +667,11 @@ impl McpManager {
                 );
                 added += 1;
             }
-            info!("mcp server '{}' ready ({added} tools)", client.name);
+            if filtered > 0 {
+                info!("mcp server '{}' ready ({added} tools, filtered {filtered})", client.name);
+            } else {
+                info!("mcp server '{}' ready ({added} tools)", client.name);
+            }
         }
 
         Self {
@@ -797,6 +843,8 @@ mod tests {
             url: Some(format!("http://{addr}/mcp")),
             headers: HashMap::new(),
             disabled: false,
+            allow_tools: vec![],
+            deny_tools: vec![],
         };
         let client = McpClient::connect_http("demo".into(), &cfg)
             .await
@@ -805,5 +853,21 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "status");
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn filters_mcp_tools_with_allow_and_deny_patterns() {
+        let cfg: McpServerConfig = serde_json::from_value(json!({
+            "url": "http://127.0.0.1:8123/api/mcp",
+            "allowTools": ["intent__*", "light__HassLightSet", "mcp_ha_frigate_query"],
+            "denyTools": ["intent__HassCancelAllTimers"]
+        }))
+        .expect("parse mcp server cfg");
+
+        assert!(mcp_tool_allowed(&cfg, "intent__HassTurnOn", "mcp_ha_intent_HassTurnOn"));
+        assert!(!mcp_tool_allowed(&cfg, "intent__HassCancelAllTimers", "mcp_ha_intent_HassCancelAllTimers"));
+        assert!(mcp_tool_allowed(&cfg, "light__HassLightSet", "mcp_ha_light_HassLightSet"));
+        assert!(mcp_tool_allowed(&cfg, "frigate_query", "mcp_ha_frigate_query"));
+        assert!(!mcp_tool_allowed(&cfg, "config__delete_area", "mcp_ha_config_delete_area"));
     }
 }
