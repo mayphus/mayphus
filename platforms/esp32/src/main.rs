@@ -564,7 +564,7 @@ fn handle_serial_cmd(
             match run_text_turn(
                 http,
                 &p_cfg,
-                prog,
+                profile,
                 NODE_ID,
                 &local_time,
                 now_ms,
@@ -662,7 +662,7 @@ fn run_voice_turn(
     match run_text_turn(
         http,
         &p_cfg,
-        prog,
+        profile,
         NODE_ID,
         &local_time,
         now_ms,
