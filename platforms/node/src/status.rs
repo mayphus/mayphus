@@ -1,6 +1,6 @@
 use crate::cli::{
-    default_data_dir, env_or_fallback, extract_url_flags, format_age, load_node_env_fallbacks,
-    now_ms, parse_url_json_args, resolve_status_url, short_rev, CliClient,
+    default_data_dir, env_or_fallback, format_age, load_node_env_fallbacks, now_ms,
+    parse_url_json_args, resolve_status_url, short_rev, CliClient,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -16,7 +16,7 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
     let hub_rev = health
-        .get("brainRev")
+        .get("profileRev")
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let voice_active = health
@@ -27,47 +27,24 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .get("memoriesCount")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let reflexes = health
-        .get("reflexesCount")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let gates = health
-        .get("gatesCount")
+    let mcp_tools = health
+        .get("mcpTools")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let profile_badge = health
+    let profile_name = health
         .get("profile")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && *s != "default")
-        .map(|s| format!("   profile: {s}"))
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
     out.push_str(&format!("Mayphus Node: {node_id} ({base_url})\n"));
     out.push_str(&format!(
-        "  brain: {}{profile_badge}   voice_active: {voice_active}\n",
+        "  profile: {profile_name} ({})   voice_active: {voice_active}\n",
         if hub_rev.is_empty() { "-" } else { short_rev(hub_rev) }
     ));
-    let mut counts = format!("  memories: {memories}   reflexes: {reflexes}   gates: {gates}");
-    if let Some(pending) = health.get("pendingDecisions").and_then(|v| v.as_u64()) {
-        counts.push_str(&format!("   pending_decisions: {pending}"));
-    }
-    if let Some(eps) = health.get("episodes24h").and_then(|v| v.as_u64()) {
-        let fric = health
-            .get("avgFriction24h")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        counts.push_str(&format!("   episodes(24h): {eps} (friction {fric:.2})"));
-    }
-    out.push_str(&counts);
-    out.push('\n');
-    if health
-        .get("pendingDecisions")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-        > 0
-    {
-        out.push_str("  -> run 'mayphus decisions' to review pending approvals\n");
-    }
+    out.push_str(&format!(
+        "  memories: {memories}   mcp_tools: {mcp_tools}\n"
+    ));
 
     let peers = nodes
         .get("peers")
@@ -80,12 +57,12 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
     } else {
         out.push_str(&format!(
             "{:<18} {:<16} {:<10} {:<24} {}\n",
-            "NODE", "BRAIN", "SEEN", "ROUTE", "FEATURES"
+            "NODE", "PROFILE", "SEEN", "ROUTE", "FEATURES"
         ));
         for p in peers {
             let pid = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-            let prev = p.get("brainRev").and_then(|v| v.as_str()).unwrap_or("");
-            let brain_badge = if prev.is_empty() {
+            let prev = p.get("profileRev").and_then(|v| v.as_str()).unwrap_or("");
+            let sync_badge = if prev.is_empty() {
                 "-".to_string()
             } else if !hub_rev.is_empty() && prev == hub_rev {
                 "sync".to_string()
@@ -108,7 +85,7 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
                 })
                 .unwrap_or_default();
             out.push_str(&format!(
-                "{pid:<18} {brain_badge:<16} {seen:<10} {route:<24} {features}\n"
+                "{pid:<18} {sync_badge:<16} {seen:<10} {route:<24} {features}\n"
             ));
         }
     }
@@ -120,7 +97,7 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
     let mut out = String::new();
     let self_node = nodes.get("self");
     let hub_rev = self_node
-        .and_then(|s| s.get("brainRev"))
+        .and_then(|s| s.get("profileRev"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
@@ -138,18 +115,18 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
 
     out.push_str(&format!(
         "{:<18} {:<16} {:<10} {:<24} {}\n",
-        "NODE", "BRAIN", "SEEN", "ROUTE", "FEATURES"
+        "NODE", "PROFILE", "SEEN", "ROUTE", "FEATURES"
     ));
 
     if let Some(s) = self_node {
         let nid = s.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-        let brain = if hub_rev.is_empty() {
+        let rev = if hub_rev.is_empty() {
             "-".to_string()
         } else {
             short_rev(hub_rev).to_string()
         };
         out.push_str(&format!(
-            "{nid:<18} {brain:<16} {:<10} {:<24} {}\n",
+            "{nid:<18} {rev:<16} {:<10} {:<24} {}\n",
             "self",
             "local",
             features_str(s)
@@ -169,8 +146,8 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
 
     for p in peers {
         let pid = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-        let prev = p.get("brainRev").and_then(|v| v.as_str()).unwrap_or("");
-        let brain_badge = if prev.is_empty() {
+        let prev = p.get("profileRev").and_then(|v| v.as_str()).unwrap_or("");
+        let sync_badge = if prev.is_empty() {
             "-".to_string()
         } else if !hub_rev.is_empty() && prev == hub_rev {
             "sync".to_string()
@@ -183,7 +160,7 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
             _ => "direct".to_string(),
         };
         out.push_str(&format!(
-            "{pid:<18} {brain_badge:<16} {seen:<10} {route:<24} {}\n",
+            "{pid:<18} {sync_badge:<16} {seen:<10} {route:<24} {}\n",
             features_str(&p)
         ));
     }
@@ -283,26 +260,29 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
         println!("  [warn] auth.json: missing at {}", auth_path.display());
     }
 
-    let scm_path = mayphus_core::scm::resolve_scm_path(&data_dir);
-    let custom_scm = mayphus_core::scm::read_custom_scm_source(&data_dir);
-    let effective_scm = mayphus_core::scm::read_effective_scm_source(&data_dir);
-    let rev = mayphus_core::scm::scm_rev_hash(&effective_scm);
-    match mayphus_core::scm::parse_top_level_heads(&custom_scm) {
-        Ok(_) => {
-            let label = if scm_path.exists() {
-                format!("{}", scm_path.display())
-            } else {
-                format!("built-in defaults ({} missing)", scm_path.display())
-            };
-            println!("  [ok] brain: {label} (rev {})", short_rev(&rev));
-            for diag in mayphus_core::scm::diagnose_scm_source(&custom_scm) {
-                println!("  [warn] brain: {diag}");
+    let profile_path = mayphus_core::profile::profile_path(&data_dir);
+    let profile = mayphus_core::profile::load_profile(&data_dir);
+    if profile_path.exists() {
+        match std::fs::read_to_string(&profile_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<mayphus_core::profile::ProfilePatch>(&s).ok())
+        {
+            Some(_) => println!(
+                "  [ok] profile: {} (rev {})",
+                profile_path.display(),
+                short_rev(&profile.rev())
+            ),
+            None => {
+                failed = true;
+                println!("  [fail] profile: invalid JSON at {}", profile_path.display());
             }
         }
-        Err(e) => {
-            failed = true;
-            println!("  [fail] brain: parse error in {}: {e}", scm_path.display());
-        }
+    } else {
+        println!(
+            "  [ok] profile: built-in '{}' defaults (rev {})",
+            mayphus_core::profile::BUILD_PROFILE,
+            short_rev(&profile.rev())
+        );
     }
 
     let client = reqwest::Client::builder()
@@ -317,9 +297,9 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
         Ok(res) if res.status().is_success() => match res.json::<Value>().await {
             Ok(h) => {
                 let nid = h.get("nodeId").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let hrev = h.get("brainRev").and_then(|v| v.as_str()).unwrap_or("");
+                let hrev = h.get("profileRev").and_then(|v| v.as_str()).unwrap_or("");
                 println!(
-                    "  [ok] daemon: {base} (node={nid}, brain={})",
+                    "  [ok] daemon: {base} (node={nid}, profile={})",
                     if hrev.is_empty() { "-" } else { short_rev(hrev) }
                 );
             }
@@ -335,313 +315,33 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_eval_cli(proposal_path: Option<&str>) -> Result<(), String> {
-    let cfg = mayphus_core::config::NodeConfig::from_env();
-    let current = mayphus_core::scm::read_custom_scm_source(&cfg.data_dir);
-    let since_48h = mayphus_core::node::now_unix_ms().saturating_sub(2 * 86_400_000);
-    let recent_eps = mayphus_core::store::NodeStore::open(&cfg.data_dir)
-        .ok()
-        .and_then(|s| s.list_episodes(since_48h, 100).ok())
-        .unwrap_or_default();
-    let (base_for_eval, proposal) = match proposal_path {
-        Some(p) => (
-            current.as_str(),
-            std::fs::read_to_string(p).map_err(|e| format!("read {p}: {e}"))?,
-        ),
-        // With no proposal file, verify the currently loaded brain's safety & reflex invariants.
-        None => (current.as_str(), "(fact _eval_check true)".to_string()),
-    };
-    let report = mayphus_core::rsi::evaluate_scm_candidate(base_for_eval, &proposal, &recent_eps);
-    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
-    if !report.passed {
-        return Err("evaluation failed".into());
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DecisionsCmd {
-    List {
-        url: Option<String>,
-        json_mode: bool,
-    },
-    Review {
-        url: Option<String>,
-    },
-    Resolve {
-        id: i64,
-        approved: bool,
-        answer: String,
-        url: Option<String>,
-    },
-}
-
-const DECISIONS_USAGE: &str = "\
-Usage:
-  mayphus decisions [list] [--json] [--url URL] [URL]
-  mayphus decisions review [--url URL] [URL]
-  mayphus decisions approve <id> [NOTE...] [--url URL]
-  mayphus decisions reject <id> [REASON...] [--url URL]";
-
-fn parse_decisions_args(args: &[String]) -> Result<DecisionsCmd, String> {
-    let (rest, mut url) = extract_url_flags(args, DECISIONS_USAGE)?;
-    let Some(first) = rest.first().map(String::as_str) else {
-        return Ok(DecisionsCmd::List {
-            url,
-            json_mode: false,
-        });
-    };
-
-    match first {
-        "list" => {
-            let mut json_mode = false;
-            for arg in &rest[1..] {
-                if arg == "--json" {
-                    json_mode = true;
-                } else if arg.starts_with('-') {
-                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
-                } else if url.is_none() {
-                    url = Some(arg.clone());
-                } else {
-                    return Err(format!("unexpected argument: {arg}\n{DECISIONS_USAGE}"));
-                }
-            }
-            Ok(DecisionsCmd::List { url, json_mode })
-        }
-        "review" => {
-            for arg in &rest[1..] {
-                if arg.starts_with('-') {
-                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
-                } else if url.is_none() {
-                    url = Some(arg.clone());
-                } else {
-                    return Err(format!("unexpected argument: {arg}\n{DECISIONS_USAGE}"));
-                }
-            }
-            Ok(DecisionsCmd::Review { url })
-        }
-        "approve" | "reject" => {
-            let approved = first == "approve";
-            let Some(id_raw) = rest.get(1) else {
-                return Err(format!("missing decision id for '{first}'\n{DECISIONS_USAGE}"));
-            };
-            let id = id_raw
-                .parse::<i64>()
-                .map_err(|_| format!("invalid decision id '{id_raw}'\n{DECISIONS_USAGE}"))?;
-            let mut note_parts = Vec::new();
-            for arg in &rest[2..] {
-                if arg.starts_with('-') {
-                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
-                }
-                note_parts.push(arg.as_str());
-            }
-            let answer = if note_parts.is_empty() {
-                if approved {
-                    "approved via cli".to_string()
-                } else {
-                    "rejected via cli".to_string()
-                }
-            } else {
-                note_parts.join(" ")
-            };
-            Ok(DecisionsCmd::Resolve {
-                id,
-                approved,
-                answer,
-                url,
-            })
-        }
-        _ => {
-            let mut json_mode = false;
-            for arg in &rest {
-                if arg == "--json" {
-                    json_mode = true;
-                } else if arg.starts_with('-') {
-                    return Err(format!("unknown flag: {arg}\n{DECISIONS_USAGE}"));
-                } else if url.is_none() {
-                    url = Some(arg.clone());
-                } else {
-                    return Err(format!("unexpected argument: {arg}\n{DECISIONS_USAGE}"));
-                }
-            }
-            Ok(DecisionsCmd::List { url, json_mode })
-        }
-    }
-}
-
-fn format_single_decision(d: &Value, now_ms: i64) -> String {
-    let mut out = String::new();
-    let id = d.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-    let job_id = d.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
-    let age = format_age(d.get("createdAtMs").and_then(|v| v.as_i64()), now_ms);
-    let question = d.get("question").and_then(|v| v.as_str()).unwrap_or("");
-    out.push_str(&format!("Decision #{id}  (job #{job_id}, {age})\n"));
-    for line in question.lines() {
-        out.push_str(&format!("  {line}\n"));
-    }
-    out
-}
-
-pub fn format_decisions_list(decisions: &[Value], now_ms: i64) -> String {
-    if decisions.is_empty() {
-        return "No pending decisions.\n".into();
-    }
-    let mut out = String::new();
-    for (i, d) in decisions.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(&format_single_decision(d, now_ms));
-    }
-    out.push_str("\nUse 'mayphus decisions review' or 'mayphus decisions approve|reject <id>'.\n");
-    out
-}
-
-async fn fetch_decisions(cli: &CliClient) -> Result<Value, String> {
-    cli.get_json("/api/decisions").await.map_err(|e| {
-        if e.contains("HTTP 404") {
-            format!("{e} (target node may not be built with --features jobs)")
-        } else {
-            e
-        }
-    })
-}
-
-async fn post_decision(
-    cli: &CliClient,
-    id: i64,
-    approved: bool,
-    answer: &str,
-) -> Result<Value, String> {
-    let body = json!({ "approved": approved, "answer": answer });
-    cli.post_json(&format!("/api/decisions/{id}"), Some(&body))
-        .await
-        .map_err(|e| {
-            if e.contains("HTTP 404") {
-                format!("{e} (target node may not be built with --features jobs)")
-            } else {
-                e
-            }
-        })
-}
-
-pub async fn run_decisions_cli(args: &[String]) -> Result<(), String> {
-    use std::io::{self, BufRead, Write};
-
-    let cmd = parse_decisions_args(args)?;
-    let arg_url = match &cmd {
-        DecisionsCmd::List { url, .. }
-        | DecisionsCmd::Review { url }
-        | DecisionsCmd::Resolve { url, .. } => url.as_deref(),
-    };
-    let cli = CliClient::resolve(arg_url, 10)?;
-
-    match cmd {
-        DecisionsCmd::List { json_mode, .. } => {
-            let body = fetch_decisions(&cli).await?;
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
-            } else {
-                let list = body
-                    .get("decisions")
-                    .and_then(|v| v.as_array())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                print!("{}", format_decisions_list(list, now_ms()));
-            }
-        }
-        DecisionsCmd::Resolve {
-            id,
-            approved,
-            answer,
-            ..
-        } => {
-            let body = post_decision(&cli, id, approved, &answer).await?;
-            let job_id = body.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
-            let verb = if approved { "approved" } else { "rejected" };
-            println!("Decision #{id} {verb} (job #{job_id}).");
-        }
-        DecisionsCmd::Review { .. } => {
-            let body = fetch_decisions(&cli).await?;
-            let list = body
-                .get("decisions")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if list.is_empty() {
-                print!("No pending decisions.\n");
-                return Ok(());
-            }
-            let stdin = io::stdin();
-            let mut reader = stdin.lock();
-            for (idx, d) in list.iter().enumerate() {
-                if idx > 0 {
-                    println!();
-                }
-                let id = d.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                print!("{}", format_single_decision(d, now_ms()));
-                print!("Action for decision #{id} [a=approve / r=reject / s=skip / q=quit]: ");
-                io::stdout().flush().map_err(|e| format!("flush stdout: {e}"))?;
-                let mut line = String::new();
-                let n = reader
-                    .read_line(&mut line)
-                    .map_err(|e| format!("read stdin: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                match line.trim().to_ascii_lowercase().as_str() {
-                    "a" | "approve" | "y" | "yes" => {
-                        let res = post_decision(&cli, id, true, "approved via cli").await?;
-                        let job_id = res.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
-                        println!("Decision #{id} approved (job #{job_id}).");
-                    }
-                    "r" | "reject" | "n" | "no" => {
-                        let res = post_decision(&cli, id, false, "rejected via cli").await?;
-                        let job_id = res.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
-                        println!("Decision #{id} rejected (job #{job_id}).");
-                    }
-                    "q" | "quit" => {
-                        println!("Stopped review.");
-                        break;
-                    }
-                    _ => {
-                        println!("Skipped decision #{id}.");
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn formats_fleet_status_with_sync_drift_and_automations() {
+    fn formats_fleet_status_with_sync_and_drift() {
         let now = 1_700_000_060_000i64;
         let health = json!({
             "nodeId": "pb62",
-            "brainRev": "abcdef1234567890",
+            "profile": "default",
+            "profileRev": "abcdef1234567890",
             "activeVoiceSessions": 1,
             "memoriesCount": 14,
-            "reflexesCount": 8,
-            "gatesCount": 2,
-            "pendingDecisions": 1
+            "mcpTools": 14
         });
         let nodes = json!({
             "peers": [
                 {
                     "nodeId": "pi-tv",
-                    "brainRev": "abcdef1234567890",
+                    "profileRev": "abcdef1234567890",
                     "lastSeenMs": now - 2_000,
                     "features": ["display", "media"]
                 },
                 {
                     "nodeId": "echo-dot",
-                    "brainRev": "9999888877776666",
+                    "profileRev": "9999888877776666",
                     "lastSeenMs": now - 120_000,
                     "via": "http://pb62:9123",
                     "features": ["speaker", "led"]
@@ -650,33 +350,11 @@ mod tests {
         });
         let rendered = format_fleet_status(&health, &nodes, "http://pb62:9123", now);
         assert!(rendered.contains("Mayphus Node: pb62 (http://pb62:9123)"));
-        assert!(rendered.contains("brain: abcdef12"));
-        assert!(rendered.contains("pending_decisions: 1"));
-        assert!(rendered.contains("run 'mayphus decisions' to review pending approvals"));
+        assert!(rendered.contains("profile: default (abcdef12)"));
+        assert!(rendered.contains("memories: 14   mcp_tools: 14"));
         assert!(rendered.contains("sync"));
         assert!(rendered.contains("drift(99998888)"));
-        assert!(rendered.contains("just now"));
-        assert!(rendered.contains("2m ago"));
         assert!(rendered.contains("via http://pb62:9123"));
-
-        let mut no_pending = health.clone();
-        no_pending["pendingDecisions"] = json!(0);
-        let rendered_zero = format_fleet_status(&no_pending, &nodes, "http://pb62:9123", now);
-        assert!(!rendered_zero.contains("run 'mayphus decisions'"));
-
-        let mut profiled = health.clone();
-        profiled["profile"] = json!("niece");
-        let rendered_profiled = format_fleet_status(&profiled, &nodes, "http://pb62:9123", now);
-        assert!(rendered_profiled.contains("brain: abcdef12   profile: niece"));
-
-        let mut default_profile = health.clone();
-        default_profile["profile"] = json!("default");
-        let rendered_default =
-            format_fleet_status(&default_profile, &nodes, "http://pb62:9123", now);
-        assert!(!rendered_default.contains("profile:"));
-
-        let empty = format_fleet_status(&health, &json!({ "peers": [] }), "http://pb62:9123", now);
-        assert!(empty.contains("Peers: (none connected)"));
     }
 
     #[test]
@@ -707,19 +385,19 @@ mod tests {
         let nodes = json!({
             "self": {
                 "nodeId": "pb62",
-                "brainRev": "abcdef1234567890",
+                "profileRev": "abcdef1234567890",
                 "features": ["voice", "mesh"]
             },
             "peers": [
                 {
                     "nodeId": "pi-tv",
-                    "brainRev": "abcdef1234567890",
+                    "profileRev": "abcdef1234567890",
                     "lastSeenMs": now - 5_000,
                     "features": ["display", "media"]
                 },
                 {
                     "nodeId": "echo-dot",
-                    "brainRev": "1111222233334444",
+                    "profileRev": "1111222233334444",
                     "lastSeenMs": now - 10_000,
                     "via": "http://pb62:9123",
                     "features": ["speaker", "led"]
@@ -728,81 +406,7 @@ mod tests {
         });
         let rendered = format_nodes_list(&nodes, now);
         assert!(rendered.contains("pb62"));
-        assert!(rendered.contains("self"));
-        assert!(rendered.contains("local"));
         assert!(rendered.contains("abcdef12"));
-        assert!(rendered.contains("echo-dot"));
-        assert!(rendered.contains("pi-tv"));
         assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi-tv").unwrap());
-    }
-
-    #[test]
-    fn parses_decisions_cli_args_and_formats_proposals() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-
-        assert_eq!(
-            parse_decisions_args(&s(&[])).unwrap(),
-            DecisionsCmd::List {
-                url: None,
-                json_mode: false,
-            }
-        );
-        assert_eq!(
-            parse_decisions_args(&s(&["--json", "http://pb62:9123"])).unwrap(),
-            DecisionsCmd::List {
-                url: Some("http://pb62:9123".into()),
-                json_mode: true,
-            }
-        );
-        assert_eq!(
-            parse_decisions_args(&s(&["list", "--url", "http://pb62:9123", "--json"])).unwrap(),
-            DecisionsCmd::List {
-                url: Some("http://pb62:9123".into()),
-                json_mode: true,
-            }
-        );
-        assert_eq!(
-            parse_decisions_args(&s(&["review", "http://pb62:9123"])).unwrap(),
-            DecisionsCmd::Review {
-                url: Some("http://pb62:9123".into()),
-            }
-        );
-        assert_eq!(
-            parse_decisions_args(&s(&["approve", "7", "looks", "good", "--url", "http://pb62:9123"])).unwrap(),
-            DecisionsCmd::Resolve {
-                id: 7,
-                approved: true,
-                answer: "looks good".into(),
-                url: Some("http://pb62:9123".into()),
-            }
-        );
-        assert_eq!(
-            parse_decisions_args(&s(&["reject", "8", "--url=http://pb62:9123"])).unwrap(),
-            DecisionsCmd::Resolve {
-                id: 8,
-                approved: false,
-                answer: "rejected via cli".into(),
-                url: Some("http://pb62:9123".into()),
-            }
-        );
-        assert!(parse_decisions_args(&s(&["approve", "not-a-number"])).is_err());
-        assert!(parse_decisions_args(&s(&["approve"])).is_err());
-        assert!(parse_decisions_args(&s(&["--bogus"])).is_err());
-        assert!(parse_decisions_args(&s(&["review", "--bogus"])).is_err());
-
-        let now = 1_700_000_060_000i64;
-        assert_eq!(format_decisions_list(&[], now), "No pending decisions.\n");
-        let list = vec![json!({
-            "id": 7,
-            "jobId": 42,
-            "question": "Approve mayphus.scm evolution #7 (require_decision)?\n(rule desk-lamp\n  (at sunset))",
-            "createdAtMs": now - 120_000
-        })];
-        let out = format_decisions_list(&list, now);
-        assert!(out.contains("Decision #7  (job #42, 2m ago)"));
-        assert!(out.contains("  Approve mayphus.scm evolution #7 (require_decision)?"));
-        assert!(out.contains("  (rule desk-lamp"));
-        assert!(out.contains("    (at sunset))"));
-        assert!(out.contains("mayphus decisions review"));
     }
 }

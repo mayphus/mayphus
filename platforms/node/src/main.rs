@@ -26,14 +26,12 @@ Usage: mayphus [COMMAND]
 Commands:
   serve, run                 Start the Mayphus node daemon (default)
   init                       Interactive setup wizard for ~/.mayphus/
+  ask [--json] [--url URL] <TASK...> Run a task or question through the personal agent
   status [--json] [URL]      Show live fleet status
-  decisions [review|approve|reject]  Review or resolve pending human decisions
   memory [list|search|add|forget]    Inspect, add, or forget synced living memories
   timers [list|set|cancel|snooze]    Manage synced timers, alarms, and reminders
-  rsi [status|reflect|rollback]      Inspect friction traces, evolutions, or trigger RSI
   nodes [--json] [URL]       List all nodes (self + connected peers)
-  doctor [URL]               Check local config, brain syntax, and daemon health
-  eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
+  doctor [URL]               Check local config, profile, and daemon health
   eval-memory [--json]       Run 20-case golden memory synthesis eval against LLM
   help, -h, --help           Show this help message
   version, -V, --version     Show version
@@ -51,16 +49,16 @@ async fn main() {
             }
             return;
         }
-        Some("status") => {
-            if let Err(err) = status::run_status_cli(&args[1..]).await {
-                eprintln!("mayphus status error: {err}");
+        Some("ask") => {
+            if let Err(err) = inspect::run_ask_cli(&args[1..]).await {
+                eprintln!("mayphus ask error: {err}");
                 std::process::exit(1);
             }
             return;
         }
-        Some("decisions") => {
-            if let Err(err) = status::run_decisions_cli(&args[1..]).await {
-                eprintln!("mayphus decisions error: {err}");
+        Some("status") => {
+            if let Err(err) = status::run_status_cli(&args[1..]).await {
+                eprintln!("mayphus status error: {err}");
                 std::process::exit(1);
             }
             return;
@@ -79,13 +77,6 @@ async fn main() {
             }
             return;
         }
-        Some("rsi") => {
-            if let Err(err) = inspect::run_rsi_cli(&args[1..]).await {
-                eprintln!("mayphus rsi error: {err}");
-                std::process::exit(1);
-            }
-            return;
-        }
         Some("nodes") => {
             if let Err(err) = status::run_nodes_cli(&args[1..]).await {
                 eprintln!("mayphus nodes error: {err}");
@@ -96,13 +87,6 @@ async fn main() {
         Some("doctor") => {
             if let Err(err) = status::run_doctor_cli(&args[1..]).await {
                 eprintln!("mayphus doctor error: {err}");
-                std::process::exit(1);
-            }
-            return;
-        }
-        Some("eval") => {
-            if let Err(err) = status::run_eval_cli(args.get(1).map(String::as_str)) {
-                eprintln!("mayphus eval error: {err}");
                 std::process::exit(1);
             }
             return;
@@ -120,25 +104,13 @@ async fn main() {
             return;
         }
         Some("version") | Some("-V") | Some("--version") => {
-            let features: &[&str] = &[
-                #[cfg(feature = "jobs")]
-                "jobs",
-            ];
-            let profile = mayphus_core::scm::BUILD_PROFILE;
+            let profile = mayphus_core::profile::BUILD_PROFILE;
             let profile_suffix = if profile != "default" && !profile.is_empty() {
                 format!(" [profile: {profile}]")
             } else {
                 String::new()
             };
-            if features.is_empty() {
-                println!("mayphus {}{profile_suffix}", env!("CARGO_PKG_VERSION"));
-            } else {
-                println!(
-                    "mayphus {} ({}){profile_suffix}",
-                    env!("CARGO_PKG_VERSION"),
-                    features.join(", ")
-                );
-            }
+            println!("mayphus {}{profile_suffix}", env!("CARGO_PKG_VERSION"));
             return;
         }
         Some(other) => {

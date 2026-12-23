@@ -1,13 +1,9 @@
 pub use crate::audio::{play_tts_locally, stop_local_audio};
 pub use crate::http::build_router;
 pub use crate::mesh::run_peer_connectors;
-pub use crate::scm::spawn_scm_scheduler;
 
 use crate::config::{civil_date_time, tz_offset_secs, NodeConfig};
-use crate::scm::{
-    check_output_gate, CompiledBrain, GateChecker, GateDecision, MemorySyncNotifier,
-    PeerToolCaller, ScmRuntimeCtx,
-};
+use crate::profile::{check_output_gate, load_profile, AgentProfile, GateDecision};
 use crate::store::NodeStore;
 use axum::{
     http::{header, HeaderMap, StatusCode},
@@ -80,9 +76,7 @@ pub struct NodeDiagnostics {
 pub struct AppState {
     pub config: NodeConfig,
     pub store: Arc<NodeStore>,
-    #[cfg(feature = "jobs")]
-    pub jobs: Arc<crate::jobs::JobStore>,
-    pub brain: Arc<RwLock<CompiledBrain>>,
+    pub profile: Arc<RwLock<AgentProfile>>,
     pub http: reqwest::Client,
     pub peers: Arc<RwLock<HashMap<String, Value>>>,
     pub peer_senders: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<String>>>>,
@@ -101,7 +95,13 @@ impl AppState {
     }
 
     pub async fn known_context(&self) -> Vec<String> {
-        let mut ctx = self.brain.read().await.program.known_context();
+        let p = self.profile.read().await;
+        let mut ctx = vec![
+            format!("owner: {}", p.owner),
+            format!("city: {}", p.city),
+            format!("language: {}", p.language),
+        ];
+        drop(p);
         let mut mcp_servers = std::collections::BTreeSet::new();
         let collect_mcp = |tools: &[Value], out: &mut std::collections::BTreeSet<String>| {
             for t in tools {
@@ -131,7 +131,7 @@ impl AppState {
         ctx
     }
 
-    /// Unified local-or-peer tool invocation with active `.scm` policy enforcement.
+    /// Unified local-or-peer tool invocation with active profile policy enforcement.
     pub async fn invoke_tool(
         &self,
         target_node: Option<&str>,
@@ -139,7 +139,7 @@ impl AppState {
         args: &Value,
         timeout: Option<Duration>,
     ) -> Value {
-        if !self.brain.read().await.program.tool_allowed(tool) {
+        if !self.profile.read().await.tool_allowed(tool) {
             return json!({
                 "ok": false,
                 "error": format!("tool '{tool}' is disabled by active policy")
@@ -271,77 +271,15 @@ pub fn local_hhmm_mins(tz_offset_secs: i64) -> u16 {
 }
 
 pub async fn check_node_gate(state: &AppState, organ: &str, urgency: &str) -> GateDecision {
-    let prog = state.brain.read().await.program.clone();
+    let profile = state.profile.read().await.clone();
     let phone_active = state.diagnostics.read().await.phone_call_active;
-    check_output_gate(&prog, organ, urgency, local_hhmm_mins(tz_offset_secs()), phone_active)
-}
-
-pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
-    let state_for_peer = state.clone();
-    let peer_caller: PeerToolCaller = Arc::new(move |node_opt, tool, args| {
-        let st = state_for_peer.clone();
-        Box::pin(async move {
-            let res = st
-                .invoke_tool(node_opt.as_deref(), &tool, &args, None)
-                .await;
-            if res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = res
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("peer tool failed");
-                return Err(err.to_string());
-            }
-            Ok(res)
-        })
-    });
-
-    let brain_for_gate = state.brain.clone();
-    let diag_for_gate = state.diagnostics.clone();
-    let gate_checker: GateChecker = Arc::new(move |organ, urgency| {
-        let Ok(brain) = brain_for_gate.try_read() else {
-            return GateDecision {
-                allowed: true,
-                reason: None,
-                redirect: None,
-            };
-        };
-        let phone_active = diag_for_gate
-            .try_read()
-            .map(|d| d.phone_call_active)
-            .unwrap_or(false);
-        check_output_gate(
-            &brain.program,
-            organ,
-            urgency,
-            local_hhmm_mins(tz_offset_secs()),
-            phone_active,
-        )
-    });
-
-    let state_for_mem = state.clone();
-    let memory_notifier: MemorySyncNotifier = Arc::new(move || {
-        let st = state_for_mem.clone();
-        tokio::spawn(async move {
-            crate::mesh::broadcast_and_sync(st, crate::mesh::SyncKind::Memories).await;
-        });
-    });
-
-    ScmRuntimeCtx {
-        data_dir: state.config.data_dir.clone(),
-        node_id: state.config.node_id.clone(),
-        gemini_api_key: state.config.gemini_api_key.clone(),
-        gemini_memory_model: state.config.gemini_memory_model.clone(),
-        deepinfra_api_key: state.config.deepinfra_api_key.clone(),
-        deepinfra_base_url: state.config.deepinfra_base_url.clone(),
-        deepinfra_model: state.config.deepinfra_model.clone(),
-        admin_token: state.config.admin_token.clone(),
-        allow_shell,
-        http: state.http.clone(),
-        store: state.store.clone(),
-        peer_caller: Some(peer_caller),
-        gate_checker: Some(gate_checker),
-        memory_notifier: Some(memory_notifier),
-    }
+    check_output_gate(
+        &profile,
+        organ,
+        urgency,
+        local_hhmm_mins(tz_offset_secs()),
+        phone_active,
+    )
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -384,10 +322,10 @@ pub fn unauthorized_response() -> Response {
         .into_response()
 }
 
-pub async fn reload_brain(state: &AppState) -> String {
-    let compiled = CompiledBrain::load(&state.config.data_dir);
-    let rev = compiled.rev.clone();
-    *state.brain.write().await = compiled;
+pub async fn reload_profile(state: &AppState) -> String {
+    let loaded = load_profile(&state.config.data_dir);
+    let rev = loaded.rev();
+    *state.profile.write().await = loaded;
     rev
 }
 
@@ -419,9 +357,7 @@ mod tests {
         let state = AppState {
             config: cfg.clone(),
             store: store.clone(),
-            #[cfg(feature = "jobs")]
-            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-            brain: Arc::new(RwLock::new(CompiledBrain::load(&dir))),
+            profile: Arc::new(RwLock::new(load_profile(&dir))),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),

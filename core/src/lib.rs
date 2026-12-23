@@ -1,13 +1,13 @@
 pub mod a2ui;
 #[cfg(feature = "server")]
+pub mod agent;
+#[cfg(feature = "server")]
 pub mod audio;
 pub mod config;
 #[cfg(feature = "server")]
 pub mod gemini;
 #[cfg(feature = "server")]
 pub mod http;
-#[cfg(all(feature = "server", feature = "jobs"))]
-pub mod jobs;
 #[cfg(feature = "server")]
 pub mod mcp;
 #[cfg(feature = "server")]
@@ -15,9 +15,7 @@ pub mod mesh;
 #[cfg(feature = "server")]
 pub mod node;
 pub mod pipeline;
-#[cfg(feature = "server")]
-pub mod rsi;
-pub mod scm;
+pub mod profile;
 #[cfg(feature = "server")]
 pub mod store;
 pub mod timers;
@@ -35,9 +33,9 @@ pub use server_run::*;
 mod server_run {
 use crate::config::NodeConfig;
 use crate::node::{build_router, run_peer_connectors, AppState, NodeDiagnostics, ToolExecutor};
-use crate::scm::{spawn_scm_scheduler, CompiledBrain};
+use crate::profile::load_profile;
 use crate::store::NodeStore;
-use crate::{rsi, timers};
+use crate::{agent, timers};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
@@ -72,7 +70,7 @@ pub async fn run_node_with_display(
     display: Option<crate::node::DisplayHandle>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
-    let brain = Arc::new(RwLock::new(CompiledBrain::load(&config.data_dir)));
+    let profile = Arc::new(RwLock::new(load_profile(&config.data_dir)));
     let mcp = crate::mcp::McpManager::load_from_dir(&config.data_dir).await;
     let tool_executor = if !mcp.is_empty() {
         let existing: std::collections::HashSet<String> = local_tools
@@ -115,21 +113,13 @@ pub async fn run_node_with_display(
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
-    #[cfg(feature = "jobs")]
-    let jobs = {
-        let js = Arc::new(crate::jobs::JobStore::open(&config.data_dir)?);
-        let _ = js.recover_interrupted();
-        js
-    };
     let display_tx = display
         .unwrap_or_else(crate::node::DisplayHandle::new)
         .sender();
     let state = AppState {
         config: config.clone(),
         store,
-        #[cfg(feature = "jobs")]
-        jobs,
-        brain,
+        profile,
         http,
         peers: Arc::new(RwLock::new(HashMap::new())),
         peer_senders: Arc::new(RwLock::new(HashMap::new())),
@@ -140,21 +130,17 @@ pub async fn run_node_with_display(
         display_tx,
     };
 
-    let (keep_msgs, keep_eps, keep_bus) = if config.self_evolve {
-        (2000, 2000, 1000)
-    } else {
-        (500, 500, 300)
-    };
-    if let Err(err) = state.store.maintenance(keep_msgs, keep_eps, keep_bus) {
+    let (keep_msgs, keep_bus) = (1000, 300);
+    if let Err(err) = state.store.maintenance(keep_msgs, keep_bus) {
         tracing::warn!("initial sqlite maintenance failed: {err}");
     }
     let maint_store = state.store.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
-            match maint_store.maintenance(keep_msgs, keep_eps, keep_bus) {
-                Ok((pm, pe, pb)) if pm > 0 || pe > 0 || pb > 0 => {
-                    info!("sqlite maintenance pruned msgs={pm} eps={pe} bus={pb} and truncated WAL");
+            match maint_store.maintenance(keep_msgs, keep_bus) {
+                Ok((pm, pb)) if pm > 0 || pb > 0 => {
+                    info!("sqlite maintenance pruned msgs={pm} bus={pb} and truncated WAL");
                 }
                 Ok(_) => {}
                 Err(err) => tracing::warn!("sqlite maintenance failed: {err}"),
@@ -163,11 +149,8 @@ pub async fn run_node_with_display(
     });
 
     run_peer_connectors(state.clone()).await;
-    spawn_scm_scheduler(state.clone());
     timers::spawn_timer_scheduler(state.clone());
-    rsi::spawn_rsi_scheduler(state.clone());
-    #[cfg(feature = "jobs")]
-    crate::jobs::spawn_job_worker(state.clone());
+    agent::spawn_memory_maintenance_loop(state.clone());
 
     let app = if let Some(extra) = extra_routes {
         build_router(state.clone()).merge(extra.with_state(state))

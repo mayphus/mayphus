@@ -3,9 +3,8 @@ use super::GeminiWs;
 use crate::gemini::{build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate};
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
-use crate::scm::{
+use crate::profile::{
     build_voice_instructions_with_context, build_voice_tool_guidance, format_local_time,
-    ScmProgram, ScmTool,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -110,52 +109,17 @@ pub(super) async fn connect_and_setup_gemini(
     .await
 }
 
-#[cfg(feature = "jobs")]
-pub(super) fn append_pending_decisions_context(
-    instructions: &mut String,
-    decisions: &[crate::jobs::DecisionRecord],
-) {
-    if decisions.is_empty() {
-        return;
-    }
-    instructions.push_str(&format!(
-        "\n\n## Pending Human Decisions ({})\n",
-        decisions.len()
-    ));
-    instructions.push_str(
-        "Handle the user's current request first. When natural, briefly mention that pending approval(s) are waiting; only read details or call `decision_resolve` if the user asks, or remind them they can also review via `mayphus decisions` in the CLI.\n",
-    );
-    for d in decisions {
-        let first_line = d
-            .question
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        let mut summary: String = first_line.chars().take(160).collect();
-        if first_line.chars().count() > 160 {
-            summary.push_str("...");
-        }
-        instructions.push_str(&format!(
-            "- Decision #{} (job #{}): {}\n",
-            d.id, d.job_id, summary
-        ));
-    }
-}
-
 pub(super) async fn build_initial_voice_context(
     state: &AppState,
     has_camera: bool,
 ) -> (
-    Arc<ScmProgram>,
     String,
-    Arc<Vec<ScmTool>>,
     Vec<Value>,
     Arc<HashMap<String, String>>,
     String,
     f32,
 ) {
-    let prog = state.brain.read().await.program.clone();
+    let profile = state.profile.read().await.clone();
     let store_mems = state.store.list_active_memories_for_voice(10).unwrap_or_default();
     let recent_msgs = state
         .store
@@ -167,12 +131,10 @@ pub(super) async fn build_initial_voice_context(
         .unwrap_or(0);
     let tz_offset_secs = crate::config::tz_offset_secs();
     let local_time = format_local_time(now_secs, tz_offset_secs);
-    #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
     let mut instructions = build_voice_instructions_with_context(
-        &prog,
+        &profile,
         &store_mems,
         &recent_msgs,
-        "",
         &state.config.node_id,
         &local_time,
     );
@@ -210,33 +172,24 @@ pub(super) async fn build_initial_voice_context(
             }
         }
     }
-    #[cfg(feature = "jobs")]
-    {
-        let pending = state.jobs.list_pending_decisions(5).unwrap_or_default();
-        append_pending_decisions_context(&mut instructions, &pending);
-    }
-    let scm_tools = Arc::new(prog.tools.clone());
-    let (mut tool_decls, tool_owners_map) =
-        build_live_tools(state, &scm_tools, has_camera).await;
+    let (mut tool_decls, tool_owners_map) = build_live_tools(state, has_camera).await;
     tool_decls.retain(|decl| {
         decl.get("name")
-            .and_then(|v| v.as_str())
-            .map(|name| prog.tool_allowed(name))
+            .and_then(Value::as_str)
+            .map(|name| profile.tool_allowed(name))
             .unwrap_or(false)
     });
     let active_tool_names: Vec<&str> = tool_decls
         .iter()
-        .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+        .filter_map(|d| d.get("name").and_then(Value::as_str))
         .collect();
-    let enable_google_search = prog.tool_allowed("web_search");
+    let enable_google_search = profile.tool_allowed("web_search");
     instructions.push_str(&build_voice_tool_guidance(
         &active_tool_names,
         enable_google_search,
     ));
     (
-        Arc::new(prog),
         instructions,
-        scm_tools,
         tool_decls,
         Arc::new(tool_owners_map),
         active_mode,
@@ -244,41 +197,8 @@ pub(super) async fn build_initial_voice_context(
     )
 }
 
-pub(super) fn should_dedup_reflex_tool(
-    reflex_id: Option<&str>,
-    tool_name: &str,
-    args: &Value,
-) -> bool {
-    if tool_name != "tv_control" {
-        return false;
-    }
-    let Some(rid) = reflex_id else {
-        return false;
-    };
-    let expected_action = match rid {
-        "tv-pause" => "pause",
-        "tv-resume" => "resume",
-        "tv-play-pause" => "play_pause",
-        "tv-stop" => "stop",
-        "tv-mute" => "mute",
-        "tv-volume-up" => "volume_up",
-        "tv-volume-down" => "volume_down",
-        "tv-next" => "next",
-        _ => return false,
-    };
-    args.get("action")
-        .and_then(|v| v.as_str())
-        .map(|a| a.eq_ignore_ascii_case(expected_action))
-        .unwrap_or(false)
-}
-
-pub(super) fn is_noise_turn(
-    user_text: &str,
-    assistant_text: &str,
-    has_tools: bool,
-    has_reflex: bool,
-) -> bool {
-    if has_tools || has_reflex {
+pub(super) fn is_noise_turn(user_text: &str, assistant_text: &str, has_tools: bool) -> bool {
+    if has_tools {
         return false;
     }
     let u = user_text.trim();
@@ -296,10 +216,7 @@ pub(super) struct SessionTurn {
     pub(super) control_only: bool,
 }
 
-pub(super) fn is_control_only_turn(tools: &[Value], has_reflex: bool) -> bool {
-    if has_reflex {
-        return true;
-    }
+pub(super) fn is_control_only_turn(tools: &[Value]) -> bool {
     if tools.is_empty() {
         return false;
     }
@@ -307,8 +224,6 @@ pub(super) fn is_control_only_turn(tools: &[Value], has_reflex: bool) -> bool {
         let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
         name.starts_with("tv_")
             || name.starts_with("mcp_")
-            || name.starts_with("job_")
-            || name.starts_with("decision_")
             || matches!(
                 name,
                 "timer" | "weather" | "end_session" | "voice_mode" | "delegate" | "camera_look"
@@ -374,14 +289,6 @@ pub(super) fn spawn_post_session_memory_synthesis(state: AppState, turns: Vec<Se
                 .store
                 .list_active_memories_ranked(50)
                 .unwrap_or_default();
-            {
-                let brain = state_bg.brain.read().await;
-                for m in &brain.program.memories {
-                    if !existing.iter().any(|e| e.eq_ignore_ascii_case(m)) {
-                        existing.push(m.clone());
-                    }
-                }
-            }
             if let Ok(updates) = synthesize_session_memory_updates(
                 &state_bg.http,
                 llm,

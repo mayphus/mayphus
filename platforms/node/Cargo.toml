@@ -12,7 +12,6 @@ path = "src/main.rs"
 default = ["media", "eval-memory"]
 media = []
 eval-memory = []
-jobs = ["mayphus-core/jobs"]
 echo-dsp = ["dep:sonora", "dep:nnnoiseless"]
 
 [dependencies]

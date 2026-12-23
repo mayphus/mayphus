@@ -4,31 +4,25 @@ mod session;
 mod tools;
 
 pub use duck::{
-    should_suppress_tv_duck_restore_delegate_result, should_suppress_tv_duck_restore_reflex,
-    should_suppress_tv_duck_restore_tool,
+    should_suppress_tv_duck_restore_delegate_result, should_suppress_tv_duck_restore_tool,
 };
 #[cfg(test)]
 use duck::should_restore_ducked_tv_from_status;
-pub use tools::{build_tool_card, execute_delegate_rpc, resolve_voice_speed, voice_mode_directive};
+pub use tools::{build_tool_card, resolve_voice_speed, voice_mode_directive};
 use crate::node::{
-    is_authorized, now_unix_ms, scm_ctx, spawn_display_forward, unauthorized_response,
-    ws_msg_to_json, AppState, NodeDiagnostics,
+    is_authorized, now_unix_ms, spawn_display_forward, unauthorized_response, ws_msg_to_json,
+    AppState, NodeDiagnostics,
 };
 use crate::gemini::DEFAULT_GEMINI_LIVE_WS;
 use crate::mesh::{broadcast_and_sync, SyncKind};
-use crate::scm::{eval_scm_block_with_prog, match_reflex};
 use duck::MediaDuckGuard;
 use session::{
     build_initial_voice_context, connect_and_setup_gemini, finish_gemini_setup,
-    is_control_only_turn, is_noise_turn, should_dedup_reflex_tool,
-    spawn_post_session_memory_synthesis, SessionTurn,
+    is_control_only_turn, is_noise_turn, spawn_post_session_memory_synthesis, SessionTurn,
 };
 use tools::execute_live_tool;
 #[cfg(test)]
 use tools::build_live_tools;
-#[cfg(all(test, feature = "jobs"))]
-use session::append_pending_decisions_context;
-use crate::store::EpisodeInput;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -222,8 +216,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         state.config.gemini_api_key.trim()
     );
 
-    // Overlap TLS/WebSocket handshake with local brain/SQLite/tools assembly.
-    let (conn_res, (prog, instructions, scm_tools, tool_decls, tool_owners, active_mode, effective_speed)) = tokio::join!(
+    // Overlap TLS/WebSocket handshake with local SQLite/tools assembly.
+    let (conn_res, (instructions, tool_decls, tool_owners, active_mode, effective_speed)) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
         build_initial_voice_context(&state, has_camera),
     );
@@ -260,7 +254,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
     };
 
-    let enable_google_search = prog.tool_allowed("web_search");
+    let enable_google_search = state.profile.read().await.tool_allowed("web_search");
     let mut active_gemini = match finish_gemini_setup(
         initial_ws,
         &state.config.gemini_live_model,
@@ -400,14 +394,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         });
 
         let mut tts_started = false;
-        let mut reflex_fired_this_turn = false;
         let mut pending_go_away_resume = false;
         let mut turn_tools: Vec<Value> = Vec::new();
         let mut turn_tool_errors: u32 = 0;
         let mut turn_interrupted = false;
-        let mut turn_reflex_id: Option<String> = None;
         let mut turn_started_at: Option<tokio::time::Instant> = None;
-        let mut last_input_at: Option<tokio::time::Instant> = None;
         let mut first_response_at: Option<tokio::time::Instant> = None;
         let mut pending_user_turn: Option<(String, tokio::time::Instant)> = None;
         let mut user_buf = String::new();
@@ -693,19 +684,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                            if should_dedup_reflex_tool(turn_reflex_id.as_deref(), &name, &args) {
-                                tracing::info!("deduplicated tool call '{name}' already handled by reflex {:?}", turn_reflex_id);
-                                let _ = tool_done_tx.send((
-                                    call_id,
-                                    name,
-                                    json!({
-                                        "ok": true,
-                                        "deduplicated": true,
-                                        "note": "Already executed by local reflex; confirm briefly if needed."
-                                    }),
-                                ));
-                                continue;
-                            }
                             if should_suppress_tv_duck_restore_tool(&name, &args) {
                                 media_duck.suppress_tv_restore();
                             }
@@ -717,7 +695,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 ))
                                 .await;
                             let st = state.clone();
-                            let tools_arc = scm_tools.clone();
                             let owners_arc = tool_owners.clone();
                             let done_tx = tool_done_tx.clone();
                             let cid = call_id.clone();
@@ -781,7 +758,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 }
                             } else {
                                 tokio::spawn(async move {
-                                    let res = execute_live_tool(&st, &tools_arc, &owners_arc, &name_bg, &args).await;
+                                    let res = execute_live_tool(&st, &owners_arc, &name_bg, &args).await;
                                     let _ = done_tx.send((cid, name_bg, res));
                                 })
                             };
@@ -797,7 +774,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         assistant_buf.clear();
                         tts_started = false;
-                        reflex_fired_this_turn = false;
                         turn_interrupted = true;
                         let _ = c_tx
                             .send(Message::Text(
@@ -818,7 +794,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             if turn_started_at.is_none() {
                                 turn_started_at = Some(now);
                             }
-                            last_input_at = Some(now);
                         }
                         user_buf.push_str(txt);
                         if !txt.trim().is_empty() {
@@ -829,36 +804,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                         .into(),
                                 ))
                                 .await;
-                            if !reflex_fired_this_turn {
-                                if let Some(reflex) = match_reflex(&prog, &user_buf) {
-                                    reflex_fired_this_turn = true;
-                                    turn_reflex_id = Some(reflex.id.clone());
-                                    let rid = reflex.id.clone();
-                                    if should_suppress_tv_duck_restore_reflex(&rid) {
-                                        media_duck.suppress_tv_restore();
-                                    }
-                                    let body = reflex.body.clone();
-                                    let prog_bg = prog.clone();
-                                    let st_bg = state.clone();
-                                    tracing::info!("voice reflex fired: {rid}");
-                                    let _ = c_tx
-                                        .send(Message::Text(
-                                            json!({ "type": "reflex", "id": rid })
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
-                                    tokio::spawn(async move {
-                                        let ctx = scm_ctx(&st_bg, st_bg.config.allow_eval_shell);
-                                        if let Err(err) =
-                                            eval_scm_block_with_prog(&prog_bg, &body, &[], &ctx)
-                                                .await
-                                        {
-                                            tracing::warn!("voice reflex '{rid}' failed: {err}");
-                                        }
-                                    });
-                                }
-                            }
                         }
                     }
                     if let Some(txt) = sc
@@ -898,12 +843,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         assistant_buf.clear();
                         let now_inst = tokio::time::Instant::now();
                         let has_tools = !turn_tools.is_empty();
-                        let has_reflex = turn_reflex_id.is_some();
 
                         // Stitch split tool turns where Gemini emits turnComplete after user speech
                         // and then runs the tool / reply on the following turnComplete with empty user text.
                         let mut defer_record = false;
-                        if !u.is_empty() && a.is_empty() && !has_tools && !has_reflex {
+                        if !u.is_empty() && a.is_empty() && !has_tools {
                             pending_user_turn = Some((u.clone(), now_inst));
                             defer_record = true;
                         } else if u.is_empty() && (has_tools || !a.is_empty()) {
@@ -916,7 +860,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             pending_user_turn = None;
                         }
 
-                        if !defer_record && !is_noise_turn(&u, &a, has_tools, has_reflex) {
+                        if !defer_record && !is_noise_turn(&u, &a, has_tools) {
                             if !u.is_empty() {
                                 let _ = state.store.append_message("general", "user", &u);
                             }
@@ -924,48 +868,21 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 let _ = state.store.append_message("general", "assistant", &a);
                             }
                             tracing::info!("voice turn: user={u:?} assistant={a:?}");
-                            let latency_ms = match (last_input_at.or(turn_started_at), first_response_at) {
-                                (Some(start), Some(resp)) => resp.saturating_duration_since(start).as_millis() as u64,
-                                (Some(start), None) => now_inst.saturating_duration_since(start).as_millis() as u64,
-                                _ => 0,
-                            };
-                            let friction_score = crate::store::compute_friction_score(
-                                turn_tool_errors,
-                                turn_interrupted,
-                                latency_ms,
-                                &u,
-                            );
-                            let brain_rev = state.brain.read().await.rev.clone();
-                            let _ = state.store.record_episode(&EpisodeInput {
-                                brain_rev,
-                                node_id: state.config.node_id.clone(),
-                                user_text: u.clone(),
-                                assistant_text: a.clone(),
-                                tools_json: Value::Array(turn_tools.clone()).to_string(),
-                                tool_errors: turn_tool_errors,
-                                reflex_id: turn_reflex_id.clone(),
-                                interrupted: turn_interrupted,
-                                latency_ms,
-                                friction_score,
-                            });
                             let st_sync = state.clone();
                             tokio::spawn(async move {
-                                broadcast_and_sync(st_sync.clone(), SyncKind::Messages).await;
-                                broadcast_and_sync(st_sync, SyncKind::Episodes).await;
+                                broadcast_and_sync(st_sync, SyncKind::Messages).await;
                             });
                             session_turns.write().await.push(SessionTurn {
                                 user: u,
                                 assistant: a,
-                                control_only: is_control_only_turn(&turn_tools, has_reflex),
+                                control_only: is_control_only_turn(&turn_tools),
                             });
                         }
-                        reflex_fired_this_turn = false;
                         turn_tools.clear();
+                        let _ = (&turn_tool_errors, &turn_interrupted);
                         turn_tool_errors = 0;
                         turn_interrupted = false;
-                        turn_reflex_id = None;
                         turn_started_at = None;
-                        last_input_at = None;
                         first_response_at = None;
                         if tts_started {
                             tts_started = false;
@@ -1094,12 +1011,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
     client_reader.abort();
 
-    let (keep_msgs, keep_eps, keep_bus) = if state.config.self_evolve {
-        (2000, 2000, 1000)
-    } else {
-        (500, 500, 300)
-    };
-    let _ = state.store.maintenance(keep_msgs, keep_eps, keep_bus);
+    let _ = state.store.maintenance(1000, 300);
 
     let turns = session_turns.read().await.clone();
     spawn_post_session_memory_synthesis(state, turns);

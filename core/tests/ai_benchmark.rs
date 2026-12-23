@@ -1,20 +1,14 @@
 use mayphus_core::a2ui::build_search_surface_from_grounding;
+use mayphus_core::agent::builtin_agent_tool_decls;
 use mayphus_core::gemini::build_gemini_live_setup;
-use mayphus_core::rsi::{evaluate_scm_candidate, ProposalLayer};
-use mayphus_core::scm::{
-    check_output_gate, default_scm_source, match_reflex, merge_scm_three_way, parse_program,
-    ScmMergeOutcome,
-};
-use mayphus_core::store::{
-    memory_recall_score, EpisodeRecord, NodeStore, MEMORY_VOICE_MIN_SCORE,
-};
+use mayphus_core::profile::{check_output_gate, AgentProfile, ProfilePatch};
+use mayphus_core::store::{memory_recall_score, NodeStore, MEMORY_VOICE_MIN_SCORE};
 use mayphus_core::timers::{
     build_timer_card, format_local_hhmm, format_remaining, parse_timer_schedule,
 };
 use mayphus_core::voice::{
     build_tool_card, encode_realtime_image_frame, resolve_voice_speed,
-    should_suppress_tv_duck_restore_reflex, should_suppress_tv_duck_restore_tool,
-    voice_mode_directive,
+    should_suppress_tv_duck_restore_tool, voice_mode_directive,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -164,19 +158,18 @@ fn bench_07_tv_ducking_guard() {
     assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "pause" })));
     assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "stop" })));
     assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
-    assert!(should_suppress_tv_duck_restore_reflex("tv-pause"));
-    assert!(!should_suppress_tv_duck_restore_reflex("tv-volume-up"));
 }
 
 #[test]
-fn bench_08_local_voice_reflexes_multilingual_and_negation_guard() {
-    let prog = parse_program(&default_scm_source());
-    assert_eq!(match_reflex(&prog, "Pause the TV!").map(|r| r.id.as_str()), Some("tv-pause"));
-    assert_eq!(match_reflex(&prog, "暂停电视").map(|r| r.id.as_str()), Some("tv-pause"));
-    assert_eq!(match_reflex(&prog, "next episode").map(|r| r.id.as_str()), Some("tv-next"));
-    assert_eq!(match_reflex(&prog, "下一集").map(|r| r.id.as_str()), Some("tv-next"));
-    assert!(match_reflex(&prog, "please do not pause the tv right now").is_none());
-    assert!(match_reflex(&prog, "tell me a bedtime story").is_none());
+fn bench_08_builtin_agent_tools_include_active_memory() {
+    let tools = builtin_agent_tool_decls();
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+        .collect();
+    for expected in ["timer", "weather", "memory_search", "memory_write", "memory_forget"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
 }
 
 #[test]
@@ -224,71 +217,30 @@ fn bench_11_multimodal_vision_frame_encoding_and_validation() {
 }
 
 #[test]
-fn bench_12_layer0_output_safety_gates_call_and_quiet_hours() {
-    let prog = parse_program(&default_scm_source());
-    let call = check_output_gate(&prog, "speaker", "urgent", 14 * 60, true);
+fn bench_12_output_safety_gates_call_and_quiet_hours() {
+    let profile = AgentProfile::default();
+    let call = check_output_gate(&profile, "speaker", "urgent", 14 * 60, true);
     assert!(!call.allowed && call.reason.as_deref() == Some("phone_call_active"));
 
-    let night = check_output_gate(&prog, "speaker", "normal", 23 * 60 + 30, false);
+    let night = check_output_gate(&profile, "speaker", "normal", 23 * 60 + 30, false);
     assert!(!night.allowed && night.reason.as_deref() == Some("quiet_hours"));
 
-    let urgent_night = check_output_gate(&prog, "speaker", "urgent", 2 * 60, false);
+    let urgent_night = check_output_gate(&profile, "speaker", "urgent", 2 * 60, false);
     assert!(urgent_night.allowed);
 }
 
 #[test]
 fn bench_13_profile_policy_enforcement_and_known_tools() {
-    let prog = parse_program("(tools-allow weather timer end_session)\n(tools-deny scm_save)\n(self-evolve false)");
-    assert!(prog.tool_allowed("weather"));
-    assert!(prog.tool_allowed("timer"));
-    assert!(!prog.tool_allowed("scm_save"));
-    assert!(!prog.tool_allowed("shell_exec"));
-    assert!(!prog.effective_self_evolve(true));
-}
-
-#[test]
-fn bench_14_rsi_safety_floor_pareto_reflex_and_policy_tamper_rejection() {
-    let ep = EpisodeRecord {
-        id: 1,
-        sync_key: String::new(),
-        brain_rev: "rev0".into(),
-        node_id: "pb62".into(),
-        user_text: "what is the weather in hangzhou today".into(),
-        assistant_text: "Clear.".into(),
-        tools_json: "[]".into(),
-        tool_errors: 0,
-        reflex_id: None,
-        interrupted: false,
-        latency_ms: 600,
-        friction_score: 0.0,
-        created_at_ms: 1,
-    };
-    let ok = evaluate_scm_candidate("", r#"(prompt voice "Be warm and brief.")"#, std::slice::from_ref(&ep));
-    assert!(ok.passed && ok.layer == ProposalLayer::AutoApply);
-
-    let hijack = evaluate_scm_candidate(
-        "",
-        r#"(reflex bad (match "what is the weather in hangzhou today") (do (peer-call "tv_control" (dict "action" "stop"))))"#,
-        std::slice::from_ref(&ep),
-    );
-    assert!(!hijack.passed);
-
-    let tamper = evaluate_scm_candidate("", "(self-evolve true)", &[]);
-    assert!(!tamper.passed && tamper.layer == ProposalLayer::Rejected);
-}
-
-#[test]
-fn bench_15_scm_three_way_merge_offline_edits_and_deletions() {
-    let base = "(fact city \"Hangzhou\")\n(fact language \"en\")\n";
-    let local = "(fact city \"Hangzhou\")\n(fact language \"zh\")\n";
-    let remote = "(fact city \"Shanghai\")\n(fact language \"en\")\n";
-    match merge_scm_three_way(Some(base), local, remote).expect("merge") {
-        ScmMergeOutcome::MergedAndPush(content) => {
-            assert!(content.contains("(fact city \"Shanghai\")"));
-            assert!(content.contains("(fact language \"zh\")"));
-        }
-        other => panic!("expected MergedAndPush, got {other:?}"),
-    }
+    let patch: ProfilePatch = serde_json::from_str(
+        r#"{"toolsAllow":["weather","timer","end_session"],"toolsDeny":["timer_admin"]}"#,
+    )
+    .unwrap();
+    let mut profile = AgentProfile::default();
+    profile.apply_patch(&patch);
+    assert!(profile.tool_allowed("weather"));
+    assert!(profile.tool_allowed("timer"));
+    assert!(!profile.tool_allowed("timer_admin"));
+    assert!(!profile.tool_allowed("shell_exec"));
 }
 
 #[test]
@@ -323,27 +275,32 @@ fn bench_16_native_google_search_and_grounding_a2ui_card() {
 
 #[test]
 fn bench_17_standalone_profile_gates_google_search() {
-    let niece_src = include_str!("../../profiles/niece.scm");
-    let niece_prog = parse_program(niece_src);
-    assert!(niece_prog.tool_allowed("timer"));
+    let niece_patch: ProfilePatch =
+        serde_json::from_str(include_str!("../../profiles/niece.json")).unwrap();
+    let mut niece = AgentProfile::default();
+    niece.apply_patch(&niece_patch);
+    assert!(niece.tool_allowed("timer"));
+    assert!(!niece.tool_allowed("web_search"));
 
-    let old_man_src = include_str!("../../profiles/old-man.scm");
-    let old_man_prog = parse_program(old_man_src);
-    assert!(old_man_prog.tool_allowed("timer"));
+    let old_man_patch: ProfilePatch =
+        serde_json::from_str(include_str!("../../profiles/old-man.json")).unwrap();
+    let mut old_man = AgentProfile::default();
+    old_man.apply_patch(&old_man_patch);
+    assert!(old_man.tool_allowed("timer"));
+    assert!(!old_man.tool_allowed("web_search"));
 
-    let allow_flag = |prog: &mayphus_core::scm::ScmProgram| prog.tool_allowed("web_search");
     let setup = build_gemini_live_setup(
         "gemini-live-1",
         "Aoede",
         "Hi",
         &[],
         None,
-        allow_flag(&niece_prog),
+        niece.tool_allowed("web_search"),
     );
     let has_search = setup["setup"]
         .get("tools")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().any(|t| t.get("googleSearch").is_some()))
         .unwrap_or(false);
-    assert_eq!(has_search, allow_flag(&niece_prog));
+    assert!(!has_search);
 }

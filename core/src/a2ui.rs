@@ -570,7 +570,7 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
     match name.trim() {
         "dismiss" => json!({ "ok": true, "clearCard": true }),
         "timer" => {
-            if !state.brain.read().await.program.tool_allowed("timer") {
+            if !state.profile.read().await.tool_allowed("timer") {
                 return json!({ "ok": false, "error": "tool 'timer' is disabled by active policy" });
             }
             let op = context.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -612,30 +612,6 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
                     Err(e) => json!({ "ok": false, "error": e }),
                 },
                 other => json!({ "ok": false, "error": format!("unsupported timer action: {other}") }),
-            }
-        }
-        #[cfg(feature = "jobs")]
-        "decision_resolve" => {
-            if !state.brain.read().await.program.tool_allowed("decision_resolve") {
-                return json!({ "ok": false, "error": "tool 'decision_resolve' is disabled by active policy" });
-            }
-            let id = context
-                .get("id")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or(0);
-            let approved = context
-                .get("approved")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let answer = context.get("answer").and_then(|v| v.as_str()).unwrap_or("");
-            if id <= 0 {
-                return json!({ "ok": false, "error": "valid decision id is required" });
-            }
-            match state.jobs.resolve_decision(id, approved, answer) {
-                Ok(job_id) => {
-                    json!({ "ok": true, "jobId": job_id, "approved": approved, "clearCard": true })
-                }
-                Err(e) => json!({ "ok": false, "error": e }),
             }
         }
         other => {

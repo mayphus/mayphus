@@ -19,7 +19,7 @@ use mayphus_core::pipeline::{
     call_peer_tool, encode_wav_16k_mono, pull_peer_memories, run_text_turn, speak_text,
     transcribe_wav, ChatMsg, PipelineHost, PipelineState,
 };
-use mayphus_core::scm::{format_local_time, load_embedded_program, ScmProgram, BUILD_PROFILE};
+use mayphus_core::profile::{format_local_time, AgentProfile, BUILD_PROFILE};
 use mayphus_core::timers::LocalTimerStore;
 use mayphus_core::weather::fetch_weather_with;
 use net::EspHttpTransport;
@@ -289,12 +289,8 @@ fn main() -> Result<()> {
     let sysloop = EspSystemEventLoop::take()?;
     let nvs_partition = EspDefaultNvsPartition::take()?;
 
-    let prog = load_embedded_program();
-    let default_city = prog
-        .facts
-        .get("city")
-        .map(String::as_str)
-        .unwrap_or("Hangzhou");
+    let profile = AgentProfile::embedded();
+    let default_city = profile.city.as_str();
     let mut store = ConfigStore::open(nvs_partition.clone())?;
     let mut cfg = store.load(default_city);
     let mut timers = LocalTimerStore::new(NODE_ID);
@@ -369,7 +365,7 @@ fn main() -> Result<()> {
                             &cmd_str,
                             &mut cfg,
                             &mut store,
-                            &prog,
+                            &profile,
                             &mut history,
                             &mut timers,
                             &mut audio,
@@ -412,7 +408,7 @@ fn main() -> Result<()> {
             run_voice_turn(
                 &mut cfg,
                 &mut store,
-                &prog,
+                &profile,
                 &mut history,
                 &mut timers,
                 &mut audio,
@@ -482,7 +478,7 @@ fn handle_serial_cmd(
     raw: &str,
     cfg: &mut RuntimeConfig,
     store: &mut ConfigStore,
-    prog: &ScmProgram,
+    profile: &AgentProfile,
     history: &mut Vec<ChatMsg>,
     timers: &mut LocalTimerStore,
     audio: &mut AudioIo,
@@ -580,10 +576,6 @@ fn handle_serial_cmd(
             ) {
                 Ok(reply) => {
                     let ms = t0.elapsed().as_millis();
-                    if let Some(rid) = reply.strip_prefix("reflex:") {
-                        audio.play_chime(1046.0, 70);
-                        write_usb_line(&format!("EVT;reflex={rid}"));
-                    }
                     write_usb_line(&format!("OK;say_ms={ms};reply={reply}"));
                 }
                 Err(e) => {
@@ -605,7 +597,7 @@ fn handle_serial_cmd(
 fn run_voice_turn(
     cfg: &mut RuntimeConfig,
     store: &mut ConfigStore,
-    prog: &ScmProgram,
+    profile: &AgentProfile,
     history: &mut Vec<ChatMsg>,
     timers: &mut LocalTimerStore,
     audio: &mut AudioIo,
@@ -682,10 +674,6 @@ fn run_voice_turn(
     ) {
         Ok(reply) => {
             let total_ms = t0.elapsed().as_millis();
-            if let Some(rid) = reply.strip_prefix("reflex:") {
-                audio.play_chime(1046.0, 70);
-                write_usb_line(&format!("EVT;reflex={rid}"));
-            }
             write_usb_line(&format!("EVT;turn_ms={total_ms};reply={reply}"));
             display.set_state(IndicatorState::Idle);
         }

@@ -1,15 +1,14 @@
 use crate::audio::{cached_tts_wav, play_tts_locally_with_client, stop_local_audio};
 use crate::config::tz_offset_secs;
 use crate::mesh::{
-    broadcast_and_sync, broadcast_brain_updated, broadcast_state_updated, handle_mesh_ws, SyncKind,
+    broadcast_and_sync, broadcast_state_updated, handle_mesh_ws, sync_profile_to_peers, SyncKind,
 };
 use crate::node::{
-    check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms, reload_brain,
-    scm_ctx, spawn_display_forward, unauthorized_response, AppState,
+    check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms, reload_profile,
+    spawn_display_forward, unauthorized_response, AppState,
 };
-use crate::rsi::{evaluate_scm_candidate, rollback_last_evolution, run_reflection_cycle};
-use crate::scm::{eval_scm_string_with_prog, save_mayphus_scm, trigger_scm_hooks};
-use crate::store::{EpisodeRecord, MemoryRecord, MessageSyncRecord};
+use crate::profile::{save_profile_patch, ProfilePatch};
+use crate::store::{MemoryRecord, MessageSyncRecord};
 use crate::voice::handle_voice_ws;
 use axum::{
     extract::{Path, Query, State},
@@ -125,16 +124,8 @@ pub struct MessageSyncRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EpisodeSyncRequest {
-    #[serde(default)]
-    pub records: Vec<EpisodeRecord>,
-    #[serde(default)]
-    pub since_ms: i64,
-    #[serde(default)]
-    pub pull: bool,
-    #[serde(default)]
-    pub limit: usize,
+pub struct AgentRequest {
+    pub task: String,
 }
 
 #[derive(Deserialize)]
@@ -151,21 +142,6 @@ pub struct BusPublishRequest {
     pub kind: String,
     pub sender: Option<String>,
     pub payload: Value,
-}
-
-#[derive(Deserialize)]
-pub struct ScmWriteRequest {
-    pub content: String,
-}
-
-#[derive(Deserialize)]
-pub struct RsiEvalRequest {
-    pub proposal: String,
-}
-
-#[derive(Deserialize)]
-pub struct ScmEvalRequest {
-    pub code: String,
 }
 
 #[derive(Deserialize)]
@@ -187,7 +163,7 @@ pub struct ToolCallRequest {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let router = Router::new()
+    Router::new()
         .route("/", get(crate::web_ui::handle_index))
         .route("/health", get(handle_health))
         .route("/api/display/events", get(crate::web_ui::handle_display_events))
@@ -203,13 +179,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/auth/enroll", post(handle_enroll))
         .route("/api/auth/status", get(handle_auth_status))
-        .route("/api/rules", get(handle_rules))
-        .route("/api/scm", get(handle_scm_read).post(handle_scm_write))
-        .route("/api/scm/eval", post(handle_scm_eval))
-        .route("/api/rsi/status", get(handle_rsi_status))
-        .route("/api/rsi/eval", post(handle_rsi_eval))
-        .route("/api/rsi/reflect", post(handle_rsi_reflect))
-        .route("/api/rsi/rollback", post(handle_rsi_rollback))
+        .route("/api/profile", get(handle_profile_get).post(handle_profile_save))
+        .route("/api/agent", post(handle_agent))
         .route(
             "/api/memory",
             get(handle_memory_read)
@@ -231,129 +202,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/a2ui/action", post(handle_a2ui_action))
         .route("/api/tools/call", post(handle_tool_call))
         .route("/mesh/ws", get(handle_mesh_ws))
-        .route("/voice/stream", get(handle_voice_ws));
-
-    #[cfg(feature = "jobs")]
-    let router = router
-        .route("/api/jobs", get(handle_jobs_list).post(handle_jobs_enqueue))
-        .route("/api/decisions", get(handle_decisions_list))
-        .route("/api/decisions/{id}", post(handle_decision_resolve));
-
-    router.with_state(state)
-}
-
-#[cfg(feature = "jobs")]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnqueueJobRequest {
-    pub title: String,
-    #[serde(default = "default_job_kind")]
-    pub kind: String,
-    #[serde(default)]
-    pub payload: Value,
-    #[serde(default = "default_max_attempts")]
-    pub max_attempts: u32,
-}
-
-#[cfg(feature = "jobs")]
-fn default_job_kind() -> String {
-    "task".into()
-}
-
-#[cfg(feature = "jobs")]
-fn default_max_attempts() -> u32 {
-    3
-}
-
-#[cfg(feature = "jobs")]
-#[derive(Deserialize)]
-pub struct ResolveDecisionRequest {
-    pub approved: bool,
-    #[serde(default)]
-    pub answer: String,
-}
-
-#[cfg(feature = "jobs")]
-async fn handle_jobs_list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match state.jobs.list_jobs(50) {
-        Ok(jobs) => (StatusCode::OK, Json(json!({ "ok": true, "jobs": jobs }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-#[cfg(feature = "jobs")]
-async fn handle_jobs_enqueue(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<EnqueueJobRequest>,
-) -> axum::response::Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    let payload_str = req.payload.to_string();
-    match state.jobs.enqueue_job(&req.title, &req.kind, &payload_str, req.max_attempts) {
-        Ok(id) => (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-#[cfg(feature = "jobs")]
-async fn handle_decisions_list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match state.jobs.list_pending_decisions(50) {
-        Ok(decisions) => {
-            (StatusCode::OK, Json(json!({ "ok": true, "decisions": decisions }))).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-#[cfg(feature = "jobs")]
-async fn handle_decision_resolve(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Path(id): axum::extract::Path<i64>,
-    Json(req): Json<ResolveDecisionRequest>,
-) -> axum::response::Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match state.jobs.resolve_decision(id, req.approved, &req.answer) {
-        Ok(job_id) => {
-            (StatusCode::OK, Json(json!({ "ok": true, "jobId": job_id }))).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
+        .route("/voice/stream", get(handle_voice_ws))
+        .with_state(state)
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     let peer_count = state.peers.read().await.len();
-    let (brain_rev, gates_count, reflexes_count) = {
-        let brain = state.brain.read().await;
-        (
-            brain.rev.clone(),
-            brain.program.gates.len(),
-            brain.program.reflexes.len(),
-        )
-    };
+    let profile_rev = state.profile.read().await.rev();
     let diag = state.diagnostics.read().await.clone();
     let memories_count = state.store.count_memories().unwrap_or(0);
-    let since_24h = now_unix_ms().saturating_sub(86_400_000);
-    let (episodes_24h, avg_friction_24h) = state
-        .store
-        .recent_episode_summary(since_24h)
-        .unwrap_or((0, 0.0));
     let mcp_tools_count = state
         .local_tools
         .iter()
@@ -363,182 +220,110 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
                 .is_some_and(|n| n.starts_with("mcp_"))
         })
         .count();
-    #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
-    let mut payload = json!({
+    Json(json!({
         "ok": true,
         "engine": "mayphus",
-        "profile": crate::scm::BUILD_PROFILE,
+        "profile": crate::profile::BUILD_PROFILE,
+        "profileRev": profile_rev,
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "voice": state.config.voice,
         "playbackSpeed": state.config.playback_speed,
         "volume": state.config.volume,
         "peers": peer_count,
-        "brainRev": brain_rev,
         "activeVoiceSessions": diag.active_voice_sessions,
         "phoneCallActive": diag.phone_call_active,
-        "gatesCount": gates_count,
-        "reflexesCount": reflexes_count,
         "memoriesCount": memories_count,
         "mcpTools": mcp_tools_count,
-        "episodes24h": episodes_24h,
-        "avgFriction24h": avg_friction_24h,
-    });
-    #[cfg(feature = "jobs")]
-    if let Ok(pending) = state.jobs.count_pending_decisions() {
-        payload["pendingDecisions"] = json!(pending);
-    }
-    Json(payload)
+    }))
 }
 
-async fn handle_rules(State(state): State<AppState>) -> Json<Value> {
-    let rules = state.brain.read().await.program.rules.clone();
-    Json(json!({ "ok": true, "rules": rules }))
-}
-
-async fn handle_scm_read(
+async fn handle_profile_get(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    let brain = state.brain.read().await;
-    let tools: Vec<String> = brain.program.tools.iter().map(|t| t.name.clone()).collect();
+    let profile = state.profile.read().await.clone();
+    let patch: Value = std::fs::read_to_string(crate::profile::profile_path(&state.config.data_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
     (
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "rev": brain.rev,
-            "content": brain.effective_source,
-            "custom": brain.custom_source,
-            "tools": tools,
-            "memories": brain.program.memories,
+            "buildProfile": crate::profile::BUILD_PROFILE,
+            "rev": profile.rev(),
+            "profile": profile,
+            "patch": patch,
         })),
     )
         .into_response()
 }
 
-async fn handle_scm_write(
+async fn handle_profile_save(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<ScmWriteRequest>,
+    Json(patch): Json<ProfilePatch>,
 ) -> impl IntoResponse {
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    match save_mayphus_scm(&state.config.data_dir, &req.content) {
-        Ok(path) => {
-            let _ = state.store.kv_set("scm:last_synced", &req.content);
-            let rev = reload_brain(&state).await;
-            broadcast_brain_updated(&state, &rev).await;
-            (StatusCode::OK, Json(json!({ "ok": true, "path": path, "rev": rev }))).into_response()
+    match save_profile_patch(&state.config.data_dir, &patch) {
+        Ok(updated) => {
+            let rev = reload_profile(&state).await;
+            let st_bg = state.clone();
+            let rev_bg = rev.clone();
+            tokio::spawn(async move {
+                sync_profile_to_peers(&st_bg, &rev_bg).await;
+            });
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "rev": rev, "profile": updated })),
+            )
+                .into_response()
         }
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
-    }
-}
-
-async fn handle_scm_eval(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ScmEvalRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    let ctx = scm_ctx(&state, state.config.allow_eval_shell);
-    let prog = state.brain.read().await.program.clone();
-    match eval_scm_string_with_prog(&prog, &req.code, &ctx).await {
-        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
-    }
-}
-
-async fn handle_rsi_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    let (rev, policy, self_evolve) = {
-        let brain = state.brain.read().await;
-        (
-            brain.rev.clone(),
-            brain.program.rsi.clone(),
-            brain
-                .program
-                .effective_self_evolve(state.config.self_evolve),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
         )
+            .into_response(),
+    }
+}
+
+async fn handle_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AgentRequest>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    let task = req.task.trim();
+    if task.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "task is required" })),
+        )
+            .into_response();
+    }
+    let res = crate::agent::run_agent_turn(&state, task).await;
+    if res.ok {
+        let _ = state.store.append_message("general", "user", task);
+        let _ = state.store.append_message("general", "assistant", &res.reply);
+        let st_bg = state.clone();
+        tokio::spawn(async move {
+            broadcast_and_sync(st_bg, SyncKind::Messages).await;
+        });
+    }
+    let status = if res.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
     };
-    let since_24h = now_unix_ms().saturating_sub(86_400_000);
-    let since_48h = now_unix_ms().saturating_sub(2 * 86_400_000);
-    let (episodes_24h, avg_friction_24h) = state
-        .store
-        .recent_episode_summary(since_24h)
-        .unwrap_or((0, 0.0));
-    let friction_episodes = state
-        .store
-        .list_friction_episodes(since_48h, 0.20, 10)
-        .unwrap_or_default();
-    let rev_stats = state.store.brain_rev_stats(&rev).ok();
-    let evolutions = state.store.list_evolutions(20).unwrap_or_default();
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "brainRev": rev,
-            "selfEvolve": self_evolve,
-            "policy": policy,
-            "episodes24h": episodes_24h,
-            "avgFriction24h": avg_friction_24h,
-            "revStats": rev_stats,
-            "frictionEpisodes": friction_episodes,
-            "evolutions": evolutions,
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_rsi_eval(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<RsiEvalRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    let custom = state.brain.read().await.custom_source.clone();
-    let since_48h = now_unix_ms().saturating_sub(2 * 86_400_000);
-    let recent_eps = state.store.list_episodes(since_48h, 100).unwrap_or_default();
-    let report = evaluate_scm_candidate(&custom, &req.proposal, &recent_eps);
-    (StatusCode::OK, Json(json!({ "ok": true, "eval": report }))).into_response()
-}
-
-async fn handle_rsi_reflect(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match run_reflection_cycle(&state, true).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err }))).into_response(),
-    }
-}
-
-async fn handle_rsi_rollback(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match rollback_last_evolution(&state).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
-    }
+    (status, Json(res)).into_response()
 }
 
 async fn handle_memory_read(
@@ -801,32 +586,6 @@ async fn handle_sync(
                 Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err }))).into_response(),
             }
         }
-        SyncKind::Episodes => {
-            let Ok(req) = serde_json::from_value::<EpisodeSyncRequest>(body) else {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid episodes sync payload" }))).into_response();
-            };
-            match state.store.merge_episodes(&req.records) {
-                Ok(merged) => {
-                    let records = if req.pull {
-                        let since_ms = if req.since_ms <= 0 {
-                            now_unix_ms().saturating_sub(2 * 86_400_000)
-                        } else {
-                            req.since_ms
-                        };
-                        let limit = if req.limit == 0 {
-                            100
-                        } else {
-                            req.limit.clamp(1, 200)
-                        };
-                        state.store.list_episodes(since_ms, limit).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    (StatusCode::OK, Json(json!({ "ok": true, "merged": merged, "records": records }))).into_response()
-                }
-                Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err }))).into_response(),
-            }
-        }
     }
 }
 
@@ -955,7 +714,7 @@ async fn handle_timers_snooze(
 
 async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
     let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
-    let brain_rev = state.brain.read().await.rev.clone();
+    let profile_rev = state.profile.read().await.rev();
     let diag = state.diagnostics.read().await.clone();
     Json(json!({
         "ok": true,
@@ -963,7 +722,7 @@ async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
             "nodeId": state.config.node_id,
             "features": state.config.features,
             "engine": "mayphus",
-            "brainRev": brain_rev,
+            "profileRev": profile_rev,
             "listenAddr": state.config.listen_addr,
             "activeVoiceSessions": diag.active_voice_sessions,
         },
@@ -1061,27 +820,32 @@ async fn handle_bus_publish(
     let payload_str = req.payload.to_string();
     match state.store.publish_bus(&req.kind, sender, &payload_str) {
         Ok(id) => {
-            if req.kind == "phone_call" {
-                let active = match req.payload.get("value") {
+            let call_active = if req.kind == "phone_call" {
+                match req.payload.get("value") {
                     Some(Value::String(s)) => s.eq_ignore_ascii_case("active"),
                     Some(Value::Bool(b)) => *b,
                     _ => false,
-                };
-                state.diagnostics.write().await.phone_call_active = active;
+                }
             } else if let Some(pc) = req.payload.get("phone_call") {
-                let active = match pc {
+                match pc {
                     Value::String(s) => s.eq_ignore_ascii_case("active"),
                     Value::Bool(b) => *b,
                     _ => false,
-                };
-                state.diagnostics.write().await.phone_call_active = active;
+                }
+            } else {
+                false
+            };
+            if req.kind == "phone_call" || req.payload.get("phone_call").is_some() {
+                state.diagnostics.write().await.phone_call_active = call_active;
+                if call_active {
+                    let state_bg = state.clone();
+                    tokio::spawn(async move {
+                        let _ = state_bg
+                            .invoke_tool(None, "tv_control", &json!({ "action": "pause" }), None)
+                            .await;
+                    });
+                }
             }
-            let state_bg = state.clone();
-            let event_name = format!("bus:{}", req.kind);
-            let payload_val = req.payload.clone();
-            tokio::spawn(async move {
-                trigger_scm_hooks(&state_bg, &event_name, payload_val).await;
-            });
             (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response()
         }
         Err(err) => (
@@ -1173,11 +937,28 @@ async fn handle_tool_call(
         json!({})
     };
     if tool == "delegate" {
-        let res = crate::voice::execute_delegate_rpc(&state, &args).await;
-        return (StatusCode::OK, Json(res)).into_response();
+        let task = args.get("task").and_then(Value::as_str).unwrap_or("");
+        let res = crate::agent::run_agent_turn(&state, task).await;
+        let mut out = if res.ok {
+            json!({
+                "ok": true,
+                "summary": res.reply,
+                "steps": res.steps,
+            })
+        } else {
+            json!({
+                "ok": false,
+                "error": res.error.unwrap_or_else(|| "agent failed".into()),
+                "steps": res.steps,
+            })
+        };
+        if let Some(card) = res.a2ui_card {
+            out["a2uiCard"] = card;
+        }
+        return (StatusCode::OK, Json(out)).into_response();
     }
     if tool == "memory_write" {
-        if !state.brain.read().await.program.tool_allowed("memory_write") {
+        if !state.profile.read().await.tool_allowed("memory_write") {
             return (
                 StatusCode::OK,
                 Json(json!({ "ok": false, "error": "tool 'memory_write' is disabled by active policy" })),

@@ -3,9 +3,8 @@ use crate::config::{
     DEFAULT_DASHSCOPE_BASE_URL, DEFAULT_PIPELINE_ASR_MODEL, DEFAULT_PIPELINE_LLM_MODEL,
     DEFAULT_PIPELINE_TTS_MODEL, DEFAULT_PIPELINE_VOICE,
 };
-use crate::scm::{
-    build_voice_instructions_with_context, build_voice_tool_guidance, match_reflex, ScmProgram,
-    ScmReflex, Sexp,
+use crate::profile::{
+    build_voice_instructions_with_context, build_voice_tool_guidance, AgentProfile,
 };
 use crate::timers::TimerRecord;
 use crate::types::ThreadMessage;
@@ -276,10 +275,10 @@ pub fn parse_asr_response(body: &str) -> Result<String, String> {
         .to_string())
 }
 
-pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&'static str>) {
+pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, Vec<&'static str>) {
     let mut tools = Vec::new();
     let mut names = Vec::new();
-    if prog.tool_allowed("timer") {
+    if profile.tool_allowed("timer") {
         names.push("timer");
         tools.push(json!({
             "type": "function",
@@ -300,7 +299,7 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
             }
         }));
     }
-    if prog.tool_allowed("weather") {
+    if profile.tool_allowed("weather") {
         names.push("weather");
         tools.push(json!({
             "type": "function",
@@ -316,7 +315,7 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
             }
         }));
     }
-    if prog.tool_allowed("memory_write") {
+    if profile.tool_allowed("memory_write") {
         names.push("memory_write");
         tools.push(json!({
             "type": "function",
@@ -333,7 +332,7 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
             }
         }));
     }
-    if has_peer && prog.tool_allowed("tv_control") {
+    if has_peer && profile.tool_allowed("tv_control") {
         names.push("tv_control");
         tools.push(json!({
             "type": "function",
@@ -357,7 +356,7 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
             }
         }));
     }
-    if has_peer && prog.tool_allowed("tv_play") {
+    if has_peer && profile.tool_allowed("tv_play") {
         names.push("tv_play");
         tools.push(json!({
             "type": "function",
@@ -374,7 +373,7 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
             }
         }));
     }
-    if has_peer && prog.tool_allowed("delegate") {
+    if has_peer && profile.tool_allowed("delegate") {
         names.push("delegate");
         tools.push(json!({
             "type": "function",
@@ -392,66 +391,6 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
         }));
     }
     (Value::Array(tools), names)
-}
-
-/// Extract a direct `(peer-call "tool" (dict "k" "v" ...))` action from a `.scm` reflex body.
-pub fn extract_reflex_peer_call(reflex: &ScmReflex) -> Option<(String, Value)> {
-    fn walk(expr: &Sexp) -> Option<(String, Value)> {
-        let Sexp::List(items) = expr else {
-            return None;
-        };
-        if let Some(Sexp::Atom(head)) = items.first() {
-            if head == "peer-call" {
-                let tool = match items.get(1) {
-                    Some(Sexp::Str(s)) | Some(Sexp::Atom(s)) => s.clone(),
-                    _ => return None,
-                };
-                let mut map = serde_json::Map::new();
-                if let Some(Sexp::List(dict_items)) = items.get(2) {
-                    if matches!(dict_items.first(), Some(Sexp::Atom(d)) if d == "dict") {
-                        let mut i = 1;
-                        while i + 1 < dict_items.len() {
-                            let k = match &dict_items[i] {
-                                Sexp::Str(s) | Sexp::Atom(s) => s.clone(),
-                                _ => break,
-                            };
-                            let v = match &dict_items[i + 1] {
-                                Sexp::Str(s) => Value::String(s.clone()),
-                                Sexp::Atom(a) => {
-                                    if a == "true" {
-                                        Value::Bool(true)
-                                    } else if a == "false" {
-                                        Value::Bool(false)
-                                    } else if let Ok(n) = a.parse::<i64>() {
-                                        Value::Number(n.into())
-                                    } else {
-                                        Value::String(a.clone())
-                                    }
-                                }
-                                _ => Value::Null,
-                            };
-                            map.insert(k, v);
-                            i += 2;
-                        }
-                    }
-                }
-                return Some((tool, Value::Object(map)));
-            }
-        }
-        for sub in items {
-            if let Some(found) = walk(sub) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    for expr in &reflex.body {
-        if let Some(found) = walk(expr) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 /// Invoke a tool on a Mayphus hub peer via `POST {peer_url}/api/tools/call`.
@@ -1039,7 +978,7 @@ pub fn speak_text<T: HttpTransport, H: PipelineHost>(
 }
 
 pub fn build_standalone_system_prompt(
-    prog: &ScmProgram,
+    profile: &AgentProfile,
     node_id: &str,
     local_time: &str,
     memories: &[String],
@@ -1047,10 +986,9 @@ pub fn build_standalone_system_prompt(
     tool_names: &[&str],
 ) -> String {
     let mut sys = build_voice_instructions_with_context(
-        prog,
+        profile,
         memories,
         recent_messages,
-        "",
         node_id,
         local_time,
     );
@@ -1081,7 +1019,7 @@ pub fn card_from_tool_result(
 pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
     http: &mut T,
     cfg: &PipelineConfig,
-    prog: &ScmProgram,
+    profile: &AgentProfile,
     node_id: &str,
     local_time: &str,
     now_ms: i64,
@@ -1096,26 +1034,9 @@ pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
         return Ok(String::new());
     }
     let has_peer = !cfg.peer_url.trim().is_empty();
-    if let Some(reflex) = match_reflex(prog, user_text) {
-        host.on_log(&format!("reflex matched: {}", reflex.id));
-        if has_peer {
-            if let Some((tool, args)) = extract_reflex_peer_call(reflex) {
-                if prog.tool_allowed(&tool) {
-                    let res = host.exec_tool(&tool, &args);
-                    host.on_log(&format!(
-                        "reflex_exec {} ({tool}) -> {}",
-                        reflex.id,
-                        truncate_utf8(&res.to_string(), 160)
-                    ));
-                    return Ok(format!("reflex:{}", reflex.id));
-                }
-            }
-        }
-    }
-
-    let (tool_decls, tool_names) = standalone_tool_decls(prog, has_peer);
+    let (tool_decls, tool_names) = standalone_tool_decls(profile, has_peer);
     let sys_prompt =
-        build_standalone_system_prompt(prog, node_id, local_time, memories, &[], &tool_names);
+        build_standalone_system_prompt(profile, node_id, local_time, memories, &[], &tool_names);
 
     history.push(ChatMsg::user(user_text));
     trim_history(history, cfg.max_history);
@@ -1229,39 +1150,29 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
     use crate::a2ui::extract_card_summary;
-    use crate::scm::parse_program;
+    use crate::profile::ProfilePatch;
 
     #[test]
-    fn parses_real_life_and_builds_a2ui_summaries() {
-        let life = include_str!("../life.scm");
-        let old_man = include_str!("../../profiles/old-man.scm");
-        let prog = parse_program(&format!("{life}\n\n{old_man}"));
-        assert_eq!(prog.facts.get("language").map(String::as_str), Some("zh"));
-        let r_pause = match_reflex(&prog, "Pause the TV!").expect("tv-pause EN");
-        assert_eq!(
-            extract_reflex_peer_call(r_pause),
-            Some(("tv_control".into(), json!({ "action": "pause" })))
-        );
-        let r_vol = match_reflex(&prog, "电视声音大一点").expect("tv-volume-up ZH");
-        assert_eq!(
-            extract_reflex_peer_call(r_vol),
-            Some(("tv_control".into(), json!({ "action": "volume_up" })))
-        );
-        assert!(match_reflex(&prog, "暂停电视").is_some());
-        let (_decls, names_no_peer) = standalone_tool_decls(&prog, false);
+    fn parses_profile_and_builds_a2ui_summaries() {
+        let patch: ProfilePatch =
+            serde_json::from_str(include_str!("../../profiles/old-man.json")).expect("old-man");
+        let mut elder = AgentProfile::default();
+        elder.apply_patch(&patch);
+        assert_eq!(elder.language, "zh");
+        let (_decls, names_no_peer) = standalone_tool_decls(&elder, false);
         assert!(names_no_peer.contains(&"weather"));
         assert!(names_no_peer.contains(&"timer"));
         assert!(!names_no_peer.contains(&"memory_write"));
         assert!(!names_no_peer.contains(&"tv_control"));
         assert!(!names_no_peer.contains(&"tv_play"));
 
-        let (_decls_p, names_peer) = standalone_tool_decls(&prog, true);
+        let (_decls_p, names_peer) = standalone_tool_decls(&elder, true);
         assert!(names_peer.contains(&"tv_control"));
         assert!(names_peer.contains(&"tv_play"));
         assert!(!names_peer.contains(&"delegate"));
 
-        let default_prog = parse_program(life);
-        let (_decls_d, names_default_peer) = standalone_tool_decls(&default_prog, true);
+        let default_profile = AgentProfile::default();
+        let (_decls_d, names_default_peer) = standalone_tool_decls(&default_profile, true);
         assert!(names_default_peer.contains(&"delegate"));
 
         struct MockHttp;

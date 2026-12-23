@@ -40,8 +40,6 @@ pub struct NodeConfig {
     pub playback_speed: f32,
     pub volume: u8,
     pub admin_token: String,
-    pub allow_eval_shell: bool,
-    pub self_evolve: bool,
 }
 
 impl NodeConfig {
@@ -116,7 +114,7 @@ impl NodeConfig {
             .unwrap_or_else(|_| "0.0.0.0:9123".into());
 
         let features = std::env::var("MAYPHUS_FEATURES")
-            .unwrap_or_else(|_| "voice,rules,memory,mesh".into())
+            .unwrap_or_else(|_| "voice,memory,mesh".into())
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -150,24 +148,6 @@ impl NodeConfig {
             .or_else(|_| std::env::var("MAYPHUS_VOICE"))
             .unwrap_or_else(|_| DEFAULT_GEMINI_VOICE.into());
 
-        let allow_eval_shell = matches!(
-            std::env::var("MAYPHUS_ALLOW_EVAL_SHELL")
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        );
-
-        let self_evolve = !matches!(
-            std::env::var("MAYPHUS_SELF_EVOLVE")
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase()
-                .as_str(),
-            "0" | "false" | "no"
-        );
-
         Self {
             node_id,
             listen_addr,
@@ -195,8 +175,6 @@ impl NodeConfig {
             playback_speed,
             volume,
             admin_token,
-            allow_eval_shell,
-            self_evolve,
         }
     }
 

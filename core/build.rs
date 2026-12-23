@@ -26,16 +26,16 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out_file = out_dir.join("build_profile.scm");
+    let out_file = out_dir.join("build_profile.json");
 
-    let profile_scm = if profile == "default" {
-        String::new()
+    let profile_json = if profile == "default" {
+        "{}".to_string()
     } else {
         let profile_path = manifest_dir
             .parent()
             .unwrap()
             .join("profiles")
-            .join(format!("{profile}.scm"));
+            .join(format!("{profile}.json"));
         println!("cargo:rerun-if-changed={}", profile_path.display());
         fs::read_to_string(&profile_path).unwrap_or_else(|err| {
             panic!(
@@ -46,5 +46,5 @@ fn main() {
     };
 
     println!("cargo:rustc-env=MAYPHUS_BUILD_PROFILE={profile}");
-    fs::write(&out_file, profile_scm).expect("failed to write build_profile.scm");
+    fs::write(&out_file, profile_json).expect("failed to write build_profile.json");
 }

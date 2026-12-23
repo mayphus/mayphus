@@ -5,14 +5,13 @@ use super::session::{
 };
 use super::tools::{build_tool_card, execute_live_tool};
 use super::VoiceSessionGuard;
-use crate::node::{scm_ctx, spawn_display_forward, AppState};
+use crate::node::{spawn_display_forward, AppState};
 use crate::pipeline::{
     build_asr_request, build_llm_request, build_tts_request, encode_wav_16k_mono,
     openai_tools_from_decls, parse_asr_response, parse_llm_sse_data, parse_tts_sse_data,
     split_tts_chunks, ChatMsg, LlmStreamEvent, PipelineConfig, SseLineDecoder,
     ToolCallAccumulator, VadState, VadTracker, FRAME_SAMPLES_20MS, MAX_UTTERANCE_SAMPLES,
 };
-use crate::scm::{eval_scm_block_with_prog, match_reflex};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -63,7 +62,7 @@ pub(super) async fn run_pipeline_ws_loop(
         return;
     }
 
-    let (prog, instructions, scm_tools, tool_decls, tool_owners, active_mode, effective_speed) =
+    let (instructions, tool_decls, tool_owners, active_mode, effective_speed) =
         build_initial_voice_context(&state, has_camera).await;
     let openai_tools = openai_tools_from_decls(&tool_decls);
 
@@ -183,23 +182,6 @@ pub(super) async fn run_pipeline_ws_loop(
                     .await;
 
                 let mut turn_tools = Vec::new();
-                let mut has_reflex = false;
-                if let Some(reflex) = match_reflex(&prog, &user_text) {
-                    has_reflex = true;
-                    let rid = reflex.id.clone();
-                    let body = reflex.body.clone();
-                    let prog_bg = prog.clone();
-                    let st_bg = state.clone();
-                    let _ = c_tx
-                        .send(Message::Text(
-                            json!({ "type": "reflex", "id": rid }).to_string().into(),
-                        ))
-                        .await;
-                    tokio::spawn(async move {
-                        let ctx = scm_ctx(&st_bg, st_bg.config.allow_eval_shell);
-                        let _ = eval_scm_block_with_prog(&prog_bg, &body, &[], &ctx).await;
-                    });
-                }
 
                 history.push(ChatMsg::user(&user_text));
                 if history.len() > cfg.max_history {
@@ -240,8 +222,7 @@ pub(super) async fn run_pipeline_ws_loop(
                     for tc in tcs {
                         let args: Value =
                             serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                        let res = execute_live_tool(&state, &scm_tools, &tool_owners, &tc.name, &args)
-                            .await;
+                        let res = execute_live_tool(&state, &tool_owners, &tc.name, &args).await;
                         let ok = res.get("ok").and_then(Value::as_bool) == Some(true);
                         turn_tools.push(json!({ "name": tc.name, "ok": ok }));
                         if ok {
@@ -282,7 +263,7 @@ pub(super) async fn run_pipeline_ws_loop(
                 session_turns.push(SessionTurn {
                     user: user_text,
                     assistant: reply_clean,
-                    control_only: is_control_only_turn(&turn_tools, has_reflex),
+                    control_only: is_control_only_turn(&turn_tools),
                 });
             }
             Message::Close(_) => break,

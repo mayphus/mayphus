@@ -1,6 +1,6 @@
 use crate::cli::{
-    extract_url_flags as extract_url_flags_with_usage, format_age, now_ms, short_rev,
-    split_json_and_terms, truncate_chars, CliClient,
+    extract_url_flags as extract_url_flags_with_usage, format_age, now_ms, split_json_and_terms,
+    CliClient,
 };
 #[cfg(feature = "eval-memory")]
 use crate::cli::{default_data_dir, env_or_fallback, load_node_env_fallbacks};
@@ -17,11 +17,9 @@ Usage:
   mayphus memory forget <query...> [--json] [--url URL]
   mayphus memory consolidate [--apply] [--json] [--url URL]";
 
-const RSI_USAGE: &str = "\
+const ASK_USAGE: &str = "\
 Usage:
-  mayphus rsi [status] [--json] [--url URL] [URL]
-  mayphus rsi reflect [--json] [--url URL] [URL]
-  mayphus rsi rollback [--json] [--url URL] [URL]";
+  mayphus ask [--json] [--url URL] <task...>";
 
 const TIMERS_USAGE: &str = "\
 Usage:
@@ -500,237 +498,29 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RsiCmd {
-    Status {
-        url: Option<String>,
-        json_mode: bool,
-    },
-    Reflect {
-        url: Option<String>,
-        json_mode: bool,
-    },
-    Rollback {
-        url: Option<String>,
-        json_mode: bool,
-    },
+fn parse_ask_args(args: &[String]) -> Result<(String, Option<String>, bool), String> {
+    let (rest, url) = extract_url_flags_with_usage(args, ASK_USAGE)?;
+    let (terms, json_mode) = split_json_and_terms(&rest, ASK_USAGE)?;
+    let task = terms.join(" ").trim().to_string();
+    if task.is_empty() {
+        return Err(format!("missing task\n{ASK_USAGE}"));
+    }
+    Ok((task, url, json_mode))
 }
 
-fn parse_rsi_args(args: &[String]) -> Result<RsiCmd, String> {
-    let (rest, mut url) = extract_url_flags_with_usage(args, RSI_USAGE)?;
-    let Some(first) = rest.first().map(String::as_str) else {
-        return Ok(RsiCmd::Status {
-            url,
-            json_mode: false,
-        });
-    };
-
-    let parse_tail = |slice: &[String], url: &mut Option<String>| -> Result<bool, String> {
-        let mut json_mode = false;
-        for arg in slice {
-            if arg == "--json" {
-                json_mode = true;
-            } else if arg.starts_with('-') {
-                return Err(format!("unknown flag: {arg}\n{RSI_USAGE}"));
-            } else if url.is_none() {
-                *url = Some(arg.clone());
-            } else {
-                return Err(format!("unexpected argument: {arg}\n{RSI_USAGE}"));
-            }
-        }
-        Ok(json_mode)
-    };
-
-    match first {
-        "status" => {
-            let json_mode = parse_tail(&rest[1..], &mut url)?;
-            Ok(RsiCmd::Status { url, json_mode })
-        }
-        "reflect" => {
-            let json_mode = parse_tail(&rest[1..], &mut url)?;
-            Ok(RsiCmd::Reflect { url, json_mode })
-        }
-        "rollback" => {
-            let json_mode = parse_tail(&rest[1..], &mut url)?;
-            Ok(RsiCmd::Rollback { url, json_mode })
-        }
-        _ => {
-            let json_mode = parse_tail(&rest, &mut url)?;
-            Ok(RsiCmd::Status { url, json_mode })
-        }
-    }
-}
-
-pub fn format_rsi_status(status: &Value, base_url: &str) -> String {
-    let mut out = String::new();
-    let rev = status
-        .get("brainRev")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let self_evolve = status
-        .get("selfEvolve")
-        .and_then(|v| v.as_bool())
-        .map(|b| if b { "on" } else { "off" })
-        .unwrap_or("-");
-    let eps_24h = status
-        .get("episodes24h")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let fric_24h = status
-        .get("avgFriction24h")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-
-    out.push_str(&format!("Mayphus RSI ({base_url})\n"));
-    out.push_str(&format!(
-        "  brain: {}   self_evolve: {self_evolve}   episodes(24h): {eps_24h} (avg friction {fric_24h:.2})\n",
-        if rev.is_empty() { "-" } else { short_rev(rev) }
-    ));
-
-    if let Some(rs) = status.get("revStats").filter(|v| v.is_object()) {
-        let ep_n = rs.get("episodes").and_then(|v| v.as_u64()).unwrap_or(0);
-        let avg_f = rs.get("avgFriction").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let err_r = rs.get("toolErrorRate").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let int_r = rs
-            .get("interruptionRate")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        out.push_str(&format!(
-            "  rev stats: episodes={ep_n}  avg_friction={avg_f:.2}  tool_err={:.0}%  interrupt={:.0}%\n",
-            err_r * 100.0,
-            int_r * 100.0
-        ));
-    }
-
-    if let Some(p) = status.get("policy").filter(|v| v.is_object()) {
-        let ws = p.get("windowStartHour").and_then(|v| v.as_u64()).unwrap_or(2);
-        let we = p.get("windowEndHour").and_then(|v| v.as_u64()).unwrap_or(5);
-        let min_ep = p.get("minEpisodes").and_then(|v| v.as_u64()).unwrap_or(5);
-        let max_day = p
-            .get("maxProposalsPerDay")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2);
-        let rb = p
-            .get("rollbackErrorDelta")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.15);
-        out.push_str(&format!(
-            "  policy: window={ws:02}:00-{we:02}:00  min_episodes={min_ep}  max_per_day={max_day}  rollback_delta={rb:.2}\n"
-        ));
-    }
-
-    out.push_str("\nRecent Friction Episodes (48h):\n");
-    let friction_eps = status
-        .get("frictionEpisodes")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if friction_eps.is_empty() {
-        out.push_str("  (none)\n");
+pub async fn run_ask_cli(args: &[String]) -> Result<(), String> {
+    let (task, url, json_mode) = parse_ask_args(args)?;
+    let cli = CliClient::resolve(url.as_deref(), 35)?;
+    let payload = json!({ "task": task });
+    let body = cli.post_json("/api/agent", Some(&payload)).await?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+    } else if let Some(reply) = body.get("reply").and_then(Value::as_str) {
+        println!("{reply}");
+    } else if let Some(err) = body.get("error").and_then(Value::as_str) {
+        return Err(err.to_string());
     } else {
-        for ep in &friction_eps {
-            let fr = ep.get("frictionScore").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let nid = ep.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-            let errs = ep.get("toolErrors").and_then(|v| v.as_u64()).unwrap_or(0);
-            let intr = ep.get("interrupted").and_then(|v| v.as_bool()).unwrap_or(false);
-            let lat = ep.get("latencyMs").and_then(|v| v.as_u64()).unwrap_or(0);
-            let user_text = ep.get("userText").and_then(|v| v.as_str()).unwrap_or("");
-            out.push_str(&format!(
-                "  [friction={fr:.2}] node={nid} errs={errs} int={intr} {lat}ms | \"{}\"\n",
-                truncate_chars(user_text, 64)
-            ));
-        }
-    }
-
-    out.push_str("\nEvolution Archive:\n");
-    let evolutions = status
-        .get("evolutions")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if evolutions.is_empty() {
-        out.push_str("  (none)\n");
-    } else {
-        for evo in &evolutions {
-            let id = evo.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let st = evo.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            let layer = evo.get("layer").and_then(|v| v.as_str()).unwrap_or("?");
-            let bf = evo
-                .get("baselineFriction")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let pf = evo
-                .get("postFriction")
-                .and_then(|v| v.as_f64())
-                .map(|v| format!("{v:.2}"))
-                .unwrap_or_else(|| "?".into());
-            let first_line = evo
-                .get("proposal")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                .unwrap_or("")
-                .trim();
-            out.push_str(&format!(
-                "  #{id} [{st}] {layer} friction {bf:.2}->{pf} | {}\n",
-                truncate_chars(first_line, 64)
-            ));
-        }
-    }
-
-    out
-}
-
-pub async fn run_rsi_cli(args: &[String]) -> Result<(), String> {
-    let cmd = parse_rsi_args(args)?;
-    match cmd {
-        RsiCmd::Status { url, json_mode } => {
-            let cli = CliClient::resolve(url.as_deref(), 5)?;
-            let body = cli.get_json("/api/rsi/status").await?;
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
-            } else {
-                print!("{}", format_rsi_status(&body, &cli.base_url));
-            }
-        }
-        RsiCmd::Reflect { url, json_mode } => {
-            let cli = CliClient::resolve(url.as_deref(), 35)?;
-            let body = cli.post_json("/api/rsi/reflect", None).await?;
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
-            } else {
-                let st = body.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
-                let mut line = format!("RSI reflect: {st}");
-                if let Some(id) = body.get("evolutionId").and_then(|v| v.as_i64()) {
-                    line.push_str(&format!(" (evolution #{id})"));
-                }
-                if let Some(rev) = body.get("rev").and_then(|v| v.as_str()) {
-                    line.push_str(&format!(" rev={}", short_rev(rev)));
-                }
-                println!("{line}");
-                if let Some(fails) = body.pointer("/eval/failures").and_then(|v| v.as_array()) {
-                    for f in fails {
-                        if let Some(msg) = f.as_str() {
-                            println!("  - {msg}");
-                        }
-                    }
-                }
-            }
-        }
-        RsiCmd::Rollback { url, json_mode } => {
-            let cli = CliClient::resolve(url.as_deref(), 10)?;
-            let body = cli.post_json("/api/rsi/rollback", None).await?;
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
-            } else {
-                let id = body.get("evolutionId").and_then(|v| v.as_i64()).unwrap_or(0);
-                let restored = body
-                    .get("restoredRev")
-                    .and_then(|v| v.as_str())
-                    .map(short_rev)
-                    .unwrap_or("-");
-                println!("Rolled back evolution #{id} -> restored rev {restored}");
-            }
-        }
+        println!("{body}");
     }
     Ok(())
 }
@@ -1101,89 +891,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_rsi_cli_args() {
+    fn parses_ask_cli_args() {
         assert_eq!(
-            parse_rsi_args(&s(&[])).unwrap(),
-            RsiCmd::Status {
-                url: None,
-                json_mode: false,
-            }
+            parse_ask_args(&s(&["what", "is", "the", "weather"])).unwrap(),
+            ("what is the weather".into(), None, false)
         );
         assert_eq!(
-            parse_rsi_args(&s(&["status", "--json", "http://pb62:9123"])).unwrap(),
-            RsiCmd::Status {
-                url: Some("http://pb62:9123".into()),
-                json_mode: true,
-            }
+            parse_ask_args(&s(&["--json", "--url", "http://pb62:9123", "list", "memories"])).unwrap(),
+            ("list memories".into(), Some("http://pb62:9123".into()), true)
         );
-        assert_eq!(
-            parse_rsi_args(&s(&["reflect", "--url=http://pb62:9123", "--json"])).unwrap(),
-            RsiCmd::Reflect {
-                url: Some("http://pb62:9123".into()),
-                json_mode: true,
-            }
-        );
-        assert_eq!(
-            parse_rsi_args(&s(&["rollback", "--url", "http://pb62:9123"])).unwrap(),
-            RsiCmd::Rollback {
-                url: Some("http://pb62:9123".into()),
-                json_mode: false,
-            }
-        );
-        assert!(parse_rsi_args(&s(&["--bogus"])).is_err());
-        assert!(parse_rsi_args(&s(&["reflect", "a", "b"])).is_err());
-    }
-
-    #[test]
-    fn formats_rsi_status_with_friction_and_evolutions() {
-        let status = json!({
-            "brainRev": "abcdef1234567890",
-            "selfEvolve": true,
-            "episodes24h": 12,
-            "avgFriction24h": 0.25,
-            "revStats": {
-                "brainRev": "abcdef1234567890",
-                "episodes": 8,
-                "avgFriction": 0.22,
-                "toolErrorRate": 0.125,
-                "interruptionRate": 0.25
-            },
-            "policy": {
-                "windowStartHour": 2,
-                "windowEndHour": 5,
-                "minEpisodes": 5,
-                "maxProposalsPerDay": 2,
-                "rollbackErrorDelta": 0.15
-            },
-            "frictionEpisodes": [
-                {
-                    "frictionScore": 0.65,
-                    "nodeId": "echo-dot",
-                    "toolErrors": 1,
-                    "interrupted": true,
-                    "latencyMs": 3200,
-                    "userText": "把客厅灯调暗一点"
-                }
-            ],
-            "evolutions": [
-                {
-                    "id": 4,
-                    "status": "applied",
-                    "layer": "auto_apply",
-                    "baselineFriction": 0.30,
-                    "postFriction": 0.18,
-                    "proposal": "(prompt voice \"Reply in one concise sentence.\")\n(fact x 1)"
-                }
-            ]
-        });
-
-        let rendered = format_rsi_status(&status, "http://pb62:9123");
-        assert!(rendered.contains("Mayphus RSI (http://pb62:9123)"));
-        assert!(rendered.contains("brain: abcdef12   self_evolve: on   episodes(24h): 12 (avg friction 0.25)"));
-        assert!(rendered.contains("rev stats: episodes=8  avg_friction=0.22  tool_err=12%  interrupt=25%")
-            || rendered.contains("rev stats: episodes=8  avg_friction=0.22  tool_err=13%  interrupt=25%"));
-        assert!(rendered.contains("policy: window=02:00-05:00  min_episodes=5  max_per_day=2  rollback_delta=0.15"));
-        assert!(rendered.contains("[friction=0.65] node=echo-dot errs=1 int=true 3200ms | \"把客厅灯调暗一点\""));
-        assert!(rendered.contains("#4 [applied] auto_apply friction 0.30->0.18 | (prompt voice \"Reply in one concise sentence.\")"));
+        assert!(parse_ask_args(&s(&[])).is_err());
     }
 }

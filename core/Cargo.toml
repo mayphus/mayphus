@@ -15,7 +15,6 @@ server = [
   "dep:tokio-tungstenite",
   "dep:tracing",
 ]
-jobs = ["server"]
 
 [dependencies]
 axum = { workspace = true, optional = true }

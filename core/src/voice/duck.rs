@@ -22,13 +22,6 @@ pub fn should_suppress_tv_duck_restore_tool(name: &str, args: &Value) -> bool {
     }
 }
 
-pub fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
-    matches!(
-        id,
-        "tv-stop" | "tv-pause" | "tv-resume" | "tv-play-pause" | "tv-next"
-    )
-}
-
 pub fn should_suppress_tv_duck_restore_delegate_result(res: &Value) -> bool {
     let Some(steps) = res.get("steps").and_then(|v| v.as_array()) else {
         return false;

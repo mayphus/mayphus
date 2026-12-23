@@ -963,27 +963,6 @@ pub async fn ask_gemini_text(
     call_text_llm(client, llm, prompt, 20).await
 }
 
-pub fn extract_scm_evolution(raw_reply: &str) -> Option<String> {
-    let trimmed = raw_reply.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NO_CHANGE") {
-        return None;
-    }
-    let stripped = if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
-        after_lang
-            .trim_end()
-            .strip_suffix("```")
-            .unwrap_or(after_lang)
-            .trim()
-    } else {
-        trimmed
-    };
-    if stripped.is_empty() || stripped.eq_ignore_ascii_case("NO_CHANGE") {
-        return None;
-    }
-    Some(stripped.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,21 +1007,6 @@ mod tests {
             false,
         );
         assert_eq!(resumed["setup"]["sessionResumption"]["handle"], "tok-123");
-    }
-
-    #[test]
-    fn extracts_scm_evolution_candidates_safely() {
-        assert_eq!(extract_scm_evolution("NO_CHANGE"), None);
-        assert_eq!(extract_scm_evolution("   "), None);
-        assert_eq!(extract_scm_evolution("```scheme\nNO_CHANGE\n```"), None);
-        assert_eq!(
-            extract_scm_evolution("```scheme\n(rule concise \"Keep replies brief\")\n```").as_deref(),
-            Some("(rule concise \"Keep replies brief\")")
-        );
-        assert_eq!(
-            extract_scm_evolution("(prompt voice \"Be warm\")").as_deref(),
-            Some("(prompt voice \"Be warm\")")
-        );
     }
 
     #[test]

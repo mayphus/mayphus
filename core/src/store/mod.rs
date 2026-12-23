@@ -1,6 +1,5 @@
 mod memory;
 mod messages;
-mod rsi;
 mod timers;
 
 pub use memory::{
@@ -8,10 +7,6 @@ pub use memory::{
     MEMORY_PRUNE_MIN_SCORE, MEMORY_VOICE_MIN_SCORE,
 };
 pub use messages::{MessageSyncRecord, ThreadMessage};
-pub use rsi::{
-    compute_friction_score, EpisodeInput, EpisodeRecord, EvolutionRecord, NewEvolutionRecord,
-    RevStats,
-};
 pub use timers::TimerRecord;
 
 pub(crate) use crate::node::now_unix_ms as now_ms;
@@ -270,17 +265,6 @@ impl NodeStore {
     }
 
 
-    pub fn prune_old_episodes(&self, keep_last: usize) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
-                params![keep_last as i64],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(deleted)
-    }
-
     pub fn prune_old_bus_frames(&self, keep_last: usize) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let deleted = conn
@@ -303,9 +287,8 @@ impl NodeStore {
     pub fn maintenance(
         &self,
         keep_messages: usize,
-        keep_episodes: usize,
         keep_bus_frames: usize,
-    ) -> Result<(usize, usize, usize), String> {
+    ) -> Result<(usize, usize), String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         ensure_fts_healthy(&conn, "messages_fts");
         let pruned_msgs = match conn.execute(
@@ -322,12 +305,6 @@ impl NodeStore {
                 .map_err(|e| e.to_string())?
             }
         };
-        let pruned_eps = conn
-            .execute(
-                "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY created_at_ms DESC, id DESC LIMIT ?1)",
-                params![keep_episodes as i64],
-            )
-            .map_err(|e| e.to_string())?;
         let pruned_bus = conn
             .execute(
                 "DELETE FROM bus_frames WHERE id NOT IN (SELECT id FROM bus_frames ORDER BY id DESC LIMIT ?1)",
@@ -336,7 +313,7 @@ impl NodeStore {
             .map_err(|e| e.to_string())?;
         let _ = prune_decayed_memories_conn(&conn);
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
-        Ok((pruned_msgs, pruned_eps, pruned_bus))
+        Ok((pruned_msgs, pruned_bus))
     }
 }
 
@@ -527,70 +504,11 @@ mod tests {
             1
         );
 
-        // Friction scoring, episodes, rev stats, and evolution_archive lifecycle.
-        assert!((compute_friction_score(0, false, 1200, "hello") - 0.0).abs() < 1e-6);
-        assert!(compute_friction_score(1, true, 6000, "no, wrong light") >= 0.99);
-        store
-            .record_episode(&EpisodeInput {
-                brain_rev: "revA".into(),
-                node_id: "pb62".into(),
-                user_text: "turn on lamp".into(),
-                assistant_text: "ok".into(),
-                tools_json: "[]".into(),
-                tool_errors: 0,
-                reflex_id: None,
-                interrupted: false,
-                latency_ms: 900,
-                friction_score: 0.0,
-            })
-            .expect("ep1");
-        store
-            .record_episode(&EpisodeInput {
-                brain_rev: "revA".into(),
-                node_id: "pb62".into(),
-                user_text: "wrong, turn off desk lamp".into(),
-                assistant_text: "sorry".into(),
-                tools_json: "[{\"name\":\"ha_service\",\"ok\":false}]".into(),
-                tool_errors: 1,
-                reflex_id: None,
-                interrupted: true,
-                latency_ms: 6000,
-                friction_score: 0.9,
-            })
-            .expect("ep2");
-        let stats = store.brain_rev_stats("revA").expect("rev stats");
-        assert_eq!(stats.episodes, 2);
-        assert!((stats.avg_friction - 0.45).abs() < 1e-6);
-        assert_eq!(store.list_friction_episodes(0, 0.5, 10).unwrap().len(), 1);
-        assert_eq!(store.prune_old_episodes(1).unwrap(), 1);
-        assert_eq!(store.list_episodes(0, 10).unwrap().len(), 1);
-
-        let evo_id = store
-            .record_evolution(&NewEvolutionRecord {
-                parent_rev: "rev0".into(),
-                candidate_rev: "revA".into(),
-                layer: "auto_apply".into(),
-                trigger_summary: "test".into(),
-                proposal: "(fact x 1)".into(),
-                snapshot_before: "".into(),
-                eval_passed: true,
-                eval_report: "{}".into(),
-                status: "applied".into(),
-                baseline_friction: 0.2,
-            })
-            .expect("record evo");
-        assert_eq!(store.latest_applied_evolution().unwrap().unwrap().id, evo_id);
-        assert_eq!(store.count_evolutions_since(0).unwrap(), 1);
-        store
-            .update_evolution_status(evo_id, "rolled_back", Some(0.6))
-            .expect("rollback status");
-        assert!(store.latest_applied_evolution().unwrap().is_none());
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn merges_messages_episodes_and_runs_maintenance() {
+    fn merges_messages_and_runs_maintenance() {
         let dir = std::env::temp_dir().join(format!("mayphus-sync-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = NodeStore::open(&dir).expect("open store");
@@ -625,37 +543,12 @@ mod tests {
         assert!(recs.iter().all(|r| !r.sync_key.is_empty()));
         assert_eq!(store.merge_messages(&recs).unwrap(), 0);
 
-        // Edge episode rollup preserves remote node_id and deduplicates idempotently.
-        let ep = EpisodeRecord {
-            id: 99,
-            sync_key: String::new(),
-            brain_rev: "revE".into(),
-            node_id: "echo-dot".into(),
-            user_text: "what's the weather".into(),
-            assistant_text: "clear".into(),
-            tools_json: "[{\"name\":\"weather\",\"ok\":false}]".into(),
-            tool_errors: 1,
-            reflex_id: None,
-            interrupted: true,
-            latency_ms: 4200,
-            friction_score: 0.7,
-            created_at_ms: base_ts + 3_000,
-        };
-        assert_eq!(store.merge_episodes(std::slice::from_ref(&ep)).unwrap(), 1);
-        assert_eq!(store.merge_episodes(std::slice::from_ref(&ep)).unwrap(), 0);
-        let friction = store.list_friction_episodes(0, 0.5, 10).unwrap();
-        assert_eq!(friction.len(), 1);
-        assert_eq!(friction[0].node_id, "echo-dot");
-        let (ep_cnt, _) = store.recent_episode_summary(0).unwrap();
-        assert_eq!(ep_cnt, 1);
-
-        // Maintenance prunes messages, episodes, and bus_frames and truncates WAL.
+        // Maintenance prunes messages and bus_frames and truncates WAL.
         for i in 0..5 {
             store.publish_bus("sense", "echo-dot", &format!("{{\"i\":{i}}}")).unwrap();
         }
-        let (pm, pe, pb) = store.maintenance(2, 1, 2).unwrap();
+        let (pm, pb) = store.maintenance(2, 2).unwrap();
         assert_eq!(pm, 1);
-        assert_eq!(pe, 0);
         assert_eq!(pb, 3);
         assert_eq!(store.tail_bus(10).unwrap().len(), 2);
         let _ = store.checkpoint_wal().unwrap();
@@ -674,7 +567,7 @@ mod tests {
                 )
                 .is_err());
         }
-        assert!(store.maintenance(1, 1, 2).is_ok());
+        assert!(store.maintenance(1, 2).is_ok());
         {
             let conn = store.conn.lock().unwrap();
             assert!(conn

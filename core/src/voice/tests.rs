@@ -1,6 +1,6 @@
 use super::*;
 use crate::mcp::normalize_tool_schema;
-use crate::scm::save_mayphus_scm;
+use crate::profile::{save_profile_patch, ProfilePatch};
 
 #[test]
 fn builds_weather_card_from_wrapped_tool_result() {
@@ -74,43 +74,6 @@ fn bounded_pcm_buffer_drops_oldest_and_caps_size() {
     assert_eq!(buf[0], (6u8..16).collect::<Vec<_>>());
 }
 
-#[cfg(feature = "jobs")]
-#[test]
-fn appends_pending_decisions_context_safely() {
-    let mut base = "Base instructions".to_string();
-    append_pending_decisions_context(&mut base, &[]);
-    assert_eq!(base, "Base instructions");
-
-    let long_cn = "拟议规则：".to_string() + &"夜".repeat(200);
-    let decisions = vec![
-        crate::jobs::DecisionRecord {
-            id: 7,
-            job_id: 42,
-            question: format!("\n  {long_cn}\n(rule test (at sunrise))"),
-            status: "pending".into(),
-            answer: None,
-            created_at_ms: 0,
-            resolved_at_ms: None,
-        },
-        crate::jobs::DecisionRecord {
-            id: 8,
-            job_id: 43,
-            question: "Approve new reflex?".into(),
-            status: "pending".into(),
-            answer: None,
-            created_at_ms: 0,
-            resolved_at_ms: None,
-        },
-    ];
-    append_pending_decisions_context(&mut base, &decisions);
-    assert!(base.contains("## Pending Human Decisions (2)"));
-    assert!(base.contains("- Decision #7 (job #42): 拟议规则："));
-    assert!(base.contains("..."));
-    assert!(base.contains("- Decision #8 (job #43): Approve new reflex?"));
-    assert!(base.contains("mayphus decisions"));
-    assert!(base.contains("decision_resolve"));
-}
-
 #[test]
 fn suppresses_media_duck_restore_on_user_playback_actions() {
     assert!(should_suppress_tv_duck_restore_tool("tv_play", &json!({})));
@@ -124,12 +87,6 @@ fn suppresses_media_duck_restore_on_user_playback_actions() {
     assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "status" })));
     assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "volume_up" })));
     assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
-
-    for rid in ["tv-stop", "tv-pause", "tv-resume", "tv-play-pause", "tv-next"] {
-        assert!(should_suppress_tv_duck_restore_reflex(rid), "rid={rid}");
-    }
-    assert!(!should_suppress_tv_duck_restore_reflex("tv-volume-up"));
-    assert!(!should_suppress_tv_duck_restore_reflex("tv-mute"));
 
     assert!(should_suppress_tv_duck_restore_delegate_result(&json!({
         "steps": [{ "tool": "tv_control", "ok": true }]
@@ -160,16 +117,21 @@ async fn execute_live_tool_rejects_disallowed_policy_tools() {
     let dir = std::env::temp_dir().join(format!("mayphus-voice-policy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
-    save_mayphus_scm(&dir, "(tools-deny scm_read)").expect("save scm");
+    save_profile_patch(
+        &dir,
+        &ProfilePatch {
+            tools_deny: Some(vec!["weather".into()]),
+            ..Default::default()
+        },
+    )
+    .expect("save profile");
     let mut cfg = crate::config::NodeConfig::from_env();
     cfg.data_dir = dir.clone();
     let state = AppState {
         config: cfg,
         store,
-        #[cfg(feature = "jobs")]
-        jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-        brain: Arc::new(tokio::sync::RwLock::new(
-            crate::scm::CompiledBrain::load(&dir),
+        profile: Arc::new(tokio::sync::RwLock::new(
+            crate::profile::load_profile(&dir),
         )),
         http: reqwest::Client::new(),
         peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -182,13 +144,13 @@ async fn execute_live_tool_rejects_disallowed_policy_tools() {
         tool_executor: None,
         display_tx: tokio::sync::broadcast::channel(16).0,
     };
-    let res = execute_live_tool(&state, &[], &HashMap::new(), "scm_read", &json!({})).await;
+    let res = execute_live_tool(&state, &HashMap::new(), "weather", &json!({})).await;
     assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
     assert!(res
         .get("error")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .contains("disabled by active policy"));
+        .contains("blocked by active profile policy"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -212,10 +174,8 @@ async fn default_voice_toolset_stays_lean() {
     let state = AppState {
         config: cfg,
         store,
-        #[cfg(feature = "jobs")]
-        jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-        brain: Arc::new(tokio::sync::RwLock::new(
-            crate::scm::CompiledBrain::load(&dir),
+        profile: Arc::new(tokio::sync::RwLock::new(
+            crate::profile::load_profile(&dir),
         )),
         http: reqwest::Client::new(),
         peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -253,18 +213,12 @@ async fn default_voice_toolset_stays_lean() {
             ]
         }),
     );
-    let scm_tools = state.brain.read().await.program.tools.clone();
-    let (decls, tool_owners) = build_live_tools(&state, &scm_tools, false).await;
+    let (decls, tool_owners) = build_live_tools(&state, false).await;
     let names: Vec<&str> = decls
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
         .collect();
-    #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
-    let mut max_tools = 10usize;
-    #[cfg(feature = "jobs")]
-    {
-        max_tools += 3;
-    }
+    let max_tools = 10usize;
     assert!(
         names.len() <= max_tools,
         "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
@@ -317,10 +271,8 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
     let state = AppState {
         config: cfg,
         store,
-        #[cfg(feature = "jobs")]
-        jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-        brain: Arc::new(tokio::sync::RwLock::new(
-            crate::scm::CompiledBrain::load(&dir),
+        profile: Arc::new(tokio::sync::RwLock::new(
+            crate::profile::load_profile(&dir),
         )),
         http: reqwest::Client::new(),
         peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -333,8 +285,7 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
         tool_executor: None,
         display_tx: tokio::sync::broadcast::channel(16).0,
     };
-    let scm_tools = state.brain.read().await.program.tools.clone();
-    let (decls, _) = build_live_tools(&state, &scm_tools, false).await;
+    let (decls, _) = build_live_tools(&state, false).await;
     let mcp_names: Vec<&str> = decls
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -346,15 +297,10 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
 }
 
 #[test]
-fn voice_helpers_dedup_reflex_filter_noise_and_gate_synthesis() {
-    assert!(should_dedup_reflex_tool(Some("tv-pause"), "tv_control", &json!({ "action": "pause" })));
-    assert!(!should_dedup_reflex_tool(Some("tv-pause"), "tv_control", &json!({ "action": "resume" })));
-    assert!(!should_dedup_reflex_tool(None, "tv_control", &json!({ "action": "pause" })));
-
-    assert!(is_noise_turn("da", "", false, false));
-    assert!(is_noise_turn("之", "Sorry?", false, false));
-    assert!(!is_noise_turn("hi", "Yes?", true, false));
-    assert!(!is_noise_turn("Pause the TV", "Paused.", false, true));
+fn voice_helpers_filter_noise_and_gate_synthesis() {
+    assert!(is_noise_turn("da", "", false));
+    assert!(is_noise_turn("之", "Sorry?", false));
+    assert!(!is_noise_turn("hi", "Yes?", true));
 
     assert!(!session::should_synthesize_session_memory("User: hi\nMayphus: Hello."));
     assert!(!session::should_synthesize_session_memory("User: pause\nMayphus: Paused."));
@@ -365,11 +311,11 @@ fn voice_helpers_dedup_reflex_filter_noise_and_gate_synthesis() {
     assert!(!session::should_synthesize_session_memory_turns(&[session::SessionTurn {
         user: "Turn on my desk lamp please".into(),
         assistant: "Desk lamp is on.".into(),
-        control_only: is_control_only_turn(&[json!({ "name": "mcp_ha_intent__hassturnon", "ok": true })], false),
+        control_only: is_control_only_turn(&[json!({ "name": "mcp_ha_intent__hassturnon", "ok": true })]),
     }]));
     assert!(session::should_synthesize_session_memory_turns(&[session::SessionTurn {
         user: "Remember I prefer dim warm lights".into(),
         assistant: "Noted.".into(),
-        control_only: is_control_only_turn(&[json!({ "name": "delegate", "ok": true })], false),
+        control_only: is_control_only_turn(&[json!({ "name": "delegate", "ok": true })]),
     }]));
 }

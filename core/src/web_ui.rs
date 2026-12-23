@@ -1,7 +1,10 @@
 use crate::config::{merge_env_lines, set_mode_600};
-use crate::mesh::sync_brain_to_peers;
-use crate::node::{constant_time_eq, extract_bearer, is_authorized, reload_brain, spawn_display_forward, unauthorized_response, AppState};
-use crate::scm::{read_custom_scm_source, save_mayphus_scm, upsert_top_level_form};
+use crate::mesh::sync_profile_to_peers;
+use crate::node::{
+    constant_time_eq, extract_bearer, is_authorized, reload_profile, spawn_display_forward,
+    unauthorized_response, AppState,
+};
+use crate::profile::{save_profile_patch, ProfilePatch};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -116,26 +119,17 @@ pub async fn handle_display_clear(
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
-fn format_hhmm(mins: u16) -> String {
-    let h = (mins / 60) % 24;
-    let m = mins % 60;
-    format!("{h:02}:{m:02}")
-}
-
 pub async fn handle_config_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
     let (city, language, quiet_start, quiet_end) = {
-        let brain = state.brain.read().await;
-        let prog = &brain.program;
-        let city = prog.facts.get("city").cloned().unwrap_or_default();
-        let lang = prog.facts.get("language").cloned().unwrap_or_default();
-        let (qs, qe) = prog
+        let p = state.profile.read().await;
+        let (qs, qe) = p
             .quiet_hours
-            .map(|(s, e)| (format_hhmm(s), format_hhmm(e)))
-            .unwrap_or_else(|| ("22:30".into(), "07:00".into()));
-        (city, lang, qs, qe)
+            .clone()
+            .unwrap_or_else(|| ("23:00".into(), "06:00".into()));
+        (p.city.clone(), p.language.clone(), qs, qe)
     };
     (
         StatusCode::OK,
@@ -143,7 +137,7 @@ pub async fn handle_config_get(State(state): State<AppState>, headers: HeaderMap
             "ok": true,
             "nodeId": state.config.node_id,
             "listenAddr": state.config.listen_addr,
-            "profile": crate::scm::BUILD_PROFILE,
+            "profile": crate::profile::BUILD_PROFILE,
             "features": state.config.features,
             "voice": state.config.voice,
             "playbackSpeed": state.config.playback_speed,
@@ -175,71 +169,8 @@ pub struct ConfigSaveRequest {
     pub quiet_end: Option<String>,
 }
 
-fn scm_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn is_valid_hhmm(s: &str) -> bool {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-    let (Ok(h), Ok(m)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else {
-        return false;
-    };
-    h < 24 && m < 60
-}
-
-pub fn upsert_scm_config_forms(
-    source: &str,
-    city: Option<&str>,
-    language: Option<&str>,
-    quiet_start: Option<&str>,
-    quiet_end: Option<&str>,
-) -> String {
-    let mut out = source.to_string();
-    if let Some(c) = city.map(str::trim).filter(|s| !s.is_empty()) {
-        out = upsert_top_level_form(
-            &out,
-            "fact",
-            "city",
-            &format!("(fact city \"{}\")", scm_escape(c)),
-        );
-    }
-    if let Some(l) = language.map(str::trim).filter(|s| !s.is_empty()) {
-        out = upsert_top_level_form(
-            &out,
-            "fact",
-            "language",
-            &format!("(fact language \"{}\")", scm_escape(l)),
-        );
-    }
-    if let (Some(qs), Some(qe)) = (quiet_start, quiet_end) {
-        let (qs, qe) = (qs.trim(), qe.trim());
-        if is_valid_hhmm(qs) && is_valid_hhmm(qe) {
-            let new_form = format!("(quiet-hours \"{qs}\" \"{qe}\")");
-            let mut replaced = false;
-            let mut kept: Vec<String> = Vec::new();
-            for line in out.lines() {
-                if line.trim_start().starts_with("(quiet-hours ") {
-                    if !replaced {
-                        kept.push(new_form.clone());
-                        replaced = true;
-                    }
-                } else {
-                    kept.push(line.to_string());
-                }
-            }
-            if !replaced {
-                if !kept.is_empty() && !kept.last().map(|l| l.is_empty()).unwrap_or(true) {
-                    kept.push(String::new());
-                }
-                kept.push(new_form);
-            }
-            out = kept.join("\n") + "\n";
-        }
-    }
-    out
+    crate::profile::parse_hhmm_mins(s).is_some()
 }
 
 pub async fn handle_config_save(
@@ -330,37 +261,41 @@ pub async fn handle_config_save(
         }
     }
 
-    let scm_requested = req.city.is_some()
+    let profile_requested = req.city.is_some()
         || req.language.is_some()
         || (req.quiet_start.is_some() && req.quiet_end.is_some());
-    let brain_rev = if scm_requested {
-        let cur = read_custom_scm_source(data_dir);
-        let updated = upsert_scm_config_forms(
-            &cur,
-            req.city.as_deref(),
-            req.language.as_deref(),
-            req.quiet_start.as_deref(),
-            req.quiet_end.as_deref(),
-        );
-        if let Err(e) = save_mayphus_scm(data_dir, &updated) {
+    let profile_rev = if profile_requested {
+        let qh = match (req.quiet_start.as_deref(), req.quiet_end.as_deref()) {
+            (Some(s), Some(e)) if is_valid_hhmm(s) && is_valid_hhmm(e) => {
+                Some(Some((s.trim().to_string(), e.trim().to_string())))
+            }
+            _ => None,
+        };
+        let patch = ProfilePatch {
+            city: req.city.clone(),
+            language: req.language.clone(),
+            quiet_hours: qh,
+            ..Default::default()
+        };
+        if let Err(e) = save_profile_patch(data_dir, &patch) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": e })),
             )
                 .into_response();
         }
-        let rev = reload_brain(&state).await;
-        sync_brain_to_peers(&state, &rev).await;
+        let rev = reload_profile(&state).await;
+        sync_profile_to_peers(&state, &rev).await;
         rev
     } else {
-        state.brain.read().await.rev.clone()
+        state.profile.read().await.rev()
     };
 
     (
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "brainRev": brain_rev,
+            "profileRev": profile_rev,
             "restartRecommended": env_changed
         })),
     )
@@ -471,23 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn upserts_scm_facts_and_quiet_hours_without_clobbering_rules() {
-        let src = "(fact city \"OldCity\")\n(on \"bus:phone_call\" (peer-call \"tv_control\" (dict \"action\" \"pause\")))\n(quiet-hours \"23:00\" \"07:00\")\n";
-        let updated = upsert_scm_config_forms(
-            src,
-            Some("Hangzhou"),
-            Some("zh"),
-            Some("21:30"),
-            Some("07:30"),
-        );
-        assert!(updated.contains("(fact city \"Hangzhou\")"));
-        assert!(updated.contains("(fact language \"zh\")"));
-        assert!(updated.contains("(quiet-hours \"21:30\" \"07:30\")"));
-        assert!(updated.contains("(on \"bus:phone_call\""));
-        assert_eq!(updated.matches("(quiet-hours ").count(), 1);
-    }
-
-    #[test]
     fn validates_mcp_config_json() {
         assert!(validate_mcp_config_json("{not json").is_err());
         assert!(validate_mcp_config_json(r#"{"mcpServers":"bad"}"#).is_err());
@@ -510,10 +428,8 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            #[cfg(feature = "jobs")]
-            jobs: std::sync::Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-            brain: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::scm::CompiledBrain::load(&dir),
+            profile: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::profile::load_profile(&dir),
             )),
             http: reqwest::Client::new(),
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -554,10 +470,8 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            #[cfg(feature = "jobs")]
-            jobs: std::sync::Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-            brain: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::scm::CompiledBrain::load(&dir),
+            profile: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::profile::load_profile(&dir),
             )),
             http: reqwest::Client::new(),
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),

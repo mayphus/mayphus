@@ -1,6 +1,6 @@
 use crate::node::{is_authorized, now_unix_ms, unauthorized_response, ws_msg_to_json, AppState};
-use crate::scm::{push_scm_to_peer, sync_scm_with_peer_merged, CompiledBrain};
-use crate::store::{EpisodeRecord, MemoryRecord, MessageSyncRecord, TimerRecord};
+use crate::profile::{save_profile_patch, ProfilePatch};
+use crate::store::{MemoryRecord, MessageSyncRecord, TimerRecord};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -34,15 +34,13 @@ pub enum SyncKind {
     Memories,
     Timers,
     Messages,
-    Episodes,
 }
 
 impl SyncKind {
-    pub const ALL: [SyncKind; 4] = [
+    pub const ALL: [SyncKind; 3] = [
         SyncKind::Memories,
         SyncKind::Messages,
         SyncKind::Timers,
-        SyncKind::Episodes,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -50,7 +48,6 @@ impl SyncKind {
             SyncKind::Memories => "memories",
             SyncKind::Timers => "timers",
             SyncKind::Messages => "messages",
-            SyncKind::Episodes => "episodes",
         }
     }
 
@@ -59,7 +56,6 @@ impl SyncKind {
             "memories" | "memory" => Some(SyncKind::Memories),
             "timers" | "timer" => Some(SyncKind::Timers),
             "messages" | "message" => Some(SyncKind::Messages),
-            "episodes" | "episode" => Some(SyncKind::Episodes),
             _ => None,
         }
     }
@@ -182,13 +178,13 @@ async fn refresh_outbound_registrations(state: &AppState) {
         return;
     }
     let tools = collect_advertised_tools(state).await;
-    let brain_rev = state.brain.read().await.rev.clone();
+    let profile_rev = state.profile.read().await.rev();
     let reg = json!({
         "type": "node.register",
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "tools": tools,
-        "brainRev": brain_rev,
+        "profileRev": profile_rev,
     })
     .to_string();
     for tx in outbound_senders {
@@ -203,23 +199,28 @@ async fn broadcast_frame(state: &AppState, frame: String) {
     }
 }
 
-pub async fn broadcast_brain_updated(state: &AppState, rev: &str) {
-    let frame = json!({ "type": "brain.updated", "rev": rev }).to_string();
+pub async fn broadcast_profile_updated(state: &AppState, rev: &str) {
+    let frame = json!({ "type": "profile.updated", "rev": rev }).to_string();
     broadcast_frame(state, frame).await;
 }
 
-pub async fn sync_brain_to_peers(state: &AppState, rev: &str) {
-    let custom = crate::scm::read_custom_scm_source(&state.config.data_dir);
-    let _ = state.store.kv_set("scm:last_synced", &custom);
-    broadcast_brain_updated(state, rev).await;
+pub async fn sync_profile_to_peers(state: &AppState, rev: &str) {
+    broadcast_profile_updated(state, rev).await;
+    let patch_path = crate::profile::profile_path(&state.config.data_dir);
+    let Ok(raw) = std::fs::read_to_string(&patch_path) else {
+        return;
+    };
+    let Ok(body) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
     for peer in &state.config.peers {
-        let _ = push_scm_to_peer(
-            &state.http,
-            &state.config.data_dir,
-            peer,
-            &state.config.admin_token,
-        )
-        .await;
+        let url = format!("{}/api/profile", peer.trim().trim_end_matches('/'));
+        let mut req = state.http.post(&url).timeout(Duration::from_secs(3)).json(&body);
+        let tok = state.config.admin_token.trim();
+        if !tok.is_empty() {
+            req = req.bearer_auth(tok);
+        }
+        let _ = req.send().await;
     }
 }
 
@@ -242,7 +243,6 @@ pub async fn sync_kind_with_peer(
     if base.is_empty() {
         return Ok(0);
     }
-    let pull = state.config.self_evolve;
     let payload = match kind {
         SyncKind::Memories => {
             let records = state
@@ -272,19 +272,6 @@ pub async fn sync_kind_with_peer(
                 "limit": limit,
             })
         }
-        SyncKind::Episodes => {
-            let since_ms = now_unix_ms().saturating_sub(2 * 86_400_000);
-            let mut records = state.store.list_episodes(since_ms, 100).unwrap_or_default();
-            if !pull {
-                records.retain(|ep| ep.node_id == state.config.node_id);
-            }
-            json!({
-                "records": records,
-                "sinceMs": since_ms,
-                "pull": pull,
-                "limit": 100,
-            })
-        }
     };
 
     let url = format!("{base}/api/sync/{}", kind.as_str());
@@ -300,9 +287,6 @@ pub async fn sync_kind_with_peer(
     let res = req.send().await.map_err(|e| e.to_string())?;
     if !res.status().is_success() {
         return Err(format!("peer /api/sync/{} HTTP {}", kind.as_str(), res.status()));
-    }
-    if kind == SyncKind::Episodes && !pull {
-        return Ok(0);
     }
     let body: Value = res.json().await.map_err(|e| e.to_string())?;
     let Some(arr) = body.get("records") else {
@@ -324,11 +308,6 @@ pub async fn sync_kind_with_peer(
                 serde_json::from_value(arr.clone()).unwrap_or_default();
             state.store.merge_messages(&records)
         }
-        SyncKind::Episodes => {
-            let records: Vec<EpisodeRecord> =
-                serde_json::from_value(arr.clone()).unwrap_or_default();
-            state.store.merge_episodes(&records)
-        }
     }
 }
 
@@ -342,12 +321,12 @@ pub async fn broadcast_and_sync(state: AppState, kind: SyncKind) {
 }
 
 pub async fn broadcast_peers_snapshot(state: &AppState) {
-    let brain_rev = state.brain.read().await.rev.clone();
+    let profile_rev = state.profile.read().await.rev();
     let mut snapshot: Vec<Value> = vec![json!({
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "tools": *state.local_tools,
-        "brainRev": brain_rev,
+        "profileRev": profile_rev,
         "lastSeenMs": now_unix_ms(),
     })];
     let direct_ids: Vec<String> = {
@@ -585,13 +564,13 @@ async fn exec_local_tool(st: &AppState, call_id: &str, tool: String, args: Value
     }
 }
 
-async fn refresh_peer_seen(state: &AppState, peer_id: Option<&str>, brain_rev: Option<&str>) {
+async fn refresh_peer_seen(state: &AppState, peer_id: Option<&str>, profile_rev: Option<&str>) {
     let Some(id) = peer_id else { return };
     let mut peers = state.peers.write().await;
     if let Some(meta) = peers.get_mut(id).and_then(|v| v.as_object_mut()) {
         meta.insert("lastSeenMs".into(), json!(now_unix_ms()));
-        if let Some(rev) = brain_rev.filter(|s| !s.is_empty()) {
-            meta.insert("brainRev".into(), json!(rev));
+        if let Some(rev) = profile_rev.filter(|s| !s.is_empty()) {
+            meta.insert("profileRev".into(), json!(rev));
         }
     }
 }
@@ -653,7 +632,7 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
                                 }
                             }
                             "node.heartbeat" => {
-                                let rev = frame.get("brainRev").and_then(|v| v.as_str());
+                                let rev = frame.get("profileRev").and_then(|v| v.as_str());
                                 refresh_peer_seen(&state, peer_id.as_deref(), rev).await;
                                 let _ = tx.send(json!({ "type": "node.pong" }).to_string());
                             }
@@ -697,17 +676,22 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
     }
 }
 
-async fn sync_brain_from_peer_if_needed(state: &AppState, peer_url: &str) {
-    if let Ok(Some(_)) = sync_scm_with_peer_merged(
-        &state.http,
-        &state.config.data_dir,
-        &state.store,
-        peer_url,
-        &state.config.admin_token,
-    )
-    .await
-    {
-        *state.brain.write().await = CompiledBrain::load(&state.config.data_dir);
+async fn sync_profile_from_peer_if_needed(state: &AppState, peer_url: &str) {
+    let url = format!("{}/api/profile", peer_url.trim().trim_end_matches('/'));
+    let mut req = state.http.get(&url).timeout(Duration::from_secs(3));
+    let tok = state.config.admin_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let Ok(res) = req.send().await else { return };
+    if !res.status().is_success() {
+        return;
+    }
+    let Ok(body) = res.json::<Value>().await else { return };
+    let Some(remote_patch) = body.get("patch").cloned() else { return };
+    let Ok(patch) = serde_json::from_value::<ProfilePatch>(remote_patch) else { return };
+    if let Ok(updated) = save_profile_patch(&state.config.data_dir, &patch) {
+        *state.profile.write().await = updated;
     }
 }
 
@@ -737,7 +721,7 @@ pub async fn run_peer_connectors(state: AppState) {
                 match conn {
                     Ok((ws, _)) => {
                         info!("connected to peer {target}");
-                        sync_brain_from_peer_if_needed(&state, &peer_url).await;
+                        sync_profile_from_peer_if_needed(&state, &peer_url).await;
                         for kind in SyncKind::ALL {
                             if let Err(err) = sync_kind_with_peer(&state, &peer_url, kind).await {
                                 warn!("initial {} sync with {peer_url} failed: {err}", kind.as_str());
@@ -753,30 +737,30 @@ pub async fn run_peer_connectors(state: AppState) {
                             || TgMessage::Ping(vec![].into()),
                         );
 
-                        let brain_rev = state.brain.read().await.rev.clone();
+                        let profile_rev = state.profile.read().await.rev();
                         let advertised_tools = collect_advertised_tools(&state).await;
                         let reg = json!({
                             "type": "node.register",
                             "nodeId": state.config.node_id,
                             "features": state.config.features,
                             "tools": advertised_tools,
-                            "brainRev": brain_rev,
+                            "profileRev": profile_rev,
                         });
                         let _ = out_tx.send(reg.to_string());
 
                         let hb_tx = out_tx.clone();
                         let hb_id = state.config.node_id.clone();
-                        let hb_brain = state.brain.clone();
+                        let hb_profile = state.profile.clone();
                         let hb = tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(PING_INTERVAL).await;
-                                let rev = hb_brain.read().await.rev.clone();
+                                let rev = hb_profile.read().await.rev();
                                 if hb_tx
                                     .send(
                                         json!({
                                             "type": "node.heartbeat",
                                             "nodeId": hb_id,
-                                            "brainRev": rev,
+                                            "profileRev": rev,
                                         })
                                         .to_string(),
                                     )
@@ -807,35 +791,31 @@ pub async fn run_peer_connectors(state: AppState) {
                                     };
                                     let msg_type = frame.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                     match msg_type {
-                                        "brain.updated" => {
+                                        "profile.updated" => {
                                             let remote_rev = frame.get("rev").and_then(|v| v.as_str()).unwrap_or("");
-                                            let local_rev = state.brain.read().await.rev.clone();
+                                            let local_rev = state.profile.read().await.rev();
                                             if !remote_rev.is_empty() && remote_rev != local_rev {
-                                                sync_brain_from_peer_if_needed(&state, &peer_url).await;
-                                                info!("checked brain update from peer (rev={remote_rev})");
+                                                sync_profile_from_peer_if_needed(&state, &peer_url).await;
+                                                info!("synced profile update from peer (rev={remote_rev})");
                                             }
                                         }
                                         "state.updated" => {
                                             if let Some(kind) = frame.get("kind").and_then(|v| v.as_str()).and_then(SyncKind::from_str) {
-                                                if kind != SyncKind::Episodes || state.config.self_evolve {
-                                                    let st = state.clone();
-                                                    let url = peer_url.clone();
-                                                    tokio::spawn(async move {
-                                                        let _ = sync_kind_with_peer(&st, &url, kind).await;
-                                                    });
-                                                }
+                                                let st = state.clone();
+                                                let url = peer_url.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = sync_kind_with_peer(&st, &url, kind).await;
+                                                });
                                             }
                                         }
-                                        "memory.updated" | "messages.updated" | "timers.updated" | "episodes.updated" => {
+                                        "memory.updated" | "messages.updated" | "timers.updated" => {
                                             let kind_str = msg_type.split('.').next().unwrap_or("");
                                             if let Some(kind) = SyncKind::from_str(kind_str) {
-                                                if kind != SyncKind::Episodes || state.config.self_evolve {
-                                                    let st = state.clone();
-                                                    let url = peer_url.clone();
-                                                    tokio::spawn(async move {
-                                                        let _ = sync_kind_with_peer(&st, &url, kind).await;
-                                                    });
-                                                }
+                                                let st = state.clone();
+                                                let url = peer_url.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = sync_kind_with_peer(&st, &url, kind).await;
+                                                });
                                             }
                                         }
                                         "mesh.peers" => {
