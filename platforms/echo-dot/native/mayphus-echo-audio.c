@@ -1357,7 +1357,7 @@ static int run_capture_loop(struct tinyalsa_api *api, struct pcm *pcm,
         if (!cwake_tried && ref_rms > 10.0f) {
             cwake_tried = 1;
             if (cwake_path && cwake_path[0] && access(cwake_path, R_OK) == 0) {
-                if (capture_wake_open(&cwake, cwake_path, 0.55f, 4) == 0) {
+                if (capture_wake_open(&cwake, cwake_path, 0.78f, 5) == 0) {
                     has_cwake = 1;
                     fprintf(stderr, "capture wake barge-in enabled: %s\n", cwake_path);
                     fflush(stderr);
@@ -2483,7 +2483,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
         if (multi) {
             multibeam_compute_all(mb, in_buf, frame_bytes, CAPTURE_PERIOD, beams, ch6_buf);
             for (int b = 0; b < 6; b++) {
-                agc_process_period(&agcs[b], beams[b], s16_buf, CAPTURE_PERIOD, 200.0f, 0, &sum_sq[b]);
+                agc_process_period(&agcs[b], beams[b], s16_buf, CAPTURE_PERIOD, 120.0f, 1, &sum_sq[b]);
                 int mean = mww_runner_feed(&extra_runners[b], s16_buf, CAPTURE_PERIOD);
                 if (mean >= 0) {
                     FILE *wout = continue_capture ? stderr : stdout;
@@ -2495,7 +2495,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
                 }
             }
             if (triggered) break;
-            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 200.0f, 0, &sum_sq[6]);
+            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 120.0f, 1, &sum_sq[6]);
             int mean6 = mww_runner_feed(&runner, mono_buf, CAPTURE_PERIOD);
             if (mean6 >= 0) {
                 FILE *wout = continue_capture ? stderr : stdout;
@@ -2509,7 +2509,7 @@ static int cmd_wake(struct tinyalsa_api *api, const char *model_path,
                 const uint8_t *frame = in_buf + ((size_t)i * frame_bytes);
                 ch6_buf[i] = bq_hpf_step(&hpf, extract_s24_3le_f(frame + (size_t)ch * 3u));
             }
-            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 200.0f, 0, &sum_sq[6]);
+            agc_process_period(&agcs[6], ch6_buf, mono_buf, CAPTURE_PERIOD, 120.0f, 1, &sum_sq[6]);
             int mean = mww_runner_feed(&runner, mono_buf, CAPTURE_PERIOD);
             if (mean >= 0) {
                 FILE *wout = continue_capture ? stderr : stdout;
