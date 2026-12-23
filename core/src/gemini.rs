@@ -84,6 +84,299 @@ pub async fn call_text_llm(
         .to_string())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmToolStep {
+    FinalText(String),
+    ToolCalls {
+        assistant_message: Value,
+        calls: Vec<LlmToolCall>,
+    },
+}
+
+pub fn lowercase_json_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "type" {
+                    if let Some(s) = v.as_str() {
+                        out.insert(k.clone(), Value::String(s.to_ascii_lowercase()));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), lowercase_json_schema(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(lowercase_json_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn to_openai_tool_decls(decls: &[Value]) -> Vec<Value> {
+    decls
+        .iter()
+        .filter_map(|d| {
+            let name = d.get("name")?.as_str()?;
+            let desc = d.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+            let params = d
+                .get("parameters")
+                .map(lowercase_json_schema)
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            Some(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": params
+                }
+            }))
+        })
+        .collect()
+}
+
+pub fn parse_openai_tool_step(body: &Value) -> Result<LlmToolStep, String> {
+    let msg = body
+        .pointer("/choices/0/message")
+        .cloned()
+        .ok_or_else(|| "DeepInfra response missing choices[0].message".to_string())?;
+    if let Some(tc_arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        if !tc_arr.is_empty() {
+            let mut calls = Vec::new();
+            for (idx, tc) in tc_arr.iter().enumerate() {
+                let Some(name) = tc
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                let args = match tc.pointer("/function/arguments") {
+                    Some(Value::String(raw)) => {
+                        serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}))
+                    }
+                    Some(Value::Object(obj)) => Value::Object(obj.clone()),
+                    _ => json!({}),
+                };
+                calls.push(LlmToolCall {
+                    id,
+                    name: name.to_string(),
+                    args,
+                });
+            }
+            if !calls.is_empty() {
+                return Ok(LlmToolStep::ToolCalls {
+                    assistant_message: msg,
+                    calls,
+                });
+            }
+        }
+    }
+    let text = msg
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(LlmToolStep::FinalText(text))
+}
+
+fn openai_messages_to_gemini_contents(messages: &[Value]) -> Vec<Value> {
+    let mut contents = Vec::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        match role {
+            "user" => {
+                let txt = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                contents.push(json!({ "role": "user", "parts": [{ "text": txt }] }));
+            }
+            "assistant" => {
+                let mut parts = Vec::new();
+                if let Some(txt) = msg
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(json!({ "text": txt }));
+                }
+                if let Some(tc_arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tc_arr {
+                        let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let args = match tc.pointer("/function/arguments") {
+                            Some(Value::String(raw)) => {
+                                serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(Value::Object(obj)) => Value::Object(obj.clone()),
+                            _ => json!({}),
+                        };
+                        parts.push(json!({ "functionCall": { "name": name, "args": args } }));
+                    }
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+            "tool" => {
+                let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let raw = msg.get("content").and_then(|v| v.as_str()).unwrap_or("{}");
+                let resp_obj = serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({ "result": raw }));
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": name,
+                            "response": resp_obj
+                        }
+                    }]
+                }));
+            }
+            _ => {}
+        }
+    }
+    contents
+}
+
+pub fn parse_gemini_tool_step(body: &Value) -> Result<LlmToolStep, String> {
+    let parts = body
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Gemini response missing candidates[0].content.parts".to_string())?;
+    let mut calls = Vec::new();
+    let mut oai_calls = Vec::new();
+    let mut texts = Vec::new();
+    for (idx, p) in parts.iter().enumerate() {
+        if let Some(fc) = p.get("functionCall") {
+            let Some(name) = fc
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+            let id = format!("gem_call_{idx}");
+            oai_calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args.to_string()
+                }
+            }));
+            calls.push(LlmToolCall {
+                id,
+                name: name.to_string(),
+                args,
+            });
+        } else if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+            if !t.is_empty() {
+                texts.push(t.to_string());
+            }
+        }
+    }
+    if !calls.is_empty() {
+        let content = texts.join("\n").trim().to_string();
+        return Ok(LlmToolStep::ToolCalls {
+            assistant_message: json!({
+                "role": "assistant",
+                "content": if content.is_empty() { Value::Null } else { json!(content) },
+                "tool_calls": oai_calls
+            }),
+            calls,
+        });
+    }
+    Ok(LlmToolStep::FinalText(texts.join("\n").trim().to_string()))
+}
+
+pub async fn call_text_llm_tool_step(
+    client: &reqwest::Client,
+    llm: TextLlmConfig<'_>,
+    system: &str,
+    messages: &[Value],
+    tools: &[Value],
+    timeout_secs: u64,
+) -> Result<LlmToolStep, String> {
+    if !llm.deepinfra_api_key.trim().is_empty() {
+        let base = llm.deepinfra_base_url.trim().trim_end_matches('/');
+        let url = format!("{base}/chat/completions");
+        let mut oai_msgs = Vec::with_capacity(messages.len() + 1);
+        if !system.trim().is_empty() {
+            oai_msgs.push(json!({ "role": "system", "content": system }));
+        }
+        oai_msgs.extend(messages.iter().cloned());
+        let mut payload = json!({
+            "model": llm.deepinfra_model.trim(),
+            "messages": oai_msgs,
+            "temperature": 0.1
+        });
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(to_openai_tool_decls(tools));
+            payload["tool_choice"] = json!("auto");
+        }
+        let res = client
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .bearer_auth(llm.deepinfra_api_key.trim())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("DeepInfra HTTP {status}: {body}"));
+        }
+        let body: Value = res.json().await.map_err(|e| e.to_string())?;
+        return parse_openai_tool_step(&body);
+    }
+
+    if llm.gemini_api_key.trim().is_empty() {
+        return Err("Neither DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
+    }
+    let model = llm.gemini_model.trim().trim_start_matches("models/");
+    let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
+    let mut payload = json!({
+        "contents": openai_messages_to_gemini_contents(messages)
+    });
+    if !system.trim().is_empty() {
+        payload["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+    }
+    if !tools.is_empty() {
+        payload["tools"] = json!([{ "functionDeclarations": tools }]);
+    }
+    let res = client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .header("x-goog-api-key", llm.gemini_api_key.trim())
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("Gemini text HTTP {}", res.status()));
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    parse_gemini_tool_step(&body)
+}
+
 pub fn normalize_gemini_model(model: &str) -> String {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -784,5 +1077,78 @@ Unprefixed note to ignore
         assert_eq!(tools2.len(), 1);
         assert!(tools2[0].get("functionDeclarations").is_some());
         assert_eq!(without_search["setup"]["sessionResumption"]["handle"], "tok-1");
+    }
+
+    #[test]
+    fn converts_schemas_and_parses_openai_and_gemini_tool_steps() {
+        let decls = vec![json!({
+            "name": "light_set",
+            "description": "Set light brightness",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "brightness": { "type": "INTEGER" },
+                    "tags": { "type": "ARRAY", "items": { "type": "STRING" } }
+                },
+                "required": ["brightness"]
+            }
+        })];
+        let oai = to_openai_tool_decls(&decls);
+        assert_eq!(oai.len(), 1);
+        assert_eq!(oai[0]["type"], "function");
+        assert_eq!(oai[0]["function"]["parameters"]["type"], "object");
+        assert_eq!(
+            oai[0]["function"]["parameters"]["properties"]["brightness"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            oai[0]["function"]["parameters"]["properties"]["tags"]["items"]["type"],
+            "string"
+        );
+
+        let oai_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "light_set",
+                            "arguments": "{\"brightness\":20}"
+                        }
+                    }]
+                }
+            }]
+        });
+        match parse_openai_tool_step(&oai_resp).expect("oai tool step") {
+            LlmToolStep::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "call-1");
+                assert_eq!(calls[0].name, "light_set");
+                assert_eq!(calls[0].args["brightness"], 20);
+            }
+            _ => panic!("expected tool calls"),
+        }
+
+        let gem_resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "functionCall": { "name": "light_set", "args": { "brightness": 35 } } }
+                    ]
+                }
+            }]
+        });
+        match parse_gemini_tool_step(&gem_resp).expect("gem tool step") {
+            LlmToolStep::ToolCalls { assistant_message, calls } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "light_set");
+                assert_eq!(calls[0].args["brightness"], 35);
+                assert_eq!(assistant_message["tool_calls"][0]["function"]["name"], "light_set");
+            }
+            _ => panic!("expected tool calls"),
+        }
     }
 }

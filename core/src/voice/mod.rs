@@ -1216,6 +1216,16 @@ mod tests {
         let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
         let mut cfg = crate::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
+        cfg.deepinfra_api_key = "test-deepinfra-key".into();
+        let local_mcp: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "name": format!("mcp_homeassistant_local_{i}"),
+                    "description": "Local HA tool",
+                    "parameters": {}
+                })
+            })
+            .collect();
         let state = AppState {
             config: cfg,
             store,
@@ -1231,21 +1241,27 @@ mod tests {
             diagnostics: Arc::new(tokio::sync::RwLock::new(
                 crate::node::NodeDiagnostics::default(),
             )),
-            local_tools: Arc::new(vec![]),
+            local_tools: Arc::new(local_mcp),
             tool_executor: None,
             display_tx: tokio::sync::broadcast::channel(16).0,
         };
-        // Register peer tools including voice:false internal/dev tools and ensure only voice-eligible ones appear.
+        // Register peer tools including voice:false internal/dev tools and 10 peer mcp_* tools.
+        let mut pi_tools = vec![
+            json!({ "name": "tv_play", "description": "Play", "parameters": {} }),
+            json!({ "name": "tv_control", "description": "Control", "parameters": {} }),
+            json!({ "name": "tv_show_card", "description": "Card", "voice": false, "parameters": {} }),
+            json!({ "name": "tv_speak", "description": "Speak", "voice": false, "parameters": {} }),
+        ];
+        for i in 0..10 {
+            pi_tools.push(json!({
+                "name": format!("mcp_homeassistant_peer_{i}"),
+                "description": "Peer HA tool",
+                "parameters": {}
+            }));
+        }
         state.peers.write().await.insert(
             "pi-tv".into(),
-            json!({
-                "tools": [
-                    { "name": "tv_play", "description": "Play", "parameters": {} },
-                    { "name": "tv_control", "description": "Control", "parameters": {} },
-                    { "name": "tv_show_card", "description": "Card", "voice": false, "parameters": {} },
-                    { "name": "tv_speak", "description": "Speak", "voice": false, "parameters": {} }
-                ]
-            }),
+            json!({ "tools": pi_tools }),
         );
         state.peers.write().await.insert(
             "macbook".into(),
@@ -1256,7 +1272,7 @@ mod tests {
             }),
         );
         let scm_tools = state.brain.read().await.program.tools.clone();
-        let (decls, _) = build_live_tools(&state, &scm_tools, false).await;
+        let (decls, tool_owners) = build_live_tools(&state, &scm_tools, false).await;
         let names: Vec<&str> = decls
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -1275,6 +1291,15 @@ mod tests {
         assert!(names.contains(&"timer"));
         assert!(names.contains(&"tv_play"));
         assert!(names.contains(&"tv_control"));
+        assert!(names.contains(&"delegate"));
+        assert!(
+            !names.iter().any(|n| n.starts_with("mcp_")),
+            "mcp_* tools must stay hidden behind delegate: {names:?}"
+        );
+        assert_eq!(
+            tool_owners.get("mcp_homeassistant_peer_0").map(String::as_str),
+            Some("pi-tv")
+        );
         for hidden in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule", "tv_show_card", "tv_speak", "shell_exec"] {
             assert!(
                 !names.contains(&hidden),

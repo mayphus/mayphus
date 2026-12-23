@@ -220,13 +220,18 @@ pub(super) async fn build_live_tools(
         }));
     }
 
+    let delegate_enabled = state.config.text_llm_config().is_configured()
+        && state.brain.read().await.program.tool_allowed("delegate");
+    let mut mcp_count = 0usize;
+
     let mut seen: HashSet<String> = decls
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
     // Local tools (MCP servers from ~/.mayphus/mcp.json + platform tools like Android copilot_*)
-    // work standalone without any hub or peers.
+    // work standalone without any hub or peers. When a backend text LLM is configured,
+    // all mcp_* tools sit behind the single `delegate` tool to keep Gemini Live fast and sharp.
     for t in state.local_tools.iter() {
         let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -234,6 +239,10 @@ pub(super) async fn build_live_tools(
         let is_voice_hidden = t.get("voice").and_then(|v| v.as_bool()) == Some(false);
         let is_dev_tool = t.get("dev").and_then(|v| v.as_bool()) == Some(true);
         if is_voice_hidden && !(dev_tools && is_dev_tool) {
+            continue;
+        }
+        if name.starts_with("mcp_") && delegate_enabled {
+            mcp_count += 1;
             continue;
         }
         if !seen.insert(name.to_string()) {
@@ -251,6 +260,7 @@ pub(super) async fn build_live_tools(
 
     // Peer-registered tools (e.g. tv_speak, shell_exec) take precedence
     // over declarative fallback definitions in DEFAULT_TOOLS_SCM to avoid duplicate declarations.
+    // Record tool_owners for peer mcp_* tools even when hidden from live voice so `delegate` can route them.
     let mut tool_owners = HashMap::new();
     let peers = state.peers.read().await;
     for (node_id, meta) in peers.iter() {
@@ -264,6 +274,11 @@ pub(super) async fn build_live_tools(
             let is_voice_hidden = t.get("voice").and_then(|v| v.as_bool()) == Some(false);
             let is_dev_tool = t.get("dev").and_then(|v| v.as_bool()) == Some(true);
             if is_voice_hidden && !(dev_tools && is_dev_tool) {
+                continue;
+            }
+            if name.starts_with("mcp_") && delegate_enabled {
+                tool_owners.entry(name.to_string()).or_insert_with(|| node_id.clone());
+                mcp_count += 1;
                 continue;
             }
             if !seen.insert(name.to_string()) {
@@ -281,6 +296,25 @@ pub(super) async fn build_live_tools(
         }
     }
     drop(peers);
+
+    if delegate_enabled && seen.insert("delegate".to_string()) {
+        let desc = if mcp_count > 0 {
+            "Delegate smart-home / Home Assistant / camera-NVR / MCP actions or multi-step cross-tool requests to the backend reasoning executor. Pass the user's request in plain language; it will inspect state, run the needed tools, and return a concise factual result to speak."
+        } else {
+            "Delegate multi-step or cross-tool tasks (e.g. checking weather before setting an alarm, combining multiple lookups/actions) to the backend reasoning executor. Pass the request in plain language."
+        };
+        decls.push(json!({
+            "name": "delegate",
+            "description": desc,
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "task": { "type": "STRING", "description": "Clear natural-language description of the task to perform" }
+                },
+                "required": ["task"]
+            }
+        }));
+    }
 
     for t in scm_tools {
         if !seen.insert(t.name.clone()) {
@@ -316,6 +350,225 @@ pub(super) async fn execute_live_tool(
             "error": format!("tool '{name}' is disabled by active policy")
         });
     }
+    if name == "delegate" {
+        return run_delegated_task(state, scm_tools, tool_owners, args).await;
+    }
+    execute_single_tool(state, scm_tools, tool_owners, name, args).await
+}
+
+async fn build_delegate_tools(state: &AppState, scm_tools: &[ScmTool]) -> Vec<Value> {
+    let prog = state.brain.read().await.program.clone();
+    let allowed = |n: &str| {
+        !matches!(n, "delegate" | "end_session" | "voice_mode" | "camera_look")
+            && prog.tool_allowed(n)
+    };
+    let mut seen = HashSet::new();
+    let mut decls = Vec::new();
+
+    for t in state.local_tools.iter() {
+        let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if t.get("voice").and_then(|v| v.as_bool()) == Some(false) || !allowed(name) {
+            continue;
+        }
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+        let schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
+        decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
+    }
+
+    let peers = state.peers.read().await;
+    for meta in peers.values() {
+        let Some(tools) = meta.get("tools").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for t in tools {
+            let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if t.get("voice").and_then(|v| v.as_bool()) == Some(false) || !allowed(name) {
+                continue;
+            }
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+            let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+            let schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
+            decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
+        }
+    }
+    drop(peers);
+
+    if allowed("timer") && seen.insert("timer".to_string()) {
+        decls.push(json!({
+            "name": "timer",
+            "description": "Manage one-shot timers, alarms, and reminders (action: set/list/cancel/snooze).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": { "type": "STRING" },
+                    "kind": { "type": "STRING" },
+                    "label": { "type": "STRING" },
+                    "inMinutes": { "type": "NUMBER" },
+                    "inSeconds": { "type": "INTEGER" },
+                    "at": { "type": "STRING" },
+                    "query": { "type": "STRING" },
+                    "minutes": { "type": "INTEGER" }
+                },
+                "required": ["action"]
+            }
+        }));
+    }
+
+    for t in scm_tools {
+        if !allowed(&t.name) || !seen.insert(t.name.clone()) {
+            continue;
+        }
+        let mut props = serde_json::Map::new();
+        for p in &t.params {
+            props.insert(
+                p.name.clone(),
+                json!({ "type": "STRING", "description": p.description }),
+            );
+        }
+        decls.push(json!({
+            "name": t.name,
+            "description": t.description,
+            "parameters": { "type": "OBJECT", "properties": props }
+        }));
+    }
+
+    decls
+}
+
+async fn run_delegated_task(
+    state: &AppState,
+    scm_tools: &[ScmTool],
+    tool_owners: &HashMap<String, String>,
+    args: &Value,
+) -> Value {
+    const MAX_DELEGATE_STEPS: usize = 5;
+    const MAX_TOOL_OUTPUT_CHARS: usize = 8000;
+
+    let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if task.is_empty() {
+        return json!({ "ok": false, "error": "task is required" });
+    }
+    let llm = state.config.text_llm_config();
+    if !llm.is_configured() {
+        return json!({ "ok": false, "error": "no backend text LLM configured for delegate" });
+    }
+
+    let tools = build_delegate_tools(state, scm_tools).await;
+    let now_secs = now_unix_ms() / 1000;
+    let local_time = crate::scm::format_local_time(now_secs, crate::config::tz_offset_secs());
+    let city = state
+        .brain
+        .read()
+        .await
+        .program
+        .facts
+        .get("city")
+        .cloned()
+        .unwrap_or_default();
+    let system = format!(
+        "You are the backend tool executor for a personal voice system.\n\
+         Local time: {local_time}\n\
+         City: {city}\n\
+         Complete the user's task by calling tools as needed (chain multiple calls if required).\n\
+         Never claim an action succeeded if its tool returned ok=false or was not called.\n\
+         When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
+    );
+
+    let mut messages = vec![json!({ "role": "user", "content": task })];
+    let mut steps: Vec<Value> = Vec::new();
+    let mut last_card: Option<Value> = None;
+
+    for _ in 0..MAX_DELEGATE_STEPS {
+        let step = match crate::gemini::call_text_llm_tool_step(
+            &state.http,
+            llm,
+            &system,
+            &messages,
+            &tools,
+            20,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return json!({ "ok": false, "error": e, "steps": steps });
+            }
+        };
+
+        match step {
+            crate::gemini::LlmToolStep::FinalText(text) => {
+                let mut out = json!({
+                    "ok": true,
+                    "summary": if text.is_empty() { "Done.".to_string() } else { text },
+                    "steps": steps,
+                });
+                if let Some(card) = last_card {
+                    out["a2uiCard"] = card;
+                }
+                return out;
+            }
+            crate::gemini::LlmToolStep::ToolCalls {
+                assistant_message,
+                calls,
+            } => {
+                messages.push(assistant_message);
+                for call in calls {
+                    let allowed_now = call.name != "delegate"
+                        && state.brain.read().await.program.tool_allowed(&call.name);
+                    let res = if !allowed_now {
+                        json!({ "ok": false, "error": format!("tool '{}' is disabled by active policy", call.name) })
+                    } else {
+                        execute_single_tool(state, scm_tools, tool_owners, &call.name, &call.args)
+                            .await
+                    };
+                    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if let Some(card) = build_tool_card(&call.name, &res) {
+                        last_card = Some(card);
+                    }
+                    steps.push(json!({ "tool": call.name, "ok": ok }));
+                    let mut content = res.to_string();
+                    if content.chars().count() > MAX_TOOL_OUTPUT_CHARS {
+                        content = content.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
+                        content.push_str("...[truncated]");
+                    }
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": content
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut out = json!({
+        "ok": true,
+        "summary": "Reached max reasoning steps before finishing.",
+        "steps": steps,
+    });
+    if let Some(card) = last_card {
+        out["a2uiCard"] = card;
+    }
+    out
+}
+
+async fn execute_single_tool(
+    state: &AppState,
+    scm_tools: &[ScmTool],
+    tool_owners: &HashMap<String, String>,
+    name: &str,
+    args: &Value,
+) -> Value {
     match name {
         "scm_read" => {
             let brain = state.brain.read().await;

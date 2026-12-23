@@ -1062,6 +1062,7 @@ mod tests {
             "timer",
             "voice_mode",
             "camera_look",
+            "delegate",
             "end_session",
             "job_enqueue",
             "job_list",
