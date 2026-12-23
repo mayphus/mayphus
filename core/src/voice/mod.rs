@@ -396,7 +396,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut turn_started_at: Option<tokio::time::Instant> = None;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
-        let mut turn_grounding: Option<Value> = None;
         let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let mut cancelled_ids: HashSet<String> = HashSet::new();
         let (tool_done_tx, mut tool_done_rx) =
@@ -747,7 +746,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     };
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         assistant_buf.clear();
-                        turn_grounding = None;
                         tts_started = false;
                         reflex_fired_this_turn = false;
                         turn_interrupted = true;
@@ -836,22 +834,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             }
                         }
                     }
-                    if let Some(gm) = sc.get("groundingMetadata") {
-                        turn_grounding = Some(gm.clone());
-                    }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
                         let u = user_buf.trim().to_string();
                         let a = assistant_buf.trim().to_string();
-                        if let Some(gm) = turn_grounding.take() {
-                            if let Some(card) =
-                                crate::a2ui::build_search_surface_from_grounding(&u, &a, &gm)
-                            {
-                                let _ = c_tx
-                                    .send(Message::Text(card.to_string().into()))
-                                    .await;
-                                spawn_display_forward(&state, "tv_show_card", card);
-                            }
-                        }
                         user_buf.clear();
                         assistant_buf.clear();
                         if !u.is_empty() {
