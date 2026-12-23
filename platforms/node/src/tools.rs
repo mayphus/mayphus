@@ -257,12 +257,12 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                 }
                 "tv_calm" => {
                     stop_local_audio().await;
-                    let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
+                    let _ = post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await;
                     Ok(json!({ "calmed": true }))
                 }
                 "tv_play" => {
                     stop_local_audio().await;
-                    let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
+                    let _ = post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await;
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
                     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     play_media_target(url, query).await
@@ -277,7 +277,7 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                         "library" => Ok(list_media_library()),
                         "next" => {
                             stop_local_audio().await;
-                            let _ = post_tv_card(&http, "/card/clear", &json!({})).await;
+                            let _ = post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await;
                             play_next_media().await
                         }
                         "stop" => {
@@ -291,11 +291,11 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                     }
                 }
                 "tv_show_card" => {
-                    post_tv_card(&http, "/card", &args).await?;
+                    post_local_display(&http, &cfg, "/api/display/card?local=1", &args).await?;
                     Ok(json!({ "shown": true }))
                 }
                 "tv_clear_card" => {
-                    post_tv_card(&http, "/card/clear", &json!({})).await?;
+                    post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await?;
                     Ok(json!({ "cleared": true }))
                 }
                 other => Err(format!("Unknown TV tool: {other}")),
@@ -304,18 +304,25 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
     })
 }
 
-async fn post_tv_card(http: &reqwest::Client, path: &str, body: &Value) -> Result<(), String> {
-    let base = std::env::var("MAYPHUS_TV_CARD_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:9131".into());
-    let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let res = http
-        .post(&url)
-        .json(body)
+async fn post_local_display(
+    http: &reqwest::Client,
+    cfg: &NodeConfig,
+    path: &str,
+    body: &Value,
+) -> Result<(), String> {
+    let port = cfg.listen_addr.rsplit(':').next().unwrap_or("9123");
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let mut req = http.post(&url).json(body);
+    let token = cfg.admin_token.trim();
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    let res = req
         .send()
         .await
-        .map_err(|e| format!("tv card post {url}: {e}"))?;
+        .map_err(|e| format!("local display post {url}: {e}"))?;
     if !res.status().is_success() {
-        return Err(format!("tv card request failed ({}): {url}", res.status()));
+        return Err(format!("local display request failed ({}): {url}", res.status()));
     }
     Ok(())
 }

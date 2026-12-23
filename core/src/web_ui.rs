@@ -25,6 +25,11 @@ pub struct DisplayEventsQuery {
     pub token: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct DisplayPushQuery {
+    pub local: Option<u8>,
+}
+
 fn is_authorized_with_query(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> bool {
     if state.config.admin_token.is_empty() {
         return true;
@@ -64,6 +69,7 @@ pub async fn handle_display_events(
 pub async fn handle_display_push(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<DisplayPushQuery>,
     Json(body): Json<Value>,
 ) -> Response {
     if !is_authorized(&state, &headers) {
@@ -85,7 +91,27 @@ pub async fn handle_display_push(
     if let Some(obj) = card.as_object_mut() {
         obj.entry("type".to_string()).or_insert_with(|| json!("show_card"));
     }
-    spawn_display_forward(&state, "tv_show_card", card);
+    if q.local == Some(1) {
+        let _ = state.display_tx.send(card);
+    } else {
+        spawn_display_forward(&state, "tv_show_card", card);
+    }
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+pub async fn handle_display_clear(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DisplayPushQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    if q.local == Some(1) {
+        let _ = state.display_tx.send(json!({ "type": "clear_card" }));
+    } else {
+        spawn_display_forward(&state, "tv_clear_card", json!({}));
+    }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -543,6 +569,73 @@ mod tests {
 
         spawn_display_forward(&state, "tv_clear_card", json!({}));
         let ev2 = rx.recv().await.expect("clear_card event");
+        assert_eq!(ev2["type"], "clear_card");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_push_and_clear_local_broadcast_without_peer_loop() {
+        let dir = std::env::temp_dir().join(format!("mayphus-webui-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = crate::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.admin_token.clear();
+        let (display_tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let state = AppState {
+            config: cfg,
+            store,
+            #[cfg(feature = "jobs")]
+            jobs: std::sync::Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
+            brain: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::scm::CompiledBrain::load(&dir),
+            )),
+            http: reqwest::Client::new(),
+            peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            pending_calls: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::node::NodeDiagnostics::default(),
+            )),
+            local_tools: std::sync::Arc::new(vec![]),
+            tool_executor: None,
+            display_tx,
+        };
+
+        let bad_resp = handle_display_push(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(DisplayPushQuery { local: Some(1) }),
+            Json(json!({ "title": "not a2ui" })),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let card = crate::a2ui::build_notice_surface("notice", "INFO", "Hi", "Local", "#3B82F6", 10);
+        let ok_resp = handle_display_push(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(DisplayPushQuery { local: Some(1) }),
+            Json(card),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ev1 = rx.recv().await.expect("local show_card event");
+        assert_eq!(ev1["type"], "show_card");
+        assert_eq!(ev1["a2ui"]["version"], "0.8");
+
+        let clr_resp = handle_display_clear(
+            State(state),
+            HeaderMap::new(),
+            Query(DisplayPushQuery { local: Some(1) }),
+        )
+        .await;
+        assert_eq!(clr_resp.status(), StatusCode::OK);
+        let ev2 = rx.recv().await.expect("local clear_card event");
         assert_eq!(ev2["type"], "clear_card");
         let _ = fs::remove_dir_all(&dir);
     }

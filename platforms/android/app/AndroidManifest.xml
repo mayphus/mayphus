@@ -27,7 +27,8 @@
     <application
         android:allowBackup="false"
         android:directBootAware="true"
-        android:label="Mayphus">
+        android:label="Mayphus"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".BlackHomeActivity"

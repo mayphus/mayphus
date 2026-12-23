@@ -191,6 +191,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(handle_health))
         .route("/api/display/events", get(crate::web_ui::handle_display_events))
         .route("/api/display/card", post(crate::web_ui::handle_display_push))
+        .route("/api/display/clear", post(crate::web_ui::handle_display_clear))
         .route(
             "/api/config",
             get(crate::web_ui::handle_config_get).post(crate::web_ui::handle_config_save),

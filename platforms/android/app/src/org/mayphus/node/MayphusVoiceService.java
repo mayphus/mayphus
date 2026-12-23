@@ -113,16 +113,15 @@ public final class MayphusVoiceService extends Service {
     private AcousticEchoCanceler aec;
     private NoiseSuppressor ns;
 
-    private final android.content.BroadcastReceiver a2uiActionReceiver =
+    private final android.content.BroadcastReceiver stageEmptyReceiver =
             new android.content.BroadcastReceiver() {
                 @Override
                 public void onReceive(android.content.Context context, Intent intent) {
-                    if (intent == null || !BlackHomeActivity.ACTION_A2UI_ACTION.equals(intent.getAction())) {
+                    if (intent == null || !BlackHomeActivity.ACTION_STAGE_EMPTY.equals(intent.getAction())) {
                         return;
                     }
-                    String raw = intent.getStringExtra(BlackHomeActivity.EXTRA_ACTION_JSON);
-                    if (raw == null || raw.trim().isEmpty()) return;
-                    handleA2uiAction(raw);
+                    releaseScreenWakeLock();
+                    syncLocationModeWithTrip();
                 }
             };
 
@@ -159,7 +158,7 @@ public final class MayphusVoiceService extends Service {
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
         startLocationUpdates();
-        registerA2uiActionReceiver();
+        registerStageEmptyReceiver();
         applySpeakerVolume(targetVolumePct, true);
         connectMesh();
         sendLed("idle");
@@ -184,7 +183,7 @@ public final class MayphusVoiceService extends Service {
     public void onDestroy() {
         running = false;
         try {
-            unregisterReceiver(a2uiActionReceiver);
+            unregisterReceiver(stageEmptyReceiver);
         } catch (Throwable ignored) {
         }
         stopVoiceSession();
@@ -378,7 +377,7 @@ public final class MayphusVoiceService extends Service {
                 JSONObject obj = new JSONObject(update);
                 JSONObject card = obj.optJSONObject("card");
                 if (card != null) {
-                    dispatchShowCard(card);
+                    dispatchShowCard(card, true);
                 }
                 String cue = obj.optString("cue", "").trim();
                 if (!cue.isEmpty() && !"null".equals(cue)) {
@@ -738,10 +737,10 @@ public final class MayphusVoiceService extends Service {
                     int appliedPct = applySpeakerVolume(pct, true);
                     output = "Mi 8 speaker volume set to " + appliedPct + "%";
                 } else if ("mi8_show_card".equals(toolName)) {
-                    dispatchShowCard(args);
+                    dispatchShowCard(args, true);
                     output = "Shown card on Mi 8";
                 } else if ("mi8_clear_card".equals(toolName)) {
-                    dispatchClearCard();
+                    dispatchClearCard(true);
                     output = "Cleared card on Mi 8";
                 } else {
                     ok = false;
@@ -1066,10 +1065,10 @@ public final class MayphusVoiceService extends Service {
                 if (!err.isEmpty()) sendLed("error");
                 else if (voiceWs != null) sendLed("listening");
             } else if ("show_card".equals(type)) {
-                dispatchShowCard(frame);
+                dispatchShowCard(frame, !localCoreStarted);
                 syncLocationModeWithTrip();
             } else if ("clear_card".equals(type)) {
-                dispatchClearCard();
+                dispatchClearCard(!localCoreStarted);
                 syncLocationModeWithTrip();
             } else if ("voice_config".equals(type)) {
                 if (!frame.isNull("playbackSpeed")) {
@@ -1295,7 +1294,7 @@ public final class MayphusVoiceService extends Service {
     }
 
     @SuppressWarnings("deprecation")
-    private void dispatchShowCard(JSONObject card) {
+    private void dispatchShowCard(JSONObject card, boolean pushToLocalDisplay) {
         try {
             boolean sticky = card.optBoolean("sticky", false);
             int ttlSecs = sticky ? 0 : Math.max(3, Math.min(120, card.optInt("ttlSecs", 20)));
@@ -1316,113 +1315,61 @@ public final class MayphusVoiceService extends Service {
                     screenWakeLock.acquire(sticky ? 30 * 60 * 1000L : ttlSecs * 1000L);
                 }
             }
-            String raw = card.toString();
-            Log.i(TAG, "dispatchShowCard: " + raw);
+            Log.i(TAG, "dispatchShowCard: pushLocal=" + pushToLocalDisplay);
             Intent act = new Intent(this, BlackHomeActivity.class);
-            act.setAction(BlackHomeActivity.ACTION_SHOW_CARD);
-            act.putExtra(BlackHomeActivity.EXTRA_CARD_JSON, raw);
             act.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             startActivity(act);
 
-            Intent b = new Intent(BlackHomeActivity.ACTION_SHOW_CARD);
-            b.setPackage(getPackageName());
-            b.putExtra(BlackHomeActivity.EXTRA_CARD_JSON, raw);
-            sendBroadcast(b);
+            if (pushToLocalDisplay) {
+                postLocalDisplay("/api/display/card?local=1", card);
+            }
         } catch (Throwable err) {
             Log.w(TAG, "dispatchShowCard failed: " + err.getMessage());
         }
     }
 
-    private void registerA2uiActionReceiver() {
+    private void registerStageEmptyReceiver() {
         android.content.IntentFilter filter =
-                new android.content.IntentFilter(BlackHomeActivity.ACTION_A2UI_ACTION);
+                new android.content.IntentFilter(BlackHomeActivity.ACTION_STAGE_EMPTY);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(a2uiActionReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(stageEmptyReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(a2uiActionReceiver, filter);
+            registerReceiver(stageEmptyReceiver, filter);
         }
     }
 
-    private void handleA2uiAction(String rawActionJson) {
-        try {
-            JSONObject act = new JSONObject(rawActionJson);
-            String name = act.optString("name", "").trim();
-            JSONObject context = act.optJSONObject("context");
-            if (context == null) context = new JSONObject();
-            if (name.isEmpty()) return;
-            if ("dismiss".equals(name)) {
-                dispatchClearCard();
-                return;
-            }
-            SimpleWebSocket cur = voiceWs;
-            if (cur != null && cur.isOpen()) {
-                JSONObject frame = new JSONObject();
-                frame.put("type", "a2ui_action");
-                frame.put("name", name);
-                frame.put("context", context);
-                cur.sendText(frame.toString());
-                return;
-            }
-            final String actionName = name;
-            final JSONObject actionCtx = context;
-            executor.submit(() -> {
-                java.net.HttpURLConnection conn = null;
-                try {
-                    String targetBase = localCoreStarted ? "http://127.0.0.1:9123" : baseUrl;
-                    String url = targetBase.replaceAll("/+$", "") + "/api/a2ui/action";
-                    conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                    conn.setRequestMethod("POST");
-                    conn.setDoOutput(true);
-                    conn.setConnectTimeout(4000);
-                    conn.setReadTimeout(6000);
-                    conn.setRequestProperty("Content-Type", "application/json");
-                    for (Map.Entry<String, String> h : authHeaders().entrySet()) {
-                        conn.setRequestProperty(h.getKey(), h.getValue());
-                    }
-                    JSONObject body = new JSONObject();
-                    body.put("name", actionName);
-                    body.put("context", actionCtx);
-                    byte[] bytes = body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                    try (java.io.OutputStream out = conn.getOutputStream()) {
-                        out.write(bytes);
-                    }
-                    java.io.InputStream in = conn.getResponseCode() >= 400
-                            ? conn.getErrorStream()
-                            : conn.getInputStream();
-                    if (in == null) return;
-                    String respStr;
-                    try (java.io.BufferedReader br = new java.io.BufferedReader(
-                            new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
-                        StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = br.readLine()) != null) sb.append(line);
-                        respStr = sb.toString();
-                    }
-                    JSONObject resp = new JSONObject(respStr);
-                    if (resp.optBoolean("clearCard", false)) {
-                        dispatchClearCard();
-                    } else if (resp.has("card") && resp.optJSONObject("card") != null) {
-                        dispatchShowCard(resp.optJSONObject("card"));
-                    }
-                } catch (Throwable err) {
-                    Log.w(TAG, "A2UI action POST failed: " + err.getMessage());
-                } finally {
-                    if (conn != null) conn.disconnect();
+    private void postLocalDisplay(String path, JSONObject body) {
+        executor.submit(() -> {
+            java.net.HttpURLConnection conn = null;
+            try {
+                String url = "http://127.0.0.1:9123" + path;
+                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(6000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                for (Map.Entry<String, String> h : authHeaders().entrySet()) {
+                    conn.setRequestProperty(h.getKey(), h.getValue());
                 }
-            });
-        } catch (Throwable err) {
-            Log.w(TAG, "Invalid A2UI action JSON: " + err.getMessage());
-        }
+                byte[] bytes = body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                try (java.io.OutputStream out = conn.getOutputStream()) {
+                    out.write(bytes);
+                }
+                conn.getResponseCode();
+            } catch (Throwable err) {
+                Log.w(TAG, "postLocalDisplay failed (" + path + "): " + err.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
     }
 
-    private void dispatchClearCard() {
+    private void dispatchClearCard(boolean pushToLocalDisplay) {
         releaseScreenWakeLock();
         syncLocationModeWithTrip();
-        try {
-            Intent b = new Intent(BlackHomeActivity.ACTION_CLEAR_CARD);
-            b.setPackage(getPackageName());
-            sendBroadcast(b);
-        } catch (Throwable ignored) {
+        if (pushToLocalDisplay) {
+            postLocalDisplay("/api/display/clear?local=1", new JSONObject());
         }
     }
 
