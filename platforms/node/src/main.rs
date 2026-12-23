@@ -1,5 +1,7 @@
 mod init;
 mod inspect;
+mod media;
+mod memory_eval;
 #[cfg(feature = "echo-dsp")]
 mod echo_dsp;
 mod led;
@@ -11,7 +13,7 @@ use led::{
     init_led, led_ring_volume_frame, parse_doa_beam, set_led, spawn_led_animator, update_led_state,
     write_led_ring_frame,
 };
-use mayphus_core::{config::NodeConfig, node::ToolExecutor, run_node_with_tools};
+use mayphus_core::{config::NodeConfig, node::ToolExecutor, run_node_with_routes};
 use serde_json::{json, Value};
 use std::{
     process::Stdio,
@@ -44,7 +46,6 @@ Commands:
   doctor [URL]               Check local config, brain syntax, and daemon health
   eval [PROPOSAL.scm]        Evaluate a .scm proposal or current brain invariants
   eval-memory [--json]       Run 20-case golden memory synthesis eval against LLM
-  browser-login [URL] [--sync HOST]  Sign in to sites (optionally sync state to remote node)
   help, -h, --help           Show this help message
   version, -V, --version     Show version
 ";
@@ -124,41 +125,6 @@ async fn main() {
             }
             return;
         }
-        Some("browser-login") => {
-            #[cfg(feature = "browser")]
-            {
-                let (url, sync_host) = match parse_browser_login_args(&args[1..]) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        eprintln!("mayphus browser-login error: {err}");
-                        std::process::exit(2);
-                    }
-                };
-                let data_dir = std::env::var("MAYPHUS_DATA_DIR")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                        std::path::PathBuf::from(home).join(".mayphus")
-                    });
-                if let Err(err) = mayphus_core::browser::run_browser_login(
-                    &data_dir,
-                    url.as_deref(),
-                    sync_host.as_deref(),
-                ) {
-                    eprintln!("mayphus browser-login error: {err}");
-                    std::process::exit(1);
-                }
-                return;
-            }
-            #[cfg(not(feature = "browser"))]
-            {
-                eprintln!("mayphus browser-login error: browser feature not compiled in; rebuild with --features browser");
-                std::process::exit(1);
-            }
-        }
         Some("help") | Some("-h") | Some("--help") => {
             print!("{USAGE}");
             return;
@@ -167,10 +133,6 @@ async fn main() {
             let features: &[&str] = &[
                 #[cfg(feature = "jobs")]
                 "jobs",
-                #[cfg(feature = "copilot")]
-                "copilot",
-                #[cfg(feature = "browser")]
-                "browser",
             ];
             let profile = mayphus_core::scm::BUILD_PROFILE;
             let profile_suffix = if profile != "default" && !profile.is_empty() {
@@ -229,42 +191,16 @@ async fn main() {
 
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone());
+    let extra_routes = if config.features.iter().any(|f| f == "media" || f == "tv") {
+        Some(media::media_routes())
+    } else {
+        None
+    };
 
-    if let Err(err) = run_node_with_tools(config, tools, exec).await {
+    if let Err(err) = run_node_with_routes(config, tools, exec, extra_routes).await {
         eprintln!("mayphus fatal error: {err}");
         std::process::exit(1);
     }
-}
-
-#[cfg(any(feature = "browser", test))]
-fn parse_browser_login_args(args: &[String]) -> Result<(Option<String>, Option<String>), String> {
-    let mut url: Option<String> = None;
-    let mut sync_host: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--sync" {
-            let Some(host) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-                return Err("--sync requires a host (e.g. --sync pb62)".into());
-            };
-            sync_host = Some(host.to_string());
-            i += 2;
-        } else if let Some(host) = args[i].strip_prefix("--sync=") {
-            let h = host.trim();
-            if h.is_empty() {
-                return Err("--sync requires a host (e.g. --sync pb62)".into());
-            }
-            sync_host = Some(h.to_string());
-            i += 1;
-        } else if args[i].starts_with('-') {
-            return Err(format!("unknown flag: {}", args[i]));
-        } else if url.is_none() {
-            url = Some(args[i].clone());
-            i += 1;
-        } else {
-            return Err(format!("unexpected argument: {}", args[i]));
-        }
-    }
-    Ok((url, sync_host))
 }
 
 fn split_cmd_line(cmd: &str) -> Vec<String> {
@@ -1638,26 +1574,6 @@ mod tests {
             started,
             Some(ended)
         ));
-    }
-
-    #[test]
-    fn parses_browser_login_cli_args() {
-        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(parse_browser_login_args(&s(&[])).unwrap(), (None, None));
-        assert_eq!(
-            parse_browser_login_args(&s(&["https://example.com"])).unwrap(),
-            (Some("https://example.com".into()), None)
-        );
-        assert_eq!(
-            parse_browser_login_args(&s(&["https://example.com", "--sync", "pb62"])).unwrap(),
-            (Some("https://example.com".into()), Some("pb62".into()))
-        );
-        assert_eq!(
-            parse_browser_login_args(&s(&["--sync=pb62", "https://example.com"])).unwrap(),
-            (Some("https://example.com".into()), Some("pb62".into()))
-        );
-        assert!(parse_browser_login_args(&s(&["--sync"])).is_err());
-        assert!(parse_browser_login_args(&s(&["--bad"])).is_err());
     }
 
 }

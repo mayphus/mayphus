@@ -1,4 +1,3 @@
-use crate::devices::ha_call_service;
 use crate::gemini::{
     build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate, TextLlmConfig,
     DEFAULT_GEMINI_LIVE_WS,
@@ -14,7 +13,7 @@ use crate::node::{
 use crate::scm::{
     build_voice_instructions_with_context, eval_scm_block_with_prog, eval_scm_string_with_prog,
     eval_scm_tool_with_prog, format_local_time, match_reflex, push_scm_to_peer,
-    remove_top_level_form, save_mayphus_scm, upsert_top_level_form, ScmProgram, ScmTool,
+    save_mayphus_scm, ScmProgram, ScmTool,
 };
 use crate::store::EpisodeInput;
 use axum::{
@@ -82,82 +81,11 @@ impl Drop for VoiceSessionGuard {
     }
 }
 
-const HA_FEATURE_PAUSE: u64 = 1;
-const HA_FEATURE_VOLUME_SET: u64 = 4;
-const HA_FEATURE_VOLUME_MUTE: u64 = 8;
-
 fn media_duck_enabled() -> bool {
     match std::env::var("MAYPHUS_DUCK_MEDIA") {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
         Err(_) => true,
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum HaMediaDuckAction {
-    DuckVolume {
-        entity_id: String,
-        target: f64,
-        prev: f64,
-    },
-    Mute {
-        entity_id: String,
-    },
-    Pause {
-        entity_id: String,
-    },
-}
-
-fn plan_ha_media_ducks(states: &[Value]) -> Vec<HaMediaDuckAction> {
-    let mut actions = Vec::new();
-    for s in states {
-        let Some(entity_id) = s.get("entity_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !entity_id.starts_with("media_player.") {
-            continue;
-        }
-        if s.get("state").and_then(|v| v.as_str()) != Some("playing") {
-            continue;
-        }
-        let attrs = s.get("attributes");
-        if attrs
-            .and_then(|a| a.get("is_volume_muted"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            continue;
-        }
-        let sf = attrs
-            .and_then(|a| a.get("supported_features"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let vol = attrs
-            .and_then(|a| a.get("volume_level"))
-            .and_then(|v| v.as_f64());
-
-        if (sf & HA_FEATURE_VOLUME_SET) != 0 {
-            if let Some(prev) = vol.filter(|v| *v > 0.15) {
-                let target = (prev * 0.25).clamp(0.05, 0.15);
-                actions.push(HaMediaDuckAction::DuckVolume {
-                    entity_id: entity_id.to_string(),
-                    target,
-                    prev,
-                });
-                continue;
-            }
-        }
-        if (sf & HA_FEATURE_VOLUME_MUTE) != 0 {
-            actions.push(HaMediaDuckAction::Mute {
-                entity_id: entity_id.to_string(),
-            });
-        } else if (sf & HA_FEATURE_PAUSE) != 0 {
-            actions.push(HaMediaDuckAction::Pause {
-                entity_id: entity_id.to_string(),
-            });
-        }
-    }
-    actions
 }
 
 pub fn should_suppress_tv_duck_restore_tool(name: &str, args: &Value) -> bool {
@@ -178,19 +106,6 @@ pub fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
     )
 }
 
-fn should_suppress_ha_duck_restore_tool(name: &str, args: &Value) -> bool {
-    if name != "ha_service" {
-        return false;
-    }
-    let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-    let service = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
-    domain == "media_player"
-        && matches!(
-            service,
-            "media_pause" | "media_stop" | "turn_off" | "media_play_pause" | "volume_mute" | "media_play"
-        )
-}
-
 fn should_restore_ducked_tv_from_status(status: &Value) -> bool {
     let data = status
         .get("output")
@@ -203,14 +118,12 @@ fn should_restore_ducked_tv_from_status(status: &Value) -> bool {
 
 struct MediaDuckState {
     paused_peers: Vec<String>,
-    ha_actions: Vec<HaMediaDuckAction>,
 }
 
 struct MediaDuckGuard {
     task: Option<tokio::task::JoinHandle<MediaDuckState>>,
     state: Option<AppState>,
     suppress_tv: Arc<std::sync::atomic::AtomicBool>,
-    suppress_ha: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MediaDuckGuard {
@@ -219,26 +132,18 @@ impl MediaDuckGuard {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn suppress_ha_restore(&self) {
-        self.suppress_ha
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
     fn start(state: AppState) -> Self {
         let suppress_tv = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let suppress_ha = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if !media_duck_enabled() {
             return Self {
                 task: None,
                 state: None,
                 suppress_tv,
-                suppress_ha,
             };
         }
         let s = state.clone();
         let task = tokio::spawn(async move {
             let mut paused_peers = Vec::new();
-            let mut ha_actions = Vec::new();
             let duck_timeout = Duration::from_millis(1200);
 
             let tv_peers: Vec<String> = {
@@ -291,72 +196,15 @@ impl MediaDuckGuard {
                 }
             }
 
-            let ha_url = s.config.ha_url.trim().trim_end_matches('/');
-            let ha_token = s.config.ha_token.trim();
-            if !ha_url.is_empty() && !ha_token.is_empty() {
-                let resp = s
-                    .http
-                    .get(format!("{ha_url}/api/states"))
-                    .bearer_auth(ha_token)
-                    .timeout(duck_timeout)
-                    .send()
-                    .await;
-                if let Ok(r) = resp {
-                    if r.status().is_success() {
-                        if let Ok(states) = r.json::<Vec<Value>>().await {
-                            for action in plan_ha_media_ducks(&states) {
-                                let (service, entity_id, data) = match &action {
-                                    HaMediaDuckAction::DuckVolume {
-                                        entity_id, target, ..
-                                    } => (
-                                        "volume_set",
-                                        entity_id.as_str(),
-                                        Some(json!({ "volume_level": target })),
-                                    ),
-                                    HaMediaDuckAction::Mute { entity_id } => (
-                                        "volume_mute",
-                                        entity_id.as_str(),
-                                        Some(json!({ "is_volume_muted": true })),
-                                    ),
-                                    HaMediaDuckAction::Pause { entity_id } => {
-                                        ("media_pause", entity_id.as_str(), None)
-                                    }
-                                };
-                                let call = ha_call_service(
-                                    &s.http,
-                                    ha_url,
-                                    ha_token,
-                                    "media_player",
-                                    service,
-                                    Some(entity_id),
-                                    data.as_ref(),
-                                );
-                                if matches!(tokio::time::timeout(duck_timeout, call).await, Ok(Ok(_))) {
-                                    ha_actions.push(action);
-                                }
-                            }
-                        }
-                    }
-                }
+            if !paused_peers.is_empty() {
+                tracing::info!("voice media duck: peers={:?}", paused_peers);
             }
-
-            if !paused_peers.is_empty() || !ha_actions.is_empty() {
-                tracing::info!(
-                    "voice media duck: peers={:?} ha={:?}",
-                    paused_peers,
-                    ha_actions
-                );
-            }
-            MediaDuckState {
-                paused_peers,
-                ha_actions,
-            }
+            MediaDuckState { paused_peers }
         });
         Self {
             task: Some(task),
             state: Some(state),
             suppress_tv,
-            suppress_ha,
         }
     }
 }
@@ -366,15 +214,13 @@ impl Drop for MediaDuckGuard {
         let Some(task) = self.task.take() else { return };
         let Some(s) = self.state.take() else { return };
         let suppress_tv = self.suppress_tv.clone();
-        let suppress_ha = self.suppress_ha.clone();
         tokio::spawn(async move {
             let Ok(ducked) = task.await else { return };
-            if ducked.paused_peers.is_empty() && ducked.ha_actions.is_empty() {
+            if ducked.paused_peers.is_empty() {
                 return;
             }
             let restore_timeout = Duration::from_millis(1500);
             let tv_suppressed = suppress_tv.load(std::sync::atomic::Ordering::Relaxed);
-            let ha_suppressed = suppress_ha.load(std::sync::atomic::Ordering::Relaxed);
             let mut restored_peers = Vec::new();
             let mut skipped_peers = Vec::new();
             for peer_id in &ducked.paused_peers {
@@ -404,50 +250,10 @@ impl Drop for MediaDuckGuard {
                 .await;
                 restored_peers.push(peer_id.clone());
             }
-            let mut restored_ha = 0usize;
-            if !ha_suppressed {
-                let ha_url = s.config.ha_url.trim().trim_end_matches('/');
-                let ha_token = s.config.ha_token.trim();
-                if !ha_url.is_empty() && !ha_token.is_empty() {
-                    for action in &ducked.ha_actions {
-                        let (service, entity_id, data) = match action {
-                            HaMediaDuckAction::DuckVolume {
-                                entity_id, prev, ..
-                            } => (
-                                "volume_set",
-                                entity_id.as_str(),
-                                Some(json!({ "volume_level": prev })),
-                            ),
-                            HaMediaDuckAction::Mute { entity_id } => (
-                                "volume_mute",
-                                entity_id.as_str(),
-                                Some(json!({ "is_volume_muted": false })),
-                            ),
-                            HaMediaDuckAction::Pause { entity_id } => {
-                                ("media_play", entity_id.as_str(), None)
-                            }
-                        };
-                        let call = ha_call_service(
-                            &s.http,
-                            ha_url,
-                            ha_token,
-                            "media_player",
-                            service,
-                            Some(entity_id),
-                            data.as_ref(),
-                        );
-                        if tokio::time::timeout(restore_timeout, call).await.is_ok() {
-                            restored_ha += 1;
-                        }
-                    }
-                }
-            }
             tracing::info!(
-                "voice media restore: restored_peers={:?} skipped_peers={:?} restored_ha={} ha_suppressed={}",
+                "voice media restore: restored_peers={:?} skipped_peers={:?}",
                 restored_peers,
                 skipped_peers,
-                restored_ha,
-                ha_suppressed
             );
         });
     }
@@ -528,9 +334,10 @@ pub fn encode_realtime_image_frame(data_b64: &str, mime_type: &str) -> Result<St
 }
 
 pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
-    #[cfg(feature = "copilot")]
-    if name == "copilot_trip" || name == "copilot_status" {
-        return Some(crate::copilot::build_nav_card(res));
+    if let Some(card) = res.get("a2uiCard").cloned() {
+        if card.is_object() {
+            return Some(card);
+        }
     }
     if name == "timer" {
         let timer_val = res.get("timer").cloned()?;
@@ -605,8 +412,6 @@ async fn build_live_tools(
     scm_tools: &[ScmTool],
     has_camera: bool,
 ) -> (Vec<Value>, HashMap<String, String>) {
-    let ha_configured =
-        !state.config.ha_url.trim().is_empty() && !state.config.ha_token.trim().is_empty();
     let dev_tools = voice_dev_tools_enabled();
     let mut decls = vec![
         json!({
@@ -650,23 +455,6 @@ async fn build_live_tools(
         }),
     ];
 
-    if ha_configured || dev_tools {
-        decls.push(json!({
-            "name": "rule",
-            "description": "Manage declarative automation rules in mayphus.scm (hot-reloaded immediately). Use action='list', 'add' (id, trigger, sexp), or 'remove' (id).",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "action": { "type": "STRING", "description": "One of: list, add, remove" },
-                    "id": { "type": "STRING", "description": "For add/remove: short kebab-case rule id" },
-                    "trigger": { "type": "STRING", "description": "For add: trigger body, e.g. 'at sunrise', 'at \"07:30\"', or 'on \"binary_sensor.door\" \"on\"'" },
-                    "sexp": { "type": "STRING", "description": "For add: Scheme action expression, e.g. '(ha-call \"light\" \"turn_on\" \"light.desk_lamp\")'" }
-                },
-                "required": ["action"]
-            }
-        }));
-    }
-
     if dev_tools {
         decls.push(json!({
             "name": "scm_read",
@@ -677,18 +465,6 @@ async fn build_live_tools(
             "name": "peer_list",
             "description": "List connected Mayphus peer nodes and their capabilities.",
             "parameters": { "type": "OBJECT", "properties": {} }
-        }));
-        decls.push(json!({
-            "name": "web_fetch",
-            "description": "Fetch a public HTTP/HTTPS web page and extract clean readable text (no JS execution). Use for articles, docs, and simple pages.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "url": { "type": "STRING", "description": "Public http:// or https:// URL" },
-                    "maxChars": { "type": "INTEGER", "description": "Max extracted chars (500-24000, default 8000)" }
-                },
-                "required": ["url"]
-            }
         }));
         decls.push(json!({
             "name": "scm_save",
@@ -714,18 +490,16 @@ async fn build_live_tools(
     {
         decls.push(json!({
             "name": "job_enqueue",
-            "description": "Queue a long-running background job (e.g. shell_exec, scm_eval, or browser_task) so voice stays responsive. Completion is announced automatically.",
+            "description": "Queue a long-running background job (peer_tool or scm_eval) so voice stays responsive. Completion is announced automatically.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "title": { "type": "STRING", "description": "Short human-readable job title" },
-                    "kind": { "type": "STRING", "description": "Job kind: 'peer_tool', 'scm_eval', or 'browser_task'" },
+                    "kind": { "type": "STRING", "description": "Job kind: 'peer_tool' or 'scm_eval'" },
                     "tool": { "type": "STRING", "description": "For peer_tool: tool name to run (e.g. shell_exec)" },
                     "node": { "type": "STRING", "description": "Optional target node id (leave empty to auto-resolve)" },
                     "args": { "type": "STRING", "description": "Optional JSON object string of tool arguments" },
-                    "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" },
-                    "goal": { "type": "STRING", "description": "For browser_task: what to look up or accomplish on the web" },
-                    "url": { "type": "STRING", "description": "For browser_task: optional starting URL" }
+                    "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" }
                 },
                 "required": ["title", "kind"]
             }
@@ -750,37 +524,6 @@ async fn build_live_tools(
         }));
     }
 
-    #[cfg(feature = "copilot")]
-    {
-        decls.push(json!({
-            "name": "copilot_trip",
-            "description": "Plan a driving trip: ETA, distance, traffic lights, next steps, and destination weather (uses Amap when MAYPHUS_AMAP_KEY is set). Live GPS origin is filled in automatically — do NOT ask the user for their current location. Shows a minimal glanceable nav card on screen.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "destination": { "type": "STRING", "description": "Destination address, place, or 'lon,lat'" },
-                    "origin": { "type": "STRING", "description": "Optional origin address or 'lon,lat' (leave empty to use live GPS)" }
-                },
-                "required": ["destination"]
-            }
-        }));
-        decls.push(json!({
-            "name": "get_location",
-            "description": "Get the user's current live GPS location (coordinates and street address via Amap when configured). Use this whenever the user asks where they are or before assuming location is unavailable.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }));
-        decls.push(json!({
-            "name": "copilot_status",
-            "description": "Check live progress on the active driving trip using current GPS: remaining distance, next turn cue, off-route check, and updated nav card.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }));
-        decls.push(json!({
-            "name": "copilot_stop",
-            "description": "Cancel active driving navigation and clear the nav card back to pure black.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }));
-    }
-
     if has_camera {
         decls.push(json!({
             "name": "camera_look",
@@ -799,12 +542,15 @@ async fn build_live_tools(
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    // Local tools (e.g. MCP servers loaded from ~/.mayphus/mcp.json) work standalone without any hub/peers.
+    // Local tools (MCP servers from ~/.mayphus/mcp.json + platform tools like Android copilot_*)
+    // work standalone without any hub or peers.
     for t in state.local_tools.iter() {
         let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !name.starts_with("mcp_") {
+        let is_voice_hidden = t.get("voice").and_then(|v| v.as_bool()) == Some(false);
+        let is_dev_tool = t.get("dev").and_then(|v| v.as_bool()) == Some(true);
+        if is_voice_hidden && !(dev_tools && is_dev_tool) {
             continue;
         }
         if !seen.insert(name.to_string()) {
@@ -854,9 +600,6 @@ async fn build_live_tools(
     drop(peers);
 
     for t in scm_tools {
-        if !ha_configured && matches!(t.name.as_str(), "ha_states" | "ha_service") {
-            continue;
-        }
         if !seen.insert(t.name.clone()) {
             continue;
         }
@@ -922,99 +665,6 @@ async fn execute_live_tool(
         "peer_list" => {
             let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
             json!({ "ok": true, "self": state.config.node_id, "peers": peers })
-        }
-        "rule" => {
-            let op = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").trim();
-            match op {
-                "list" => {
-                    let brain = state.brain.read().await;
-                    let rules: Vec<Value> = brain
-                        .program
-                        .auto_rules
-                        .iter()
-                        .map(|r| json!({ "id": r.id, "trigger": format!("{:?}", r.trigger) }))
-                        .collect();
-                    json!({ "ok": true, "rev": brain.rev, "rules": rules })
-                }
-                "add" => {
-                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let trigger = args.get("trigger").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let action = args
-                        .get("sexp")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if id.is_empty() || trigger.is_empty() || action.is_empty() {
-                        return json!({ "ok": false, "error": "id, trigger, and sexp are required" });
-                    }
-                    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                        return json!({ "ok": false, "error": "rule id must contain only ASCII letters, digits, '-' or '_'" });
-                    }
-                    let trig_form = if trigger.starts_with('(') {
-                        trigger.to_string()
-                    } else {
-                        format!("({trigger})")
-                    };
-                    let rule_sexp = format!("(rule {id}\n  {trig_form}\n  (do {action}))");
-                    let current = state.brain.read().await.custom_source.clone();
-                    let updated = upsert_rule_in_scm(&current, id, &rule_sexp);
-                    match save_mayphus_scm(&state.config.data_dir, &updated) {
-                        Ok(path) => {
-                            let rev = reload_brain(state).await;
-                            sync_brain_to_peers(state, &rev).await;
-                            json!({ "ok": true, "id": id, "path": path, "rev": rev, "rule": rule_sexp })
-                        }
-                        Err(e) => json!({ "ok": false, "error": e }),
-                    }
-                }
-                "remove" => {
-                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if id.is_empty() {
-                        return json!({ "ok": false, "error": "id is required" });
-                    }
-                    let current = state.brain.read().await.custom_source.clone();
-                    let updated = remove_rule_from_scm(&current, id);
-                    match save_mayphus_scm(&state.config.data_dir, &updated) {
-                        Ok(path) => {
-                            let rev = reload_brain(state).await;
-                            sync_brain_to_peers(state, &rev).await;
-                            json!({ "ok": true, "id": id, "path": path, "rev": rev })
-                        }
-                        Err(e) => json!({ "ok": false, "error": e }),
-                    }
-                }
-                other => json!({ "ok": false, "error": format!("unknown rule action: {other}") }),
-            }
-        }
-        "web_search" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-            match crate::web::web_search(
-                &state.http,
-                &state.config.gemini_api_key,
-                &state.config.gemini_memory_model,
-                query,
-                max_results,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        "web_fetch" => {
-            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let max_chars = args
-                .get("maxChars")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(8_000) as usize;
-            match crate::web::web_fetch(&state.http, url, max_chars).await {
-                Ok(v) => v,
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
         }
         "timer" => {
             let op = args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1248,52 +898,12 @@ async fn execute_live_tool(
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         }
-        #[cfg(feature = "copilot")]
-        "copilot_trip" => {
-            let dest = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
-            let origin_arg = args.get("origin").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let live_gps = crate::copilot::get_origin_lonlat();
-            let use_live = origin_arg.is_empty()
-                || matches!(
-                    origin_arg.to_ascii_lowercase().as_str(),
-                    "current" | "here" | "my location" | "current location" | "gps"
-                )
-                || (!live_gps.trim().is_empty() && origin_arg.contains(','));
-            let origin = if use_live && !live_gps.trim().is_empty() {
-                live_gps
-            } else {
-                origin_arg.to_string()
-            };
-            let amap_key = crate::copilot::get_amap_key();
-            match crate::copilot::plan_trip(&state.http, &origin, dest, &amap_key).await {
-                Ok(r) => json!({ "ok": true, "result": r }),
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        #[cfg(feature = "copilot")]
-        "get_location" => {
-            let origin = crate::copilot::get_origin_lonlat();
-            let amap_key = crate::copilot::get_amap_key();
-            match crate::copilot::describe_location(&state.http, &origin, &amap_key).await {
-                Ok(r) => json!({ "ok": true, "result": r }),
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        #[cfg(feature = "copilot")]
-        "copilot_status" => {
-            let origin = crate::copilot::get_origin_lonlat();
-            match crate::copilot::check_active_trip_status(&origin) {
-                Ok(r) => json!({ "ok": true, "result": r }),
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        }
-        #[cfg(feature = "copilot")]
-        "copilot_stop" => {
-            crate::copilot::set_active_trip(None);
-            json!({ "ok": true, "active": false })
-        }
         _ => {
-            if name.starts_with("mcp_") {
+            let is_local = state
+                .local_tools
+                .iter()
+                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name));
+            if is_local {
                 if let Some(ref exec) = state.tool_executor {
                     return match exec(name.to_string(), args.clone()).await {
                         Ok(res) => res,
@@ -1931,8 +1541,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     }
                     if ok {
                         tracing::info!("voice tool call: {name} -> ok");
-                        #[cfg(feature = "copilot")]
-                        if name == "copilot_stop" {
+                        if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
                             let _ = c_tx
                                 .send(Message::Text(
                                     json!({ "type": "clear_card" }).to_string().into(),
@@ -2098,9 +1707,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                             if should_suppress_tv_duck_restore_tool(&name, &args) {
                                 media_duck.suppress_tv_restore();
-                            }
-                            if should_suppress_ha_duck_restore_tool(&name, &args) {
-                                media_duck.suppress_ha_restore();
                             }
                             let _ = c_tx
                                 .send(Message::Text(
@@ -2607,14 +2213,6 @@ fn normalize_tool_parameters_schema(mut raw: Value) -> Value {
     schema
 }
 
-fn remove_rule_from_scm(source: &str, rule_id: &str) -> String {
-    remove_top_level_form(source, "rule", rule_id)
-}
-
-fn upsert_rule_in_scm(source: &str, rule_id: &str, rule_sexp: &str) -> String {
-    upsert_top_level_form(source, "rule", rule_id, rule_sexp)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2647,33 +2245,6 @@ mod tests {
     }
 
     #[test]
-    fn upserts_and_removes_rules_cleanly() {
-        let src = "(fact city \"Hangzhou\")\n";
-        let r1 = "(rule desk-lamp-sunrise\n  (at sunrise)\n  (do (ha-call \"light\" \"turn_on\" \"light.a\")))";
-        let added = upsert_rule_in_scm(src, "desk-lamp-sunrise", r1);
-        assert!(added.contains("desk-lamp-sunrise"));
-        assert!(added.contains("(fact city \"Hangzhou\")"));
-
-        let r2 = "(rule desk-lamp-sunrise\n  (at sunset)\n  (do (ha-call \"light\" \"turn_off\" \"light.a\")))";
-        let replaced = upsert_rule_in_scm(&added, "desk-lamp-sunrise", r2);
-        assert_eq!(replaced.matches("(rule desk-lamp-sunrise").count(), 1);
-        assert!(replaced.contains("(at sunset)"));
-
-        let removed = remove_rule_from_scm(&replaced, "desk-lamp-sunrise");
-        assert!(!removed.contains("desk-lamp-sunrise"));
-        assert!(removed.contains("(fact city \"Hangzhou\")"));
-
-        // Comments and string literals mentioning the rule must stay untouched,
-        // and parens inside comments within a rule body must not confuse depth tracking.
-        let tricky = "; keep (rule foo \"doc\")\n(fact note \"mention (rule foo)\")\n(rule foo\n  (at sunrise) ; extra )\n  (do (ha-call \"light\" \"turn_on\" \"light.b\")))\n(fact after \"ok\")\n";
-        let cleaned = remove_rule_from_scm(tricky, "foo");
-        assert!(cleaned.contains("; keep (rule foo \"doc\")"));
-        assert!(cleaned.contains("(fact note \"mention (rule foo)\")"));
-        assert!(cleaned.contains("(fact after \"ok\")"));
-        assert!(!cleaned.contains("(at sunrise)"));
-    }
-
-    #[test]
     fn normalizes_both_flat_and_full_json_tool_schemas() {
         let flat = normalize_tool_parameters_schema(json!({
             "items": { "type": "array" },
@@ -2696,85 +2267,6 @@ mod tests {
         assert_eq!(full["properties"]["state"]["type"], "string");
         assert_eq!(full["properties"]["items"]["items"]["type"], "string");
         assert!(full["properties"].get("properties").is_none());
-    }
-
-    #[test]
-    fn plans_ha_media_duck_for_playing_players_only() {
-        let states = vec![
-            json!({
-                "entity_id": "media_player.speaker",
-                "state": "playing",
-                "attributes": {
-                    "supported_features": 152461,
-                    "volume_level": 0.6,
-                    "is_volume_muted": false
-                }
-            }),
-            json!({
-                "entity_id": "media_player.living_room_streaming_stick_4k",
-                "state": "playing",
-                "attributes": {
-                    "supported_features": 151481,
-                    "is_volume_muted": false
-                }
-            }),
-            json!({
-                "entity_id": "media_player.muted_tv",
-                "state": "playing",
-                "attributes": {
-                    "supported_features": 152461,
-                    "volume_level": 0.8,
-                    "is_volume_muted": true
-                }
-            }),
-            json!({
-                "entity_id": "media_player.pause_only",
-                "state": "playing",
-                "attributes": {
-                    "supported_features": 1
-                }
-            }),
-            json!({
-                "entity_id": "media_player.idle_tv",
-                "state": "idle",
-                "attributes": {
-                    "supported_features": 152461,
-                    "volume_level": 0.5
-                }
-            }),
-            json!({
-                "entity_id": "media_player.off_tv",
-                "state": "off",
-                "attributes": {
-                    "supported_features": 152461,
-                    "volume_level": 0.5
-                }
-            }),
-            json!({
-                "entity_id": "light.living_room",
-                "state": "on",
-                "attributes": {
-                    "supported_features": 152461
-                }
-            }),
-        ];
-        let plan = plan_ha_media_ducks(&states);
-        assert_eq!(
-            plan,
-            vec![
-                HaMediaDuckAction::DuckVolume {
-                    entity_id: "media_player.speaker".into(),
-                    target: 0.15,
-                    prev: 0.6,
-                },
-                HaMediaDuckAction::Mute {
-                    entity_id: "media_player.living_room_streaming_stick_4k".into(),
-                },
-                HaMediaDuckAction::Pause {
-                    entity_id: "media_player.pause_only".into(),
-                },
-            ]
-        );
     }
 
     #[test]
@@ -2854,19 +2346,6 @@ mod tests {
         assert!(!should_suppress_tv_duck_restore_reflex("tv-volume-up"));
         assert!(!should_suppress_tv_duck_restore_reflex("tv-mute"));
 
-        assert!(should_suppress_ha_duck_restore_tool(
-            "ha_service",
-            &json!({ "domain": "media_player", "service": "media_pause" })
-        ));
-        assert!(should_suppress_ha_duck_restore_tool(
-            "ha_service",
-            &json!({ "domain": "media_player", "service": "media_stop" })
-        ));
-        assert!(!should_suppress_ha_duck_restore_tool(
-            "ha_service",
-            &json!({ "domain": "light", "service": "turn_off" })
-        ));
-
         assert!(should_restore_ducked_tv_from_status(&json!({
             "output": { "active": true, "playing": false }
         })));
@@ -2925,8 +2404,6 @@ mod tests {
         let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
         let mut cfg = crate::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
-        cfg.ha_url.clear();
-        cfg.ha_token.clear();
         let state = AppState {
             config: cfg,
             store,
@@ -2972,15 +2449,11 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        #[cfg_attr(not(any(feature = "jobs", feature = "copilot")), allow(unused_mut))]
+        #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
         let mut max_tools = 10usize;
         #[cfg(feature = "jobs")]
         {
             max_tools += 3;
-        }
-        #[cfg(feature = "copilot")]
-        {
-            max_tools += 4;
         }
         assert!(
             names.len() <= max_tools,

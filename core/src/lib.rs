@@ -1,18 +1,11 @@
 pub mod a2ui;
 pub mod audio;
-pub mod automation;
-#[cfg(feature = "browser")]
-pub mod browser;
 pub mod config;
-#[cfg(feature = "copilot")]
-pub mod copilot;
-pub mod devices;
 pub mod gemini;
 pub mod http;
 #[cfg(feature = "jobs")]
 pub mod jobs;
 pub mod mcp;
-pub mod memory_eval;
 pub mod mesh;
 pub mod node;
 pub mod rsi;
@@ -20,7 +13,7 @@ pub mod scm;
 pub mod store;
 pub mod timers;
 pub mod voice;
-pub mod web;
+pub mod weather;
 pub mod web_ui;
 
 use config::NodeConfig;
@@ -38,8 +31,17 @@ pub async fn run_node(config: NodeConfig) -> Result<(), String> {
 
 pub async fn run_node_with_tools(
     config: NodeConfig,
+    local_tools: Vec<Value>,
+    tool_executor: Option<ToolExecutor>,
+) -> Result<(), String> {
+    run_node_with_routes(config, local_tools, tool_executor, None).await
+}
+
+pub async fn run_node_with_routes(
+    config: NodeConfig,
     mut local_tools: Vec<Value>,
     tool_executor: Option<ToolExecutor>,
+    extra_routes: Option<axum::Router<AppState>>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
     let brain = Arc::new(RwLock::new(CompiledBrain::load(&config.data_dir)));
@@ -132,13 +134,16 @@ pub async fn run_node_with_tools(
 
     run_peer_connectors(state.clone()).await;
     spawn_scm_scheduler(state.clone());
-    automation::spawn_automation_engine(state.clone());
     timers::spawn_timer_scheduler(state.clone());
     rsi::spawn_rsi_scheduler(state.clone());
     #[cfg(feature = "jobs")]
     jobs::spawn_job_worker(state.clone());
 
-    let app = build_router(state);
+    let app = if let Some(extra) = extra_routes {
+        build_router(state.clone()).merge(extra.with_state(state))
+    } else {
+        build_router(state)
+    };
     let listener = tokio::net::TcpListener::bind(&config.listen_addr)
         .await
         .map_err(|e| format!("bind {}: {e}", config.listen_addr))?;

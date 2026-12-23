@@ -27,8 +27,6 @@ pub struct NodeConfig {
     pub voice: String,
     pub playback_speed: f32,
     pub volume: u8,
-    pub ha_url: String,
-    pub ha_token: String,
     pub tv_url: String,
     pub admin_token: String,
     pub allow_eval_shell: bool,
@@ -97,19 +95,6 @@ impl NodeConfig {
             .map(|v| v.min(100))
             .unwrap_or(DEFAULT_VOLUME);
 
-        let ha_url = std::env::var("MAYPHUS_HA_URL")
-            .or_else(|_| std::env::var("HA_URL"))
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-
-        let ha_token = std::env::var("MAYPHUS_HA_TOKEN")
-            .or_else(|_| std::env::var("HA_TOKEN"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-
         let tv_url = std::env::var("MAYPHUS_TV_URL")
             .unwrap_or_default()
             .trim()
@@ -159,8 +144,6 @@ impl NodeConfig {
                 .unwrap_or_else(|_| DEFAULT_GEMINI_VOICE.into()),
             playback_speed,
             volume,
-            ha_url,
-            ha_token,
             tv_url,
             admin_token,
             allow_eval_shell,

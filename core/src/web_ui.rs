@@ -122,10 +122,8 @@ pub async fn handle_config_get(State(state): State<AppState>, headers: HeaderMap
             "playbackSpeed": state.config.playback_speed,
             "volume": state.config.volume,
             "peers": state.config.peers,
-            "haUrl": state.config.ha_url,
             "tvUrl": state.config.tv_url,
             "geminiKeyConfigured": !state.config.gemini_api_key.trim().is_empty(),
-            "haTokenConfigured": !state.config.ha_token.trim().is_empty(),
             "needsSetup": state.config.gemini_api_key.trim().is_empty(),
             "city": city,
             "language": language,
@@ -145,8 +143,6 @@ pub struct ConfigSaveRequest {
     pub playback_speed: Option<f32>,
     pub volume: Option<u8>,
     pub peers: Option<Vec<String>>,
-    pub ha_url: Option<String>,
-    pub ha_token: Option<String>,
     pub tv_url: Option<String>,
     pub city: Option<String>,
     pub language: Option<String>,
@@ -286,12 +282,6 @@ pub async fn handle_config_save(
             .collect::<Vec<_>>()
             .join(",");
         env_updates.push(("MAYPHUS_PEERS", joined));
-    }
-    if let Some(ref u) = req.ha_url {
-        env_updates.push(("MAYPHUS_HA_URL", u.trim().trim_end_matches('/').to_string()));
-    }
-    if let Some(ref tok) = req.ha_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        env_updates.push(("MAYPHUS_HA_TOKEN", (*tok).to_string()));
     }
     if let Some(ref u) = req.tv_url {
         env_updates.push(("MAYPHUS_TV_URL", u.trim().trim_end_matches('/').to_string()));

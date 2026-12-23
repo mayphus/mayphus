@@ -77,8 +77,8 @@ pub fn run_init_wizard() -> Result<(), String> {
     let gemini_key = prompt("Gemini API key (optional)", "");
     let (ha_url, ha_token, tv_url, leader) = if role == "home" {
         (
-            prompt("Home Assistant URL (optional)", ""),
-            prompt("Home Assistant Token (optional)", ""),
+            String::new(),
+            String::new(),
             prompt("Pi TV URL (optional)", ""),
             "1",
         )

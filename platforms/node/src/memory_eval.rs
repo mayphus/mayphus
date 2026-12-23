@@ -1,4 +1,4 @@
-use crate::gemini::{synthesize_session_memory_updates, MemoryUpdate, TextLlmConfig};
+use mayphus_core::gemini::{synthesize_session_memory_updates, MemoryUpdate, TextLlmConfig};
 use serde::Serialize;
 
 #[derive(Debug, Clone)]
@@ -425,7 +425,7 @@ pub async fn run_memory_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gemini::parse_memory_updates;
+    use mayphus_core::gemini::parse_memory_updates;
 
     #[test]
     fn golden_dataset_has_20_cases_and_scores_all_paths() {

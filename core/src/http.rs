@@ -1,10 +1,5 @@
-use crate::audio::{
-    cached_tts_wav, list_media_library, load_media_progress, mpv_control, mpv_status,
-    play_media_target, play_next_media, play_tts_locally_with_client, stop_local_audio,
-    stop_local_media,
-};
+use crate::audio::{cached_tts_wav, play_tts_locally_with_client, stop_local_audio};
 use crate::config::tz_offset_secs;
-use crate::devices::{ha_call_service, ha_get_states};
 use crate::mesh::{
     broadcast_and_sync_memories, broadcast_and_sync_timers, broadcast_brain_updated,
     broadcast_memory_updated, broadcast_messages_updated, broadcast_timers_updated,
@@ -168,15 +163,6 @@ pub struct BusPublishRequest {
 }
 
 #[derive(Deserialize)]
-pub struct HaServiceRequest {
-    pub domain: String,
-    pub service: String,
-    #[serde(rename = "entityId")]
-    pub entity_id: Option<String>,
-    pub data: Option<Value>,
-}
-
-#[derive(Deserialize)]
 pub struct ScmWriteRequest {
     pub content: String,
 }
@@ -197,19 +183,6 @@ pub struct SpeakRequest {
     pub voice: Option<String>,
     #[serde(default)]
     pub urgency: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct MediaPlayRequest {
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub query: String,
-}
-
-#[derive(Deserialize)]
-pub struct MediaControlRequest {
-    pub action: String,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -253,18 +226,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/nodes", get(handle_nodes))
         .route("/api/bus/publish", post(handle_bus_publish))
         .route("/api/bus/tail", get(handle_bus_tail))
-        .route("/api/ha/states", get(handle_ha_states))
-        .route("/api/ha/service", post(handle_ha_service))
         .route("/api/voice/tts", post(handle_tts))
         .route("/speak", post(handle_local_speak))
         .route("/audio/stop", post(handle_audio_stop))
-        .route("/media/play", post(handle_media_play))
-        .route("/media/stop", post(handle_media_stop))
-        .route("/media/control", post(handle_media_control))
-        .route("/media/status", get(handle_media_status))
-        .route("/media/library", get(handle_media_library))
-        .route("/media/next", post(handle_media_next))
-        .route("/media/progress", get(handle_media_progress))
         .route("/api/a2ui/action", post(handle_a2ui_action))
         .route("/mesh/ws", get(handle_mesh_ws))
         .route("/ws", get(handle_mesh_ws))
@@ -413,9 +377,6 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "volume": state.config.volume,
         "peers": peer_count,
         "brainRev": brain_rev,
-        "haWsConnected": diag.ha_ws_connected,
-        "haWsLastEventMs": diag.ha_ws_last_event_ms,
-        "haWsLastError": diag.ha_ws_last_error,
         "activeVoiceSessions": diag.active_voice_sessions,
         "phoneCallActive": diag.phone_call_active,
         "autoRulesCount": auto_rules_count,
@@ -425,7 +386,6 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "mcpTools": mcp_tools_count,
         "episodes24h": episodes_24h,
         "avgFriction24h": avg_friction_24h,
-        "lastAutomationRuns": diag.last_automation_runs,
     });
     #[cfg(feature = "jobs")]
     if let Ok(pending) = state.jobs.count_pending_decisions() {
@@ -1058,7 +1018,6 @@ async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
             "engine": "mayphus",
             "brainRev": brain_rev,
             "listenAddr": state.config.listen_addr,
-            "haWsConnected": diag.ha_ws_connected,
             "activeVoiceSessions": diag.active_voice_sessions,
         },
         "peers": peers
@@ -1247,43 +1206,6 @@ async fn handle_bus_tail(
     (StatusCode::OK, Json(json!({ "ok": true, "frames": frames }))).into_response()
 }
 
-async fn handle_ha_states(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match ha_get_states(&state.http, &state.config.ha_url, &state.config.ha_token, None).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_ha_service(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<HaServiceRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match ha_call_service(
-        &state.http,
-        &state.config.ha_url,
-        &state.config.ha_token,
-        &req.domain,
-        &req.service,
-        req.entity_id.as_deref(),
-        req.data.as_ref(),
-    )
-    .await
-    {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
 async fn handle_local_speak(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1330,88 +1252,6 @@ async fn handle_audio_stop(
     }
     stop_local_audio().await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-}
-
-async fn handle_media_play(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<MediaPlayRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match play_media_target(&req.url, &req.query).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_media_library(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    (StatusCode::OK, Json(list_media_library())).into_response()
-}
-
-async fn handle_media_next(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match play_next_media().await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_media_progress(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    (StatusCode::OK, Json(load_media_progress())).into_response()
-}
-
-async fn handle_media_stop(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    stop_local_media().await;
-    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-}
-
-async fn handle_media_control(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<MediaControlRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match mpv_control(&req.action).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_media_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    (StatusCode::OK, Json(mpv_status().await)).into_response()
 }
 
 async fn handle_tts(

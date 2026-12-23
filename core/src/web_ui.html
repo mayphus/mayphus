@@ -345,12 +345,9 @@
     var fQe = el('input'); fQe.value = cfg.quietEnd || '07:00'; fQe.placeholder = '07:00';
     var fPeers = el('input'); fPeers.value = (cfg.peers || []).join(', ');
     fPeers.placeholder = 'Leave blank for standalone device';
-    var fHaUrl = el('input'); fHaUrl.value = cfg.haUrl || ''; fHaUrl.placeholder = 'http://homeassistant.local:8123';
-    var fHaTok = el('input'); fHaTok.type = 'password';
-    fHaTok.placeholder = cfg.haTokenConfigured ? 'Configured (leave blank to keep)' : 'Optional';
 
     if (isOnboarding) {
-      panelBody.appendChild(el('p', 'caption', 'Standalone-first setup. Connect optional peers or Home Assistant anytime.'));
+      panelBody.appendChild(el('p', 'caption', 'Standalone-first setup. Connect optional peers or MCP servers (Home Assistant, Calendar, Playwright) anytime.'));
     }
 
     var grid = el('div', 'grid');
@@ -362,8 +359,6 @@
     grid.appendChild(makeField('Quiet Start (HH:MM)', fQs));
     grid.appendChild(makeField('Quiet End (HH:MM)', fQe));
     grid.appendChild(makeField('Peers (optional CSV)', fPeers));
-    grid.appendChild(makeField('Home Assistant URL (optional)', fHaUrl));
-    grid.appendChild(makeField('Home Assistant Token (optional)', fHaTok));
     panelBody.appendChild(grid);
 
     var actions = el('div', 'actions');
@@ -378,11 +373,9 @@
           city: fCity.value.trim(),
           quietStart: fQs.value.trim(),
           quietEnd: fQe.value.trim(),
-          peers: fPeers.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
-          haUrl: fHaUrl.value.trim()
+          peers: fPeers.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean)
         };
         if (fKey.value.trim()) payload.geminiApiKey = fKey.value.trim();
-        if (fHaTok.value.trim()) payload.haToken = fHaTok.value.trim();
         var r = await api('/api/config', { method: 'POST', body: JSON.stringify(payload) });
         if (isOnboarding) {
           isOnboarding = false;

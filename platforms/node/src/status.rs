@@ -144,14 +144,6 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .get("brainRev")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let ha_connected = health
-        .get("haWsConnected")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let ha_err = health
-        .get("haWsLastError")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
     let voice_active = health
         .get("activeVoiceSessions")
         .and_then(|v| v.as_u64())
@@ -169,14 +161,6 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let ha_label = if ha_connected {
-        "connected".to_string()
-    } else if let Some(err) = ha_err {
-        format!("disconnected ({err})")
-    } else {
-        "disconnected".to_string()
-    };
-
     let profile_badge = health
         .get("profile")
         .and_then(|v| v.as_str())
@@ -185,7 +169,7 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .unwrap_or_default();
     out.push_str(&format!("Mayphus Node: {node_id} ({base_url})\n"));
     out.push_str(&format!(
-        "  brain: {}{profile_badge}   ha_ws: {ha_label}   voice_active: {voice_active}\n",
+        "  brain: {}{profile_badge}   voice_active: {voice_active}\n",
         if hub_rev.is_empty() { "-" } else { short_rev(hub_rev) }
     ));
     let mut counts = format!("  memories: {memories}   auto_rules: {auto_rules}   gates: {gates}");
@@ -251,26 +235,6 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
             out.push_str(&format!(
                 "{pid:<18} {brain_badge:<16} {seen:<10} {route:<24} {features}\n"
             ));
-        }
-    }
-
-    if let Some(runs) = health.get("lastAutomationRuns").and_then(|v| v.as_array()) {
-        if !runs.is_empty() {
-            out.push_str("\nRecent automations:\n");
-            for r in runs.iter().rev().take(5) {
-                let rid = r.get("ruleId").and_then(|v| v.as_str()).unwrap_or("?");
-                let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                let reason = r.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                let age = format_age(r.get("tsMs").and_then(|v| v.as_i64()), now_ms);
-                let status_str = if ok { "ok" } else { "err" };
-                let err_suffix = r
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|e| format!(" ({e})"))
-                    .unwrap_or_default();
-                out.push_str(&format!("  [{status_str}] {rid} · {reason} · {age}{err_suffix}\n"));
-            }
         }
     }
 
@@ -532,9 +496,8 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
             Ok(h) => {
                 let nid = h.get("nodeId").and_then(|v| v.as_str()).unwrap_or("unknown");
                 let hrev = h.get("brainRev").and_then(|v| v.as_str()).unwrap_or("");
-                let ha = h.get("haWsConnected").and_then(|v| v.as_bool()).unwrap_or(false);
                 println!(
-                    "  [ok] daemon: {base} (node={nid}, brain={}, ha_ws={ha})",
+                    "  [ok] daemon: {base} (node={nid}, brain={})",
                     if hrev.is_empty() { "-" } else { short_rev(hrev) }
                 );
             }
@@ -914,15 +877,11 @@ mod tests {
         let health = json!({
             "nodeId": "pb62",
             "brainRev": "abcdef1234567890",
-            "haWsConnected": true,
             "activeVoiceSessions": 1,
             "memoriesCount": 14,
             "autoRulesCount": 3,
             "gatesCount": 2,
-            "pendingDecisions": 1,
-            "lastAutomationRuns": [
-                { "ruleId": "sunset-lamp", "reason": "sun.sun sunset", "ok": true, "tsMs": now - 12_000 }
-            ]
+            "pendingDecisions": 1
         });
         let nodes = json!({
             "peers": [
@@ -944,7 +903,6 @@ mod tests {
         let rendered = format_fleet_status(&health, &nodes, "http://pb62:9123", now);
         assert!(rendered.contains("Mayphus Node: pb62 (http://pb62:9123)"));
         assert!(rendered.contains("brain: abcdef12"));
-        assert!(rendered.contains("ha_ws: connected"));
         assert!(rendered.contains("pending_decisions: 1"));
         assert!(rendered.contains("run 'mayphus decisions' to review pending approvals"));
         assert!(rendered.contains("sync"));
@@ -952,7 +910,6 @@ mod tests {
         assert!(rendered.contains("just now"));
         assert!(rendered.contains("2m ago"));
         assert!(rendered.contains("via http://pb62:9123"));
-        assert!(rendered.contains("[ok] sunset-lamp"));
 
         let mut no_pending = health.clone();
         no_pending["pendingDecisions"] = json!(0);

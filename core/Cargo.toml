@@ -6,9 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-copilot = []
 jobs = []
-browser = []
 
 [dependencies]
 axum = { workspace = true }

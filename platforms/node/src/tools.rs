@@ -1,11 +1,12 @@
 use crate::led::{set_led, write_led_ring_frame};
+use crate::media::{
+    list_media_library, mpv_control, mpv_status, play_media_target, play_next_media,
+    stop_local_media,
+};
 use mayphus_core::{
-    audio::{mpv_control, mpv_status, play_tts_locally_with_client},
+    audio::play_tts_locally_with_client,
     config::NodeConfig,
-    node::{
-        list_media_library, play_media_target, play_next_media, stop_local_audio, stop_local_media,
-        ToolExecutor,
-    },
+    node::{stop_local_audio, ToolExecutor},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -168,8 +169,6 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
     let has = |name: &str| features.iter().any(|f| f == name);
     let mut decls = Vec::new();
     let has_shell = has("shell");
-    #[cfg(feature = "browser")]
-    let has_browser = has("browser");
     let has_speaker = has("speaker") || has("audio") || has("tv");
     let has_media = has("media") || has("tv");
     let has_display = has("display") || has("tv");
@@ -177,10 +176,6 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
 
     if has_shell {
         decls.extend(shell_tool_decls());
-    }
-    #[cfg(feature = "browser")]
-    if has_browser {
-        decls.extend(browser_tool_decls());
     }
     if has_speaker {
         decls.extend(speaker_tool_decls());
@@ -200,12 +195,6 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
     }
 
     let shell_exec = if has_shell { Some(shell_tool_executor()) } else { None };
-    #[cfg(feature = "browser")]
-    let browser_exec = if has_browser {
-        Some(browser_tool_executor(cfg.data_dir.clone()))
-    } else {
-        None
-    };
     let tv_exec = if has_speaker || has_media || has_display {
         Some(tv_tool_executor(cfg))
     } else {
@@ -215,18 +204,11 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
 
     let exec: ToolExecutor = Arc::new(move |name, args| {
         let shell_exec = shell_exec.clone();
-        #[cfg(feature = "browser")]
-        let browser_exec = browser_exec.clone();
         let tv_exec = tv_exec.clone();
         let led_exec = led_exec.clone();
         Box::pin(async move {
             if matches!(name.as_str(), "shell_exec" | "file_read" | "file_write") {
                 if let Some(e) = shell_exec {
-                    return e(name, args).await;
-                }
-            } else if name.starts_with("browser_") {
-                #[cfg(feature = "browser")]
-                if let Some(e) = browser_exec {
                     return e(name, args).await;
                 }
             } else if name.starts_with("tv_") {
@@ -410,71 +392,6 @@ pub fn edge_tool_executor() -> ToolExecutor {
     })
 }
 
-#[cfg(feature = "browser")]
-pub fn browser_tool_decls() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "browser_open",
-            "description": "Open a URL via agent-browser using the persistent Mayphus profile (supports logged-in sites) and return a compact accessibility tree snapshot with @eN refs.",
-            "parameters": {
-                "url": { "type": "string" },
-                "waitMs": { "type": "integer" }
-            }
-        }),
-        json!({
-            "name": "browser_snapshot",
-            "description": "Capture a compact accessibility tree snapshot (with [ref=e1], [ref=e2]...) of the current browser page.",
-            "parameters": {
-                "maxChars": { "type": "integer" }
-            }
-        }),
-        json!({
-            "name": "browser_act",
-            "description": "Interact with the current browser page via agent-browser: click, type/fill, select, hover, press, scroll, back, reload, or tab. Sensitive actions (pay/order/delete) require confirmed=true after human approval.",
-            "parameters": {
-                "action": { "type": "string" },
-                "ref": { "type": "string" },
-                "selector": { "type": "string" },
-                "text": { "type": "string" },
-                "value": { "type": "string" },
-                "key": { "type": "string" },
-                "index": { "type": "string" },
-                "submit": { "type": "boolean" },
-                "scrollY": { "type": "integer" },
-                "confirmed": { "type": "boolean" }
-            }
-        }),
-        json!({
-            "name": "browser_close",
-            "description": "Close the idle agent-browser session to free RAM (persistent login cookies stay saved).",
-            "parameters": {}
-        }),
-    ]
-}
-
-#[cfg(feature = "browser")]
-pub fn browser_tool_executor(data_dir: std::path::PathBuf) -> ToolExecutor {
-    Arc::new(move |name, args| {
-        let data_dir = data_dir.clone();
-        Box::pin(async move {
-            match name.as_str() {
-                "browser_open" => {
-                    let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let wait_ms = args.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1500);
-                    mayphus_core::browser::browser_open(&data_dir, url, wait_ms).await
-                }
-                "browser_snapshot" => {
-                    let max_chars = args.get("maxChars").and_then(|v| v.as_u64()).unwrap_or(4000) as usize;
-                    mayphus_core::browser::browser_snapshot(&data_dir, max_chars).await
-                }
-                "browser_act" => mayphus_core::browser::browser_act(&data_dir, &args).await,
-                "browser_close" => mayphus_core::browser::browser_close(&data_dir).await,
-                other => Err(format!("Unknown browser tool: {other}")),
-            }
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,18 +416,6 @@ mod tests {
         let (decls, exec) = tools_for_features(&["voice".into(), "mesh".into()], test_config());
         assert!(decls.is_empty());
         assert!(exec.is_none());
-    }
-
-    #[cfg(feature = "browser")]
-    #[test]
-    fn browser_feature_registers_cdp_tools() {
-        let (decls, exec) = tools_for_features(&["browser".into()], test_config());
-        let names: Vec<&str> = decls
-            .iter()
-            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
-            .collect();
-        assert_eq!(names, vec!["browser_open", "browser_snapshot", "browser_act", "browser_close"]);
-        assert!(exec.is_some());
     }
 
     #[tokio::test]

@@ -28,12 +28,6 @@ pub const DEFAULT_TOOLS_SCM: &str = r#"
 (tool memory_forget "Delete or forget incorrect or outdated saved memories matching a keyword or phrase (synced across all devices)." (params (query "Keyword or phrase matching the memory to forget"))
   (forget-memory query))
 
-(tool ha_states "Read Home Assistant device states (pass a domain like 'light', 'switch', 'sun.sun' or substring to filter; use 'light' to list all lights, 'sun.sun' for sunrise/sunset)." (params (filter "Optional entity or name filter"))
-  (ha-states filter))
-
-(tool ha_service "Call a Home Assistant service to control smart-home devices (e.g. domain='light', service='turn_on', entity_id='light.desk_lamp', optional data='{\"brightness_pct\":1}')." (params (domain "HA domain") (service "HA service") (entity_id "Entity ID") (data "Optional JSON object string for extra parameters like brightness_pct"))
-  (ha-call domain service entity_id data))
-
 (tool weather "Get current weather, today/tomorrow high/low, rain probability, and sunrise/sunset for a city. If the user does not name a city, use their city from Context directly without asking." (params (city "City name, e.g. Hangzhou"))
   (weather city))
 "#;
@@ -264,8 +258,6 @@ pub struct ScmRuntimeCtx {
     pub deepinfra_api_key: String,
     pub deepinfra_base_url: String,
     pub deepinfra_model: String,
-    pub ha_url: String,
-    pub ha_token: String,
     pub tv_url: String,
     pub admin_token: String,
     pub allow_shell: bool,
@@ -1583,7 +1575,7 @@ pub fn build_voice_instructions_with_context(
         .get("voice")
         .cloned()
         .unwrap_or_else(|| {
-            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use timer (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders; built-in Google Search grounding is available directly when enabled for current news, prices, sports, or live facts; voice_mode to switch speaking mood/style or speed; camera_look (when available) to see through the device camera; ha_states/ha_service for smart-home control; weather for forecasts and sunrise/sunset times; rule (action: list/add/remove) for recurring automations; memory_write only for durable personal facts; memory_forget to delete incorrect or outdated saved memories; and memory_search for earlier conversations. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), and tv_control (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/status/library) for TV playback control and browsing the local library; tv_play and tv_control resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim a tool action, timer, alarm, reminder, or automation succeeded if the tool returned ok=false or was not called.".into()
+            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use timer (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders; built-in Google Search grounding is available directly when enabled for current news, prices, sports, or live facts; voice_mode to switch speaking mood/style or speed; camera_look (when available) to see through the device camera; weather for forecasts and sunrise/sunset times; memory_write only for durable personal facts; memory_forget to delete incorrect or outdated saved memories; memory_search for earlier conversations; and any connected MCP tools (e.g. Home Assistant, calendar, notes, browser) when available. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), and tv_control (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/status/library) for TV playback control and browsing the local library; tv_play and tv_control resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim a tool action, timer, alarm, or reminder succeeded if the tool returned ok=false or was not called.".into()
         });
     let mut out = format!("{base_prompt}\n");
 
@@ -2387,8 +2379,6 @@ mod tests {
             deepinfra_api_key: String::new(),
             deepinfra_base_url: String::new(),
             deepinfra_model: String::new(),
-            ha_url: String::new(),
-            ha_token: String::new(),
             tv_url: String::new(),
             admin_token: String::new(),
             allow_shell: false,
@@ -2475,8 +2465,9 @@ mod tests {
         let prog = parse_program(&format!("{DEFAULT_MAYPHUS_SCM}\n\n{DEFAULT_TOOLS_SCM}"));
         assert!(prog.tools.iter().any(|t| t.name == "memory_write"));
         assert!(prog.tools.iter().any(|t| t.name == "memory_search"));
-        assert!(prog.tools.iter().any(|t| t.name == "ha_states"));
-        assert!(prog.tools.iter().any(|t| t.name == "ha_service"));
+        assert!(prog.tools.iter().any(|t| t.name == "weather"));
+        assert!(!prog.tools.iter().any(|t| t.name == "ha_states"));
+        assert!(!prog.tools.iter().any(|t| t.name == "ha_service"));
         assert!(prog.tools.iter().any(|t| t.name == "weather"));
         assert!(!prog.tools.iter().any(|t| t.name == "tv_speak"));
         assert!(!prog.tools.iter().any(|t| t.name == "tv_calm"));
@@ -2705,16 +2696,12 @@ mod tests {
             "memory_write",
             "memory_search",
             "memory_forget",
-            "ha_states",
-            "ha_service",
             "weather",
             "scm_read",
             "scm_save",
             "scm_eval",
             "peer_list",
-            "rule",
             "web_search",
-            "web_fetch",
             "timer",
             "voice_mode",
             "camera_look",
@@ -2737,10 +2724,6 @@ mod tests {
             "tv_clear_card",
             "echo_led",
             "echo_tone",
-            "browser_open",
-            "browser_snapshot",
-            "browser_act",
-            "browser_close",
         ];
 
         let profiles_dir = Path::new(env!("CARGO_MANIFEST_DIR"))

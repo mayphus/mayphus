@@ -1,7 +1,4 @@
-pub use crate::audio::{
-    list_media_library, load_media_progress, play_media_target, play_media_url, play_next_media,
-    play_tts_locally, resume_last_media, stop_local_audio, stop_local_media,
-};
+pub use crate::audio::{play_tts_locally, stop_local_audio};
 pub use crate::http::{build_router, spawn_scm_scheduler};
 pub use crate::mesh::run_peer_connectors;
 
@@ -34,24 +31,10 @@ pub type ToolExecutor = Arc<
         + Sync,
 >;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AutomationRunRecord {
-    pub rule_id: String,
-    pub reason: String,
-    pub ok: bool,
-    pub error: Option<String>,
-    pub ts_ms: i64,
-}
-
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeDiagnostics {
-    pub ha_ws_connected: bool,
-    pub ha_ws_last_event_ms: Option<i64>,
-    pub ha_ws_last_error: Option<String>,
     pub active_voice_sessions: usize,
-    pub last_automation_runs: Vec<AutomationRunRecord>,
     pub phone_call_active: bool,
 }
 
@@ -92,27 +75,6 @@ pub async fn check_node_gate(state: &AppState, organ: &str, urgency: &str) -> Ga
     let prog = state.brain.read().await.program.clone();
     let phone_active = state.diagnostics.read().await.phone_call_active;
     check_output_gate(&prog, organ, urgency, local_hhmm_mins(tz_offset_secs()), phone_active)
-}
-
-pub async fn record_automation_run(
-    state: &AppState,
-    rule_id: &str,
-    reason: &str,
-    ok: bool,
-    error: Option<String>,
-) {
-    let mut diag = state.diagnostics.write().await;
-    diag.last_automation_runs.push(AutomationRunRecord {
-        rule_id: rule_id.to_string(),
-        reason: reason.to_string(),
-        ok,
-        error,
-        ts_ms: now_unix_ms(),
-    });
-    if diag.last_automation_runs.len() > 20 {
-        let drop_n = diag.last_automation_runs.len() - 20;
-        diag.last_automation_runs.drain(0..drop_n);
-    }
 }
 
 pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
@@ -185,8 +147,6 @@ pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
         deepinfra_api_key: state.config.deepinfra_api_key.clone(),
         deepinfra_base_url: state.config.deepinfra_base_url.clone(),
         deepinfra_model: state.config.deepinfra_model.clone(),
-        ha_url: state.config.ha_url.clone(),
-        ha_token: state.config.ha_token.clone(),
         tv_url: state.config.tv_url.clone(),
         admin_token: state.config.admin_token.clone(),
         allow_shell,

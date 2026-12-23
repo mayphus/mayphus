@@ -1006,6 +1006,7 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "mayphus-core",
+ "reqwest",
  "serde_json",
  "tokio",
 ]
@@ -1030,10 +1031,12 @@ dependencies = [
 name = "mayphus-node"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures-util",
  "mayphus-core",
  "nnnoiseless",
  "reqwest",
+ "serde",
  "serde_json",
  "sonora",
  "tokio",

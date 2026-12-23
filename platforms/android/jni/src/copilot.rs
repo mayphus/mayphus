@@ -1,4 +1,4 @@
-use crate::devices::fetch_weather;
+use mayphus_core::weather::fetch_weather;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::{OnceLock, RwLock};
@@ -399,7 +399,90 @@ pub fn build_nav_card(res: &Value) -> Value {
             items.push(format!("Destination: {cond} {t:.0}°C"));
         }
     }
-    crate::a2ui::build_nav_surface(&title, &body, &items, active)
+    mayphus_core::a2ui::build_nav_surface(&title, &body, &items, active)
+}
+
+pub fn copilot_tool_decls() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "copilot_trip",
+            "description": "Plan a driving trip: ETA, distance, traffic lights, next steps, and destination weather (uses Amap when MAYPHUS_AMAP_KEY is set). Live GPS origin is filled in automatically. Shows a minimal glanceable A2UI nav card.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "destination": { "type": "STRING", "description": "Destination address, place, or 'lon,lat'" },
+                    "origin": { "type": "STRING", "description": "Optional origin address or 'lon,lat' (leave empty to use live GPS)" }
+                },
+                "required": ["destination"]
+            }
+        }),
+        json!({
+            "name": "get_location",
+            "description": "Get the user's current live GPS location (coordinates and street address via Amap when configured).",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }),
+        json!({
+            "name": "copilot_status",
+            "description": "Check live progress on the active driving trip using current GPS and return an updated nav card.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }),
+        json!({
+            "name": "copilot_stop",
+            "description": "Cancel active driving navigation and clear the nav card back to pure black.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }),
+    ]
+}
+
+pub fn copilot_tool_executor() -> mayphus_core::node::ToolExecutor {
+    let http = Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| Client::new());
+    std::sync::Arc::new(move |name, args| {
+        let http = http.clone();
+        Box::pin(async move {
+            match name.as_str() {
+                "copilot_trip" => {
+                    let dest = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
+                    let origin_arg = args.get("origin").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let live_gps = get_origin_lonlat();
+                    let use_live = origin_arg.is_empty()
+                        || matches!(
+                            origin_arg.to_ascii_lowercase().as_str(),
+                            "current" | "here" | "my location" | "current location" | "gps"
+                        )
+                        || (!live_gps.trim().is_empty() && origin_arg.contains(','));
+                    let origin = if use_live && !live_gps.trim().is_empty() {
+                        live_gps
+                    } else {
+                        origin_arg.to_string()
+                    };
+                    let amap_key = get_amap_key();
+                    let r = plan_trip(&http, &origin, dest, &amap_key).await?;
+                    let card = build_nav_card(&r);
+                    Ok(json!({ "ok": true, "result": r, "a2uiCard": card }))
+                }
+                "get_location" => {
+                    let origin = get_origin_lonlat();
+                    let amap_key = get_amap_key();
+                    let r = describe_location(&http, &origin, &amap_key).await?;
+                    Ok(json!({ "ok": true, "result": r }))
+                }
+                "copilot_status" => {
+                    let origin = get_origin_lonlat();
+                    let r = check_active_trip_status(&origin)?;
+                    let card = build_nav_card(&r);
+                    Ok(json!({ "ok": true, "result": r, "a2uiCard": card }))
+                }
+                "copilot_stop" => {
+                    set_active_trip(None);
+                    Ok(json!({ "ok": true, "active": false, "clearCard": true }))
+                }
+                other => Err(format!("Unknown copilot tool: {other}")),
+            }
+        })
+    })
 }
 
 #[derive(Debug, Clone)]

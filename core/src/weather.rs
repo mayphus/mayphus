@@ -1,0 +1,248 @@
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WEATHER_TTL: Duration = Duration::from_secs(600);
+const WEATHER_CACHE_MAX: usize = 64;
+const GEOCODE_CACHE_MAX: usize = 128;
+
+#[derive(Clone)]
+struct CachedGeo {
+    lat: f64,
+    lon: f64,
+    name: String,
+    country: String,
+}
+
+static GEOCODE_CACHE: OnceLock<Mutex<HashMap<String, CachedGeo>>> = OnceLock::new();
+static WEATHER_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+
+fn geocode_cache() -> &'static Mutex<HashMap<String, CachedGeo>> {
+    GEOCODE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn weather_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+    WEATHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn weather_code_label(code: i64) -> &'static str {
+    match code {
+        0 => "Clear",
+        1 => "Mainly clear",
+        2 => "Partly cloudy",
+        3 => "Overcast",
+        45 | 48 => "Fog",
+        51 | 53 | 55 => "Drizzle",
+        56 | 57 => "Freezing drizzle",
+        61 | 63 | 65 => "Rain",
+        66 | 67 => "Freezing rain",
+        71 | 73 | 75 | 77 => "Snow",
+        80..=82 => "Rain showers",
+        85 | 86 => "Snow showers",
+        95 | 96 | 99 => "Thunderstorm",
+        _ => "Unknown",
+    }
+}
+
+fn weather_cache_get(city_key: &str, ttl: Duration) -> Option<Value> {
+    let map = weather_cache().lock().ok()?;
+    let (ts, val) = map.get(city_key)?;
+    if ts.elapsed() < ttl {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
+
+fn weather_cache_put(city_key: &str, val: Value) {
+    if let Ok(mut map) = weather_cache().lock() {
+        if map.len() >= WEATHER_CACHE_MAX && !map.contains_key(city_key) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(city_key.to_string(), (Instant::now(), val));
+    }
+}
+
+fn geocode_cache_get(city_key: &str) -> Option<CachedGeo> {
+    geocode_cache().lock().ok()?.get(city_key).cloned()
+}
+
+fn geocode_cache_put(city_key: &str, geo: CachedGeo) {
+    if let Ok(mut map) = geocode_cache().lock() {
+        if map.len() >= GEOCODE_CACHE_MAX && !map.contains_key(city_key) {
+            if let Some(first_key) = map.keys().next().cloned() {
+                map.remove(&first_key);
+            }
+        }
+        map.insert(city_key.to_string(), geo);
+    }
+}
+
+pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value, String> {
+    let q = city.trim();
+    if q.is_empty() {
+        return Err("city is required".into());
+    }
+    let city_key = q.to_lowercase();
+    if let Some(cached) = weather_cache_get(&city_key, WEATHER_TTL) {
+        return Ok(cached);
+    }
+
+    let geo = if let Some(cached_geo) = geocode_cache_get(&city_key) {
+        cached_geo
+    } else {
+        let geo_resp = client
+            .get("https://geocoding-api.open-meteo.com/v1/search")
+            .query(&[
+                ("name", q),
+                ("count", "1"),
+                ("language", "en"),
+                ("format", "json"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("weather geocode: {e}"))?;
+        if !geo_resp.status().is_success() {
+            return Err(format!("weather geocode HTTP {}", geo_resp.status()));
+        }
+        let geo_json: Value = geo_resp
+            .json()
+            .await
+            .map_err(|e| format!("weather geocode json: {e}"))?;
+        let Some(place) = geo_json
+            .get("results")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+        else {
+            return Err(format!("city not found: {q}"));
+        };
+        let parsed = CachedGeo {
+            lat: place
+                .get("latitude")
+                .and_then(|v| v.as_f64())
+                .ok_or("missing latitude")?,
+            lon: place
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .ok_or("missing longitude")?,
+            name: place
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(q)
+                .to_string(),
+            country: place
+                .get("country")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        };
+        geocode_cache_put(&city_key, parsed.clone());
+        parsed
+    };
+
+    let forecast_resp = client
+        .get("https://api.open-meteo.com/v1/forecast")
+        .query(&[
+            ("latitude", geo.lat.to_string()),
+            ("longitude", geo.lon.to_string()),
+            (
+                "current",
+                "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m"
+                    .to_string(),
+            ),
+            (
+                "daily",
+                "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"
+                    .to_string(),
+            ),
+            ("timezone", "auto".to_string()),
+            ("forecast_days", "2".to_string()),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("weather forecast: {e}"))?;
+    if !forecast_resp.status().is_success() {
+        return Err(format!("weather forecast HTTP {}", forecast_resp.status()));
+    }
+    let forecast: Value = forecast_resp
+        .json()
+        .await
+        .map_err(|e| format!("weather forecast json: {e}"))?;
+
+    let cur = forecast.get("current").cloned().unwrap_or_else(|| json!({}));
+    let daily = forecast.get("daily").cloned().unwrap_or_else(|| json!({}));
+    let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let daily_idx = |key: &str, i: usize| -> Option<Value> {
+        daily
+            .get(key)
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(i))
+            .cloned()
+    };
+
+    let result = json!({
+        "ok": true,
+        "location": if geo.country.is_empty() {
+            geo.name.clone()
+        } else {
+            format!("{}, {}", geo.name, geo.country)
+        },
+        "condition": weather_code_label(code),
+        "temperature_c": cur.get("temperature_2m"),
+        "feels_like_c": cur.get("apparent_temperature"),
+        "humidity_pct": cur.get("relative_humidity_2m"),
+        "wind_kmh": cur.get("wind_speed_10m"),
+        "precipitation_mm": cur.get("precipitation"),
+        "today": {
+            "high_c": daily_idx("temperature_2m_max", 0),
+            "low_c": daily_idx("temperature_2m_min", 0),
+            "rain_prob_pct": daily_idx("precipitation_probability_max", 0),
+            "sunrise": daily_idx("sunrise", 0),
+            "sunset": daily_idx("sunset", 0),
+        },
+        "tomorrow": {
+            "high_c": daily_idx("temperature_2m_max", 1),
+            "low_c": daily_idx("temperature_2m_min", 1),
+            "rain_prob_pct": daily_idx("precipitation_probability_max", 1),
+            "sunrise": daily_idx("sunrise", 1),
+            "sunset": daily_idx("sunset", 1),
+        }
+    });
+    weather_cache_put(&city_key, result.clone());
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weather_and_geocode_cache_respect_ttl() {
+        let key = "test-city-cache-xyz";
+        geocode_cache_put(
+            key,
+            CachedGeo {
+                lat: 30.25,
+                lon: 120.16,
+                name: "Hangzhou".into(),
+                country: "China".into(),
+            },
+        );
+        let geo = geocode_cache_get(key).expect("geo hit");
+        assert_eq!(geo.name, "Hangzhou");
+
+        weather_cache_put(key, json!({ "ok": true, "temperature_c": 18.0 }));
+        assert_eq!(
+            weather_cache_get(key, Duration::from_secs(60)).unwrap()["temperature_c"],
+            json!(18.0)
+        );
+        assert!(weather_cache_get(key, Duration::from_secs(0)).is_none());
+    }
+}

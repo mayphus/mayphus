@@ -1,7 +1,9 @@
+mod copilot;
+
 use jni::objects::{JClass, JString};
 use jni::sys::jboolean;
 use jni::JNIEnv;
-use mayphus_core::{config::NodeConfig, run_node};
+use mayphus_core::{config::NodeConfig, run_node_with_tools};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -52,7 +54,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .map(|s| s.into())
         .unwrap_or_default();
     if !amap_key.trim().is_empty() {
-        mayphus_core::copilot::set_amap_key(amap_key.trim());
+        copilot::set_amap_key(amap_key.trim());
     }
 
     std::thread::spawn(move || {
@@ -84,7 +86,12 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         }
 
         rt.block_on(async move {
-            let _ = run_node(cfg).await;
+            let _ = run_node_with_tools(
+                cfg,
+                copilot::copilot_tool_decls(),
+                Some(copilot::copilot_tool_executor()),
+            )
+            .await;
         });
     });
 }
@@ -101,10 +108,10 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_setLocation<'local>(
         .unwrap_or_default();
     let trimmed = val.trim();
     if !trimmed.is_empty() {
-        mayphus_core::copilot::set_origin_lonlat(trimmed);
-        if mayphus_core::copilot::has_active_trip() {
-            if let Ok(status) = mayphus_core::copilot::check_active_trip_status(trimmed) {
-                let card = mayphus_core::copilot::build_nav_card(&status);
+        copilot::set_origin_lonlat(trimmed);
+        if copilot::has_active_trip() {
+            if let Ok(status) = copilot::check_active_trip_status(trimmed) {
+                let card = copilot::build_nav_card(&status);
                 let cue = status.get("cue").cloned().unwrap_or(serde_json::Value::Null);
                 let payload = serde_json::json!({ "card": card, "cue": cue }).to_string();
                 if let Ok(jstr) = env.new_string(payload) {
@@ -123,7 +130,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_hasActiveTrip(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    if mayphus_core::copilot::has_active_trip() {
+    if copilot::has_active_trip() {
         1
     } else {
         0

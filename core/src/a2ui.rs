@@ -529,14 +529,6 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
                 other => json!({ "ok": false, "error": format!("unsupported timer action: {other}") }),
             }
         }
-        #[cfg(feature = "copilot")]
-        "copilot_stop" => {
-            if !state.brain.read().await.program.tool_allowed("copilot_stop") {
-                return json!({ "ok": false, "error": "tool 'copilot_stop' is disabled by active policy" });
-            }
-            crate::copilot::set_active_trip(None);
-            json!({ "ok": true, "active": false, "clearCard": true })
-        }
         #[cfg(feature = "jobs")]
         "decision_resolve" => {
             if !state.brain.read().await.program.tool_allowed("decision_resolve") {
@@ -561,7 +553,33 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         }
-        _ => json!({ "ok": false, "error": format!("unsupported a2ui action: {name}") }),
+        other => {
+            // Dispatch actions matching registered local platform/MCP tools (e.g. Android `copilot_stop`).
+            let has_local = state
+                .local_tools
+                .iter()
+                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(other));
+            if has_local {
+                if !state.brain.read().await.program.tool_allowed(other) {
+                    return json!({ "ok": false, "error": format!("tool '{other}' is disabled by active policy") });
+                }
+                if let Some(ref exec) = state.tool_executor {
+                    return match exec(other.to_string(), context.clone()).await {
+                        Ok(mut res) => {
+                            if let Some(obj) = res.as_object_mut() {
+                                obj.entry("ok").or_insert_with(|| json!(true));
+                                if other == "copilot_stop" {
+                                    obj.entry("clearCard").or_insert_with(|| json!(true));
+                                }
+                            }
+                            res
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    };
+                }
+            }
+            json!({ "ok": false, "error": format!("unsupported a2ui action: {other}") })
+        }
     }
 }
 

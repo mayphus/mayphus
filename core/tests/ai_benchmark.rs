@@ -1,8 +1,4 @@
 use mayphus_core::a2ui::build_search_surface_from_grounding;
-use mayphus_core::audio::natural_cmp;
-use mayphus_core::devices::{
-    ha_get_states, invalidate_ha_state_cache, seed_ha_state_cache, update_ha_state_cache,
-};
 use mayphus_core::gemini::build_gemini_live_setup;
 use mayphus_core::rsi::{evaluate_scm_candidate, ProposalLayer};
 use mayphus_core::scm::{
@@ -20,7 +16,6 @@ use mayphus_core::voice::{
     should_suppress_tv_duck_restore_reflex, should_suppress_tv_duck_restore_tool,
     voice_mode_directive,
 };
-use mayphus_core::web::validate_public_http_url;
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,7 +60,7 @@ fn bench_01_weather_card_pure_a2ui() {
 }
 
 #[test]
-fn bench_02_grounding_a2ui_and_ssrf_guard() {
+fn bench_02_grounding_a2ui_surface() {
     let grounding = json!({
         "webSearchQueries": ["今天杭州亚运会新闻 & 动态"],
         "groundingChunks": [
@@ -85,10 +80,6 @@ fn bench_02_grounding_a2ui_and_ssrf_guard() {
     let comps = card["a2ui"]["components"].as_array().unwrap();
     assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "今天杭州亚运会新闻 & 动态"));
     assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "example.com"));
-
-    assert!(validate_public_http_url("http://127.0.0.1:9123/health", false).is_err());
-    assert!(validate_public_http_url("http://192.168.1.5/admin", false).is_err());
-    assert!(validate_public_http_url("https://example.com/post", false).is_ok());
 }
 
 #[test]
@@ -168,38 +159,8 @@ fn bench_05_reminder_cancel_and_lww_mesh_merge() {
     let _ = std::fs::remove_dir_all(&d2);
 }
 
-#[tokio::test]
-async fn bench_06_ha_state_cache_filter_and_updates() {
-    let url = "http://bench-ha.invalid:8123";
-    invalidate_ha_state_cache(url);
-    seed_ha_state_cache(
-        url,
-        &[
-            json!({ "entity_id": "light.desk_lamp", "state": "off", "attributes": { "friendly_name": "Desk Lamp" } }),
-            json!({ "entity_id": "switch.fan", "state": "on", "attributes": { "friendly_name": "Fan" } }),
-        ],
-        true,
-    );
-    update_ha_state_cache(
-        url,
-        "light.desk_lamp",
-        &json!({ "entity_id": "light.desk_lamp", "state": "on", "attributes": { "friendly_name": "Desk Lamp" } }),
-    );
-    let client = reqwest::Client::new();
-    let res = ha_get_states(&client, url, "tok", Some("light")).await.unwrap();
-    let states = res["states"].as_array().unwrap();
-    assert_eq!(states.len(), 1);
-    assert_eq!(states[0]["entity_id"], "light.desk_lamp");
-    assert_eq!(states[0]["state"], "on");
-    invalidate_ha_state_cache(url);
-}
-
 #[test]
-fn bench_07_tv_media_progress_natural_order_and_ducking_guard() {
-    let mut eps = vec!["ep10.mp4", "ep2.mp4", "ep1.mp4"];
-    eps.sort_by(|a, b| natural_cmp(a, b));
-    assert_eq!(eps, vec!["ep1.mp4", "ep2.mp4", "ep10.mp4"]);
-
+fn bench_07_tv_ducking_guard() {
     assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "pause" })));
     assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "stop" })));
     assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));

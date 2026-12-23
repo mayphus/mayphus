@@ -1,8 +1,30 @@
 use super::{ScmRuntimeCtx, Val};
-use crate::devices::{fetch_weather, ha_call_service, ha_get_states, tv_post};
+use crate::weather::fetch_weather;
 use crate::gemini::{ask_gemini_text, TextLlmConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+async fn tv_post(
+    client: &reqwest::Client,
+    tv_url: &str,
+    auth_token: &str,
+    path: &str,
+    body: Value,
+) -> Result<Value, String> {
+    if tv_url.is_empty() {
+        return Err("MAYPHUS_TV_URL is not configured".into());
+    }
+    let mut req = client.post(format!("{tv_url}{path}")).json(&body);
+    let tok = auth_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok);
+    }
+    let res = req.send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("TV HTTP {}", res.status()));
+    }
+    Ok(json!({ "ok": true }))
+}
 
 pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) -> Result<Val, String> {
     match name {
@@ -137,38 +159,6 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
                 return Err("division by zero".into());
             }
             Ok(Val::Num(first / second))
-        }
-        "ha-states" => {
-            let filter = args.first().map(Val::as_str).unwrap_or_default();
-            let res = ha_get_states(
-                &ctx.http,
-                &ctx.ha_url,
-                &ctx.ha_token,
-                if filter.is_empty() { None } else { Some(filter.as_str()) },
-            )
-            .await?;
-            Ok(Val::from_json(&res))
-        }
-        "ha-call" => {
-            let domain = args.first().map(Val::as_str).unwrap_or_default();
-            let service = args.get(1).map(Val::as_str).unwrap_or_default();
-            let entity = args.get(2).map(Val::as_str);
-            let data_val: Option<Value> = args
-                .get(3)
-                .map(Val::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            let res = ha_call_service(
-                &ctx.http,
-                &ctx.ha_url,
-                &ctx.ha_token,
-                &domain,
-                &service,
-                entity.as_deref(),
-                data_val.as_ref(),
-            )
-            .await?;
-            Ok(Val::from_json(&res))
         }
         "weather" => {
             let city = args.first().map(Val::as_str).unwrap_or_default();
@@ -324,27 +314,6 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(Val::Str(body))
-        }
-        "web-fetch" => {
-            let url = args.first().map(Val::as_str).unwrap_or_default();
-            let max_chars = args.get(1).map(|v| v.as_num() as usize).unwrap_or(8_000);
-            let res = crate::web::web_fetch(&ctx.http, &url, max_chars).await?;
-            Ok(Val::Str(
-                res.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            ))
-        }
-        "web-search" => {
-            let query = args.first().map(Val::as_str).unwrap_or_default();
-            let max_results = args.get(1).map(|v| v.as_num() as usize).unwrap_or(5);
-            let res = crate::web::web_search(
-                &ctx.http,
-                &ctx.gemini_api_key,
-                &ctx.gemini_memory_model,
-                &query,
-                max_results,
-            )
-            .await?;
-            Ok(Val::Str(res.to_string()))
         }
         "http-post" => {
             let url = args.first().map(Val::as_str).unwrap_or_default();

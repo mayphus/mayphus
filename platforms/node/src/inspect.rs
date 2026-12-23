@@ -1200,7 +1200,7 @@ pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
-    let report = mayphus_core::memory_eval::run_memory_eval(&client, llm).await?;
+    let report = crate::memory_eval::run_memory_eval(&client, llm).await?;
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     } else {
