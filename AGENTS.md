@@ -7,7 +7,6 @@ Mayphus is a unified **Rust + `.scm`** personal assistant monorepo:
 - `platforms/node/` (`mayphus-node` package, `mayphus` CLI/daemon binary) — Uniform CLI/daemon binary configured by `MAYPHUS_FEATURES` (`display`, `media`, `speaker`, `led`, `shell`, etc.; plus `init` wizard, CLI commands, and edge ALSA/`evdev`/LED I/O). Optional Cargo features: `media`, `eval-memory`, `jobs`, `echo-dsp`.
 - `platforms/android/` — `jni/` (`mayphus-android` → `libmayphus_core.so`, `arm64-v8a` JNI with driving copilot) + `org.mayphus.node` headless Java APK + `native/mayphus-hw.c` + WebView A2UI display.
 - `platforms/echo-dot/` — ARMv7 cross-build (`--no-default-features --features echo-dsp`), `native/mayphus-echo-audio.c` (ALSA/AEC/beamforming/wake word), `native/ntp.c`, models, and Fire OS runtime scripts.
-- `platforms/mac/` — Native Swift Fn voice and fullscreen WebKit A2UI display overlay.
 - `~/.mayphus/mayphus.scm` — Living brain (prompts, rules, memory, and executable tools), synced across nodes and hot-reloaded without recompiling.
 
 ## Verification & Deploy
