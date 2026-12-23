@@ -1,15 +1,7 @@
 use super::{build_fts_query, escape_like, now_ms, NodeStore};
+pub use crate::types::ThreadMessage;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ThreadMessage {
-    pub id: i64,
-    pub thread_id: String,
-    pub role: String,
-    pub text: String,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

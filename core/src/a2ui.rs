@@ -1,10 +1,104 @@
+#[cfg(feature = "server")]
 use crate::config::tz_offset_secs;
+#[cfg(feature = "server")]
 use crate::node::{now_unix_ms, AppState};
-use crate::store::TimerRecord;
 use crate::timers::{format_local_hhmm, format_remaining};
+use crate::types::TimerRecord;
 use serde_json::{json, Value};
 
 pub const A2UI_VERSION: &str = "0.8";
+
+/// Compact platform-agnostic view extracted from any Mayphus A2UI v0.8 `show_card` surface.
+/// Used by small displays (e.g. ESP32-S3 240x240 TFT, OLED, e-ink) without duplicating card schemas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2uiCardSummary {
+    pub kind: String,
+    pub primary_color_rgb: (u8, u8, u8),
+    pub hero: Option<String>,
+    pub heading: Option<String>,
+    pub subtitle: Option<String>,
+    pub body: Option<String>,
+    pub badges: Vec<String>,
+    pub ttl_secs: u64,
+    pub fire_at_ms: Option<i64>,
+    pub countdown: bool,
+    pub fired: bool,
+}
+
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
+    if card.get("type").and_then(Value::as_str) != Some("show_card") {
+        return None;
+    }
+    let a2ui = card.get("a2ui")?;
+    let kind = card
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("notice")
+        .to_string();
+    let primary_color_rgb = a2ui
+        .pointer("/styles/primaryColor")
+        .and_then(Value::as_str)
+        .and_then(parse_hex_rgb)
+        .unwrap_or((255, 255, 255));
+    let ttl_secs = card.get("ttlSecs").and_then(Value::as_u64).unwrap_or(20);
+    let fire_at_ms = card.get("fireAtMs").and_then(Value::as_i64);
+    let countdown = card.get("countdown").and_then(Value::as_bool).unwrap_or(false);
+    let fired = card.get("fired").and_then(Value::as_bool).unwrap_or(false);
+
+    let mut hero = None;
+    let mut heading = None;
+    let mut subtitle = None;
+    let mut body = None;
+    let mut badges = Vec::new();
+
+    if let Some(comps) = a2ui.get("components").and_then(Value::as_array) {
+        for c in comps {
+            if let Some(txt_obj) = c.pointer("/component/Text") {
+                let text = txt_obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                if text.is_empty() {
+                    continue;
+                }
+                match txt_obj.get("usageHint").and_then(Value::as_str).unwrap_or("body") {
+                    "hero" if hero.is_none() => hero = Some(text.to_string()),
+                    "h1" if heading.is_none() => heading = Some(text.to_string()),
+                    "h2" | "caption" if subtitle.is_none() => subtitle = Some(text.to_string()),
+                    _ if body.is_none() => body = Some(text.to_string()),
+                    _ => {}
+                }
+            } else if let Some(b_obj) = c.pointer("/component/Badge") {
+                let text = b_obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                if !text.is_empty() {
+                    badges.push(text.to_string());
+                }
+            }
+        }
+    }
+
+    Some(A2uiCardSummary {
+        kind,
+        primary_color_rgb,
+        hero,
+        heading,
+        subtitle,
+        body,
+        badges,
+        ttl_secs,
+        fire_at_ms,
+        countdown,
+        fired,
+    })
+}
 
 fn a2ui_surface(primary_color: &str, root_id: &str, components: Vec<Value>) -> Value {
     json!({
@@ -279,11 +373,24 @@ pub fn build_timer_surface(
 }
 
 fn source_label_from_pair(title: &str, url: &str) -> String {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| title.trim().to_string())
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_part = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
+    if !host_part.is_empty() && host_part.contains('.') {
+        host_part.to_string()
+    } else {
+        title.trim().to_string()
+    }
 }
 
 pub fn build_search_surface(
@@ -458,6 +565,7 @@ pub fn build_notice_surface(
     })
 }
 
+#[cfg(feature = "server")]
 pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) -> Value {
     match name.trim() {
         "dismiss" => json!({ "ok": true, "clearCard": true }),

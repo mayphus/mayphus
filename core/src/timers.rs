@@ -1,9 +1,17 @@
-use crate::config::{civil_date_time, tz_offset_secs};
+use crate::config::civil_date_time;
+#[cfg(feature = "server")]
+use crate::config::tz_offset_secs;
+#[cfg(feature = "server")]
 use crate::mesh::{broadcast_and_sync, SyncKind};
+#[cfg(feature = "server")]
 use crate::node::{now_unix_ms, AppState};
-use crate::store::TimerRecord;
-use serde_json::{json, Value};
+pub use crate::types::TimerRecord;
+use serde_json::Value;
+#[cfg(feature = "server")]
+use serde_json::json;
+#[cfg(feature = "server")]
 use std::time::Duration;
+#[cfg(feature = "server")]
 use tracing::info;
 
 const MAX_TIMER_DURATION_MS: i64 = 30 * 86_400_000;
@@ -169,6 +177,97 @@ pub fn build_timer_card(
     crate::a2ui::build_timer_surface(rec, now_ms, tz_offset_secs, fired)
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct LocalTimerStore {
+    next_id: u64,
+    timers: Vec<TimerRecord>,
+    node_id: String,
+}
+
+impl LocalTimerStore {
+    pub fn new(node_id: impl Into<String>) -> Self {
+        Self {
+            next_id: 0,
+            timers: Vec::new(),
+            node_id: node_id.into(),
+        }
+    }
+
+    pub fn set(
+        &mut self,
+        kind: &str,
+        label: &str,
+        in_seconds: u64,
+        now_ms: i64,
+    ) -> TimerRecord {
+        self.next_id += 1;
+        let clean_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "alarm" => "alarm",
+            "reminder" => "reminder",
+            _ => "timer",
+        };
+        let clean_label = if label.trim().is_empty() {
+            match clean_kind {
+                "alarm" => "Alarm".to_string(),
+                "reminder" => "Reminder".to_string(),
+                _ => "Timer".to_string(),
+            }
+        } else {
+            label.trim().to_string()
+        };
+        let dur_ms = (in_seconds.max(1) as i64).saturating_mul(1000);
+        let rec = TimerRecord {
+            id: format!("{}-{}", self.node_id, self.next_id),
+            kind: clean_kind.into(),
+            label: clean_label,
+            fire_at_ms: now_ms.saturating_add(dur_ms),
+            duration_ms: dur_ms,
+            status: "active".into(),
+            node_id: self.node_id.clone(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        self.timers.push(rec.clone());
+        rec
+    }
+
+    pub fn list(&self) -> &[TimerRecord] {
+        &self.timers
+    }
+
+    pub fn cancel(&mut self, query: &str) -> usize {
+        let q = query.trim().to_lowercase();
+        let before = self.timers.len();
+        if q.is_empty() || q == "all" {
+            self.timers.clear();
+        } else {
+            self.timers.retain(|t| {
+                !t.label.to_lowercase().contains(&q)
+                    && t.id.to_lowercase() != q
+                    && t.kind.to_lowercase() != q
+            });
+        }
+        before - self.timers.len()
+    }
+
+    pub fn pop_due(&mut self, now_ms: i64) -> Vec<TimerRecord> {
+        let mut due = Vec::new();
+        let mut keep = Vec::new();
+        for mut t in self.timers.drain(..) {
+            if now_ms >= t.fire_at_ms {
+                t.status = "fired".into();
+                t.updated_at_ms = now_ms;
+                due.push(t);
+            } else {
+                keep.push(t);
+            }
+        }
+        self.timers = keep;
+        due
+    }
+}
+
+#[cfg(feature = "server")]
 fn is_leader_node() -> bool {
     matches!(
         std::env::var("MAYPHUS_AUTOMATION_LEADER")
@@ -180,6 +279,7 @@ fn is_leader_node() -> bool {
     )
 }
 
+#[cfg(feature = "server")]
 pub fn spawn_timer_scheduler(state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));

@@ -1,16 +1,22 @@
+#[cfg(feature = "server")]
 mod builtins;
+#[cfg(feature = "server")]
 mod eval;
+#[cfg(feature = "server")]
 mod merge;
 mod parse;
 mod policy;
 mod prompt;
 
+#[cfg(feature = "server")]
 pub use builtins::KNOWN_SCM_BUILTINS;
+#[cfg(feature = "server")]
 pub use eval::{
     eval_scm_block, eval_scm_block_with_prog, eval_scm_string, eval_scm_string_with_prog,
     eval_scm_tool, eval_scm_tool_with_prog, GateChecker, MemorySyncNotifier, PeerToolCaller,
     ScmRuntimeCtx, Val, KNOWN_SCM_SPECIAL_FORMS,
 };
+#[cfg(feature = "server")]
 pub use merge::{
     append_scm_memory, merge_scm_evolution, merge_scm_three_way, parse_top_level_heads,
     push_scm_to_peer, remove_top_level_form, save_mayphus_scm, sync_scm_from_peer,
@@ -29,8 +35,11 @@ pub use prompt::{
 
 use policy::extract_gate_when;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(feature = "server")]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAYPHUS_SCM: &str = include_str!("../../life.scm");
@@ -133,6 +142,7 @@ impl ScmProgram {
     }
 }
 
+#[cfg(feature = "server")]
 fn collect_def_names(defs: &[Sexp]) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     for def in defs {
@@ -159,6 +169,7 @@ fn collect_def_names(defs: &[Sexp]) -> std::collections::HashSet<String> {
     names
 }
 
+#[cfg(feature = "server")]
 fn walk_unknown_calls(
     expr: &Sexp,
     known: &std::collections::HashSet<String>,
@@ -233,6 +244,7 @@ fn walk_unknown_calls(
     }
 }
 
+#[cfg(feature = "server")]
 pub fn validate_reflex_calls(prog: &ScmProgram, reflex: &ScmReflex) -> Vec<String> {
     let mut known: std::collections::HashSet<String> = KNOWN_SCM_BUILTINS
         .iter()
@@ -248,12 +260,14 @@ pub fn validate_reflex_calls(prog: &ScmProgram, reflex: &ScmReflex) -> Vec<Strin
     unknown
 }
 
+#[cfg(feature = "server")]
 const KNOWN_TOP_LEVEL_HEADS: &[&str] = &[
     "define", "defmacro", "import", "principle", "quiet-hours", "gate",
     "reflex", "rsi", "rule", "prompt", "fact", "tools-allow", "tools-deny",
     "self-evolve", "memory", "tool", "on", "every",
 ];
 
+#[cfg(feature = "server")]
 pub fn diagnose_scm_source(custom_source: &str) -> Vec<String> {
     let mut diags = Vec::new();
     if custom_source.trim().is_empty() {
@@ -313,6 +327,18 @@ pub fn default_scm_source() -> String {
 }
 
 impl CompiledBrain {
+    pub fn load_embedded() -> Self {
+        let defaults = default_scm_source();
+        let program = parse_program(&defaults);
+        Self {
+            rev: scm_rev_hash(&defaults),
+            custom_source: String::new(),
+            effective_source: defaults,
+            program,
+        }
+    }
+
+    #[cfg(feature = "server")]
     pub fn load(data_dir: &Path) -> Self {
         let custom_source = read_custom_scm_source(data_dir);
         let rev = scm_rev_hash(&custom_source);
@@ -390,6 +416,10 @@ pub fn read_effective_scm_source(data_dir: &Path) -> String {
         return format!("{defaults}\n\n{custom}");
     }
     defaults
+}
+
+pub fn load_embedded_program() -> ScmProgram {
+    parse_program(&default_scm_source())
 }
 
 pub fn load_program(data_dir: &Path) -> ScmProgram {
@@ -806,6 +836,7 @@ fn parse_interval_secs(raw: &str) -> Option<u64> {
 }
 
 
+#[cfg(feature = "server")]
 pub async fn trigger_scm_hooks(state: &crate::node::AppState, event_name: &str, payload: Value) {
     let prog = state.brain.read().await.program.clone();
     let ctx = crate::node::scm_ctx(state, state.config.allow_eval_shell);
@@ -821,10 +852,12 @@ pub async fn trigger_scm_hooks(state: &crate::node::AppState, event_name: &str, 
     }
 }
 
+#[cfg(feature = "server")]
 fn schedule_key(interval_secs: u64, body: &[Sexp]) -> String {
     scm_rev_hash(&format!("{interval_secs}:{body:?}"))
 }
 
+#[cfg(feature = "server")]
 pub fn spawn_scm_scheduler(state: crate::node::AppState) {
     tokio::spawn(async move {
         let mut last_run: HashMap<String, tokio::time::Instant> = HashMap::new();
@@ -858,7 +891,7 @@ pub fn spawn_scm_scheduler(state: crate::node::AppState) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
     use crate::store::NodeStore;

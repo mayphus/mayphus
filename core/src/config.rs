@@ -7,6 +7,11 @@ pub const DEFAULT_GEMINI_MEMORY_MODEL: &str = "gemini-3.8-flash";
 pub const DEFAULT_GEMINI_VOICE: &str = "Charon";
 pub const DEFAULT_DEEPINFRA_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 pub const DEFAULT_DEEPINFRA_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+pub const DEFAULT_DASHSCOPE_BASE_URL: &str = "https://dashscope.aliyuncs.com";
+pub const DEFAULT_PIPELINE_ASR_MODEL: &str = "qwen3-asr-flash";
+pub const DEFAULT_PIPELINE_LLM_MODEL: &str = "qwen-flash";
+pub const DEFAULT_PIPELINE_TTS_MODEL: &str = "qwen3-tts-flash";
+pub const DEFAULT_PIPELINE_VOICE: &str = "Cherry";
 pub const DEFAULT_PLAYBACK_SPEED: f32 = 0.80;
 pub const DEFAULT_VOLUME: u8 = 70;
 
@@ -24,6 +29,13 @@ pub struct NodeConfig {
     pub deepinfra_api_key: String,
     pub deepinfra_base_url: String,
     pub deepinfra_model: String,
+    pub dashscope_api_key: String,
+    pub dashscope_base_url: String,
+    pub voice_provider: String,
+    pub pipeline_asr_model: String,
+    pub pipeline_llm_model: String,
+    pub pipeline_tts_model: String,
+    pub pipeline_voice: String,
     pub voice: String,
     pub playback_speed: f32,
     pub volume: u8,
@@ -59,6 +71,41 @@ impl NodeConfig {
 
         let deepinfra_model = std::env::var("MAYPHUS_DEEPINFRA_MODEL")
             .unwrap_or_else(|_| DEFAULT_DEEPINFRA_MODEL.into())
+            .trim()
+            .to_string();
+
+        let dashscope_api_key = std::env::var("DASHSCOPE_API_KEY")
+            .or_else(|_| std::env::var("MAYPHUS_DASHSCOPE_API_KEY"))
+            .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/dashscope/key"]));
+
+        let dashscope_base_url = std::env::var("MAYPHUS_DASHSCOPE_BASE_URL")
+            .unwrap_or_else(|_| DEFAULT_DASHSCOPE_BASE_URL.into())
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+
+        let voice_provider = std::env::var("MAYPHUS_VOICE_PROVIDER")
+            .unwrap_or_else(|_| "gemini".into())
+            .trim()
+            .to_ascii_lowercase();
+
+        let pipeline_asr_model = std::env::var("MAYPHUS_PIPELINE_ASR_MODEL")
+            .unwrap_or_else(|_| DEFAULT_PIPELINE_ASR_MODEL.into())
+            .trim()
+            .to_string();
+
+        let pipeline_llm_model = std::env::var("MAYPHUS_PIPELINE_LLM_MODEL")
+            .unwrap_or_else(|_| DEFAULT_PIPELINE_LLM_MODEL.into())
+            .trim()
+            .to_string();
+
+        let pipeline_tts_model = std::env::var("MAYPHUS_PIPELINE_TTS_MODEL")
+            .unwrap_or_else(|_| DEFAULT_PIPELINE_TTS_MODEL.into())
+            .trim()
+            .to_string();
+
+        let pipeline_voice = std::env::var("MAYPHUS_PIPELINE_VOICE")
+            .unwrap_or_else(|_| DEFAULT_PIPELINE_VOICE.into())
             .trim()
             .to_string();
 
@@ -137,6 +184,13 @@ impl NodeConfig {
             deepinfra_api_key,
             deepinfra_base_url,
             deepinfra_model,
+            dashscope_api_key,
+            dashscope_base_url,
+            voice_provider,
+            pipeline_asr_model,
+            pipeline_llm_model,
+            pipeline_tts_model,
+            pipeline_voice,
             voice,
             playback_speed,
             volume,
@@ -146,6 +200,14 @@ impl NodeConfig {
         }
     }
 
+    pub fn use_pipeline_voice(&self) -> bool {
+        if self.voice_provider == "pipeline" || self.voice_provider == "dashscope" {
+            return true;
+        }
+        self.gemini_api_key.trim().is_empty() && !self.dashscope_api_key.trim().is_empty()
+    }
+
+    #[cfg(feature = "server")]
     pub fn text_llm_config(&self) -> crate::gemini::TextLlmConfig<'_> {
         crate::gemini::TextLlmConfig {
             deepinfra_api_key: &self.deepinfra_api_key,

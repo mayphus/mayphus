@@ -15,4 +15,6 @@ target/
 platforms/android/build/
 platforms/echo-dot/build/
 platforms/echo-dot/.env.local
+platforms/esp32/build/
+platforms/esp32/.embuild/
 .cloudflare/

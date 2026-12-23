@@ -1,4 +1,5 @@
 mod duck;
+mod pipeline;
 mod session;
 mod tools;
 
@@ -191,6 +192,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
     }
     if !started {
+        return;
+    }
+
+    if state.config.use_pipeline_voice() {
+        pipeline::run_pipeline_ws_loop(client_ws, state, has_camera).await;
         return;
     }
 

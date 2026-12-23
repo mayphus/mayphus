@@ -1,27 +1,45 @@
 pub mod a2ui;
+#[cfg(feature = "server")]
 pub mod audio;
 pub mod config;
+#[cfg(feature = "server")]
 pub mod gemini;
+#[cfg(feature = "server")]
 pub mod http;
-#[cfg(feature = "jobs")]
+#[cfg(all(feature = "server", feature = "jobs"))]
 pub mod jobs;
+#[cfg(feature = "server")]
 pub mod mcp;
+#[cfg(feature = "server")]
 pub mod mesh;
+#[cfg(feature = "server")]
 pub mod node;
+pub mod pipeline;
+#[cfg(feature = "server")]
 pub mod rsi;
 pub mod scm;
+#[cfg(feature = "server")]
 pub mod store;
 pub mod timers;
+pub mod types;
+#[cfg(feature = "server")]
 pub mod voice;
 pub mod weather;
+#[cfg(feature = "server")]
 pub mod web_ui;
 
-use config::NodeConfig;
-use node::{build_router, run_peer_connectors, spawn_scm_scheduler, AppState, NodeDiagnostics, ToolExecutor};
-use scm::CompiledBrain;
+#[cfg(feature = "server")]
+pub use server_run::*;
+
+#[cfg(feature = "server")]
+mod server_run {
+use crate::config::NodeConfig;
+use crate::node::{build_router, run_peer_connectors, AppState, NodeDiagnostics, ToolExecutor};
+use crate::scm::{spawn_scm_scheduler, CompiledBrain};
+use crate::store::NodeStore;
+use crate::{rsi, timers};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use store::NodeStore;
 use tokio::sync::RwLock;
 use tracing::info;
 
@@ -51,11 +69,11 @@ pub async fn run_node_with_display(
     mut local_tools: Vec<Value>,
     tool_executor: Option<ToolExecutor>,
     extra_routes: Option<axum::Router<AppState>>,
-    display: Option<node::DisplayHandle>,
+    display: Option<crate::node::DisplayHandle>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
     let brain = Arc::new(RwLock::new(CompiledBrain::load(&config.data_dir)));
-    let mcp = mcp::McpManager::load_from_dir(&config.data_dir).await;
+    let mcp = crate::mcp::McpManager::load_from_dir(&config.data_dir).await;
     let tool_executor = if !mcp.is_empty() {
         let existing: std::collections::HashSet<String> = local_tools
             .iter()
@@ -99,12 +117,12 @@ pub async fn run_node_with_display(
         .map_err(|e| format!("http client: {e}"))?;
     #[cfg(feature = "jobs")]
     let jobs = {
-        let js = Arc::new(jobs::JobStore::open(&config.data_dir)?);
+        let js = Arc::new(crate::jobs::JobStore::open(&config.data_dir)?);
         let _ = js.recover_interrupted();
         js
     };
     let display_tx = display
-        .unwrap_or_else(node::DisplayHandle::new)
+        .unwrap_or_else(crate::node::DisplayHandle::new)
         .sender();
     let state = AppState {
         config: config.clone(),
@@ -149,7 +167,7 @@ pub async fn run_node_with_display(
     timers::spawn_timer_scheduler(state.clone());
     rsi::spawn_rsi_scheduler(state.clone());
     #[cfg(feature = "jobs")]
-    jobs::spawn_job_worker(state.clone());
+    crate::jobs::spawn_job_worker(state.clone());
 
     let app = if let Some(extra) = extra_routes {
         build_router(state.clone()).merge(extra.with_state(state))
@@ -168,4 +186,5 @@ pub async fn run_node_with_display(
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("server error: {e}"))
+}
 }

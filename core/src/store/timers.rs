@@ -1,20 +1,6 @@
 use super::{now_ms, NodeStore};
+pub use crate::types::TimerRecord;
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TimerRecord {
-    pub id: String,
-    pub kind: String,
-    pub label: String,
-    pub fire_at_ms: i64,
-    pub duration_ms: i64,
-    pub status: String,
-    pub node_id: String,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
 
 impl NodeStore {
     pub fn create_timer(

@@ -1,4 +1,4 @@
-.PHONY: build test status install deploy deploy-android deploy-tv deploy-echo-dot
+.PHONY: build test status install deploy deploy-android deploy-tv deploy-echo-dot deploy-esp32
 
 MAYPHUS_HOME ?= ../mayphus-home
 PREFIX ?= $(HOME)/.local
@@ -34,3 +34,6 @@ deploy-tv:
 
 deploy-echo-dot:
 	@cd platforms/echo-dot && MAYPHUS_PROFILE=$(PROFILE) make deploy
+
+deploy-esp32:
+	@MAYPHUS_PROFILE=$(PROFILE) bash platforms/esp32/scripts/build_and_flash.sh

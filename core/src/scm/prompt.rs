@@ -79,7 +79,7 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
 pub fn build_voice_instructions_with_context(
     prog: &ScmProgram,
     store_memories: &[String],
-    recent_messages: &[crate::store::ThreadMessage],
+    recent_messages: &[crate::types::ThreadMessage],
     legacy_memory: &str,
     node_id: &str,
     local_time: &str,

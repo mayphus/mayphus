@@ -8,11 +8,11 @@ const WEATHER_CACHE_MAX: usize = 64;
 const GEOCODE_CACHE_MAX: usize = 128;
 
 #[derive(Clone)]
-struct CachedGeo {
-    lat: f64,
-    lon: f64,
-    name: String,
-    country: String,
+pub struct CachedGeo {
+    pub lat: f64,
+    pub lon: f64,
+    pub name: String,
+    pub country: String,
 }
 
 static GEOCODE_CACHE: OnceLock<Mutex<HashMap<String, CachedGeo>>> = OnceLock::new();
@@ -26,7 +26,7 @@ fn weather_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
     WEATHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn weather_code_label(code: i64) -> &'static str {
+pub fn weather_code_label(code: i64) -> &'static str {
     match code {
         0 => "Clear",
         1 => "Mainly clear",
@@ -85,46 +85,66 @@ fn geocode_cache_put(city_key: &str, geo: CachedGeo) {
     }
 }
 
-async fn fetch_forecast_for_coords(
-    client: &reqwest::Client,
-    lat: f64,
-    lon: f64,
-    location_label: &str,
-    cache_key: &str,
-) -> Result<Value, String> {
-    if let Some(cached) = weather_cache_get(cache_key, WEATHER_TTL) {
-        return Ok(cached);
+pub fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
+    out
+}
 
-    let forecast_resp = client
-        .get("https://api.open-meteo.com/v1/forecast")
-        .query(&[
-            ("latitude", lat.to_string()),
-            ("longitude", lon.to_string()),
-            (
-                "current",
-                "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m"
-                    .to_string(),
-            ),
-            (
-                "daily",
-                "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"
-                    .to_string(),
-            ),
-            ("timezone", "auto".to_string()),
-            ("forecast_days", "2".to_string()),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("weather forecast: {e}"))?;
-    if !forecast_resp.status().is_success() {
-        return Err(format!("weather forecast HTTP {}", forecast_resp.status()));
-    }
-    let forecast: Value = forecast_resp
-        .json()
-        .await
-        .map_err(|e| format!("weather forecast json: {e}"))?;
+pub fn geocode_url(city: &str) -> String {
+    format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
+        url_encode_component(city.trim())
+    )
+}
 
+pub fn forecast_url(lat: f64, lon: f64) -> String {
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max&timezone=auto&forecast_days=2"
+    )
+}
+
+pub fn parse_geocode_response(body: &str, fallback_city: &str) -> Result<CachedGeo, String> {
+    let geo_json: Value =
+        serde_json::from_str(body).map_err(|e| format!("weather geocode json: {e}"))?;
+    let Some(place) = geo_json
+        .get("results")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+    else {
+        return Err(format!("city not found: {fallback_city}"));
+    };
+    Ok(CachedGeo {
+        lat: place
+            .get("latitude")
+            .and_then(|v| v.as_f64())
+            .ok_or("missing latitude")?,
+        lon: place
+            .get("longitude")
+            .and_then(|v| v.as_f64())
+            .ok_or("missing longitude")?,
+        name: place
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_city)
+            .to_string(),
+        country: place
+            .get("country")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+pub fn parse_forecast_response(body: &str, location_label: &str) -> Result<Value, String> {
+    let forecast: Value =
+        serde_json::from_str(body).map_err(|e| format!("weather forecast json: {e}"))?;
     let cur = forecast.get("current").cloned().unwrap_or_else(|| json!({}));
     let daily = forecast.get("daily").cloned().unwrap_or_else(|| json!({}));
     let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -136,7 +156,7 @@ async fn fetch_forecast_for_coords(
             .cloned()
     };
 
-    let result = json!({
+    Ok(json!({
         "ok": true,
         "location": location_label,
         "condition": weather_code_label(code),
@@ -159,11 +179,75 @@ async fn fetch_forecast_for_coords(
             "sunrise": daily_idx("sunrise", 1),
             "sunset": daily_idx("sunset", 1),
         }
-    });
+    }))
+}
+
+fn geo_label(geo: &CachedGeo) -> String {
+    if geo.country.is_empty() {
+        geo.name.clone()
+    } else {
+        format!("{}, {}", geo.name, geo.country)
+    }
+}
+
+/// Portable synchronous weather fetch using any `HttpTransport` (used on ESP32-S3 and embedded targets).
+pub fn fetch_weather_with<T: crate::pipeline::HttpTransport>(
+    http: &mut T,
+    city: &str,
+) -> Result<Value, String> {
+    let q = city.trim();
+    if q.is_empty() {
+        return Err("city is required".into());
+    }
+    let city_key = q.to_lowercase();
+    if let Some(cached) = weather_cache_get(&city_key, WEATHER_TTL) {
+        return Ok(cached);
+    }
+    let geo = if let Some(cached_geo) = geocode_cache_get(&city_key) {
+        cached_geo
+    } else {
+        let body = http.get_text(&geocode_url(q))?;
+        let parsed = parse_geocode_response(&body, q)?;
+        geocode_cache_put(&city_key, parsed.clone());
+        parsed
+    };
+    let label = geo_label(&geo);
+    let body = http.get_text(&forecast_url(geo.lat, geo.lon))?;
+    let result = parse_forecast_response(&body, &label)?;
+    weather_cache_put(&city_key, result.clone());
+    Ok(result)
+}
+
+#[cfg(feature = "server")]
+async fn fetch_forecast_for_coords(
+    client: &reqwest::Client,
+    lat: f64,
+    lon: f64,
+    location_label: &str,
+    cache_key: &str,
+) -> Result<Value, String> {
+    if let Some(cached) = weather_cache_get(cache_key, WEATHER_TTL) {
+        return Ok(cached);
+    }
+
+    let forecast_resp = client
+        .get(forecast_url(lat, lon))
+        .send()
+        .await
+        .map_err(|e| format!("weather forecast: {e}"))?;
+    if !forecast_resp.status().is_success() {
+        return Err(format!("weather forecast HTTP {}", forecast_resp.status()));
+    }
+    let body = forecast_resp
+        .text()
+        .await
+        .map_err(|e| format!("weather forecast body: {e}"))?;
+    let result = parse_forecast_response(&body, location_label)?;
     weather_cache_put(cache_key, result.clone());
     Ok(result)
 }
 
+#[cfg(feature = "server")]
 pub async fn fetch_weather_by_coords(
     client: &reqwest::Client,
     lat: f64,
@@ -174,6 +258,7 @@ pub async fn fetch_weather_by_coords(
     fetch_forecast_for_coords(client, lat, lon, location_label, &cache_key).await
 }
 
+#[cfg(feature = "server")]
 pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value, String> {
     let q = city.trim();
     if q.is_empty() {
@@ -188,59 +273,23 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
         cached_geo
     } else {
         let geo_resp = client
-            .get("https://geocoding-api.open-meteo.com/v1/search")
-            .query(&[
-                ("name", q),
-                ("count", "1"),
-                ("language", "en"),
-                ("format", "json"),
-            ])
+            .get(geocode_url(q))
             .send()
             .await
             .map_err(|e| format!("weather geocode: {e}"))?;
         if !geo_resp.status().is_success() {
             return Err(format!("weather geocode HTTP {}", geo_resp.status()));
         }
-        let geo_json: Value = geo_resp
-            .json()
+        let body = geo_resp
+            .text()
             .await
-            .map_err(|e| format!("weather geocode json: {e}"))?;
-        let Some(place) = geo_json
-            .get("results")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        else {
-            return Err(format!("city not found: {q}"));
-        };
-        let parsed = CachedGeo {
-            lat: place
-                .get("latitude")
-                .and_then(|v| v.as_f64())
-                .ok_or("missing latitude")?,
-            lon: place
-                .get("longitude")
-                .and_then(|v| v.as_f64())
-                .ok_or("missing longitude")?,
-            name: place
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(q)
-                .to_string(),
-            country: place
-                .get("country")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        };
+            .map_err(|e| format!("weather geocode body: {e}"))?;
+        let parsed = parse_geocode_response(&body, q)?;
         geocode_cache_put(&city_key, parsed.clone());
         parsed
     };
 
-    let label = if geo.country.is_empty() {
-        geo.name.clone()
-    } else {
-        format!("{}, {}", geo.name, geo.country)
-    };
+    let label = geo_label(&geo);
     fetch_forecast_for_coords(client, geo.lat, geo.lon, &label, &city_key).await
 }
 
