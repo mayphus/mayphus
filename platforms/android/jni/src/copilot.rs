@@ -1,4 +1,4 @@
-use mayphus_core::weather::fetch_weather;
+use mayphus_core::weather::{fetch_weather, fetch_weather_by_coords};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::{OnceLock, RwLock};
@@ -124,16 +124,148 @@ async fn amap_regeo_city(client: &Client, key: &str, gcj_lonlat: &str) -> Option
         .map(String::from)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ResolvedPlace {
+    lon: f64,
+    lat: f64,
+    name: String,
+    city: String,
+    address: String,
+}
+
+fn non_empty_str(v: Option<&Value>) -> String {
+    v.and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn normalize_place_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '(' | ')' | '（' | '）' | '·' | ',' | '，' | '-' | '—' | '_' | '/'
+                )
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn poi_strongly_matches(query: &str, poi_name: &str) -> bool {
+    let nq = normalize_place_text(query);
+    if nq.is_empty() {
+        return false;
+    }
+    let np = normalize_place_text(poi_name);
+    np.contains(&nq)
+}
+
+fn parse_amap_poi(poi: &Value) -> Option<ResolvedPlace> {
+    let loc = poi.get("location").and_then(|v| v.as_str())?;
+    let (lon, lat) = parse_lon_lat(loc)?;
+    let name = non_empty_str(poi.get("name"));
+    let mut city = non_empty_str(poi.get("cityname"));
+    if city.is_empty() {
+        city = non_empty_str(poi.get("pname"));
+    }
+    let address = non_empty_str(poi.get("address"));
+    Some(ResolvedPlace {
+        lon,
+        lat,
+        name,
+        city,
+        address,
+    })
+}
+
+fn pick_best_poi(query: &str, pois: &[Value], require_strong: bool) -> Option<ResolvedPlace> {
+    let parsed: Vec<ResolvedPlace> = pois.iter().filter_map(parse_amap_poi).collect();
+    if let Some(m) = parsed
+        .iter()
+        .find(|p| poi_strongly_matches(query, &p.name))
+        .cloned()
+    {
+        return Some(m);
+    }
+    if require_strong {
+        None
+    } else {
+        parsed.into_iter().next()
+    }
+}
+
+fn strip_admin_suffix(s: &str) -> &str {
+    s.trim()
+        .trim_end_matches('市')
+        .trim_end_matches('省')
+}
+
+fn format_destination_label(
+    query: &str,
+    resolved: &ResolvedPlace,
+    origin_city: Option<&str>,
+) -> String {
+    let base_name = if !resolved.name.trim().is_empty() {
+        resolved.name.trim()
+    } else {
+        query.trim()
+    };
+    let dest_city = resolved.city.trim();
+    if dest_city.is_empty() {
+        return base_name.to_string();
+    }
+    let dest_short = strip_admin_suffix(dest_city);
+    let same_city = origin_city
+        .map(strip_admin_suffix)
+        .filter(|s| !s.is_empty())
+        .map(|orig_short| orig_short == dest_short)
+        .unwrap_or(false);
+    if same_city || (!dest_short.is_empty() && base_name.contains(dest_short)) {
+        base_name.to_string()
+    } else {
+        format!("{base_name} ({dest_city})")
+    }
+}
+
+pub fn format_eta(mins: u64) -> String {
+    if mins >= 60 {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        format!("{mins} min")
+    }
+}
+
+fn scale_eta_min(initial_eta_min: u32, total_distance_m: f64, remaining_m: f64) -> u32 {
+    if total_distance_m <= 0.0 || initial_eta_min == 0 {
+        return initial_eta_min;
+    }
+    let ratio = (remaining_m / total_distance_m).clamp(0.0, 2.0);
+    let scaled = (initial_eta_min as f64 * ratio).round() as u32;
+    scaled.max(1)
+}
+
 async fn amap_place_search(
     client: &Client,
     key: &str,
     query: &str,
     city_hint: Option<&str>,
-) -> Option<(f64, f64)> {
-    let mut q = vec![("key", key), ("keywords", query.trim()), ("offset", "1")];
+    require_strong: bool,
+) -> Option<ResolvedPlace> {
+    let mut q = vec![("key", key), ("keywords", query.trim()), ("offset", "5")];
     if let Some(c) = city_hint.filter(|s| !s.trim().is_empty()) {
         q.push(("city", c.trim()));
-        q.push(("citylimit", "true"));
+        if require_strong {
+            q.push(("citylimit", "true"));
+        }
     }
     let body: Value = client
         .get("https://restapi.amap.com/v3/place/text")
@@ -144,27 +276,16 @@ async fn amap_place_search(
         .json()
         .await
         .ok()?;
-    let loc = body
-        .pointer("/pois/0/location")
-        .and_then(|v| v.as_str())?;
-    parse_lon_lat(loc)
+    let pois = body.get("pois").and_then(|v| v.as_array())?;
+    pick_best_poi(query, pois, require_strong)
 }
 
-async fn amap_geocode(
+async fn amap_geocode_geo(
     client: &Client,
     key: &str,
     address: &str,
     city_hint: Option<&str>,
-) -> Result<(f64, f64), String> {
-    if let Some((lon, lat)) = parse_lon_lat(address) {
-        let (glat, glon) = wgs84_to_gcj02(lat, lon);
-        return Ok((glon, glat));
-    }
-    if city_hint.is_some() {
-        if let Some(ll) = amap_place_search(client, key, address, city_hint).await {
-            return Ok(ll);
-        }
-    }
+) -> Result<ResolvedPlace, String> {
     let mut q = vec![("key", key), ("address", address.trim())];
     if let Some(c) = city_hint.filter(|s| !s.trim().is_empty()) {
         q.push(("city", c.trim()));
@@ -182,11 +303,68 @@ async fn amap_geocode(
         .json()
         .await
         .map_err(|e| format!("amap geocode json: {e}"))?;
-    let loc = body
-        .pointer("/geocodes/0/location")
+    let entry = body
+        .pointer("/geocodes/0")
+        .ok_or_else(|| format!("amap geocode not found: {address}"))?;
+    let loc = entry
+        .get("location")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("amap geocode not found: {address}"))?;
-    parse_lon_lat(loc).ok_or_else(|| format!("amap bad location: {loc}"))
+    let (lon, lat) = parse_lon_lat(loc).ok_or_else(|| format!("amap bad location: {loc}"))?;
+    let formatted = non_empty_str(entry.get("formatted_address"));
+    let mut city = non_empty_str(entry.get("city"));
+    if city.is_empty() {
+        city = non_empty_str(entry.get("province"));
+    }
+    Ok(ResolvedPlace {
+        lon,
+        lat,
+        name: if formatted.is_empty() {
+            address.trim().to_string()
+        } else {
+            formatted.clone()
+        },
+        city,
+        address: formatted,
+    })
+}
+
+async fn amap_geocode(
+    client: &Client,
+    key: &str,
+    address: &str,
+    city_hint: Option<&str>,
+) -> Result<ResolvedPlace, String> {
+    if let Some((lon, lat)) = parse_lon_lat(address) {
+        let (glat, glon) = wgs84_to_gcj02(lat, lon);
+        return Ok(ResolvedPlace {
+            lon: glon,
+            lat: glat,
+            name: address.trim().to_string(),
+            city: String::new(),
+            address: String::new(),
+        });
+    }
+    // Try strong local POI match first so generic local places (e.g. "星巴克") stay in-city,
+    // while cross-city queries (e.g. "长沙学院", "湖北武穴") fall through to nationwide search.
+    if city_hint.is_some() {
+        if let Some(place) = amap_place_search(client, key, address, city_hint, true).await {
+            return Ok(place);
+        }
+    }
+    if let Some(place) = amap_place_search(client, key, address, None, false).await {
+        return Ok(place);
+    }
+    match amap_geocode_geo(client, key, address, None).await {
+        Ok(place) => Ok(place),
+        Err(err) => {
+            if city_hint.is_some() {
+                amap_geocode_geo(client, key, address, city_hint).await
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 pub async fn plan_trip(
@@ -206,11 +384,12 @@ pub async fn plan_trip(
         } else {
             origin.trim()
         };
-        let (olon, olat) = amap_geocode(client, key, orig_str, None).await?;
-        let orig_param = format!("{olon:.6},{olat:.6}");
+        let orig_place = amap_geocode(client, key, orig_str, None).await?;
+        let orig_param = format!("{:.6},{:.6}", orig_place.lon, orig_place.lat);
         let city_hint = amap_regeo_city(client, key, &orig_param).await;
-        let (dlon, dlat) = amap_geocode(client, key, dest, city_hint.as_deref()).await?;
-        let dest_param = format!("{dlon:.6},{dlat:.6}");
+        let dest_place = amap_geocode(client, key, dest, city_hint.as_deref()).await?;
+        let display_dest = format_destination_label(dest, &dest_place, city_hint.as_deref());
+        let dest_param = format!("{:.6},{:.6}", dest_place.lon, dest_place.lat);
         let dir_resp = client
             .get("https://restapi.amap.com/v3/direction/driving")
             .query(&[
@@ -284,16 +463,28 @@ pub async fn plan_trip(
                     .collect()
             })
             .unwrap_or_default();
-        let weather = fetch_weather(client, dest).await.ok();
+        let weather_label = if !dest_place.city.is_empty() {
+            dest_place.city.as_str()
+        } else {
+            display_dest.as_str()
+        };
+        let weather = fetch_weather_by_coords(client, dest_place.lat, dest_place.lon, weather_label)
+            .await
+            .ok();
         let eta_min = (dur_s / 60.0).round() as u32;
         let dist_km = (dist_m / 100.0).round() / 10.0;
-        let summary = format!("{dist_km:.1} km · ~{eta_min} min · {lights} lights");
+        let summary = format!(
+            "{dist_km:.1} km · ~{} · {lights} lights",
+            format_eta(eta_min as u64)
+        );
         let active = ActiveTrip {
-            destination: dest.to_string(),
+            destination: display_dest.clone(),
             steps: route_steps,
             current_step: 0,
             last_announced_step: None,
+            initial_eta_min: eta_min,
             eta_min,
+            total_distance_m: dist_m,
             remaining_m: dist_m,
         };
         set_active_trip(Some(active));
@@ -301,7 +492,10 @@ pub async fn plan_trip(
             "ok": true,
             "provider": "amap",
             "origin": orig_str,
-            "destination": dest,
+            "destination": display_dest,
+            "resolved_name": dest_place.name,
+            "destination_city": dest_place.city,
+            "destination_address": dest_place.address,
             "distance_km": dist_km,
             "eta_min": eta_min,
             "traffic_lights": lights,
@@ -360,7 +554,7 @@ pub fn build_nav_card(res: &Value) -> Value {
             format!("{arrow}  {d} m")
         }
     } else if let Some(m) = eta {
-        format!("{arrow}  {dest} · {m} min")
+        format!("{arrow}  {dest} · {}", format_eta(m))
     } else {
         dest.to_string()
     };
@@ -380,7 +574,7 @@ pub fn build_nav_card(res: &Value) -> Value {
                 .and_then(|v| v.as_f64())
                 .map(|k| format!("{k:.1} km · "))
                 .unwrap_or_default();
-            items.push(format!("{rem}~{m} min to {dest}"));
+            items.push(format!("{rem}~{} to {dest}", format_eta(m)));
         }
     } else if let Some(steps) = data.get("next_steps").and_then(|v| v.as_array()) {
         for s in steps.iter().take(2) {
@@ -499,7 +693,9 @@ pub struct ActiveTrip {
     pub steps: Vec<RouteStep>,
     pub current_step: usize,
     pub last_announced_step: Option<usize>,
+    pub initial_eta_min: u32,
     pub eta_min: u32,
+    pub total_distance_m: f64,
     pub remaining_m: f64,
 }
 
@@ -537,11 +733,16 @@ pub fn set_active_trip(trip: Option<ActiveTrip>) {
 }
 
 pub fn update_trip(trip: &mut ActiveTrip, cur_lat: f64, cur_lon: f64) -> TripEvent {
+    const CAPTURE_RADIUS_M: f64 = 60.0;
+
     if trip.current_step >= trip.steps.len() {
+        trip.remaining_m = 0.0;
+        trip.eta_min = 0;
         return TripEvent::Arrived {
             destination: trip.destination.clone(),
         };
     }
+
     let step = &trip.steps[trip.current_step];
     let dist_to_end = haversine_m(cur_lat, cur_lon, step.end_lat, step.end_lon);
     let tail_m: f64 = trip.steps[trip.current_step + 1..]
@@ -549,25 +750,56 @@ pub fn update_trip(trip: &mut ActiveTrip, cur_lat: f64, cur_lon: f64) -> TripEve
         .map(|s| s.distance_m)
         .sum();
     trip.remaining_m = dist_to_end + tail_m;
+    trip.eta_min = scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
 
-    if step.distance_m > 0.0 && dist_to_end > step.distance_m + 200.0 {
-        return TripEvent::OffRoute {
-            distance_m: dist_to_end - step.distance_m,
-        };
-    }
-
-    if dist_to_end <= 45.0 {
+    if dist_to_end <= CAPTURE_RADIUS_M {
         let next_idx = trip.current_step + 1;
         trip.current_step = next_idx;
         trip.last_announced_step = None;
         if next_idx >= trip.steps.len() {
+            trip.remaining_m = 0.0;
+            trip.eta_min = 0;
             return TripEvent::Arrived {
                 destination: trip.destination.clone(),
             };
         }
+        trip.remaining_m = trip.steps[next_idx..].iter().map(|s| s.distance_m).sum();
+        trip.eta_min = scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
         return TripEvent::Advance {
             step_idx: next_idx,
             instruction: trip.steps[next_idx].instruction.clone(),
+        };
+    }
+
+    // Lookahead catch-up if a turn endpoint was skipped (e.g. GPS jitter or ramp).
+    let lookahead_end = (trip.current_step + 4).min(trip.steps.len());
+    for k in (trip.current_step + 1)..lookahead_end {
+        let s = &trip.steps[k];
+        if haversine_m(cur_lat, cur_lon, s.end_lat, s.end_lon) <= CAPTURE_RADIUS_M {
+            let next_idx = k + 1;
+            trip.current_step = next_idx;
+            trip.last_announced_step = None;
+            if next_idx >= trip.steps.len() {
+                trip.remaining_m = 0.0;
+                trip.eta_min = 0;
+                return TripEvent::Arrived {
+                    destination: trip.destination.clone(),
+                };
+            }
+            trip.remaining_m = trip.steps[next_idx..].iter().map(|st| st.distance_m).sum();
+            trip.eta_min =
+                scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
+            return TripEvent::Advance {
+                step_idx: next_idx,
+                instruction: trip.steps[next_idx].instruction.clone(),
+            };
+        }
+    }
+
+    let margin = (step.distance_m * 0.25).clamp(250.0, 1000.0);
+    if step.distance_m > 0.0 && dist_to_end > step.distance_m + margin {
+        return TripEvent::OffRoute {
+            distance_m: dist_to_end - step.distance_m,
         };
     }
 
@@ -722,28 +954,137 @@ mod tests {
             ],
             current_step: 0,
             last_announced_step: None,
+            initial_eta_min: 5,
             eta_min: 5,
+            total_distance_m: 1050.0,
             remaining_m: 1050.0,
         };
 
-        // ~220 m away -> Approaching
+        // ~220 m away -> Approaching (ETA decreases proportionally)
         let ev1 = update_trip(&mut trip, 30.2480, 120.1600);
         assert!(matches!(ev1, TripEvent::Approaching { step_idx: 0, .. }));
         assert!(fallback_cue(&ev1).unwrap().contains("Turn right"));
+        assert!(trip.eta_min < 5 && trip.eta_min >= 1, "eta_min={}", trip.eta_min);
 
         // Repeat at ~200 m -> Quiet (already announced)
         assert_eq!(update_trip(&mut trip, 30.2482, 120.1600), TripEvent::Quiet);
 
-        // Drift >700 m from step 0 end -> OffRoute
+        // Drift >750 m from step 0 end -> OffRoute (margin clamped at 250 m)
         assert!(matches!(update_trip(&mut trip, 30.2400, 120.1600), TripEvent::OffRoute { .. }));
 
         // Reach step 0 end -> Advance to step 1
         assert!(matches!(update_trip(&mut trip, 30.2500, 120.1600), TripEvent::Advance { step_idx: 1, .. }));
 
-        // Reach step 1 end -> Arrived
+        // Reach step 1 end -> Arrived (ETA becomes 0)
         let ev_arr = update_trip(&mut trip, 30.2550, 120.1600);
         assert!(matches!(ev_arr, TripEvent::Arrived { .. }));
+        assert_eq!(trip.eta_min, 0);
         assert!(fallback_cue(&ev_arr).unwrap().contains("West Lake"));
+    }
+
+    #[test]
+    fn poi_matching_prevents_cross_city_hijack_and_handles_array_fields() {
+        let pois = vec![
+            json!({
+                "name": "长沙臭豆腐(学院路店)",
+                "location": "120.1300,30.2800",
+                "cityname": "杭州市",
+                "address": []
+            }),
+            json!({
+                "name": "星巴克(湖滨店)",
+                "location": "120.1620,30.2530",
+                "cityname": "杭州市",
+                "pname": "浙江省",
+                "address": "延安路"
+            }),
+        ];
+        assert!(!poi_strongly_matches("长沙学院", "长沙臭豆腐(学院路店)"));
+        assert!(pick_best_poi("长沙学院", &pois, true).is_none());
+        let sb = pick_best_poi("星巴克", &pois, true).expect("local strong match");
+        assert_eq!(sb.name, "星巴克(湖滨店)");
+        assert_eq!(sb.city, "杭州市");
+
+        // Nationwide search allows fallback to top POI when not strongly matching.
+        let top = pick_best_poi("湖北武穴", &pois, false).expect("nationwide fallback");
+        assert_eq!(top.address, "");
+    }
+
+    #[test]
+    fn formats_destination_label_and_eta() {
+        let same_city = ResolvedPlace {
+            lon: 120.16,
+            lat: 30.25,
+            name: "西湖".into(),
+            city: "杭州市".into(),
+            address: "".into(),
+        };
+        assert_eq!(format_destination_label("西湖", &same_city, Some("杭州市")), "西湖");
+
+        let cross_city = ResolvedPlace {
+            lon: 113.03,
+            lat: 28.25,
+            name: "长沙学院".into(),
+            city: "长沙市".into(),
+            address: "洪山路98号".into(),
+        };
+        assert_eq!(
+            format_destination_label("长沙学院", &cross_city, Some("杭州市")),
+            "长沙学院"
+        );
+
+        let cross_no_city_in_name = ResolvedPlace {
+            lon: 115.54,
+            lat: 29.84,
+            name: "武穴北站".into(),
+            city: "黄冈市".into(),
+            address: "".into(),
+        };
+        assert_eq!(
+            format_destination_label("武穴北站", &cross_no_city_in_name, Some("杭州市")),
+            "武穴北站 (黄冈市)"
+        );
+
+        assert_eq!(format_eta(18), "18 min");
+        assert_eq!(format_eta(60), "1h");
+        assert_eq!(format_eta(512), "8h 32m");
+    }
+
+    #[test]
+    fn lookahead_catches_up_skipped_step() {
+        let mut trip = ActiveTrip {
+            destination: "Station".into(),
+            steps: vec![
+                RouteStep {
+                    instruction: "Step 0".into(),
+                    end_lat: 30.2500,
+                    end_lon: 120.1600,
+                    distance_m: 400.0,
+                },
+                RouteStep {
+                    instruction: "Step 1".into(),
+                    end_lat: 30.2540,
+                    end_lon: 120.1600,
+                    distance_m: 450.0,
+                },
+                RouteStep {
+                    instruction: "Step 2".into(),
+                    end_lat: 30.2580,
+                    end_lon: 120.1600,
+                    distance_m: 450.0,
+                },
+            ],
+            current_step: 0,
+            last_announced_step: None,
+            initial_eta_min: 10,
+            eta_min: 10,
+            total_distance_m: 1300.0,
+            remaining_m: 1300.0,
+        };
+        let ev = update_trip(&mut trip, 30.2540, 120.1600);
+        assert!(matches!(ev, TripEvent::Advance { step_idx: 2, .. }));
+        assert_eq!(trip.current_step, 2);
+        assert!(trip.eta_min < 10 && trip.eta_min >= 1);
     }
 
     #[test]

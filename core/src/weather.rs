@@ -85,6 +85,95 @@ fn geocode_cache_put(city_key: &str, geo: CachedGeo) {
     }
 }
 
+async fn fetch_forecast_for_coords(
+    client: &reqwest::Client,
+    lat: f64,
+    lon: f64,
+    location_label: &str,
+    cache_key: &str,
+) -> Result<Value, String> {
+    if let Some(cached) = weather_cache_get(cache_key, WEATHER_TTL) {
+        return Ok(cached);
+    }
+
+    let forecast_resp = client
+        .get("https://api.open-meteo.com/v1/forecast")
+        .query(&[
+            ("latitude", lat.to_string()),
+            ("longitude", lon.to_string()),
+            (
+                "current",
+                "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m"
+                    .to_string(),
+            ),
+            (
+                "daily",
+                "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"
+                    .to_string(),
+            ),
+            ("timezone", "auto".to_string()),
+            ("forecast_days", "2".to_string()),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("weather forecast: {e}"))?;
+    if !forecast_resp.status().is_success() {
+        return Err(format!("weather forecast HTTP {}", forecast_resp.status()));
+    }
+    let forecast: Value = forecast_resp
+        .json()
+        .await
+        .map_err(|e| format!("weather forecast json: {e}"))?;
+
+    let cur = forecast.get("current").cloned().unwrap_or_else(|| json!({}));
+    let daily = forecast.get("daily").cloned().unwrap_or_else(|| json!({}));
+    let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let daily_idx = |key: &str, i: usize| -> Option<Value> {
+        daily
+            .get(key)
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(i))
+            .cloned()
+    };
+
+    let result = json!({
+        "ok": true,
+        "location": location_label,
+        "condition": weather_code_label(code),
+        "temperature_c": cur.get("temperature_2m"),
+        "feels_like_c": cur.get("apparent_temperature"),
+        "humidity_pct": cur.get("relative_humidity_2m"),
+        "wind_kmh": cur.get("wind_speed_10m"),
+        "precipitation_mm": cur.get("precipitation"),
+        "today": {
+            "high_c": daily_idx("temperature_2m_max", 0),
+            "low_c": daily_idx("temperature_2m_min", 0),
+            "rain_prob_pct": daily_idx("precipitation_probability_max", 0),
+            "sunrise": daily_idx("sunrise", 0),
+            "sunset": daily_idx("sunset", 0),
+        },
+        "tomorrow": {
+            "high_c": daily_idx("temperature_2m_max", 1),
+            "low_c": daily_idx("temperature_2m_min", 1),
+            "rain_prob_pct": daily_idx("precipitation_probability_max", 1),
+            "sunrise": daily_idx("sunrise", 1),
+            "sunset": daily_idx("sunset", 1),
+        }
+    });
+    weather_cache_put(cache_key, result.clone());
+    Ok(result)
+}
+
+pub async fn fetch_weather_by_coords(
+    client: &reqwest::Client,
+    lat: f64,
+    lon: f64,
+    location_label: &str,
+) -> Result<Value, String> {
+    let cache_key = format!("coords:{lat:.2},{lon:.2}");
+    fetch_forecast_for_coords(client, lat, lon, location_label, &cache_key).await
+}
+
 pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value, String> {
     let q = city.trim();
     if q.is_empty() {
@@ -147,76 +236,12 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
         parsed
     };
 
-    let forecast_resp = client
-        .get("https://api.open-meteo.com/v1/forecast")
-        .query(&[
-            ("latitude", geo.lat.to_string()),
-            ("longitude", geo.lon.to_string()),
-            (
-                "current",
-                "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m"
-                    .to_string(),
-            ),
-            (
-                "daily",
-                "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"
-                    .to_string(),
-            ),
-            ("timezone", "auto".to_string()),
-            ("forecast_days", "2".to_string()),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("weather forecast: {e}"))?;
-    if !forecast_resp.status().is_success() {
-        return Err(format!("weather forecast HTTP {}", forecast_resp.status()));
-    }
-    let forecast: Value = forecast_resp
-        .json()
-        .await
-        .map_err(|e| format!("weather forecast json: {e}"))?;
-
-    let cur = forecast.get("current").cloned().unwrap_or_else(|| json!({}));
-    let daily = forecast.get("daily").cloned().unwrap_or_else(|| json!({}));
-    let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    let daily_idx = |key: &str, i: usize| -> Option<Value> {
-        daily
-            .get(key)
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.get(i))
-            .cloned()
+    let label = if geo.country.is_empty() {
+        geo.name.clone()
+    } else {
+        format!("{}, {}", geo.name, geo.country)
     };
-
-    let result = json!({
-        "ok": true,
-        "location": if geo.country.is_empty() {
-            geo.name.clone()
-        } else {
-            format!("{}, {}", geo.name, geo.country)
-        },
-        "condition": weather_code_label(code),
-        "temperature_c": cur.get("temperature_2m"),
-        "feels_like_c": cur.get("apparent_temperature"),
-        "humidity_pct": cur.get("relative_humidity_2m"),
-        "wind_kmh": cur.get("wind_speed_10m"),
-        "precipitation_mm": cur.get("precipitation"),
-        "today": {
-            "high_c": daily_idx("temperature_2m_max", 0),
-            "low_c": daily_idx("temperature_2m_min", 0),
-            "rain_prob_pct": daily_idx("precipitation_probability_max", 0),
-            "sunrise": daily_idx("sunrise", 0),
-            "sunset": daily_idx("sunset", 0),
-        },
-        "tomorrow": {
-            "high_c": daily_idx("temperature_2m_max", 1),
-            "low_c": daily_idx("temperature_2m_min", 1),
-            "rain_prob_pct": daily_idx("precipitation_probability_max", 1),
-            "sunrise": daily_idx("sunrise", 1),
-            "sunset": daily_idx("sunset", 1),
-        }
-    });
-    weather_cache_put(&city_key, result.clone());
-    Ok(result)
+    fetch_forecast_for_coords(client, geo.lat, geo.lon, &label, &city_key).await
 }
 
 #[cfg(test)]
