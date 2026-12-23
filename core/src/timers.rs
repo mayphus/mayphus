@@ -1,12 +1,10 @@
-use crate::audio::play_tts_locally;
 use crate::config::{civil_date_time, tz_offset_secs};
-use crate::mesh::{broadcast_and_sync_timers, call_peer_tool, find_tool_owner};
-use crate::node::{check_node_gate, now_unix_ms, AppState};
+use crate::mesh::{broadcast_and_sync, SyncKind};
+use crate::node::{now_unix_ms, AppState};
 use crate::store::TimerRecord;
-use crate::voice::spawn_display_forward;
 use serde_json::{json, Value};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::info;
 
 const MAX_TIMER_DURATION_MS: i64 = 30 * 86_400_000;
 
@@ -227,47 +225,22 @@ pub fn spawn_timer_scheduler(state: AppState) {
                 );
                 let st_sync = state.clone();
                 tokio::spawn(async move {
-                    broadcast_and_sync_timers(st_sync).await;
+                    broadcast_and_sync(st_sync, SyncKind::Timers).await;
                 });
                 let card = build_timer_card(&rec, now, tz_offset_secs(), true);
-                spawn_display_forward(&state, "tv_show_card", card);
-
                 let urgency = if rec.kind == "reminder" {
                     "normal"
                 } else {
                     "urgent"
                 };
-                let gate = check_node_gate(&state, "speaker", urgency).await;
-                if !gate.allowed {
-                    info!(
-                        "timer alert speech gated ({:?}): {}",
-                        gate.reason, rec.label
-                    );
-                    continue;
-                }
                 let spoken = match rec.kind.as_str() {
                     "alarm" => format!("Alarm: {}.", rec.label),
                     "reminder" => format!("Reminder: {}.", rec.label),
                     _ => format!("Timer done: {}.", rec.label),
                 };
-                let st_tts = state.clone();
+                let st_ann = state.clone();
                 tokio::spawn(async move {
-                    let local_ok = play_tts_locally(&st_tts.config, &spoken, None)
-                        .await
-                        .is_ok();
-                    if !local_ok {
-                        if let Some(owner) = find_tool_owner(&st_tts, "tv_speak").await {
-                            let _ = call_peer_tool(
-                                &st_tts,
-                                &owner,
-                                "tv_speak",
-                                &json!({ "text": spoken }),
-                            )
-                            .await;
-                        } else {
-                            warn!("timer fired but no speaker available for announcement: {spoken}");
-                        }
-                    }
+                    st_ann.announce_or_display(urgency, &spoken, Some(card)).await;
                 });
             }
         }

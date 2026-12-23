@@ -7,17 +7,6 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
-import android.graphics.ImageFormat;
-import android.hardware.camera2.CameraCaptureSession;
-import android.hardware.camera2.CameraCharacteristics;
-import android.hardware.camera2.CameraDevice;
-import android.hardware.camera2.CameraManager;
-import android.hardware.camera2.CaptureRequest;
-import android.media.Image;
-import android.media.ImageReader;
-import android.location.Location;
-import android.location.LocationListener;
-import android.location.LocationManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
@@ -30,11 +19,8 @@ import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
 import android.os.BatteryManager;
 import android.os.Build;
-import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.PowerManager;
-import android.util.Base64;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -50,16 +36,12 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -76,7 +58,6 @@ public final class MayphusVoiceService extends Service {
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
-    private final Object locationLock = new Object();
     private final Object micPrebufLock = new Object();
     private final java.util.ArrayDeque<byte[]> micPrebuf = new java.util.ArrayDeque<>();
     private int micPrebufBytes = 0;
@@ -85,7 +66,6 @@ public final class MayphusVoiceService extends Service {
 
     private volatile boolean running = false;
     private volatile boolean localCoreStarted = false;
-    private volatile boolean highAccuracyGps = false;
     private volatile String baseUrl = "http://127.0.0.1:9123";
     private volatile String token = "";
     private volatile String nodeId = "mi8";
@@ -97,7 +77,7 @@ public final class MayphusVoiceService extends Service {
 
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock screenWakeLock;
-    private LocationListener locationListener;
+    private LocationCopilotHelper locationHelper;
     private ServerSocket tcpServer;
     private SimpleWebSocket meshWs;
     private volatile long meshBackoffMs = 3_000L;
@@ -157,7 +137,12 @@ public final class MayphusVoiceService extends Service {
             localCoreStarted = false;
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
-        startLocationUpdates();
+        locationHelper = new LocationCopilotHelper(
+                this,
+                card -> dispatchShowCard(card, true),
+                cue -> executor.execute(() -> speakTts(cue)),
+                () -> localCoreStarted);
+        locationHelper.start();
         registerStageEmptyReceiver();
         applySpeakerVolume(targetVolumePct, true);
         connectMesh();
@@ -197,13 +182,9 @@ public final class MayphusVoiceService extends Service {
             } catch (Throwable ignored) {
             }
         }
-        if (locationListener != null) {
-            try {
-                LocationManager lm = getSystemService(LocationManager.class);
-                if (lm != null) lm.removeUpdates(locationListener);
-            } catch (Throwable ignored) {
-            }
-            locationListener = null;
+        if (locationHelper != null) {
+            locationHelper.stop();
+            locationHelper = null;
         }
         releaseScreenWakeLock();
         if (wakeLock != null && wakeLock.isHeld()) {
@@ -257,137 +238,9 @@ public final class MayphusVoiceService extends Service {
         }
     }
 
-    private void startLocationUpdates() {
-        try {
-            LocationManager lm = getSystemService(LocationManager.class);
-            if (lm == null) return;
-            locationListener = new LocationListener() {
-                @Override
-                public void onLocationChanged(Location loc) {
-                    if (loc != null) pushLocation(loc);
-                }
-            };
-            refreshSingleLocation();
-            applyLocationMode(false);
-        } catch (Throwable err) {
-            Log.w(TAG, "startLocationUpdates failed: " + err.getMessage());
-        }
-    }
-
-    private void applyLocationMode(boolean activeTrip) {
-        synchronized (locationLock) {
-            if (locationListener == null) return;
-            if (activeTrip == highAccuracyGps && activeTrip) return;
-            try {
-                LocationManager lm = getSystemService(LocationManager.class);
-                if (lm == null) return;
-                try {
-                    lm.removeUpdates(locationListener);
-                } catch (Throwable ignored) {
-                }
-                if (activeTrip) {
-                    for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
-                        try {
-                            if (lm.isProviderEnabled(p)) {
-                                lm.requestLocationUpdates(p, 5_000L, 5f, locationListener, getMainLooper());
-                            }
-                        } catch (SecurityException ignored) {
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    highAccuracyGps = true;
-                    Log.i(TAG, "GPS mode: active navigation (5s)");
-                } else {
-                    try {
-                        lm.requestLocationUpdates(
-                                LocationManager.PASSIVE_PROVIDER,
-                                60_000L,
-                                50f,
-                                locationListener,
-                                getMainLooper());
-                    } catch (SecurityException ignored) {
-                    } catch (Throwable ignored) {
-                    }
-                    highAccuracyGps = false;
-                    Log.i(TAG, "GPS mode: passive idle");
-                }
-            } catch (Throwable err) {
-                Log.w(TAG, "applyLocationMode failed: " + err.getMessage());
-            }
-        }
-    }
-
     private void syncLocationModeWithTrip() {
-        boolean active = false;
-        if (localCoreStarted) {
-            try {
-                active = NativeCore.hasActiveTrip();
-            } catch (Throwable ignored) {
-            }
-        }
-        if (active != highAccuracyGps) {
-            applyLocationMode(active);
-        }
-    }
-
-    private void refreshSingleLocation() {
-        try {
-            LocationManager lm = getSystemService(LocationManager.class);
-            if (lm == null) return;
-            Location best = null;
-            for (String p : new String[]{
-                    LocationManager.GPS_PROVIDER,
-                    LocationManager.NETWORK_PROVIDER,
-                    LocationManager.PASSIVE_PROVIDER}) {
-                try {
-                    Location loc = lm.getLastKnownLocation(p);
-                    if (loc != null && (best == null || loc.getTime() > best.getTime())) {
-                        best = loc;
-                    }
-                } catch (SecurityException ignored) {
-                } catch (Throwable ignored) {
-                }
-            }
-            if (best != null) {
-                pushLocation(best);
-            }
-            if (locationListener != null && !highAccuracyGps) {
-                try {
-                    if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                        lm.requestSingleUpdate(
-                                LocationManager.NETWORK_PROVIDER,
-                                locationListener,
-                                getMainLooper());
-                    }
-                } catch (SecurityException ignored) {
-                } catch (Throwable ignored) {
-                }
-            }
-        } catch (Throwable err) {
-            Log.w(TAG, "refreshSingleLocation failed: " + err.getMessage());
-        }
-    }
-
-    private void pushLocation(Location loc) {
-        try {
-            String lonLat = String.format(java.util.Locale.US, "%.6f,%.6f", loc.getLongitude(), loc.getLatitude());
-            String update = NativeCore.setLocation(lonLat);
-            Log.i(TAG, "location pushed: " + lonLat + " provider=" + loc.getProvider());
-            if (update != null && !update.isEmpty()) {
-                JSONObject obj = new JSONObject(update);
-                JSONObject card = obj.optJSONObject("card");
-                if (card != null) {
-                    dispatchShowCard(card, true);
-                }
-                String cue = obj.optString("cue", "").trim();
-                if (!cue.isEmpty() && !"null".equals(cue)) {
-                    Log.i(TAG, "copilot cue: " + cue);
-                    executor.execute(() -> speakTts(cue));
-                }
-            }
-            syncLocationModeWithTrip();
-        } catch (Throwable err) {
-            Log.w(TAG, "pushLocation failed: " + err.getMessage());
+        if (locationHelper != null) {
+            locationHelper.syncModeWithTrip();
         }
     }
 
@@ -533,7 +386,7 @@ public final class MayphusVoiceService extends Service {
         try {
             URI uri = localCoreStarted
                     ? URI.create("ws://127.0.0.1:9123/mesh/ws")
-                    : toWsUri("/ws");
+                    : toWsUri("/mesh/ws");
             SimpleWebSocket ws = new SimpleWebSocket(uri, authHeaders(), new SimpleWebSocket.Listener() {
                 @Override
                 public void onOpen() {
@@ -672,22 +525,6 @@ public final class MayphusVoiceService extends Service {
         try {
             JSONObject frame = new JSONObject(raw);
             String type = frame.optString("type", "");
-            if ("output_deliver".equals(type) && "speaker".equals(frame.optString("modality"))) {
-                String target = frame.optString("targetClientId", "");
-                String text = frame.optString("text", "");
-                if (!text.isEmpty() && (target.isEmpty() || target.equals(nodeId))) {
-                    executor.execute(() -> speakTts(text));
-                }
-                return;
-            }
-            if ("device.output".equals(type) && "audio".equals(frame.optString("kind"))) {
-                String target = frame.optString("target", "");
-                String text = frame.optString("text", "");
-                if (!text.isEmpty() && (target.isEmpty() || target.equals(nodeId))) {
-                    executor.execute(() -> speakTts(text));
-                }
-                return;
-            }
             if ("tool.call".equals(type)) {
                 String callId = frame.optString("callId", "");
                 String toolName = frame.optString("toolName", "");
@@ -936,7 +773,7 @@ public final class MayphusVoiceService extends Service {
             micPrebuf.clear();
             micPrebufBytes = 0;
         }
-        refreshSingleLocation();
+        if (locationHelper != null) locationHelper.refreshSingleLocation();
 
         try {
             URI uri = !geminiApiKey.isEmpty()
@@ -955,7 +792,7 @@ public final class MayphusVoiceService extends Service {
                         start.put("ttsSampleRate", 24000);
                         start.put("vad", true);
                         start.put("ambient", false);
-                        if (hasCameraCapability()) {
+                        if (CameraCaptureHelper.hasCameraCapability(MayphusVoiceService.this)) {
                             JSONArray caps = new JSONArray();
                             caps.put("camera");
                             start.put("capabilities", caps);
@@ -1081,204 +918,13 @@ public final class MayphusVoiceService extends Service {
             } else if ("capture_image".equals(type)) {
                 final String reqId = frame.optString("id", "");
                 final String facing = frame.optString("facing", "back");
-                executor.submit(() -> captureAndSendImage(reqId, facing));
+                executor.submit(() -> CameraCaptureHelper.captureAndSendImage(
+                        MayphusVoiceService.this, voiceWs, reqId, facing));
             } else if ("error".equals(type)) {
                 sendLed("error");
                 stopVoiceSession();
             }
         } catch (Throwable ignored) {
-        }
-    }
-
-    private boolean hasCameraCapability() {
-        try {
-            if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                return false;
-            }
-            CameraManager cm = getSystemService(CameraManager.class);
-            return cm != null && cm.getCameraIdList().length > 0;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private void sendCameraError(String reqId, String message) {
-        try {
-            SimpleWebSocket cur = voiceWs;
-            if (cur != null && cur.isOpen()) {
-                JSONObject err = new JSONObject();
-                err.put("type", "image");
-                if (reqId != null && !reqId.isEmpty()) err.put("id", reqId);
-                err.put("error", message);
-                cur.sendText(err.toString());
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private void captureAndSendImage(String reqId, String facing) {
-        if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            sendCameraError(reqId, "camera permission not granted");
-            return;
-        }
-        CameraManager cm = getSystemService(CameraManager.class);
-        if (cm == null) {
-            sendCameraError(reqId, "camera service unavailable");
-            return;
-        }
-        HandlerThread camThread = null;
-        ImageReader reader = null;
-        final CameraDevice[] devHolder = new CameraDevice[1];
-        final CameraCaptureSession[] sessHolder = new CameraCaptureSession[1];
-        final byte[][] jpegHolder = new byte[1][];
-        final String[] errHolder = new String[1];
-        try {
-            int wantFacing = "front".equalsIgnoreCase(facing)
-                    ? CameraCharacteristics.LENS_FACING_FRONT
-                    : CameraCharacteristics.LENS_FACING_BACK;
-            String selectedId = null;
-            for (String cid : cm.getCameraIdList()) {
-                CameraCharacteristics cc = cm.getCameraCharacteristics(cid);
-                Integer lens = cc.get(CameraCharacteristics.LENS_FACING);
-                if (lens != null && lens == wantFacing) {
-                    selectedId = cid;
-                    break;
-                }
-            }
-            if (selectedId == null) {
-                String[] all = cm.getCameraIdList();
-                if (all.length == 0) {
-                    sendCameraError(reqId, "no camera available");
-                    return;
-                }
-                selectedId = all[0];
-            }
-
-            camThread = new HandlerThread("mayphus-cam");
-            camThread.start();
-            final Handler handler = new Handler(camThread.getLooper());
-            reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2);
-            final CountDownLatch openLatch = new CountDownLatch(1);
-            final CountDownLatch imgLatch = new CountDownLatch(1);
-
-            reader.setOnImageAvailableListener(r -> {
-                Image img = null;
-                try {
-                    img = r.acquireLatestImage();
-                    if (img != null) {
-                        Image.Plane[] planes = img.getPlanes();
-                        if (planes != null && planes.length > 0) {
-                            ByteBuffer buf = planes[0].getBuffer();
-                            byte[] out = new byte[buf.remaining()];
-                            buf.get(out);
-                            if (jpegHolder[0] == null) {
-                                jpegHolder[0] = out;
-                                imgLatch.countDown();
-                            }
-                        }
-                    }
-                } catch (Throwable t) {
-                    errHolder[0] = t.getMessage();
-                    imgLatch.countDown();
-                } finally {
-                    if (img != null) img.close();
-                }
-            }, handler);
-
-            final ImageReader finalReader = reader;
-            cm.openCamera(selectedId, new CameraDevice.StateCallback() {
-                @Override
-                public void onOpened(CameraDevice camera) {
-                    devHolder[0] = camera;
-                    try {
-                        camera.createCaptureSession(
-                                Collections.singletonList(finalReader.getSurface()),
-                                new CameraCaptureSession.StateCallback() {
-                                    @Override
-                                    public void onConfigured(CameraCaptureSession session) {
-                                        sessHolder[0] = session;
-                                        try {
-                                            CaptureRequest.Builder req =
-                                                    camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                                            req.addTarget(finalReader.getSurface());
-                                            req.set(CaptureRequest.CONTROL_AF_MODE,
-                                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                                            req.set(CaptureRequest.JPEG_QUALITY, (byte) 75);
-                                            session.capture(req.build(), null, handler);
-                                        } catch (Throwable t) {
-                                            errHolder[0] = t.getMessage();
-                                            imgLatch.countDown();
-                                        }
-                                        openLatch.countDown();
-                                    }
-
-                                    @Override
-                                    public void onConfigureFailed(CameraCaptureSession session) {
-                                        errHolder[0] = "camera session configure failed";
-                                        openLatch.countDown();
-                                        imgLatch.countDown();
-                                    }
-                                },
-                                handler);
-                    } catch (Throwable t) {
-                        errHolder[0] = t.getMessage();
-                        openLatch.countDown();
-                        imgLatch.countDown();
-                    }
-                }
-
-                @Override
-                public void onDisconnected(CameraDevice camera) {
-                    errHolder[0] = "camera disconnected";
-                    openLatch.countDown();
-                    imgLatch.countDown();
-                }
-
-                @Override
-                public void onError(CameraDevice camera, int error) {
-                    errHolder[0] = "camera error " + error;
-                    openLatch.countDown();
-                    imgLatch.countDown();
-                }
-            }, handler);
-
-            if (!openLatch.await(3, TimeUnit.SECONDS)) {
-                sendCameraError(reqId, "camera open timed out");
-                return;
-            }
-            if (!imgLatch.await(4, TimeUnit.SECONDS) || jpegHolder[0] == null) {
-                sendCameraError(reqId, errHolder[0] != null ? errHolder[0] : "camera capture timed out");
-                return;
-            }
-            String b64 = Base64.encodeToString(jpegHolder[0], Base64.NO_WRAP);
-            SimpleWebSocket cur = voiceWs;
-            if (cur != null && cur.isOpen()) {
-                JSONObject frame = new JSONObject();
-                frame.put("type", "image");
-                if (reqId != null && !reqId.isEmpty()) frame.put("id", reqId);
-                frame.put("mimeType", "image/jpeg");
-                frame.put("data", b64);
-                cur.sendText(frame.toString());
-                Log.i(TAG, "Sent camera snapshot bytes=" + jpegHolder[0].length);
-            }
-        } catch (Throwable t) {
-            sendCameraError(reqId, t.getMessage() != null ? t.getMessage() : "camera error");
-        } finally {
-            try {
-                if (sessHolder[0] != null) sessHolder[0].close();
-            } catch (Throwable ignored) {
-            }
-            try {
-                if (devHolder[0] != null) devHolder[0].close();
-            } catch (Throwable ignored) {
-            }
-            try {
-                if (reader != null) reader.close();
-            } catch (Throwable ignored) {
-            }
-            if (camThread != null) {
-                camThread.quitSafely();
-            }
         }
     }
 

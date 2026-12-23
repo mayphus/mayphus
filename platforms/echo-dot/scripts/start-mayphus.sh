@@ -78,9 +78,6 @@ fi
 if [ -f "$SECRETS_FILE" ]; then
   # shellcheck disable=SC1090
   . "$SECRETS_FILE"
-  if [ -n "${MAYPHUS_HA_URL:-}" ]; then export MAYPHUS_HA_URL; fi
-  if [ -n "${MAYPHUS_HA_TOKEN:-}" ]; then export MAYPHUS_HA_TOKEN; fi
-  if [ -n "${MAYPHUS_TV_URL:-}" ]; then export MAYPHUS_TV_URL; fi
 fi
 
 echo "[mayphus] stopping Amazon cloud/Alexa/audio services..."

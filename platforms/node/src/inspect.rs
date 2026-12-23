@@ -1,9 +1,12 @@
-use crate::status::{
-    default_data_dir, env_or_fallback, format_age, load_node_env_fallbacks, now_ms,
-    resolve_status_url, short_rev,
+use crate::cli::{
+    extract_url_flags as extract_url_flags_with_usage, format_age, now_ms, short_rev,
+    split_json_and_terms, truncate_chars, CliClient,
 };
+#[cfg(feature = "eval-memory")]
+use crate::cli::{default_data_dir, env_or_fallback, load_node_env_fallbacks};
 use mayphus_core::store::{memory_recall_score_tiered, MemoryRecord, MEMORY_VOICE_MIN_SCORE};
 use serde_json::{json, Value};
+#[cfg(feature = "eval-memory")]
 use std::time::Duration;
 
 const MEMORY_USAGE: &str = "\
@@ -26,85 +29,6 @@ Usage:
   mayphus timers set [--kind timer|alarm|reminder] [--in SEC|MINm] [--at HH:MM] [LABEL...] [--json] [--url URL]
   mayphus timers cancel [QUERY...] [--json] [--url URL]
   mayphus timers snooze [QUERY...] [--minutes N] [--json] [--url URL]";
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let clean = s.replace('\n', " ");
-    let mut chars = clean.chars();
-    let out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{out}...")
-    } else {
-        out
-    }
-}
-
-pub(crate) fn extract_url_flags_with_usage(
-    args: &[String],
-    usage: &str,
-) -> Result<(Vec<String>, Option<String>), String> {
-    let mut rest = Vec::new();
-    let mut url: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--url" {
-            let Some(next) = args.get(i + 1) else {
-                return Err(format!("missing value for --url\n{usage}"));
-            };
-            if url.is_some() {
-                return Err(format!("duplicate --url flag\n{usage}"));
-            }
-            url = Some(next.clone());
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--url=") {
-            if val.is_empty() {
-                return Err(format!("empty value for --url\n{usage}"));
-            }
-            if url.is_some() {
-                return Err(format!("duplicate --url flag\n{usage}"));
-            }
-            url = Some(val.to_string());
-            i += 1;
-        } else {
-            rest.push(arg.clone());
-            i += 1;
-        }
-    }
-    Ok((rest, url))
-}
-
-fn split_json_and_terms(
-    args: &[String],
-    usage: &str,
-) -> Result<(Vec<String>, bool), String> {
-    let mut json_mode = false;
-    let mut terms = Vec::new();
-    for arg in args {
-        if arg == "--json" {
-            json_mode = true;
-        } else if arg.starts_with('-') {
-            return Err(format!("unknown flag: {arg}\n{usage}"));
-        } else {
-            terms.push(arg.clone());
-        }
-    }
-    Ok((terms, json_mode))
-}
-
-fn resolve_target_and_client(
-    arg_url: Option<&str>,
-    timeout_secs: u64,
-) -> Result<(reqwest::Client, String, String), String> {
-    let data_dir = default_data_dir();
-    let file_env = load_node_env_fallbacks(&data_dir);
-    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
-    let base = resolve_status_url(arg_url, &file_env);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    Ok((client, tok, base))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MemoryCmd {
@@ -426,22 +350,8 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
             url,
             json_mode,
         } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let mut req = client.get(format!("{base}/api/memory"));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("GET {base}/api/memory failed: {e}"))?;
-            if !res.status().is_success() {
-                return Err(format!("GET {base}/api/memory HTTP {}", res.status()));
-            }
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/memory JSON: {e}"))?;
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let body = cli.get_json("/api/memory").await?;
             let records: Vec<MemoryRecord> = body
                 .get("records")
                 .cloned()
@@ -464,22 +374,8 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
             url,
             json_mode,
         } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let mut req = client.get(format!("{base}/api/memory"));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("GET {base}/api/memory failed: {e}"))?;
-            if !res.status().is_success() {
-                return Err(format!("GET {base}/api/memory HTTP {}", res.status()));
-            }
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/memory JSON: {e}"))?;
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let body = cli.get_json("/api/memory").await?;
             let records: Vec<MemoryRecord> = body
                 .get("records")
                 .cloned()
@@ -505,33 +401,12 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
             url,
             json_mode,
         } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
             let payload = match tier {
                 Some(ref t) => json!({ "note": note, "tier": t }),
                 None => json!({ "note": note }),
             };
-            let mut req = client
-                .post(format!("{base}/api/memory"))
-                .json(&payload);
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {base}/api/memory failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/memory JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("request failed");
-                return Err(format!("POST {base}/api/memory HTTP {status}: {err}"));
-            }
+            let body = cli.post_json("/api/memory", Some(&payload)).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else if body.get("inserted").and_then(|v| v.as_bool()) == Some(true) {
@@ -545,29 +420,10 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
             url,
             json_mode,
         } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 35)?;
-            let mut req = client
-                .post(format!("{base}/api/memory/consolidate"))
-                .json(&json!({ "apply": apply }));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {base}/api/memory/consolidate failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/memory/consolidate JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("request failed");
-                return Err(format!("POST {base}/api/memory/consolidate HTTP {status}: {err}"));
-            }
+            let cli = CliClient::resolve(url.as_deref(), 35)?;
+            let body = cli
+                .post_json("/api/memory/consolidate", Some(&json!({ "apply": apply })))
+                .await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -616,29 +472,10 @@ pub async fn run_memory_cli(args: &[String]) -> Result<(), String> {
             url,
             json_mode,
         } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let mut req = client
-                .post(format!("{base}/api/memory/forget"))
-                .json(&json!({ "query": query }));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {base}/api/memory/forget failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/memory/forget JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("request failed");
-                return Err(format!("POST {base}/api/memory/forget HTTP {status}: {err}"));
-            }
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let body = cli
+                .post_json("/api/memory/forget", Some(&json!({ "query": query })))
+                .await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -847,50 +684,17 @@ pub async fn run_rsi_cli(args: &[String]) -> Result<(), String> {
     let cmd = parse_rsi_args(args)?;
     match cmd {
         RsiCmd::Status { url, json_mode } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let mut req = client.get(format!("{base}/api/rsi/status"));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("GET {base}/api/rsi/status failed: {e}"))?;
-            if !res.status().is_success() {
-                return Err(format!("GET {base}/api/rsi/status HTTP {}", res.status()));
-            }
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/rsi/status JSON: {e}"))?;
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let body = cli.get_json("/api/rsi/status").await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
-                print!("{}", format_rsi_status(&body, &base));
+                print!("{}", format_rsi_status(&body, &cli.base_url));
             }
         }
         RsiCmd::Reflect { url, json_mode } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 35)?;
-            let mut req = client.post(format!("{base}/api/rsi/reflect"));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {base}/api/rsi/reflect failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/rsi/reflect JSON: {e}"))?;
-            if !status.is_success() {
-                let err = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("request failed");
-                return Err(format!("POST {base}/api/rsi/reflect HTTP {status}: {err}"));
-            }
+            let cli = CliClient::resolve(url.as_deref(), 35)?;
+            let body = cli.post_json("/api/rsi/reflect", None).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -913,27 +717,8 @@ pub async fn run_rsi_cli(args: &[String]) -> Result<(), String> {
             }
         }
         RsiCmd::Rollback { url, json_mode } => {
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 10)?;
-            let mut req = client.post(format!("{base}/api/rsi/rollback"));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {base}/api/rsi/rollback failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res
-                .json()
-                .await
-                .map_err(|e| format!("invalid /api/rsi/rollback JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("rollback failed");
-                return Err(format!("POST {base}/api/rsi/rollback: {err}"));
-            }
+            let cli = CliClient::resolve(url.as_deref(), 10)?;
+            let body = cli.post_json("/api/rsi/rollback", None).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -971,21 +756,9 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                     return Err(format!("unexpected argument: {arg}\n{TIMERS_USAGE}"));
                 }
             }
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let endpoint = if show_all {
-                format!("{base}/api/timers?all=1")
-            } else {
-                format!("{base}/api/timers")
-            };
-            let mut req = client.get(&endpoint);
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req.send().await.map_err(|e| format!("GET {endpoint} failed: {e}"))?;
-            if !res.status().is_success() {
-                return Err(format!("GET {endpoint} HTTP {}", res.status()));
-            }
-            let body: Value = res.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let path = if show_all { "/api/timers?all=1" } else { "/api/timers" };
+            let body = cli.get_json(path).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -1055,7 +828,7 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
             let payload = json!({
                 "kind": kind,
                 "label": label_parts.join(" "),
@@ -1063,17 +836,7 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                 "inMinutes": in_minutes,
                 "at": at,
             });
-            let mut req = client.post(format!("{base}/api/timers")).json(&payload);
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req.send().await.map_err(|e| format!("POST /api/timers failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body.get("error").and_then(|v| v.as_str()).unwrap_or("request failed");
-                return Err(format!("POST /api/timers HTTP {status}: {err}"));
-            }
+            let body = cli.post_json("/api/timers", Some(&payload)).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else if let Some(t) = body.get("timer") {
@@ -1087,18 +850,10 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
         "cancel" => {
             let (terms, json_mode) = split_json_and_terms(&rest[1..], TIMERS_USAGE)?;
             let query = terms.join(" ");
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let mut req = client.post(format!("{base}/api/timers/cancel")).json(&json!({ "query": query }));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req.send().await.map_err(|e| format!("POST /api/timers/cancel failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body.get("error").and_then(|v| v.as_str()).unwrap_or("request failed");
-                return Err(format!("POST /api/timers/cancel HTTP {status}: {err}"));
-            }
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let body = cli
+                .post_json("/api/timers/cancel", Some(&json!({ "query": query })))
+                .await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -1131,20 +886,13 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let (client, tok, base) = resolve_target_and_client(url.as_deref(), 5)?;
-            let mut req = client
-                .post(format!("{base}/api/timers/snooze"))
-                .json(&json!({ "query": terms.join(" "), "minutes": minutes }));
-            if !tok.is_empty() {
-                req = req.bearer_auth(&tok);
-            }
-            let res = req.send().await.map_err(|e| format!("POST /api/timers/snooze failed: {e}"))?;
-            let status = res.status();
-            let body: Value = res.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
-            if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                let err = body.get("error").and_then(|v| v.as_str()).unwrap_or("request failed");
-                return Err(format!("POST /api/timers/snooze HTTP {status}: {err}"));
-            }
+            let cli = CliClient::resolve(url.as_deref(), 5)?;
+            let body = cli
+                .post_json(
+                    "/api/timers/snooze",
+                    Some(&json!({ "query": terms.join(" "), "minutes": minutes })),
+                )
+                .await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -1156,6 +904,7 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "eval-memory")]
 pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
     let mut json_mode = false;
     for arg in args {

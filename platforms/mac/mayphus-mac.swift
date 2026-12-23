@@ -167,7 +167,6 @@ final class DisplayOverlay: NSObject, WKScriptMessageHandler {
     private let config: AppConfig
     private let window: FullscreenWindow
     private let webView: WKWebView
-    private var sseTask: Task<Void, Never>?
     private(set) var isVisible = false
     var onVisibilityChange: ((Bool) -> Void)?
 
@@ -237,11 +236,9 @@ final class DisplayOverlay: NSObject, WKScriptMessageHandler {
         if let url = URL(string: "\(config.baseURL)/") {
             webView.load(URLRequest(url: url))
         }
-        startSSE()
     }
 
     deinit {
-        sseTask?.cancel()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "mayphusDisplay")
     }
 
@@ -285,73 +282,6 @@ final class DisplayOverlay: NSObject, WKScriptMessageHandler {
     func dismiss() {
         webView.evaluateJavaScript("var s = document.getElementById('stage'); if (s) s.click();", completionHandler: nil)
         hide()
-    }
-
-    private func startSSE() {
-        sseTask?.cancel()
-        let baseURL = config.baseURL
-        let token = config.token
-        sseTask = Task { [weak self] in
-            let sessionConfig = URLSessionConfiguration.default
-            sessionConfig.timeoutIntervalForRequest = .infinity
-            sessionConfig.timeoutIntervalForResource = .infinity
-            let session = URLSession(configuration: sessionConfig)
-            defer { session.invalidateAndCancel() }
-
-            var hadConnectedBefore = false
-            while !Task.isCancelled {
-                guard let url = URL(string: "\(baseURL)/api/display/events") else { return }
-                var req = URLRequest(url: url)
-                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                if !token.isEmpty {
-                    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                }
-
-                do {
-                    let (bytes, response) = try await session.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                        print("sse: HTTP \(code), retrying in 2s")
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        continue
-                    }
-
-                    print("sse: connected \(url.absoluteString)")
-                    if hadConnectedBefore {
-                        await MainActor.run { [weak self] in
-                            guard let self = self, let pageURL = URL(string: "\(self.config.baseURL)/") else { return }
-                            print("sse: reconnected, reloading webView")
-                            self.webView.load(URLRequest(url: pageURL))
-                        }
-                    }
-                    hadConnectedBefore = true
-
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst("data:".count).trimmingCharacters(in: .whitespaces)
-                        guard !payload.isEmpty,
-                              let data = payload.data(using: .utf8),
-                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                            continue
-                        }
-                        if (obj["type"] as? String) == "clear_card" {
-                            await MainActor.run { [weak self] in self?.dismiss() }
-                        } else if obj["a2ui"] != nil {
-                            await MainActor.run { [weak self] in self?.show() }
-                        }
-                    }
-                } catch {
-                    if !Task.isCancelled {
-                        print("sse: disconnected (\(error.localizedDescription)), retrying in 2s")
-                    }
-                }
-
-                if !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                }
-            }
-        }
     }
 }
 

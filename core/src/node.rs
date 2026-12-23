@@ -1,6 +1,7 @@
 pub use crate::audio::{play_tts_locally, stop_local_audio};
-pub use crate::http::{build_router, spawn_scm_scheduler};
+pub use crate::http::build_router;
 pub use crate::mesh::run_peer_connectors;
+pub use crate::scm::spawn_scm_scheduler;
 
 use crate::config::{civil_date_time, tz_offset_secs, NodeConfig};
 use crate::scm::{
@@ -20,16 +21,53 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio_tungstenite::tungstenite::Message as TgMessage;
+use tracing::warn;
 
 pub type ToolExecutor = Arc<
     dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
         + Send
         + Sync,
 >;
+
+#[derive(Clone)]
+pub struct DisplayHandle(broadcast::Sender<Value>);
+
+impl DisplayHandle {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(32);
+        Self(tx)
+    }
+
+    pub fn from_sender(tx: broadcast::Sender<Value>) -> Self {
+        Self(tx)
+    }
+
+    pub fn sender(&self) -> broadcast::Sender<Value> {
+        self.0.clone()
+    }
+
+    pub fn show_card(&self, mut card: Value) {
+        if let Some(obj) = card.as_object_mut() {
+            obj.entry("type".to_string())
+                .or_insert_with(|| json!("show_card"));
+        }
+        let _ = self.0.send(card);
+    }
+
+    pub fn clear_card(&self) {
+        let _ = self.0.send(json!({ "type": "clear_card" }));
+    }
+}
+
+impl Default for DisplayHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +91,136 @@ pub struct AppState {
     pub local_tools: Arc<Vec<Value>>,
     pub tool_executor: Option<ToolExecutor>,
     pub display_tx: broadcast::Sender<Value>,
+}
+
+impl AppState {
+    pub fn has_local_tool(&self, tool: &str) -> bool {
+        self.local_tools
+            .iter()
+            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool))
+    }
+
+    /// Unified local-or-peer tool invocation with active `.scm` policy enforcement.
+    pub async fn invoke_tool(
+        &self,
+        target_node: Option<&str>,
+        tool: &str,
+        args: &Value,
+        timeout: Option<Duration>,
+    ) -> Value {
+        if !self.brain.read().await.program.tool_allowed(tool) {
+            return json!({
+                "ok": false,
+                "error": format!("tool '{tool}' is disabled by active policy")
+            });
+        }
+        let target = target_node.map(str::trim).filter(|s| !s.is_empty());
+        let try_local = target.map(|n| n == self.config.node_id).unwrap_or_else(|| self.has_local_tool(tool));
+        if try_local {
+            if let Some(ref exec) = self.tool_executor {
+                return match exec(tool.to_string(), args.clone()).await {
+                    Ok(mut v) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.entry("ok").or_insert_with(|| json!(true));
+                        }
+                        v
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                };
+            }
+            if target == Some(self.config.node_id.as_str()) {
+                return json!({ "ok": false, "error": "local tool executor unavailable" });
+            }
+        }
+        let owner = match target {
+            Some(n) => Some(n.to_string()),
+            None => crate::mesh::find_tool_owner(self, tool).await,
+        };
+        let Some(owner) = owner else {
+            return json!({ "ok": false, "error": format!("no peer advertising tool '{tool}'") });
+        };
+        if owner == self.config.node_id {
+            return json!({ "ok": false, "error": format!("tool '{tool}' not available locally") });
+        }
+        let eff_timeout = timeout.unwrap_or_else(|| crate::mesh::peer_tool_timeout(tool));
+        crate::mesh::call_peer_tool_with_timeout(self, &owner, tool, args, eff_timeout).await
+    }
+
+    /// Show an optional A2UI surface and speak aloud if output gates allow.
+    pub async fn announce_or_display(&self, urgency: &str, spoken_text: &str, card: Option<Value>) {
+        if let Some(c) = card {
+            spawn_display_forward(self, "tv_show_card", c);
+        }
+        let gate = check_node_gate(self, "speaker", urgency).await;
+        if !gate.allowed {
+            tracing::info!("announcement speech gated ({:?}): {spoken_text}", gate.reason);
+            return;
+        }
+        let local_ok = crate::audio::play_tts_locally_with_client(
+            &self.http,
+            &self.config,
+            spoken_text,
+            None,
+        )
+        .await
+        .is_ok();
+        if !local_ok {
+            if let Some(owner) = crate::mesh::find_tool_owner(self, "tv_speak").await {
+                let _ = crate::mesh::call_peer_tool(
+                    self,
+                    &owner,
+                    "tv_speak",
+                    &json!({ "text": spoken_text }),
+                )
+                .await;
+            } else {
+                warn!("announcement had no speaker available: {spoken_text}");
+            }
+        }
+    }
+}
+
+fn pick_display_peer_from_map(
+    peers: &HashMap<String, Value>,
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if peers.contains_key(pref) {
+            return Some(pref.to_string());
+        }
+    }
+    let mut display_peers: Vec<&str> = peers
+        .iter()
+        .filter(|(_, meta)| {
+            meta.get("features")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|f| f.as_str() == Some("display")))
+                .unwrap_or(false)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    display_peers.sort();
+    display_peers.first().map(|s| (*s).to_string())
+}
+
+pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
+    let event = if tool == "tv_clear_card" {
+        json!({ "type": "clear_card" })
+    } else {
+        args.clone()
+    };
+    let _ = state.display_tx.send(event);
+    let state = state.clone();
+    tokio::spawn(async move {
+        let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
+        let owner = {
+            let peers = state.peers.read().await;
+            pick_display_peer_from_map(&peers, preferred.as_deref())
+        };
+        if let Some(owner) = owner {
+            let _ = crate::mesh::call_peer_tool(&state, &owner, tool, &args).await;
+        }
+    });
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -82,21 +250,9 @@ pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
     let peer_caller: PeerToolCaller = Arc::new(move |node_opt, tool, args| {
         let st = state_for_peer.clone();
         Box::pin(async move {
-            if !st.brain.read().await.program.tool_allowed(&tool) {
-                return Err(format!("tool '{tool}' is disabled by active policy"));
-            }
-            let target = match node_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(n) => n.to_string(),
-                None => crate::mesh::find_tool_owner(&st, &tool)
-                    .await
-                    .ok_or_else(|| format!("no peer advertising tool '{tool}'"))?,
-            };
-            if target == st.config.node_id {
-                if let Some(ref exec) = st.tool_executor {
-                    return exec(tool, args).await;
-                }
-            }
-            let res = crate::mesh::call_peer_tool(&st, &target, &tool, &args).await;
+            let res = st
+                .invoke_tool(node_opt.as_deref(), &tool, &args, None)
+                .await;
             if res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                 let err = res
                     .get("error")
@@ -135,7 +291,7 @@ pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
     let memory_notifier: MemorySyncNotifier = Arc::new(move || {
         let st = state_for_mem.clone();
         tokio::spawn(async move {
-            crate::mesh::broadcast_and_sync_memories(st).await;
+            crate::mesh::broadcast_and_sync(st, crate::mesh::SyncKind::Memories).await;
         });
     });
 
@@ -147,7 +303,6 @@ pub fn scm_ctx(state: &AppState, allow_shell: bool) -> ScmRuntimeCtx {
         deepinfra_api_key: state.config.deepinfra_api_key.clone(),
         deepinfra_base_url: state.config.deepinfra_base_url.clone(),
         deepinfra_model: state.config.deepinfra_model.clone(),
-        tv_url: state.config.tv_url.clone(),
         admin_token: state.config.admin_token.clone(),
         allow_shell,
         http: state.http.clone(),

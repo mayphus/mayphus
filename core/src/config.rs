@@ -27,7 +27,6 @@ pub struct NodeConfig {
     pub voice: String,
     pub playback_speed: f32,
     pub volume: u8,
-    pub tv_url: String,
     pub admin_token: String,
     pub allow_eval_shell: bool,
     pub self_evolve: bool,
@@ -95,16 +94,14 @@ impl NodeConfig {
             .map(|v| v.min(100))
             .unwrap_or(DEFAULT_VOLUME);
 
-        let tv_url = std::env::var("MAYPHUS_TV_URL")
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-
         let admin_token = std::env::var("MAYPHUS_ADMIN_TOKEN")
             .unwrap_or_default()
             .trim()
             .to_string();
+
+        let voice = std::env::var("MAYPHUS_GEMINI_LIVE_VOICE")
+            .or_else(|_| std::env::var("MAYPHUS_VOICE"))
+            .unwrap_or_else(|_| DEFAULT_GEMINI_VOICE.into());
 
         let allow_eval_shell = matches!(
             std::env::var("MAYPHUS_ALLOW_EVAL_SHELL")
@@ -140,16 +137,51 @@ impl NodeConfig {
             deepinfra_api_key,
             deepinfra_base_url,
             deepinfra_model,
-            voice: std::env::var("MAYPHUS_GEMINI_LIVE_VOICE")
-                .unwrap_or_else(|_| DEFAULT_GEMINI_VOICE.into()),
+            voice,
             playback_speed,
             volume,
-            tv_url,
             admin_token,
             allow_eval_shell,
             self_evolve,
         }
     }
+
+    pub fn text_llm_config(&self) -> crate::gemini::TextLlmConfig<'_> {
+        crate::gemini::TextLlmConfig {
+            deepinfra_api_key: &self.deepinfra_api_key,
+            deepinfra_base_url: &self.deepinfra_base_url,
+            deepinfra_model: &self.deepinfra_model,
+            gemini_api_key: &self.gemini_api_key,
+            gemini_model: &self.gemini_memory_model,
+        }
+    }
+}
+
+pub fn set_mode_600(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = path;
+}
+
+pub fn merge_env_lines(existing: &str, updates: &[(&str, String)]) -> String {
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    for (key, val) in updates {
+        let prefix = format!("{key}=");
+        let new_line = format!("{key}={val}");
+        if let Some(pos) = lines.iter().position(|l| l.starts_with(&prefix)) {
+            lines[pos] = new_line;
+        } else {
+            lines.push(new_line);
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 fn default_hostname() -> String {

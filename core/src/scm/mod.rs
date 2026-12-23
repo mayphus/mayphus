@@ -1,18 +1,35 @@
 mod builtins;
+mod eval;
+mod merge;
 mod parse;
+mod policy;
+mod prompt;
 
-use builtins::eval_builtin;
+pub use eval::{
+    eval_scm_block, eval_scm_block_with_prog, eval_scm_string, eval_scm_string_with_prog,
+    eval_scm_tool, eval_scm_tool_with_prog, GateChecker, MemorySyncNotifier, PeerToolCaller,
+    ScmRuntimeCtx, Val,
+};
+pub use merge::{
+    append_scm_memory, merge_scm_evolution, merge_scm_three_way, parse_top_level_heads,
+    push_scm_to_peer, remove_top_level_form, save_mayphus_scm, sync_scm_from_peer,
+    sync_scm_with_peer_merged, upsert_top_level_form, ScmMergeOutcome,
+};
 pub use parse::{parse_sexp, Sexp};
+pub use policy::{
+    check_output_gate, expand_reflex_pattern, is_in_quiet_hours, match_reflex,
+    normalize_reflex_text, parse_hhmm_mins, GateDecision, ScmGate, ScmReflex, ScmRsiPolicy,
+    IMMUTABLE_AUTO_APPLY_ALLOWLIST,
+};
+pub use prompt::{
+    build_voice_instructions, build_voice_instructions_with_context, format_local_time,
+};
 
+use policy::extract_gate_when;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::Arc;
-
-use crate::store::NodeStore;
 
 pub const DEFAULT_MAYPHUS_SCM: &str = include_str!("../../life.scm");
 pub const BUILD_PROFILE: &str = env!("MAYPHUS_BUILD_PROFILE");
@@ -64,81 +81,6 @@ pub struct ScmSchedule {
     pub body: Vec<Sexp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuleTrigger {
-    AtSunrise,
-    AtSunset,
-    AtTime(String),
-    OnState { entity: String, state: Option<String> },
-}
-
-#[derive(Debug, Clone)]
-pub struct ScmRule {
-    pub id: String,
-    pub trigger: RuleTrigger,
-    pub body: Vec<Sexp>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ScmGate {
-    pub id: String,
-    pub priority: i32,
-    pub organ: String,
-    pub require_quiet_hours: bool,
-    pub require_phone_call: bool,
-    pub allow_urgent: bool,
-    pub redirect: Option<String>,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GateDecision {
-    pub allowed: bool,
-    pub reason: Option<String>,
-    pub redirect: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ScmReflex {
-    pub id: String,
-    pub patterns: Vec<String>,
-    pub body: Vec<Sexp>,
-}
-
-pub const IMMUTABLE_AUTO_APPLY_ALLOWLIST: &[&str] = &["prompt", "reflex", "fact", "principle"];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScmRsiPolicy {
-    pub window_start_hour: u8,
-    pub window_end_hour: u8,
-    pub min_episodes: usize,
-    pub max_proposals_per_day: usize,
-    pub rollback_error_delta: f64,
-    pub auto_apply_heads: Vec<String>,
-    pub require_decision_heads: Vec<String>,
-}
-
-impl Default for ScmRsiPolicy {
-    fn default() -> Self {
-        Self {
-            window_start_hour: 2,
-            window_end_hour: 5,
-            min_episodes: 5,
-            max_proposals_per_day: 2,
-            rollback_error_delta: 0.15,
-            auto_apply_heads: IMMUTABLE_AUTO_APPLY_ALLOWLIST
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            require_decision_heads: vec!["rule", "tool", "on", "every", "code"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ScmProgram {
     pub rules: Vec<LifeRule>,
@@ -148,7 +90,6 @@ pub struct ScmProgram {
     pub tools: Vec<ScmTool>,
     pub hooks: Vec<ScmHook>,
     pub schedules: Vec<ScmSchedule>,
-    pub auto_rules: Vec<ScmRule>,
     pub gates: Vec<ScmGate>,
     pub reflexes: Vec<ScmReflex>,
     pub rsi: ScmRsiPolicy,
@@ -172,6 +113,13 @@ impl ScmProgram {
 
     pub fn effective_self_evolve(&self, config_enabled: bool) -> bool {
         config_enabled && self.self_evolve.unwrap_or(true)
+    }
+
+    pub fn known_context(&self) -> Vec<String> {
+        self.facts
+            .iter()
+            .map(|(k, v)| format!("fact {k} = {v}"))
+            .collect()
     }
 }
 
@@ -241,151 +189,6 @@ pub fn scm_rev_hash(content: &str) -> String {
     format!("{hash:016x}")
 }
 
-pub type PeerToolCaller = Arc<
-    dyn Fn(Option<String>, String, Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
-        + Send
-        + Sync,
->;
-pub type GateChecker = Arc<dyn Fn(&str, &str) -> GateDecision + Send + Sync>;
-pub type MemorySyncNotifier = Arc<dyn Fn() + Send + Sync>;
-
-#[derive(Clone)]
-pub struct ScmRuntimeCtx {
-    pub data_dir: PathBuf,
-    pub node_id: String,
-    pub gemini_api_key: String,
-    pub gemini_memory_model: String,
-    pub deepinfra_api_key: String,
-    pub deepinfra_base_url: String,
-    pub deepinfra_model: String,
-    pub tv_url: String,
-    pub admin_token: String,
-    pub allow_shell: bool,
-    pub http: reqwest::Client,
-    pub store: Arc<NodeStore>,
-    pub peer_caller: Option<PeerToolCaller>,
-    pub gate_checker: Option<GateChecker>,
-    pub memory_notifier: Option<MemorySyncNotifier>,
-}
-
-const DEFAULT_MAX_EVAL_STEPS: usize = 100_000;
-const DEFAULT_MAX_EVAL_DEPTH: usize = 256;
-
-#[derive(Debug, Clone)]
-struct EvalBudget {
-    steps: usize,
-    max_steps: usize,
-}
-
-impl EvalBudget {
-    fn new() -> Self {
-        Self {
-            steps: 0,
-            max_steps: DEFAULT_MAX_EVAL_STEPS,
-        }
-    }
-
-    fn tick(&mut self) -> Result<(), String> {
-        self.steps += 1;
-        if self.steps > self.max_steps {
-            return Err("scm evaluation step limit exceeded".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    List(Vec<Val>),
-    Dict(BTreeMap<String, Val>),
-    Lambda {
-        name: Option<String>,
-        params: Vec<String>,
-        body: Vec<Sexp>,
-        env: HashMap<String, Val>,
-    },
-    Macro {
-        name: String,
-        params: Vec<String>,
-        body: Vec<Sexp>,
-        env: HashMap<String, Val>,
-    },
-}
-
-impl Val {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Val::Null => Value::Null,
-            Val::Bool(b) => Value::Bool(*b),
-            Val::Num(n) => json!(*n),
-            Val::Str(s) => Value::String(s.clone()),
-            Val::List(items) => Value::Array(items.iter().map(Val::to_json).collect()),
-            Val::Dict(map) => {
-                let mut obj = serde_json::Map::new();
-                for (k, v) in map {
-                    obj.insert(k.clone(), v.to_json());
-                }
-                Value::Object(obj)
-            }
-            Val::Lambda { name, .. } => {
-                Value::String(format!("<lambda:{}>", name.as_deref().unwrap_or("anon")))
-            }
-            Val::Macro { name, .. } => Value::String(format!("<macro:{name}>")),
-        }
-    }
-
-    pub fn from_json(v: &Value) -> Self {
-        match v {
-            Value::Null => Val::Null,
-            Value::Bool(b) => Val::Bool(*b),
-            Value::Number(n) => Val::Num(n.as_f64().unwrap_or(0.0)),
-            Value::String(s) => Val::Str(s.clone()),
-            Value::Array(arr) => Val::List(arr.iter().map(Val::from_json).collect()),
-            Value::Object(obj) => {
-                let mut map = BTreeMap::new();
-                for (k, val) in obj {
-                    map.insert(k.clone(), Val::from_json(val));
-                }
-                Val::Dict(map)
-            }
-        }
-    }
-
-    pub fn as_str(&self) -> String {
-        match self {
-            Val::Null => String::new(),
-            Val::Bool(b) => b.to_string(),
-            Val::Num(n) => {
-                if n.fract() == 0.0 {
-                    format!("{}", *n as i64)
-                } else {
-                    n.to_string()
-                }
-            }
-            Val::Str(s) => s.clone(),
-            Val::List(_) | Val::Dict(_) | Val::Lambda { .. } | Val::Macro { .. } => {
-                self.to_json().to_string()
-            }
-        }
-    }
-
-    pub fn as_num(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            Val::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-            Val::Bool(b) => if *b { 1.0 } else { 0.0 },
-            _ => 0.0,
-        }
-    }
-
-    pub fn is_truthy(&self) -> bool {
-        !matches!(self, Val::Null | Val::Bool(false))
-    }
-}
 
 pub fn resolve_scm_path(data_dir: &Path) -> PathBuf {
     let primary = data_dir.join("mayphus.scm");
@@ -653,52 +456,6 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
                         description: desc.clone(),
                     },
                 );
-            } else if items.len() >= 4 {
-                if let (Sexp::Atom(id) | Sexp::Str(id), Sexp::List(trig_expr)) =
-                    (&items[1], &items[2])
-                {
-                    let trigger = match trig_expr.as_slice() {
-                        [Sexp::Atom(k), Sexp::Atom(v) | Sexp::Str(v)] if k == "at" => {
-                            match v.as_str() {
-                                "sunrise" => Some(RuleTrigger::AtSunrise),
-                                "sunset" => Some(RuleTrigger::AtSunset),
-                                t => Some(RuleTrigger::AtTime(t.to_string())),
-                            }
-                        }
-                        [Sexp::Atom(k), Sexp::Atom(ent) | Sexp::Str(ent)] if k == "on" => {
-                            Some(RuleTrigger::OnState {
-                                entity: ent.clone(),
-                                state: None,
-                            })
-                        }
-                        [Sexp::Atom(k), Sexp::Atom(ent) | Sexp::Str(ent), Sexp::Atom(st) | Sexp::Str(st)]
-                            if k == "on" =>
-                        {
-                            Some(RuleTrigger::OnState {
-                                entity: ent.clone(),
-                                state: Some(st.clone()),
-                            })
-                        }
-                        _ => None,
-                    };
-                    let body = if let Sexp::List(act) = &items[3] {
-                        if matches!(act.first(), Some(Sexp::Atom(a)) if a == "do") {
-                            act[1..].to_vec()
-                        } else {
-                            items[3..].to_vec()
-                        }
-                    } else {
-                        items[3..].to_vec()
-                    };
-                    if let Some(trigger) = trigger {
-                        prog.auto_rules.retain(|r| r.id != *id);
-                        prog.auto_rules.push(ScmRule {
-                            id: id.clone(),
-                            trigger,
-                            body,
-                        });
-                    }
-                }
             }
         }
         "prompt" => {
@@ -858,406 +615,6 @@ fn collect_program(expr: &Sexp, rules: &mut BTreeMap<String, LifeRule>, prog: &m
     }
 }
 
-pub fn parse_hhmm_mins(raw: &str) -> Option<u16> {
-    let (h, m) = raw.trim().split_once(':')?;
-    let hh = h.trim().parse::<u16>().ok()?;
-    let mm = m.trim().parse::<u16>().ok()?;
-    if hh < 24 && mm < 60 {
-        Some(hh * 60 + mm)
-    } else {
-        None
-    }
-}
-
-fn extract_gate_when(
-    expr: &Sexp,
-    organ: &mut String,
-    require_quiet_hours: &mut bool,
-    require_phone_call: &mut bool,
-    allow_urgent: &mut bool,
-) {
-    let Sexp::List(items) = expr else {
-        return;
-    };
-    let Some(Sexp::Atom(head)) = items.first() else {
-        return;
-    };
-    match head.as_str() {
-        "and" => {
-            for sub in &items[1..] {
-                extract_gate_when(
-                    sub,
-                    organ,
-                    require_quiet_hours,
-                    require_phone_call,
-                    allow_urgent,
-                );
-            }
-        }
-        "quiet-hours?" => {
-            *require_quiet_hours = true;
-        }
-        "get" => {
-            if let Some(Sexp::Atom(k) | Sexp::Str(k)) = items.get(1) {
-                if k == "phone.call" {
-                    *require_phone_call = true;
-                }
-            }
-        }
-        "=" => {
-            if items.len() == 3 {
-                if let (Sexp::List(lhs), Sexp::Atom(rhs) | Sexp::Str(rhs)) = (&items[1], &items[2])
-                {
-                    if matches!(lhs.as_slice(), [Sexp::Atom(g), Sexp::Atom(k) | Sexp::Str(k)] if g == "get" && k == "organ")
-                    {
-                        *organ = rhs.clone();
-                    }
-                }
-            }
-        }
-        "!=" => {
-            if items.len() == 3 {
-                if let (Sexp::List(lhs), Sexp::Atom(rhs) | Sexp::Str(rhs)) = (&items[1], &items[2])
-                {
-                    if matches!(lhs.as_slice(), [Sexp::Atom(g), Sexp::Atom(k) | Sexp::Str(k)] if g == "get" && k == "urgency")
-                        && rhs == "urgent"
-                    {
-                        *allow_urgent = true;
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub fn is_in_quiet_hours(now_mins: u16, quiet_hours: Option<(u16, u16)>) -> bool {
-    let Some((start, end)) = quiet_hours else {
-        return false;
-    };
-    if start == end {
-        return false;
-    }
-    if start < end {
-        now_mins >= start && now_mins < end
-    } else {
-        // Wraps across midnight (e.g. 23:00 -> 06:00).
-        now_mins >= start || now_mins < end
-    }
-}
-
-pub fn check_output_gate(
-    prog: &ScmProgram,
-    organ: &str,
-    urgency: &str,
-    now_mins: u16,
-    phone_call_active: bool,
-) -> GateDecision {
-    let in_quiet = is_in_quiet_hours(now_mins, prog.quiet_hours);
-    let is_urgent = urgency.eq_ignore_ascii_case("urgent");
-    for gate in &prog.gates {
-        if gate.organ != organ {
-            continue;
-        }
-        if gate.require_phone_call && !phone_call_active {
-            continue;
-        }
-        if gate.require_quiet_hours && !in_quiet {
-            continue;
-        }
-        if gate.allow_urgent && is_urgent {
-            continue;
-        }
-        return GateDecision {
-            allowed: false,
-            reason: Some(gate.reason.clone()),
-            redirect: gate.redirect.clone(),
-        };
-    }
-    GateDecision {
-        allowed: true,
-        reason: None,
-        redirect: None,
-    }
-}
-
-pub fn normalize_reflex_text(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_alphanumeric() || ch.is_whitespace() {
-            cleaned.push(ch);
-        } else {
-            cleaned.push(' ');
-        }
-    }
-    cleaned
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn expand_reflex_pattern(pat: &str) -> Vec<String> {
-    let mut variants = vec![String::new()];
-    let mut rest = pat;
-    while let Some(open) = rest.find('[') {
-        let before = &rest[..open];
-        for v in &mut variants {
-            v.push_str(before);
-        }
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find(']') else {
-            for v in &mut variants {
-                v.push('[');
-                v.push_str(after_open);
-            }
-            rest = "";
-            break;
-        };
-        let opt = &after_open[..close];
-        let mut expanded = Vec::with_capacity(variants.len() * 2);
-        for v in &variants {
-            let mut with_opt = v.clone();
-            with_opt.push_str(opt);
-            expanded.push(with_opt);
-            expanded.push(v.clone());
-        }
-        variants = expanded;
-        rest = &after_open[close + 1..];
-    }
-    for v in &mut variants {
-        v.push_str(rest);
-    }
-    let mut out = Vec::new();
-    for v in variants {
-        let norm = normalize_reflex_text(&v);
-        if !norm.is_empty() && !out.contains(&norm) {
-            out.push(norm);
-        }
-    }
-    out
-}
-
-pub fn match_reflex<'a>(prog: &'a ScmProgram, utterance: &str) -> Option<&'a ScmReflex> {
-    let norm = normalize_reflex_text(utterance);
-    if norm.is_empty() {
-        return None;
-    }
-    prog.reflexes
-        .iter()
-        .find(|r| r.patterns.iter().any(|p| p == &norm))
-}
-
-pub fn parse_top_level_heads(proposal: &str) -> Result<Vec<String>, String> {
-    let exprs = parse_sexp(proposal)?;
-    let mut heads = Vec::new();
-    for expr in &exprs {
-        if let Some((head, _)) = form_head_and_key(expr) {
-            heads.push(head.to_string());
-        } else {
-            return Err("top-level form must be a list starting with a symbol".into());
-        }
-    }
-    Ok(heads)
-}
-
-const ALLOWED_EVOLUTION_HEADS: &[&str] = &[
-    "prompt",
-    "rule",
-    "principle",
-    "fact",
-    "tool",
-    "on",
-    "every",
-    "gate",
-    "reflex",
-    "quiet-hours",
-    "define",
-    "defmacro",
-];
-
-fn extract_top_level_spans(source: &str) -> Vec<(usize, usize)> {
-    let bytes = source.as_bytes();
-    let mut spans = Vec::new();
-    let mut i = 0usize;
-    let mut in_comment = false;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut depth = 0i32;
-    let mut start = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_comment {
-            if b == b'\n' {
-                in_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b';' {
-            in_comment = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            if depth == 0 {
-                start = i;
-            }
-            depth += 1;
-        } else if b == b')' && depth > 0 {
-            depth -= 1;
-            if depth == 0 {
-                spans.push((start, i + 1));
-            }
-        }
-        i += 1;
-    }
-    spans
-}
-
-fn form_head_and_key(sexp: &Sexp) -> Option<(&str, Option<&str>)> {
-    let Sexp::List(items) = sexp else {
-        return None;
-    };
-    let Sexp::Atom(head) = items.first()? else {
-        return None;
-    };
-    let key = match items.get(1) {
-        Some(Sexp::Atom(k) | Sexp::Str(k)) => Some(k.as_str()),
-        _ => None,
-    };
-    Some((head.as_str(), key))
-}
-
-pub fn remove_top_level_form(source: &str, head: &str, key: &str) -> String {
-    let spans = extract_top_level_spans(source);
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    let bytes = source.as_bytes();
-
-    for (start, end) in spans {
-        let slice = &source[start..end];
-        let should_remove = parse_sexp(slice)
-            .ok()
-            .and_then(|exprs| {
-                let first = exprs.first()?;
-                let (h, k) = form_head_and_key(first)?;
-                Some(h == head && (key.is_empty() || k == Some(key)))
-            })
-            .unwrap_or(false);
-        if should_remove {
-            out.push_str(&source[cursor..start]);
-            let mut next = end;
-            while next < bytes.len() && (bytes[next] == b'\r' || bytes[next] == b'\n') {
-                next += 1;
-            }
-            cursor = next;
-        }
-    }
-    out.push_str(&source[cursor..]);
-    out
-}
-
-pub fn upsert_top_level_form(source: &str, head: &str, key: &str, sexp: &str) -> String {
-    let cleaned = remove_top_level_form(source, head, key);
-    let trimmed = cleaned.trim_end();
-    if trimmed.is_empty() {
-        format!("{}\n", sexp.trim())
-    } else {
-        format!("{trimmed}\n\n{}\n", sexp.trim())
-    }
-}
-
-pub fn merge_scm_evolution(current_custom: &str, proposal: &str) -> Result<String, String> {
-    let trimmed = proposal.trim();
-    if trimmed.is_empty() {
-        return Ok(current_custom.to_string());
-    }
-    let exprs = parse_sexp(trimmed)?;
-    let spans = extract_top_level_spans(trimmed);
-    if exprs.is_empty() || exprs.len() != spans.len() {
-        return Err("proposal must contain only top-level parenthesized Scheme forms".into());
-    }
-
-    let mut merged = current_custom.to_string();
-    for (expr, (start, end)) in exprs.iter().zip(spans.iter()) {
-        let (head, key) = form_head_and_key(expr)
-            .ok_or_else(|| "evolution form must be a list starting with a symbol".to_string())?;
-        if !ALLOWED_EVOLUTION_HEADS.contains(&head) {
-            return Err(format!("disallowed evolution form: ({head} ...)"));
-        }
-        let raw_form = trimmed[*start..*end].trim();
-        match head {
-            "rule" | "principle" | "prompt" | "fact" | "tool" | "gate" | "reflex" => {
-                let k = key.ok_or_else(|| format!("({head} ...) requires a name/key"))?;
-                merged = upsert_top_level_form(&merged, head, k, raw_form);
-            }
-            "quiet-hours" => {
-                merged = upsert_top_level_form(&merged, "quiet-hours", "", raw_form);
-            }
-            _ => {
-                let already_present = merged.contains(raw_form);
-                if !already_present {
-                    let t = merged.trim_end();
-                    if t.is_empty() {
-                        merged = format!("{raw_form}\n");
-                    } else {
-                        merged = format!("{t}\n\n{raw_form}\n");
-                    }
-                }
-            }
-        }
-    }
-
-    parse_sexp(&merged)?;
-    Ok(merged)
-}
-
-pub fn save_mayphus_scm(data_dir: &Path, content: &str) -> Result<PathBuf, String> {
-    parse_sexp(content)?;
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    let path = data_dir.join("mayphus.scm");
-    if path.exists() {
-        let bak = data_dir.join("mayphus.scm.bak");
-        let _ = std::fs::copy(&path, &bak);
-    }
-    let tmp = data_dir.join("mayphus.scm.tmp");
-    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "android"))]
-    if data_dir.join(".git").exists() {
-        let _ = std::process::Command::new("git")
-            .args(["-C", &data_dir.to_string_lossy(), "add", "mayphus.scm"])
-            .status();
-        let _ = std::process::Command::new("git")
-            .args([
-                "-C",
-                &data_dir.to_string_lossy(),
-                "commit",
-                "-m",
-                "mayphus: update mayphus.scm",
-            ])
-            .status();
-    }
-    Ok(path)
-}
 
 fn parse_interval_secs(raw: &str) -> Option<u64> {
     let s = raw.trim().to_lowercase();
@@ -1272,1076 +629,64 @@ fn parse_interval_secs(raw: &str) -> Option<u64> {
     }
 }
 
-pub async fn eval_scm_block(
-    body: &[Sexp],
-    bindings: &[(&str, Val)],
-    ctx: &ScmRuntimeCtx,
-) -> Result<Value, String> {
-    let prog = load_program(&ctx.data_dir);
-    eval_scm_block_with_prog(&prog, body, bindings, ctx).await
+
+pub async fn trigger_scm_hooks(state: &crate::node::AppState, event_name: &str, payload: Value) {
+    let prog = state.brain.read().await.program.clone();
+    let ctx = crate::node::scm_ctx(state, state.config.allow_eval_shell);
+    for hook in &prog.hooks {
+        if hook.event == event_name || hook.event == "*" {
+            let ev_val = Val::from_json(&payload);
+            if let Err(err) =
+                eval_scm_block_with_prog(&prog, &hook.body, &[("event", ev_val)], &ctx).await
+            {
+                tracing::warn!("scm hook '{}' failed: {err}", hook.event);
+            }
+        }
+    }
 }
 
-pub async fn eval_scm_block_with_prog(
-    prog: &ScmProgram,
-    body: &[Sexp],
-    bindings: &[(&str, Val)],
-    ctx: &ScmRuntimeCtx,
-) -> Result<Value, String> {
-    let mut env = HashMap::new();
-    let mut budget = EvalBudget::new();
-    for def in &prog.defs {
-        let _ = eval_expr(def, &mut env, ctx, &mut budget, 0).await?;
-    }
-    for (k, v) in bindings {
-        env.insert((*k).to_string(), v.clone());
-    }
-    let mut last = Val::Null;
-    for expr in body {
-        last = eval_expr(expr, &mut env, ctx, &mut budget, 0).await?;
-    }
-    Ok(last.to_json())
+fn schedule_key(interval_secs: u64, body: &[Sexp]) -> String {
+    scm_rev_hash(&format!("{interval_secs}:{body:?}"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScmMergeOutcome {
-    Unchanged,
-    UseRemote(String),
-    KeepLocalAndPush(String),
-    MergedAndPush(String),
-}
-
-fn is_keyed_scm_head(head: &str) -> bool {
-    matches!(
-        head,
-        "rule" | "principle" | "prompt" | "fact" | "tool" | "gate" | "reflex" | "quiet-hours"
-    )
-}
-
-fn index_top_level_forms(
-    source: &str,
-) -> Result<(HashMap<(String, String), String>, Vec<String>), String> {
-    let mut keyed = HashMap::new();
-    let mut unkeyed = Vec::new();
-    if source.trim().is_empty() {
-        return Ok((keyed, unkeyed));
-    }
-    let exprs = parse_sexp(source)?;
-    let spans = extract_top_level_spans(source);
-    for (expr, (start, end)) in exprs.iter().zip(spans.iter()) {
-        let raw = source[*start..*end].trim().to_string();
-        if let Some((head, key_opt)) = form_head_and_key(expr) {
-            if is_keyed_scm_head(head) {
-                let k = if head == "quiet-hours" {
-                    String::new()
-                } else {
-                    key_opt.unwrap_or("").to_string()
-                };
-                keyed.insert((head.to_string(), k), raw);
+pub fn spawn_scm_scheduler(state: crate::node::AppState) {
+    tokio::spawn(async move {
+        let mut last_run: HashMap<String, tokio::time::Instant> = HashMap::new();
+        let started_at = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let prog = state.brain.read().await.program.clone();
+            if prog.schedules.is_empty() {
+                last_run.clear();
                 continue;
             }
-        }
-        if !unkeyed.contains(&raw) {
-            unkeyed.push(raw);
-        }
-    }
-    Ok((keyed, unkeyed))
-}
-
-pub fn merge_scm_three_way(
-    base: Option<&str>,
-    local: &str,
-    remote: &str,
-) -> Result<ScmMergeOutcome, String> {
-    let local_hash = scm_rev_hash(local);
-    let remote_hash = scm_rev_hash(remote);
-    if local_hash == remote_hash {
-        return Ok(ScmMergeOutcome::Unchanged);
-    }
-    let Some(b) = base else {
-        return Ok(ScmMergeOutcome::UseRemote(remote.to_string()));
-    };
-    let base_hash = scm_rev_hash(b);
-    if local_hash == base_hash {
-        return Ok(ScmMergeOutcome::UseRemote(remote.to_string()));
-    }
-    if remote_hash == base_hash {
-        return Ok(ScmMergeOutcome::KeepLocalAndPush(local.to_string()));
-    }
-
-    let (base_keyed, base_unkeyed) = index_top_level_forms(b)?;
-    let (local_keyed, local_unkeyed) = index_top_level_forms(local)?;
-    let (remote_keyed, remote_unkeyed) = index_top_level_forms(remote)?;
-
-    let mut merged = remote.to_string();
-    let mut keys: Vec<&(String, String)> = local_keyed.keys().collect();
-    keys.sort();
-    for key in keys {
-        let raw_local = &local_keyed[key];
-        let base_val = base_keyed.get(key);
-        let remote_val = remote_keyed.get(key);
-        if base_val != Some(raw_local) && remote_val == base_val {
-            merged = upsert_top_level_form(&merged, &key.0, &key.1, raw_local);
-        }
-    }
-    for form in local_unkeyed {
-        if !base_unkeyed.contains(&form) && !remote_unkeyed.contains(&form) {
-            let t = merged.trim_end();
-            if t.is_empty() {
-                merged = format!("{form}\n");
-            } else {
-                merged = format!("{t}\n\n{form}\n");
-            }
-        }
-    }
-
-    parse_sexp(&merged)?;
-    Ok(ScmMergeOutcome::MergedAndPush(merged))
-}
-
-pub async fn sync_scm_with_peer_merged(
-    client: &reqwest::Client,
-    data_dir: &Path,
-    store: &crate::store::NodeStore,
-    peer_url: &str,
-    admin_token: &str,
-) -> Result<Option<String>, String> {
-    let base_url = peer_url.trim().trim_end_matches('/');
-    if base_url.is_empty() {
-        return Ok(None);
-    }
-    let mut req = client
-        .get(format!("{base_url}/api/scm"))
-        .timeout(std::time::Duration::from_millis(1500));
-    let tok = admin_token.trim();
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let res = req.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("peer /api/scm HTTP {}", res.status()));
-    }
-    let body: Value = res.json().await.map_err(|e| e.to_string())?;
-    let Some(remote) = body.get("custom").and_then(|v| v.as_str()) else {
-        return Ok(None);
-    };
-    if remote.trim().is_empty() {
-        return Ok(None);
-    }
-
-    let local = read_custom_scm_source(data_dir);
-    let base = store.kv_get("scm:last_synced").ok().flatten();
-    match merge_scm_three_way(base.as_deref(), &local, remote)? {
-        ScmMergeOutcome::Unchanged => {
-            if base.as_deref() != Some(local.as_str()) {
-                let _ = store.kv_set("scm:last_synced", &local);
-            }
-            Ok(None)
-        }
-        ScmMergeOutcome::UseRemote(content) => {
-            save_mayphus_scm(data_dir, &content)?;
-            let _ = store.kv_set("scm:last_synced", &content);
-            Ok(Some(scm_rev_hash(&content)))
-        }
-        ScmMergeOutcome::KeepLocalAndPush(content) => {
-            if push_scm_to_peer(client, data_dir, base_url, admin_token)
-                .await
-                .is_ok()
-            {
-                let _ = store.kv_set("scm:last_synced", &content);
-            }
-            Ok(None)
-        }
-        ScmMergeOutcome::MergedAndPush(content) => {
-            save_mayphus_scm(data_dir, &content)?;
-            if push_scm_to_peer(client, data_dir, base_url, admin_token)
-                .await
-                .is_ok()
-            {
-                let _ = store.kv_set("scm:last_synced", &content);
-            }
-            Ok(Some(scm_rev_hash(&content)))
-        }
-    }
-}
-
-pub async fn sync_scm_from_peer(
-    client: &reqwest::Client,
-    data_dir: &Path,
-    peer_url: &str,
-    admin_token: &str,
-) -> Result<Option<String>, String> {
-    let base = peer_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Ok(None);
-    }
-    let mut req = client
-        .get(format!("{base}/api/scm"))
-        .timeout(std::time::Duration::from_millis(1500));
-    let tok = admin_token.trim();
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let res = req.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("peer /api/scm HTTP {}", res.status()));
-    }
-    let body: Value = res.json().await.map_err(|e| e.to_string())?;
-    let Some(custom) = body.get("custom").and_then(|v| v.as_str()) else {
-        return Ok(None);
-    };
-    if custom.trim().is_empty() {
-        return Ok(None);
-    }
-    let remote_rev = scm_rev_hash(custom);
-    let local_rev = scm_rev_hash(&read_custom_scm_source(data_dir));
-    if remote_rev == local_rev {
-        return Ok(None);
-    }
-    save_mayphus_scm(data_dir, custom)?;
-    Ok(Some(remote_rev))
-}
-
-pub async fn push_scm_to_peer(
-    client: &reqwest::Client,
-    data_dir: &Path,
-    peer_url: &str,
-    admin_token: &str,
-) -> Result<(), String> {
-    let base = peer_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Ok(());
-    }
-    let custom = read_custom_scm_source(data_dir);
-    let mut req = client
-        .post(format!("{base}/api/scm"))
-        .timeout(std::time::Duration::from_millis(2000))
-        .json(&json!({ "content": custom }));
-    let tok = admin_token.trim();
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let res = req.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("peer POST /api/scm HTTP {}", res.status()));
-    }
-    Ok(())
-}
-
-pub fn append_scm_memory(data_dir: &Path, note: &str) -> Result<(), String> {
-    let clean = note.trim();
-    if clean.is_empty() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    let path = data_dir.join("mayphus.scm");
-    let escaped = clean
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
-    }
-    existing.push_str(&format!("(memory (fact \"{escaped}\"))\n"));
-    let tmp = data_dir.join("mayphus.scm.tmp");
-    std::fs::write(&tmp, existing).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
-}
-
-pub fn format_local_time(unix_secs: i64, tz_offset_secs: i64) -> String {
-    const DOW: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let (year, m, d, hour, min, dow_idx) = crate::config::civil_date_time(unix_secs, tz_offset_secs);
-    let dow = DOW[dow_idx];
-    let off_h = tz_offset_secs / 3600;
-    let off_sign = if off_h >= 0 { "+" } else { "" };
-    format!("{dow} {year:04}-{m:02}-{d:02} {hour:02}:{min:02} (UTC{off_sign}{off_h})")
-}
-
-pub fn build_voice_instructions(prog: &ScmProgram, legacy_memory: &str) -> String {
-    build_voice_instructions_with_context(prog, &[], &[], legacy_memory, "mayphus-node", "")
-}
-
-pub fn build_voice_instructions_with_context(
-    prog: &ScmProgram,
-    store_memories: &[String],
-    recent_messages: &[crate::store::ThreadMessage],
-    legacy_memory: &str,
-    node_id: &str,
-    local_time: &str,
-) -> String {
-    let base_prompt = prog
-        .prompts
-        .get("voice")
-        .cloned()
-        .unwrap_or_else(|| {
-            "You are Mayphus, a warm, calm, concise real-time voice assistant. Reply in 1 to 2 natural spoken sentences matching the user's language unless asked for detail or a story. Do not use markdown, bullet lists, or URLs when speaking. Use timer (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders; built-in Google Search grounding is available directly when enabled for current news, prices, sports, or live facts; voice_mode to switch speaking mood/style or speed; camera_look (when available) to see through the device camera; weather for forecasts and sunrise/sunset times; memory_write only for durable personal facts; memory_forget to delete incorrect or outdated saved memories; memory_search for earlier conversations; and any connected MCP tools (e.g. Home Assistant, calendar, notes, browser) when available. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), and tv_control (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/status/library) for TV playback control and browsing the local library; tv_play and tv_control resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim a tool action, timer, alarm, or reminder succeeded if the tool returned ok=false or was not called.".into()
-        });
-    let mut out = format!("{base_prompt}\n");
-
-    if !node_id.trim().is_empty() || !local_time.trim().is_empty() || !prog.facts.is_empty() {
-        out.push_str("\nContext:\n");
-        if !node_id.trim().is_empty() {
-            out.push_str(&format!("- Device: {}\n", node_id.trim()));
-        }
-        if !local_time.trim().is_empty() {
-            out.push_str(&format!("- Local time: {}\n", local_time.trim()));
-        }
-        for (k, v) in &prog.facts {
-            out.push_str(&format!("- {k}: {v}\n"));
-        }
-    }
-
-    if !prog.rules.is_empty() {
-        out.push_str("\nLiving principles:\n");
-        for r in prog.rules.iter().take(8) {
-            out.push_str(&format!("- {}: {}\n", r.id, r.description));
-        }
-    }
-
-    let mut seen = std::collections::HashSet::new();
-    let mut merged_mems = Vec::new();
-    for m in prog.memories.iter().rev().take(15).rev() {
-        let key = m.trim().to_lowercase();
-        if !key.is_empty() && seen.insert(key) {
-            merged_mems.push(m.trim().to_string());
-        }
-    }
-    for m in store_memories.iter().rev().take(30).rev() {
-        let key = m.trim().to_lowercase();
-        if !key.is_empty() && seen.insert(key) {
-            merged_mems.push(m.trim().to_string());
-        }
-    }
-
-    let legacy = legacy_memory.trim();
-    if !merged_mems.is_empty() || !legacy.is_empty() {
-        out.push_str("\nMemory:\n");
-        for m in &merged_mems {
-            out.push_str(&format!("- {m}\n"));
-        }
-        if !legacy.is_empty() {
-            let excerpt: String = legacy.chars().take(800).collect();
-            out.push_str(&excerpt);
-            out.push('\n');
-        }
-    }
-
-    if !recent_messages.is_empty() {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let mut lines = Vec::new();
-        let mut total_chars = 0usize;
-        for msg in recent_messages.iter().rev().take(8).rev() {
-            let age_mins = ((now_ms - msg.created_at_ms).max(0)) / 60_000;
-            let age_label = if age_mins < 1 {
-                "just now".to_string()
-            } else if age_mins < 60 {
-                format!("{age_mins}m ago")
-            } else {
-                format!("{}h ago", age_mins / 60)
-            };
-            let speaker = if msg.role == "user" { "User" } else { "Mayphus" };
-            let snippet: String = msg.text.trim().chars().take(220).collect();
-            let line = format!("- [{age_label}] {speaker}: {snippet}\n");
-            if total_chars + line.len() > 1400 && !lines.is_empty() {
-                break;
-            }
-            total_chars += line.len();
-            lines.push(line);
-        }
-        if !lines.is_empty() {
-            out.push_str("\nRecent conversation (last few hours):\n");
-            for l in lines {
-                out.push_str(&l);
-            }
-        }
-    }
-    out
-}
-
-pub async fn eval_scm_tool(
-    tool: &ScmTool,
-    args: &Value,
-    ctx: &ScmRuntimeCtx,
-) -> Result<Value, String> {
-    let prog = load_program(&ctx.data_dir);
-    eval_scm_tool_with_prog(&prog, tool, args, ctx).await
-}
-
-pub async fn eval_scm_tool_with_prog(
-    prog: &ScmProgram,
-    tool: &ScmTool,
-    args: &Value,
-    ctx: &ScmRuntimeCtx,
-) -> Result<Value, String> {
-    let mut env = HashMap::new();
-    let mut budget = EvalBudget::new();
-    for def in &prog.defs {
-        let _ = eval_expr(def, &mut env, ctx, &mut budget, 0).await?;
-    }
-    for p in &tool.params {
-        let v = args.get(&p.name).map(Val::from_json).unwrap_or(Val::Null);
-        env.insert(p.name.clone(), v);
-    }
-    let mut last = Val::Null;
-    for expr in &tool.body {
-        last = eval_expr(expr, &mut env, ctx, &mut budget, 0).await?;
-    }
-    Ok(last.to_json())
-}
-
-pub async fn eval_scm_string(code: &str, ctx: &ScmRuntimeCtx) -> Result<Value, String> {
-    let prog = load_program(&ctx.data_dir);
-    eval_scm_string_with_prog(&prog, code, ctx).await
-}
-
-pub async fn eval_scm_string_with_prog(
-    prog: &ScmProgram,
-    code: &str,
-    ctx: &ScmRuntimeCtx,
-) -> Result<Value, String> {
-    let mut env = HashMap::new();
-    let mut budget = EvalBudget::new();
-    for def in &prog.defs {
-        let _ = eval_expr(def, &mut env, ctx, &mut budget, 0).await?;
-    }
-    let exprs = parse_sexp(code)?;
-    let mut last = Val::Null;
-    for expr in &exprs {
-        last = eval_expr(expr, &mut env, ctx, &mut budget, 0).await?;
-    }
-    Ok(last.to_json())
-}
-
-fn eval_expr<'a>(
-    expr: &'a Sexp,
-    env: &'a mut HashMap<String, Val>,
-    ctx: &'a ScmRuntimeCtx,
-    budget: &'a mut EvalBudget,
-    depth: usize,
-) -> Pin<Box<dyn Future<Output = Result<Val, String>> + Send + 'a>> {
-    Box::pin(async move {
-        if depth > DEFAULT_MAX_EVAL_DEPTH {
-            return Err("scm recursion depth limit exceeded".into());
-        }
-        let mut owned_expr = expr.clone();
-        let mut owned_env: Option<HashMap<String, Val>> = None;
-
-        loop {
-            budget.tick()?;
-            let cur_env: &mut HashMap<String, Val> = match owned_env.as_mut() {
-                Some(e) => e,
-                None => env,
-            };
-
-            match owned_expr {
-                Sexp::Str(s) => return Ok(Val::Str(s)),
-                Sexp::Atom(a) => {
-                    return if a == "true" || a == "#t" {
-                        Ok(Val::Bool(true))
-                    } else if a == "false" || a == "#f" {
-                        Ok(Val::Bool(false))
-                    } else if a == "null" || a == "nil" {
-                        Ok(Val::Null)
-                    } else if let Ok(n) = a.parse::<f64>() {
-                        Ok(Val::Num(n))
-                    } else {
-                        Ok(cur_env.get(&a).cloned().unwrap_or(Val::Str(a)))
-                    };
-                }
-                Sexp::List(items) => {
-                    if items.is_empty() {
-                        return Ok(Val::List(vec![]));
-                    }
-                    let Sexp::Atom(ref head) = items[0] else {
-                        let callable = eval_expr(&items[0], cur_env, ctx, budget, depth + 1).await?;
-                        let mut args = Vec::with_capacity(items.len() - 1);
-                        for sub in &items[1..] {
-                            args.push(eval_expr(sub, cur_env, ctx, budget, depth + 1).await?);
-                        }
-                        if let Val::Lambda {
-                            name,
-                            params,
-                            mut body,
-                            env: mut clos_env,
-                        } = callable
-                        {
-                            if body.is_empty() {
-                                return Ok(Val::Null);
-                            }
-                            if let Some(ref fn_name) = name {
-                                clos_env.insert(
-                                    fn_name.clone(),
-                                    Val::Lambda {
-                                        name: name.clone(),
-                                        params: params.clone(),
-                                        body: body.clone(),
-                                        env: clos_env.clone(),
-                                    },
-                                );
-                            }
-                            for (i, p) in params.iter().enumerate() {
-                                clos_env.insert(p.clone(), args.get(i).cloned().unwrap_or(Val::Null));
-                            }
-                            let last = body.pop().unwrap();
-                            for e in &body {
-                                let _ = eval_expr(e, &mut clos_env, ctx, budget, depth + 1).await?;
-                            }
-                            owned_expr = last;
-                            owned_env = Some(clos_env);
-                            continue;
-                        }
-                        return apply_callable(callable, args, ctx, budget, depth + 1).await;
-                    };
-                    match head.as_str() {
-                        "do" | "begin" => {
-                            if items.len() == 1 {
-                                return Ok(Val::Null);
-                            }
-                            for sub in &items[1..items.len() - 1] {
-                                let _ = eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
-                            }
-                            owned_expr = items.into_iter().last().unwrap();
-                            continue;
-                        }
-                        "lambda" | "fn" => {
-                            if items.len() < 3 {
-                                return Err("lambda requires (params...) and body".into());
-                            }
-                            let Sexp::List(param_list) = &items[1] else {
-                                return Err("lambda params must be a list".into());
-                            };
-                            let mut params = Vec::new();
-                            for p in param_list {
-                                let Sexp::Atom(name) = p else {
-                                    return Err("lambda param must be symbol".into());
-                                };
-                                params.push(name.clone());
-                            }
-                            return Ok(Val::Lambda {
-                                name: None,
-                                params,
-                                body: items[2..].to_vec(),
-                                env: cur_env.clone(),
-                            });
-                        }
-                        "defmacro" => {
-                            if items.len() < 3 {
-                                return Err("defmacro requires (name params...) and body".into());
-                            }
-                            let Sexp::List(sig) = &items[1] else {
-                                return Err("defmacro signature must be a list".into());
-                            };
-                            let Some(Sexp::Atom(mac_name)) = sig.first() else {
-                                return Err("defmacro name must be symbol".into());
-                            };
-                            let mut params = Vec::new();
-                            for p in &sig[1..] {
-                                let Sexp::Atom(pname) = p else {
-                                    return Err("defmacro param must be symbol".into());
-                                };
-                                params.push(pname.clone());
-                            }
-                            let mac = Val::Macro {
-                                name: mac_name.clone(),
-                                params,
-                                body: items[2..].to_vec(),
-                                env: cur_env.clone(),
-                            };
-                            cur_env.insert(mac_name.clone(), mac.clone());
-                            return Ok(mac);
-                        }
-                        "quasiquote" => {
-                            let target = items.get(1).ok_or_else(|| "quasiquote requires arg".to_string())?;
-                            return eval_quasiquote(target, cur_env, ctx, budget, depth + 1).await;
-                        }
-                        "try" => {
-                            if items.len() < 2 {
-                                return Err("try requires body".into());
-                            }
-                            let mut catch_clause: Option<(String, Vec<Sexp>)> = None;
-                            let mut try_end = items.len();
-                            if let Some(Sexp::List(last)) = items.last() {
-                                if matches!(last.first(), Some(Sexp::Atom(a)) if a == "catch")
-                                    && last.len() >= 3
-                                {
-                                    if let Sexp::Atom(err_var) = &last[1] {
-                                        catch_clause = Some((err_var.clone(), last[2..].to_vec()));
-                                        try_end -= 1;
-                                    }
-                                }
-                            }
-                            let mut try_res: Result<Val, String> = Ok(Val::Null);
-                            for sub in &items[1..try_end] {
-                                match eval_expr(sub, cur_env, ctx, budget, depth + 1).await {
-                                    Ok(v) => try_res = Ok(v),
-                                    Err(e) => {
-                                        try_res = Err(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            return match try_res {
-                                Ok(v) => Ok(v),
-                                Err(err_msg) => {
-                                    if let Some((err_var, handler)) = catch_clause {
-                                        let mut child = cur_env.clone();
-                                        child.insert(err_var, Val::Str(err_msg));
-                                        let mut last = Val::Null;
-                                        for h in &handler {
-                                            last = eval_expr(h, &mut child, ctx, budget, depth + 1)
-                                                .await?;
-                                        }
-                                        Ok(last)
-                                    } else {
-                                        Err(err_msg)
-                                    }
-                                }
-                            };
-                        }
-                        "import" => {
-                            let Some(arg) = items.get(1) else {
-                                return Err("import requires filename".into());
-                            };
-                            let fname = eval_expr(arg, cur_env, ctx, budget, depth + 1)
-                                .await?
-                                .as_str();
-                            if fname.is_empty() || fname.contains("..") || Path::new(&fname).is_absolute() {
-                                return Err(format!("invalid import path: {fname}"));
-                            }
-                            let base_canon = std::fs::canonicalize(&ctx.data_dir)
-                                .map_err(|e| format!("import base dir: {e}"))?;
-                            let full = ctx.data_dir.join(&fname);
-                            let full_canon = std::fs::canonicalize(&full)
-                                .map_err(|e| format!("import {fname}: {e}"))?;
-                            if !full_canon.starts_with(&base_canon) {
-                                return Err(format!("import path escapes data dir: {fname}"));
-                            }
-                            let raw = tokio::fs::read_to_string(&full_canon)
-                                .await
-                                .map_err(|e| format!("import {fname}: {e}"))?;
-                            let mod_exprs = parse_sexp(&raw)?;
-                            let mut last = Val::Null;
-                            for me in &mod_exprs {
-                                last = eval_expr(me, cur_env, ctx, budget, depth + 1).await?;
-                            }
-                            return Ok(last);
-                        }
-                        "define" => {
-                            if items.len() < 3 {
-                                return Err("define requires name and value".into());
-                            }
-                            match &items[1] {
-                                Sexp::Atom(var) => {
-                                    let val = eval_expr(&items[2], cur_env, ctx, budget, depth + 1)
-                                        .await?;
-                                    cur_env.insert(var.clone(), val.clone());
-                                    return Ok(val);
-                                }
-                                Sexp::List(sig) if !sig.is_empty() => {
-                                    let Sexp::Atom(fn_name) = &sig[0] else {
-                                        return Err("define function name must be symbol".into());
-                                    };
-                                    let mut params = Vec::new();
-                                    for p in &sig[1..] {
-                                        let Sexp::Atom(pname) = p else {
-                                            return Err("define param must be symbol".into());
-                                        };
-                                        params.push(pname.clone());
-                                    }
-                                    let lam = Val::Lambda {
-                                        name: Some(fn_name.clone()),
-                                        params,
-                                        body: items[2..].to_vec(),
-                                        env: cur_env.clone(),
-                                    };
-                                    cur_env.insert(fn_name.clone(), lam.clone());
-                                    return Ok(lam);
-                                }
-                                _ => return Err("invalid define target".into()),
-                            }
-                        }
-                        "if" => {
-                            if items.len() < 3 {
-                                return Err("if requires condition and then-branch".into());
-                            }
-                            let cond =
-                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
-                            if cond.is_truthy() {
-                                owned_expr = items[2].clone();
-                                continue;
-                            } else if items.len() >= 4 {
-                                owned_expr = items[3].clone();
-                                continue;
-                            } else {
-                                return Ok(Val::Null);
-                            }
-                        }
-                        "cond" => {
-                            let mut next_expr: Option<Sexp> = None;
-                            for clause in &items[1..] {
-                                let Sexp::List(pair) = clause else {
-                                    return Err("cond clause must be a list".into());
-                                };
-                                if pair.is_empty() {
-                                    continue;
-                                }
-                                let is_else = matches!(&pair[0], Sexp::Atom(a) if a == "else");
-                                let matched = if is_else {
-                                    true
-                                } else {
-                                    eval_expr(&pair[0], cur_env, ctx, budget, depth + 1)
-                                        .await?
-                                        .is_truthy()
-                                };
-                                if matched {
-                                    if pair.len() <= 1 {
-                                        return Ok(Val::Bool(true));
-                                    }
-                                    for sub in &pair[1..pair.len() - 1] {
-                                        let _ = eval_expr(sub, cur_env, ctx, budget, depth + 1)
-                                            .await?;
-                                    }
-                                    next_expr = Some(pair.last().unwrap().clone());
-                                    break;
-                                }
-                            }
-                            if let Some(ne) = next_expr {
-                                owned_expr = ne;
-                                continue;
-                            }
-                            return Ok(Val::Null);
-                        }
-                        "and" => {
-                            if items.len() == 1 {
-                                return Ok(Val::Bool(true));
-                            }
-                            for sub in &items[1..items.len() - 1] {
-                                let v = eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
-                                if !v.is_truthy() {
-                                    return Ok(Val::Bool(false));
-                                }
-                            }
-                            owned_expr = items.into_iter().last().unwrap();
-                            continue;
-                        }
-                        "or" => {
-                            if items.len() == 1 {
-                                return Ok(Val::Bool(false));
-                            }
-                            for sub in &items[1..items.len() - 1] {
-                                let v = eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
-                                if v.is_truthy() {
-                                    return Ok(v);
-                                }
-                            }
-                            owned_expr = items.into_iter().last().unwrap();
-                            continue;
-                        }
-                        "when" => {
-                            if items.len() < 3 {
-                                return Err("when requires condition and body".into());
-                            }
-                            let cond =
-                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
-                            if cond.is_truthy() {
-                                for sub in &items[2..items.len() - 1] {
-                                    let _ =
-                                        eval_expr(sub, cur_env, ctx, budget, depth + 1).await?;
-                                }
-                                owned_expr = items.into_iter().last().unwrap();
-                                continue;
-                            } else {
-                                return Ok(Val::Null);
-                            }
-                        }
-                        "let" => {
-                            if items.len() < 3 {
-                                return Err("let requires bindings and body".into());
-                            }
-                            let Sexp::List(bindings) = &items[1] else {
-                                return Err("let bindings must be a list".into());
-                            };
-                            let mut child = cur_env.clone();
-                            for b in bindings {
-                                let Sexp::List(pair) = b else {
-                                    return Err("let binding must be (var val)".into());
-                                };
-                                if pair.len() != 2 {
-                                    return Err("let binding must have 2 elements".into());
-                                }
-                                let Sexp::Atom(var) = &pair[0] else {
-                                    return Err("let var must be symbol".into());
-                                };
-                                let val = eval_expr(&pair[1], &mut child, ctx, budget, depth + 1)
-                                    .await?;
-                                child.insert(var.clone(), val);
-                            }
-                            for sub in &items[2..items.len() - 1] {
-                                let _ =
-                                    eval_expr(sub, &mut child, ctx, budget, depth + 1).await?;
-                            }
-                            owned_expr = items.into_iter().last().unwrap();
-                            owned_env = Some(child);
-                            continue;
-                        }
-                        "quote" => return Ok(items.get(1).map(sexp_to_val).unwrap_or(Val::Null)),
-                        "map" => {
-                            if items.len() < 3 {
-                                return Err("map requires fn and list".into());
-                            }
-                            let func =
-                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
-                            let list =
-                                eval_expr(&items[2], cur_env, ctx, budget, depth + 1).await?;
-                            let Val::List(arr) = list else {
-                                return Err("map second argument must be a list".into());
-                            };
-                            let mut out = Vec::with_capacity(arr.len());
-                            for item in arr {
-                                out.push(
-                                    apply_callable(func.clone(), vec![item], ctx, budget, depth + 1)
-                                        .await?,
-                                );
-                            }
-                            return Ok(Val::List(out));
-                        }
-                        "filter" => {
-                            if items.len() < 3 {
-                                return Err("filter requires fn and list".into());
-                            }
-                            let func =
-                                eval_expr(&items[1], cur_env, ctx, budget, depth + 1).await?;
-                            let list =
-                                eval_expr(&items[2], cur_env, ctx, budget, depth + 1).await?;
-                            let Val::List(arr) = list else {
-                                return Err("filter second argument must be a list".into());
-                            };
-                            let mut out = Vec::new();
-                            for item in arr {
-                                let keep = apply_callable(
-                                    func.clone(),
-                                    vec![item.clone()],
-                                    ctx,
-                                    budget,
-                                    depth + 1,
-                                )
-                                .await?;
-                                if keep.is_truthy() {
-                                    out.push(item);
-                                }
-                            }
-                            return Ok(Val::List(out));
-                        }
-                        _ => {
-                            if let Some(Val::Macro {
-                                params,
-                                body,
-                                env: mut mac_env,
-                                ..
-                            }) = cur_env.get(head).cloned()
-                            {
-                                for (i, p) in params.iter().enumerate() {
-                                    let raw_arg = items.get(i + 1).map(sexp_to_val).unwrap_or(Val::Null);
-                                    mac_env.insert(p.clone(), raw_arg);
-                                }
-                                let mut expanded = Val::Null;
-                                for me in &body {
-                                    expanded =
-                                        eval_expr(me, &mut mac_env, ctx, budget, depth + 1).await?;
-                                }
-                                owned_expr = val_to_sexp(&expanded);
-                                continue;
-                            }
-
-                            let mut args = Vec::with_capacity(items.len() - 1);
-                            for sub in &items[1..] {
-                                args.push(
-                                    eval_expr(sub, cur_env, ctx, budget, depth + 1).await?,
-                                );
-                            }
-                            if let Some(callable) = cur_env.get(head).cloned() {
-                                if let Val::Lambda {
-                                    name,
-                                    params,
-                                    mut body,
-                                    env: mut clos_env,
-                                } = callable
-                                {
-                                    if body.is_empty() {
-                                        return Ok(Val::Null);
-                                    }
-                                    if let Some(ref fn_name) = name {
-                                        clos_env.insert(
-                                            fn_name.clone(),
-                                            Val::Lambda {
-                                                name: name.clone(),
-                                                params: params.clone(),
-                                                body: body.clone(),
-                                                env: clos_env.clone(),
-                                            },
-                                        );
-                                    }
-                                    for (i, p) in params.iter().enumerate() {
-                                        clos_env.insert(p.clone(), args.get(i).cloned().unwrap_or(Val::Null));
-                                    }
-                                    let last = body.pop().unwrap();
-                                    for e in &body {
-                                        let _ =
-                                            eval_expr(e, &mut clos_env, ctx, budget, depth + 1)
-                                                .await?;
-                                    }
-                                    owned_expr = last;
-                                    owned_env = Some(clos_env);
-                                    continue;
-                                }
-                                return apply_callable(callable, args, ctx, budget, depth + 1)
-                                    .await;
-                            } else {
-                                return eval_builtin(head, &args, ctx).await;
-                            }
-                        }
+            let now = tokio::time::Instant::now();
+            let mut active_keys = std::collections::HashSet::with_capacity(prog.schedules.len());
+            let ctx = crate::node::scm_ctx(&state, state.config.allow_eval_shell);
+            for sched in &prog.schedules {
+                let key = schedule_key(sched.interval_secs, &sched.body);
+                active_keys.insert(key.clone());
+                let prev = last_run.get(&key).copied().unwrap_or(started_at);
+                if now.saturating_duration_since(prev)
+                    >= std::time::Duration::from_secs(sched.interval_secs)
+                {
+                    last_run.insert(key, now);
+                    if let Err(err) = eval_scm_block_with_prog(&prog, &sched.body, &[], &ctx).await
+                    {
+                        tracing::warn!("scm schedule ({}s) failed: {err}", sched.interval_secs);
                     }
                 }
             }
+            last_run.retain(|k, _| active_keys.contains(k));
         }
-    })
-}
-
-fn eval_quasiquote<'a>(
-    expr: &'a Sexp,
-    env: &'a mut HashMap<String, Val>,
-    ctx: &'a ScmRuntimeCtx,
-    budget: &'a mut EvalBudget,
-    depth: usize,
-) -> Pin<Box<dyn Future<Output = Result<Val, String>> + Send + 'a>> {
-    Box::pin(async move {
-        if depth > DEFAULT_MAX_EVAL_DEPTH {
-            return Err("scm recursion depth limit exceeded".into());
-        }
-        budget.tick()?;
-        match expr {
-            Sexp::Atom(a) => {
-                if let Ok(n) = a.parse::<f64>() {
-                    Ok(Val::Num(n))
-                } else {
-                    Ok(Val::Str(a.clone()))
-                }
-            }
-            Sexp::Str(s) => Ok(Val::Str(s.clone())),
-            Sexp::List(items) => {
-                if let [Sexp::Atom(head), inner] = items.as_slice() {
-                    if head == "unquote" {
-                        return eval_expr(inner, env, ctx, budget, depth + 1).await;
-                    }
-                }
-                let mut out = Vec::new();
-                for item in items {
-                    if let Sexp::List(sub) = item {
-                        if let [Sexp::Atom(head), inner] = sub.as_slice() {
-                            if head == "unquote-splicing" {
-                                let spliced =
-                                    eval_expr(inner, env, ctx, budget, depth + 1).await?;
-                                match spliced {
-                                    Val::List(l) => out.extend(l),
-                                    other => out.push(other),
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    out.push(eval_quasiquote(item, env, ctx, budget, depth + 1).await?);
-                }
-                Ok(Val::List(out))
-            }
-        }
-    })
-}
-
-fn val_to_sexp(v: &Val) -> Sexp {
-    match v {
-        Val::Null => Sexp::Atom("null".into()),
-        Val::Bool(true) => Sexp::Atom("true".into()),
-        Val::Bool(false) => Sexp::Atom("false".into()),
-        Val::Num(n) => {
-            if n.fract() == 0.0 {
-                Sexp::Atom(format!("{}", *n as i64))
-            } else {
-                Sexp::Atom(n.to_string())
-            }
-        }
-        Val::Str(s) => {
-            if s.is_empty()
-                || s.chars().any(|c| c.is_whitespace() || "()\";'`,\\".contains(c))
-            {
-                Sexp::Str(s.clone())
-            } else {
-                Sexp::Atom(s.clone())
-            }
-        }
-        Val::List(l) => Sexp::List(l.iter().map(val_to_sexp).collect()),
-        Val::Dict(_) | Val::Lambda { .. } | Val::Macro { .. } => Sexp::Str(v.as_str()),
-    }
-}
-
-fn apply_callable<'a>(
-    callable: Val,
-    args: Vec<Val>,
-    ctx: &'a ScmRuntimeCtx,
-    budget: &'a mut EvalBudget,
-    depth: usize,
-) -> Pin<Box<dyn Future<Output = Result<Val, String>> + Send + 'a>> {
-    Box::pin(async move {
-        if depth > DEFAULT_MAX_EVAL_DEPTH {
-            return Err("scm recursion depth limit exceeded".into());
-        }
-        budget.tick()?;
-        match callable {
-            Val::Lambda {
-                name,
-                params,
-                body,
-                mut env,
-            } => {
-                if let Some(ref fn_name) = name {
-                    env.insert(
-                        fn_name.clone(),
-                        Val::Lambda {
-                            name: name.clone(),
-                            params: params.clone(),
-                            body: body.clone(),
-                            env: env.clone(),
-                        },
-                    );
-                }
-                for (i, p) in params.iter().enumerate() {
-                    env.insert(p.clone(), args.get(i).cloned().unwrap_or(Val::Null));
-                }
-                let mut last = Val::Null;
-                for expr in &body {
-                    last = eval_expr(expr, &mut env, ctx, budget, depth + 1).await?;
-                }
-                Ok(last)
-            }
-            Val::Str(builtin_name) => eval_builtin(&builtin_name, &args, ctx).await,
-            _ => Err("value is not callable".into()),
-        }
-    })
-}
-
-fn sexp_to_val(s: &Sexp) -> Val {
-    match s {
-        Sexp::Atom(a) | Sexp::Str(a) => Val::Str(a.clone()),
-        Sexp::List(l) => Val::List(l.iter().map(sexp_to_val).collect()),
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::NodeStore;
+    use serde_json::json;
 
     #[test]
     fn parses_mayphus_scm_rules_memory_and_tools() {
@@ -2379,7 +724,6 @@ mod tests {
             deepinfra_api_key: String::new(),
             deepinfra_base_url: String::new(),
             deepinfra_model: String::new(),
-            tv_url: String::new(),
             admin_token: String::new(),
             allow_shell: false,
             http: reqwest::Client::new(),
@@ -2552,15 +896,15 @@ mod tests {
 
 (rule morning-lights
   (at sunrise)
-  (do (ha-call "light" "turn_off" "light.desk")))
+  (do (peer-call "tv_control" (dict "action" "pause"))))
 "#;
         let proposal = r#"(fact owner "Mayphus")
 (rule evening-dim
   (at "19:00")
-  (do (ha-call "light" "turn_on" "light.living")))
+  (do (peer-call "tv_control" (dict "action" "resume"))))
 (rule morning-lights
   (at "07:00")
-  (do (ha-call "light" "turn_off" "light.desk")))
+  (do (peer-call "tv_control" (dict "action" "pause"))))
 "#;
         let merged = merge_scm_evolution(existing, proposal).expect("valid merge");
         assert!(merged.contains("(fact city \"Hangzhou\")"));
@@ -2627,7 +971,7 @@ mod tests {
 
     #[test]
     fn merges_scm_three_way_preserving_offline_edits_and_deletions() {
-        let base = "(fact city \"Hangzhou\")\n(rule morning (at \"07:00\") (do (ha-call \"light\" \"turn_on\" \"light.a\")))\n";
+        let base = "(fact city \"Hangzhou\")\n(rule morning (at \"07:00\") (do (peer-call \"tv_control\" (dict \"action\" \"pause\"))))\n";
         let remote_deleted = "(fact city \"Hangzhou\")\n";
         // Local untouched -> remote deletion propagates without zombie resurrection.
         assert_eq!(
@@ -2636,14 +980,14 @@ mod tests {
         );
 
         // Remote untouched -> local offline edit is kept and pushed.
-        let local_added = format!("{base}(rule night (at \"22:00\") (do (ha-call \"light\" \"turn_off\" \"light.a\")))\n");
+        let local_added = format!("{base}(rule night (at \"22:00\") (do (peer-call \"tv_control\" (dict \"action\" \"stop\"))))\n");
         assert_eq!(
             merge_scm_three_way(Some(base), &local_added, base).unwrap(),
             ScmMergeOutcome::KeepLocalAndPush(local_added.clone())
         );
 
         // Concurrent offline additions -> merged cleanly with both rules valid.
-        let remote_added = format!("{base}(rule evening (at \"19:00\") (do (ha-call \"light\" \"turn_on\" \"light.b\")))\n");
+        let remote_added = format!("{base}(rule evening (at \"19:00\") (do (peer-call \"tv_control\" (dict \"action\" \"resume\"))))\n");
         match merge_scm_three_way(Some(base), &local_added, &remote_added).unwrap() {
             ScmMergeOutcome::MergedAndPush(merged) => {
                 assert!(merged.contains("(rule night"));

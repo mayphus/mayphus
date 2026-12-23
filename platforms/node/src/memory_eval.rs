@@ -281,18 +281,28 @@ pub fn score_case(case: &MemoryEvalCase, updates: &[MemoryUpdate]) -> MemoryCase
             }
         }
         MemoryExpectation::MustAdd {
-            expected_tier: _,
+            expected_tier,
             keywords,
         } => {
             let hit = updates.iter().any(|u| match u {
-                MemoryUpdate::Add { note, .. } | MemoryUpdate::Replace { new: note, .. } => {
+                MemoryUpdate::Add { tier, note }
+                | MemoryUpdate::Replace {
+                    tier, new: note, ..
+                } => {
                     let lower = note.to_lowercase();
-                    keywords.iter().any(|kw| lower.contains(kw))
+                    let kw_ok = keywords.iter().any(|kw| lower.contains(kw));
+                    let tier_ok = expected_tier.map(|want| tier == want).unwrap_or(true);
+                    kw_ok && tier_ok
                 }
                 _ => false,
             });
             if hit {
                 (true, "added expected fact".to_string())
+            } else if let Some(tier) = expected_tier {
+                (
+                    false,
+                    format!("expected ADD [{tier}] matching any of {keywords:?}"),
+                )
             } else {
                 (
                     false,

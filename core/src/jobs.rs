@@ -1,15 +1,8 @@
+use crate::node::now_unix_ms as now_ms;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -427,14 +420,14 @@ async fn execute_claimed_job(state: &crate::node::AppState, job: JobRecord) {
                 let _ = state.jobs.mark_retry_or_failed(job.id, "missing tool", 0);
                 return;
             }
-            let result = call_tool_local_or_peer(
-                state,
-                node_opt.as_deref(),
-                &tool,
-                &args,
-                std::time::Duration::from_secs(185),
-            )
-            .await;
+            let result = state
+                .invoke_tool(
+                    node_opt.as_deref(),
+                    &tool,
+                    &args,
+                    Some(std::time::Duration::from_secs(185)),
+                )
+                .await;
 
             let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let summary = result.to_string();
@@ -518,7 +511,7 @@ async fn execute_claimed_job(state: &crate::node::AppState, job: JobRecord) {
                 Ok(merged) => match crate::scm::save_mayphus_scm(&state.config.data_dir, &merged) {
                     Ok(_) => {
                         let rev = crate::node::reload_brain(state).await;
-                        crate::voice::sync_brain_to_peers(state, &rev).await;
+                        crate::mesh::sync_brain_to_peers(state, &rev).await;
                         if let Some(evo_id) = payload.get("evolutionId").and_then(|v| v.as_i64()) {
                             let _ = state.store.update_evolution_status(evo_id, "applied", None);
                         }
@@ -548,47 +541,6 @@ async fn execute_claimed_job(state: &crate::node::AppState, job: JobRecord) {
     }
 }
 
-async fn call_tool_local_or_peer(
-    state: &crate::node::AppState,
-    node_opt: Option<&str>,
-    tool: &str,
-    args: &serde_json::Value,
-    timeout: std::time::Duration,
-) -> serde_json::Value {
-    let is_local = node_opt.map(|n| n == state.config.node_id).unwrap_or_else(|| {
-        state
-            .local_tools
-            .iter()
-            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool))
-    });
-    if is_local {
-        if let Some(ref exec) = state.tool_executor {
-            return match exec(tool.to_string(), args.clone()).await {
-                Ok(v) => v,
-                Err(e) => serde_json::json!({ "ok": false, "error": e }),
-            };
-        }
-    }
-    let target = match node_opt {
-        Some(n) => Some(n.to_string()),
-        None => crate::mesh::find_tool_owner(state, tool).await,
-    };
-    if let Some(owner) = target {
-        if owner == state.config.node_id {
-            if let Some(ref exec) = state.tool_executor {
-                return match exec(tool.to_string(), args.clone()).await {
-                    Ok(v) => serde_json::json!({ "ok": true, "output": v }),
-                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
-                };
-            }
-            return serde_json::json!({ "ok": false, "error": "local tool executor unavailable" });
-        }
-        return crate::mesh::call_peer_tool_with_timeout(state, &owner, tool, args, timeout).await;
-    }
-    serde_json::json!({ "ok": false, "error": format!("no peer advertising tool '{tool}'") })
-}
-
-
 impl JobStore {
     fn mark_failed_now(&self, job_id: i64, error: &str) -> Result<(), String> {
         let ts = now_ms();
@@ -604,24 +556,8 @@ impl JobStore {
 
 async fn announce_job_completion(state: &crate::node::AppState, title: &str, status: &str) {
     let text = format!("{title}: {status}");
-    crate::voice::spawn_display_forward(
-        state,
-        "tv_show_card",
-        crate::a2ui::build_notice_surface("job", "JOB COMPLETE", title, status, "#30D158", 12),
-    );
-    let gate = crate::node::check_node_gate(state, "speaker", "normal").await;
-    if !gate.allowed {
-        return;
-    }
-    if let Some(speaker) = crate::mesh::find_tool_owner(state, "tv_speak").await {
-        let _ = crate::mesh::call_peer_tool(
-            state,
-            &speaker,
-            "tv_speak",
-            &serde_json::json!({ "text": text }),
-        )
-        .await;
-    }
+    let card = crate::a2ui::build_notice_surface("job", "", title, status, "#30D158", 12);
+    state.announce_or_display("normal", &text, Some(card)).await;
 }
 
 fn finish_tx<T>(conn: &Connection, res: Result<T, String>) -> Result<T, String> {

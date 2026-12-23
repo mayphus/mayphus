@@ -1,0 +1,586 @@
+use crate::mesh::{broadcast_and_sync, call_peer_tool, sync_brain_to_peers, SyncKind};
+use crate::mcp::normalize_tool_schema;
+use crate::node::{now_unix_ms, reload_brain, scm_ctx, AppState};
+use crate::scm::{eval_scm_string_with_prog, eval_scm_tool_with_prog, save_mayphus_scm, ScmTool};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+pub fn voice_mode_directive(mode: &str) -> Option<(&'static str, &'static str)> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "default" | "normal" | "assistant" => Some(("default", "")),
+        "brief" | "concise" | "short" => Some((
+            "brief",
+            "Reply in a single ultra-concise spoken sentence with direct facts and zero filler.",
+        )),
+        "storyteller" | "story" => Some((
+            "storyteller",
+            "Adopt a warm, vivid, imaginative storytelling tone. Take your time with flowing spoken paragraphs.",
+        )),
+        "tutor" | "teacher" | "explain" => Some((
+            "tutor",
+            "Act as a patient, encouraging teacher. Break concepts down step by step and check understanding naturally.",
+        )),
+        "playful" | "fun" | "witty" => Some((
+            "playful",
+            "Be witty, warm, and light-hearted with natural banter while staying accurate and helpful.",
+        )),
+        "calm" | "gentle" | "soothing" => Some((
+            "calm",
+            "Speak gently, softly, and unhurriedly in a soothing, reassuring tone.",
+        )),
+        _ => None,
+    }
+}
+
+pub fn resolve_voice_speed(speed_arg: Option<&Value>, current: f32) -> Option<f32> {
+    let val = speed_arg?;
+    if let Some(n) = val.as_f64() {
+        if n.is_finite() {
+            return Some((n as f32).clamp(0.65, 1.4));
+        }
+    }
+    if let Some(s) = val.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        if let Ok(n) = lower.parse::<f32>() {
+            if n.is_finite() {
+                return Some(n.clamp(0.65, 1.4));
+            }
+        }
+        return match lower.as_str() {
+            "slower" | "slow" => Some((current - 0.12).clamp(0.65, 1.4)),
+            "normal" | "default" | "reset" => Some(0.85),
+            "faster" | "fast" => Some((current + 0.12).clamp(0.65, 1.4)),
+            _ => None,
+        };
+    }
+    None
+}
+
+
+pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
+    if let Some(card) = res.get("a2uiCard").cloned() {
+        if card.is_object() {
+            return Some(card);
+        }
+    }
+    if name == "timer" {
+        let timer_val = res.get("timer").cloned()?;
+        let rec: crate::store::TimerRecord = serde_json::from_value(timer_val).ok()?;
+        return Some(crate::timers::build_timer_card(
+            &rec,
+            now_unix_ms(),
+            crate::config::tz_offset_secs(),
+            false,
+        ));
+    }
+    if name != "weather" {
+        return None;
+    }
+    crate::a2ui::build_weather_surface(res)
+}
+
+fn voice_dev_tools_enabled() -> bool {
+    matches!(
+        std::env::var("MAYPHUS_VOICE_DEV_TOOLS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+pub(super) async fn build_live_tools(
+    state: &AppState,
+    scm_tools: &[ScmTool],
+    has_camera: bool,
+) -> (Vec<Value>, HashMap<String, String>) {
+    let dev_tools = voice_dev_tools_enabled();
+    let mut decls = vec![
+        json!({
+            "name": "timer",
+            "description": "Manage one-shot timers, alarms, and reminders synced across Mayphus devices. Use action='set' (with inMinutes/inSeconds or at='HH:MM'/'YYYY-MM-DD HH:MM'), 'list', 'cancel' (query), or 'snooze' (query, minutes).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": { "type": "STRING", "description": "One of: set, list, cancel, snooze" },
+                    "kind": { "type": "STRING", "description": "For set: timer, alarm, or reminder" },
+                    "label": { "type": "STRING", "description": "For set: short label, e.g. Tea, Wake up, Take medicine" },
+                    "inMinutes": { "type": "NUMBER", "description": "For set: relative duration in minutes" },
+                    "inSeconds": { "type": "INTEGER", "description": "For set: relative duration in seconds" },
+                    "at": { "type": "STRING", "description": "For set: local wall-clock 'HH:MM' or 'YYYY-MM-DD HH:MM'" },
+                    "query": { "type": "STRING", "description": "For cancel/snooze: label, kind, id, or 'all'" },
+                    "minutes": { "type": "INTEGER", "description": "For snooze: minutes to snooze (default 5)" }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "voice_mode",
+            "description": "Switch the assistant's speaking mode/mood or playback speed on the fly (e.g. 'be brief', 'storyteller mode', 'speak slower/faster').",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "mode": { "type": "STRING", "description": "One of: default, brief, storyteller, tutor, playful, calm" },
+                    "speed": { "type": "STRING", "description": "Optional speed: 'slower', 'normal', 'faster', or number between 0.65 and 1.4" }
+                }
+            }
+        }),
+        json!({
+            "name": "end_session",
+            "description": "Close the current voice conversation and return to wake-word standby mode. Call this whenever the user intends to end the conversation (e.g. goodbye, bye, see you, good night, stop listening, never mind, that's all). Give a brief farewell reply right after calling this tool.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "reason": { "type": "STRING", "description": "Short reason, e.g. goodbye" }
+                }
+            }
+        }),
+    ];
+
+    if dev_tools {
+        decls.push(json!({
+            "name": "scm_read",
+            "description": "Read the current mayphus.scm source defining rules, memory, prompts, and tools.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "peer_list",
+            "description": "List connected Mayphus peer nodes and their capabilities.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "scm_save",
+            "description": "Update mayphus.scm (validated before saving; hot-reloaded on next turn).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": { "content": { "type": "STRING", "description": "Full valid Scheme content for mayphus.scm" } },
+                "required": ["content"]
+            }
+        }));
+        decls.push(json!({
+            "name": "scm_eval",
+            "description": "Evaluate a Scheme expression in mayphus.scm runtime (can call peer-call, tv-speak, remember, search-memory, ask, http-get, sh).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": { "code": { "type": "STRING", "description": "Scheme S-expression to evaluate" } },
+                "required": ["code"]
+            }
+        }));
+    }
+
+    #[cfg(feature = "jobs")]
+    {
+        decls.push(json!({
+            "name": "job_enqueue",
+            "description": "Queue a long-running background job (peer_tool or scm_eval) so voice stays responsive. Completion is announced automatically.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": { "type": "STRING", "description": "Short human-readable job title" },
+                    "kind": { "type": "STRING", "description": "Job kind: 'peer_tool' or 'scm_eval'" },
+                    "tool": { "type": "STRING", "description": "For peer_tool: tool name to run (e.g. shell_exec)" },
+                    "node": { "type": "STRING", "description": "Optional target node id (leave empty to auto-resolve)" },
+                    "args": { "type": "STRING", "description": "Optional JSON object string of tool arguments" },
+                    "code": { "type": "STRING", "description": "For scm_eval: Scheme expression to evaluate" }
+                },
+                "required": ["title", "kind"]
+            }
+        }));
+        decls.push(json!({
+            "name": "job_list",
+            "description": "List recent background jobs and pending human decisions.",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        }));
+        decls.push(json!({
+            "name": "decision_resolve",
+            "description": "Approve or reject a pending decision by id.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": { "type": "INTEGER", "description": "Pending decision id" },
+                    "approved": { "type": "BOOLEAN", "description": "true to approve, false to reject" },
+                    "answer": { "type": "STRING", "description": "Optional short note or answer" }
+                },
+                "required": ["id", "approved"]
+            }
+        }));
+    }
+
+    if has_camera {
+        decls.push(json!({
+            "name": "camera_look",
+            "description": "Take a single snapshot with the device camera and inspect it directly. Use when the user says 'look at this', 'what is this', or asks you to read/identify something visually.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" }
+                }
+            }
+        }));
+    }
+
+    let mut seen: HashSet<String> = decls
+        .iter()
+        .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+
+    // Local tools (MCP servers from ~/.mayphus/mcp.json + platform tools like Android copilot_*)
+    // work standalone without any hub or peers.
+    for t in state.local_tools.iter() {
+        let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let is_voice_hidden = t.get("voice").and_then(|v| v.as_bool()) == Some(false);
+        let is_dev_tool = t.get("dev").and_then(|v| v.as_bool()) == Some(true);
+        if is_voice_hidden && !(dev_tools && is_dev_tool) {
+            continue;
+        }
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+        let raw_params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
+        let schema = normalize_tool_schema(raw_params);
+        decls.push(json!({
+            "name": name,
+            "description": desc,
+            "parameters": schema
+        }));
+    }
+
+    // Peer-registered tools (e.g. tv_speak, shell_exec) take precedence
+    // over declarative fallback definitions in DEFAULT_TOOLS_SCM to avoid duplicate declarations.
+    let mut tool_owners = HashMap::new();
+    let peers = state.peers.read().await;
+    for (node_id, meta) in peers.iter() {
+        let Some(tools) = meta.get("tools").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for t in tools {
+            let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let is_voice_hidden = t.get("voice").and_then(|v| v.as_bool()) == Some(false);
+            let is_dev_tool = t.get("dev").and_then(|v| v.as_bool()) == Some(true);
+            if is_voice_hidden && !(dev_tools && is_dev_tool) {
+                continue;
+            }
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+            let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+            tool_owners.insert(name.to_string(), node_id.clone());
+            let raw_params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
+            let schema = normalize_tool_schema(raw_params);
+            decls.push(json!({
+                "name": name,
+                "description": desc,
+                "parameters": schema
+            }));
+        }
+    }
+    drop(peers);
+
+    for t in scm_tools {
+        if !seen.insert(t.name.clone()) {
+            continue;
+        }
+        let mut props = serde_json::Map::new();
+        for p in &t.params {
+            props.insert(
+                p.name.clone(),
+                json!({ "type": "STRING", "description": p.description }),
+            );
+        }
+        decls.push(json!({
+            "name": t.name,
+            "description": t.description,
+            "parameters": { "type": "OBJECT", "properties": props }
+        }));
+    }
+
+    (decls, tool_owners)
+}
+
+pub(super) async fn execute_live_tool(
+    state: &AppState,
+    scm_tools: &[ScmTool],
+    tool_owners: &HashMap<String, String>,
+    name: &str,
+    args: &Value,
+) -> Value {
+    if !state.brain.read().await.program.tool_allowed(name) {
+        return json!({
+            "ok": false,
+            "error": format!("tool '{name}' is disabled by active policy")
+        });
+    }
+    match name {
+        "scm_read" => {
+            let brain = state.brain.read().await;
+            json!({
+                "ok": true,
+                "rev": brain.rev,
+                "content": brain.effective_source
+            })
+        }
+        "scm_save" => {
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match save_mayphus_scm(&state.config.data_dir, content) {
+                Ok(path) => {
+                    let rev = reload_brain(state).await;
+                    sync_brain_to_peers(state, &rev).await;
+                    json!({ "ok": true, "path": path, "rev": rev })
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "scm_eval" => {
+            let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let ctx = scm_ctx(state, state.config.allow_eval_shell);
+            let prog = state.brain.read().await.program.clone();
+            match eval_scm_string_with_prog(&prog, code, &ctx).await {
+                Ok(val) => json!({ "ok": true, "result": val }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "peer_list" => {
+            let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
+            json!({ "ok": true, "self": state.config.node_id, "peers": peers })
+        }
+        "timer" => {
+            let op = args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let tz = crate::config::tz_offset_secs();
+            match op {
+                "set" => {
+                    let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
+                    let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    let at = args.get("at").and_then(|v| v.as_str());
+                    let in_seconds = args
+                        .get("inSeconds")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                    let in_minutes = args
+                        .get("inMinutes")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                    let now = now_unix_ms();
+                    match crate::timers::parse_timer_schedule(kind, at, in_seconds, in_minutes, now, tz) {
+                        Ok((fire_at_ms, duration_ms)) => match state.store.create_timer(
+                            kind,
+                            label,
+                            fire_at_ms,
+                            duration_ms,
+                            &state.config.node_id,
+                        ) {
+                            Ok(timer) => {
+                                let st_bg = state.clone();
+                                tokio::spawn(async move {
+                                    broadcast_and_sync(st_bg, SyncKind::Timers).await;
+                                });
+                                json!({
+                                    "ok": true,
+                                    "timer": timer,
+                                    "fireAtLocal": crate::timers::format_local_hhmm(fire_at_ms, tz),
+                                    "remaining": crate::timers::format_remaining(duration_ms),
+                                })
+                            }
+                            Err(e) => json!({ "ok": false, "error": e }),
+                        },
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                "list" => {
+                    let now = now_unix_ms();
+                    match state.store.list_timers(false) {
+                        Ok(list) => {
+                            let items: Vec<Value> = list
+                                .into_iter()
+                                .map(|t| {
+                                    json!({
+                                        "id": t.id,
+                                        "kind": t.kind,
+                                        "label": t.label,
+                                        "fireAtLocal": crate::timers::format_local_hhmm(t.fire_at_ms, tz),
+                                        "remaining": crate::timers::format_remaining(t.fire_at_ms - now),
+                                    })
+                                })
+                                .collect();
+                            json!({ "ok": true, "timers": items, "count": items.len() })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                "cancel" => {
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    match state.store.cancel_timers(query) {
+                        Ok(cancelled) => {
+                            if !cancelled.is_empty() {
+                                let st_bg = state.clone();
+                                tokio::spawn(async move {
+                                    broadcast_and_sync(st_bg, SyncKind::Timers).await;
+                                });
+                            }
+                            json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len() })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                "snooze" => {
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let minutes = args
+                        .get("minutes")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(5);
+                    match state.store.snooze_timer(query, minutes) {
+                        Ok(Some(timer)) => {
+                            let st_bg = state.clone();
+                            tokio::spawn(async move {
+                                broadcast_and_sync(st_bg, SyncKind::Timers).await;
+                            });
+                            json!({
+                                "ok": true,
+                                "timer": timer,
+                                "fireAtLocal": crate::timers::format_local_hhmm(timer.fire_at_ms, tz),
+                            })
+                        }
+                        Ok(None) => json!({ "ok": false, "error": "no matching timer to snooze" }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                other => json!({ "ok": false, "error": format!("unknown timer action: {other}") }),
+            }
+        }
+        "voice_mode" => {
+            let cur_mode = state
+                .store
+                .kv_get("voice:mode")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "default".into());
+            let cur_speed = state
+                .store
+                .kv_get("voice:speed")
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(state.config.playback_speed);
+
+            let mut next_mode = cur_mode;
+            let mut directive = "";
+            if let Some(raw_mode) = args.get("mode").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let Some((canonical, dir)) = voice_mode_directive(raw_mode) else {
+                    return json!({
+                        "ok": false,
+                        "error": format!("unknown voice mode '{raw_mode}' (use default, brief, storyteller, tutor, playful, calm)")
+                    });
+                };
+                next_mode = canonical.to_string();
+                directive = dir;
+                let _ = state.store.kv_set("voice:mode", &next_mode);
+            }
+            let next_speed = if let Some(sp) = resolve_voice_speed(args.get("speed"), cur_speed) {
+                let _ = state.store.kv_set("voice:speed", &format!("{sp:.2}"));
+                sp
+            } else {
+                cur_speed
+            };
+            json!({
+                "ok": true,
+                "mode": next_mode,
+                "playbackSpeed": (next_speed * 100.0).round() / 100.0,
+                "directive": directive,
+                "note": "Applied immediately; match this mode and tone starting with this reply."
+            })
+        }
+        "end_session" => {
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user_goodbye");
+            json!({ "ok": true, "closing": true, "reason": reason })
+        }
+        #[cfg(feature = "jobs")]
+        "job_enqueue" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("peer_tool").trim();
+            if title.is_empty() {
+                return json!({ "ok": false, "error": "title is required" });
+            }
+            let payload = match kind {
+                "peer_tool" => {
+                    let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if tool.is_empty() {
+                        return json!({ "ok": false, "error": "tool is required for peer_tool jobs" });
+                    }
+                    let node = args.get("node").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let tool_args = args
+                        .get("args")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or_else(|| json!({}));
+                    json!({
+                        "tool": tool,
+                        "node": if node.is_empty() { Value::Null } else { json!(node) },
+                        "args": tool_args,
+                        "announce": true
+                    })
+                }
+                "scm_eval" => {
+                    let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if code.is_empty() {
+                        return json!({ "ok": false, "error": "code is required for scm_eval jobs" });
+                    }
+                    json!({ "code": code })
+                }
+                other => return json!({ "ok": false, "error": format!("unsupported job kind: {other}") }),
+            };
+            match state.jobs.enqueue_job(title, kind, &payload.to_string(), 2) {
+                Ok(id) => json!({ "ok": true, "id": id, "status": "queued" }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        #[cfg(feature = "jobs")]
+        "job_list" => {
+            let jobs = state.jobs.list_jobs(15).unwrap_or_default();
+            let decisions = state.jobs.list_pending_decisions(15).unwrap_or_default();
+            json!({ "ok": true, "jobs": jobs, "pendingDecisions": decisions })
+        }
+        #[cfg(feature = "jobs")]
+        "decision_resolve" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let approved = args
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let answer = args.get("answer").and_then(|v| v.as_str()).unwrap_or("");
+            if id <= 0 {
+                return json!({ "ok": false, "error": "valid decision id is required" });
+            }
+            match state.jobs.resolve_decision(id, approved, answer) {
+                Ok(job_id) => json!({ "ok": true, "jobId": job_id, "approved": approved }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        _ => {
+            if state.has_local_tool(name) {
+                return state.invoke_tool(Some(&state.config.node_id), name, args, None).await;
+            }
+            if let Some(owner) = tool_owners.get(name) {
+                return call_peer_tool(state, owner, name, args).await;
+            }
+            if let Some(scm_tool) = scm_tools.iter().find(|t| t.name == name) {
+                let ctx = scm_ctx(state, state.config.allow_eval_shell);
+                let prog = state.brain.read().await.program.clone();
+                return match eval_scm_tool_with_prog(&prog, scm_tool, args, &ctx).await {
+                    Ok(res) => json!({ "ok": true, "result": res }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                };
+            }
+            json!({ "ok": false, "error": format!("Unknown tool: {name}") })
+        }
+    }
+}
+

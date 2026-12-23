@@ -498,6 +498,23 @@ pub fn normalize_mcp_input_schema(input_schema: Option<&Value>) -> Value {
     }
 }
 
+/// Normalize either a full JSON Schema (`{ type, properties, required }`) or a
+/// flat shorthand map (`{ param: { type: "string" } }`) into Gemini-compatible schema.
+pub fn normalize_tool_schema(raw: Value) -> Value {
+    let is_json_schema = raw
+        .get("properties")
+        .map(|p| p.is_object())
+        .unwrap_or(false);
+    if is_json_schema {
+        normalize_mcp_input_schema(Some(&raw))
+    } else {
+        normalize_mcp_input_schema(Some(&json!({
+            "type": "object",
+            "properties": raw
+        })))
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct McpManager {
     tools: Arc<HashMap<String, RegisteredMcpTool>>,

@@ -9,7 +9,9 @@ name = "mayphus"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["media", "eval-memory"]
+media = []
+eval-memory = []
 jobs = ["mayphus-core/jobs"]
 echo-dsp = ["dep:sonora", "dep:nnnoiseless"]
 

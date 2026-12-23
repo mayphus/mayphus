@@ -1,3 +1,4 @@
+use mayphus_core::config::set_mode_600;
 use mayphus_core::scm::DEFAULT_MAYPHUS_SCM;
 use serde_json::json;
 use std::fs;
@@ -45,15 +46,6 @@ fn generate_token() -> String {
     hex
 }
 
-fn set_mode_600(path: &PathBuf) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    let _ = path;
-}
-
 pub fn run_init_wizard() -> Result<(), String> {
     let data_dir = std::env::var("MAYPHUS_DATA_DIR")
         .map(PathBuf::from)
@@ -67,42 +59,22 @@ pub fn run_init_wizard() -> Result<(), String> {
     println!("Press Enter to accept defaults.\n");
 
     let node_id = prompt("Node name", "mayphus-node");
-    let role_raw = prompt("Role (standalone | home)", "standalone").to_lowercase();
-    let role = if role_raw == "home" {
-        "home"
-    } else {
-        "standalone"
-    };
     let listen = prompt("Listen address", "127.0.0.1:9123");
+    let peers = prompt("Peer hub URLs, comma-separated (optional)", "");
     let gemini_key = prompt("Gemini API key (optional)", "");
-    let (ha_url, ha_token, tv_url, leader) = if role == "home" {
-        (
-            String::new(),
-            String::new(),
-            prompt("Pi TV URL (optional)", ""),
-            "1",
-        )
-    } else {
-        (String::new(), String::new(), String::new(), "0")
-    };
+    let leader_raw = prompt("Automation leader (0 | 1)", "0");
+    let leader = if leader_raw == "1" { "1" } else { "0" };
 
     let admin_token = generate_token();
     let mut env_lines = vec![
         format!("MAYPHUS_NODE_ID={node_id}"),
         format!("MAYPHUS_LISTEN={listen}"),
-        format!("MAYPHUS_ROLE={role}"),
         format!("MAYPHUS_ADMIN_TOKEN={admin_token}"),
         format!("MAYPHUS_AUTOMATION_LEADER={leader}"),
         "MAYPHUS_VOICE_DEV_TOOLS=0".to_string(),
     ];
-    if !ha_url.is_empty() {
-        env_lines.push(format!("MAYPHUS_HA_URL={ha_url}"));
-    }
-    if !ha_token.is_empty() {
-        env_lines.push(format!("MAYPHUS_HA_TOKEN={ha_token}"));
-    }
-    if !tv_url.is_empty() {
-        env_lines.push(format!("MAYPHUS_TV_URL={tv_url}"));
+    if !peers.is_empty() {
+        env_lines.push(format!("MAYPHUS_PEERS={peers}"));
     }
     let env_path = data_dir.join("node.env");
     fs::write(&env_path, env_lines.join("\n") + "\n")

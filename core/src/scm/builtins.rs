@@ -4,28 +4,6 @@ use crate::gemini::{ask_gemini_text, TextLlmConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-async fn tv_post(
-    client: &reqwest::Client,
-    tv_url: &str,
-    auth_token: &str,
-    path: &str,
-    body: Value,
-) -> Result<Value, String> {
-    if tv_url.is_empty() {
-        return Err("MAYPHUS_TV_URL is not configured".into());
-    }
-    let mut req = client.post(format!("{tv_url}{path}")).json(&body);
-    let tok = auth_token.trim();
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let res = req.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("TV HTTP {}", res.status()));
-    }
-    Ok(json!({ "ok": true }))
-}
-
 pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) -> Result<Val, String> {
     match name {
         "list" => Ok(Val::List(args.to_vec())),
@@ -184,9 +162,9 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
                         if let Some(ref caller) = ctx.peer_caller {
                             let card = crate::a2ui::build_notice_surface(
                                 "notice",
-                                "MAYPHUS",
-                                "Mayphus",
+                                "",
                                 &text,
+                                "",
                                 "#4E8FD9",
                                 15,
                             );
@@ -201,33 +179,19 @@ pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) 
                     })));
                 }
             }
-            if !ctx.tv_url.trim().is_empty() {
-                let res = tv_post(
-                    &ctx.http,
-                    &ctx.tv_url,
-                    &ctx.admin_token,
-                    "/speak",
-                    json!({ "text": text, "urgency": urgency }),
-                )
-                .await?;
-                Ok(Val::from_json(&res))
-            } else if let Some(ref caller) = ctx.peer_caller {
+            if let Some(ref caller) = ctx.peer_caller {
                 let res = caller(None, "tv_speak".into(), json!({ "text": text })).await?;
                 Ok(Val::from_json(&res))
             } else {
-                Err("neither MAYPHUS_TV_URL nor a speaker peer is available".into())
+                Err("no speaker peer is available".into())
             }
         }
         "tv-calm" => {
-            if !ctx.tv_url.trim().is_empty() {
-                let res = tv_post(&ctx.http, &ctx.tv_url, &ctx.admin_token, "/audio/stop", json!({}))
-                    .await?;
-                Ok(Val::from_json(&res))
-            } else if let Some(ref caller) = ctx.peer_caller {
+            if let Some(ref caller) = ctx.peer_caller {
                 let res = caller(None, "tv_calm".into(), json!({})).await?;
                 Ok(Val::from_json(&res))
             } else {
-                Err("neither MAYPHUS_TV_URL nor a speaker/display peer is available".into())
+                Err("no speaker/display peer is available".into())
             }
         }
         "peer-call" => {

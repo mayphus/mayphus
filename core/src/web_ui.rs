@@ -1,6 +1,7 @@
-use crate::node::{constant_time_eq, extract_bearer, is_authorized, reload_brain, unauthorized_response, AppState};
+use crate::config::{merge_env_lines, set_mode_600};
+use crate::mesh::sync_brain_to_peers;
+use crate::node::{constant_time_eq, extract_bearer, is_authorized, reload_brain, spawn_display_forward, unauthorized_response, AppState};
 use crate::scm::{read_custom_scm_source, save_mayphus_scm, upsert_top_level_form};
-use crate::voice::{spawn_display_forward, sync_brain_to_peers};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -13,7 +14,7 @@ use axum::{
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{convert::Infallible, fs, path::Path, time::Duration};
+use std::{convert::Infallible, fs, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 pub async fn handle_index() -> Html<&'static str> {
@@ -148,7 +149,6 @@ pub async fn handle_config_get(State(state): State<AppState>, headers: HeaderMap
             "playbackSpeed": state.config.playback_speed,
             "volume": state.config.volume,
             "peers": state.config.peers,
-            "tvUrl": state.config.tv_url,
             "geminiKeyConfigured": !state.config.gemini_api_key.trim().is_empty(),
             "needsSetup": state.config.gemini_api_key.trim().is_empty(),
             "city": city,
@@ -169,38 +169,10 @@ pub struct ConfigSaveRequest {
     pub playback_speed: Option<f32>,
     pub volume: Option<u8>,
     pub peers: Option<Vec<String>>,
-    pub tv_url: Option<String>,
     pub city: Option<String>,
     pub language: Option<String>,
     pub quiet_start: Option<String>,
     pub quiet_end: Option<String>,
-}
-
-fn set_mode_600(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    let _ = path;
-}
-
-pub fn merge_env_lines(existing: &str, updates: &[(&str, String)]) -> String {
-    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
-    for (key, val) in updates {
-        let prefix = format!("{key}=");
-        let new_line = format!("{key}={val}");
-        if let Some(pos) = lines.iter().position(|l| l.starts_with(&prefix)) {
-            lines[pos] = new_line;
-        } else {
-            lines.push(new_line);
-        }
-    }
-    let mut out = lines.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out
 }
 
 fn scm_escape(s: &str) -> String {
@@ -292,7 +264,7 @@ pub async fn handle_config_save(
         env_updates.push(("MAYPHUS_NODE_ID", (*id).to_string()));
     }
     if let Some(ref v) = req.voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        env_updates.push(("MAYPHUS_VOICE", (*v).to_string()));
+        env_updates.push(("MAYPHUS_GEMINI_LIVE_VOICE", (*v).to_string()));
     }
     if let Some(spd) = req.playback_speed {
         env_updates.push(("MAYPHUS_VOICE_PLAYBACK_SPEED", format!("{:.2}", spd.clamp(0.5, 2.0))));
@@ -308,9 +280,6 @@ pub async fn handle_config_save(
             .collect::<Vec<_>>()
             .join(",");
         env_updates.push(("MAYPHUS_PEERS", joined));
-    }
-    if let Some(ref u) = req.tv_url {
-        env_updates.push(("MAYPHUS_TV_URL", u.trim().trim_end_matches('/').to_string()));
     }
 
     let mut env_changed = false;
@@ -492,18 +461,18 @@ mod tests {
             existing,
             &[
                 ("MAYPHUS_NODE_ID", "dot-niece".into()),
-                ("MAYPHUS_VOICE", "Aoede".into()),
+                ("MAYPHUS_GEMINI_LIVE_VOICE", "Aoede".into()),
             ],
         );
         assert!(merged.contains("MAYPHUS_NODE_ID=dot-niece\n"));
         assert!(merged.contains("MAYPHUS_ADMIN_TOKEN=secret\n"));
-        assert!(merged.contains("MAYPHUS_VOICE=Aoede\n"));
+        assert!(merged.contains("MAYPHUS_GEMINI_LIVE_VOICE=Aoede\n"));
         assert_eq!(merged.matches("MAYPHUS_NODE_ID=").count(), 1);
     }
 
     #[test]
     fn upserts_scm_facts_and_quiet_hours_without_clobbering_rules() {
-        let src = "(fact city \"OldCity\")\n(rule r1 (at sunrise) (do (ha-call \"light\" \"turn_on\" \"light.a\")))\n(quiet-hours \"23:00\" \"07:00\")\n";
+        let src = "(fact city \"OldCity\")\n(on \"bus:phone_call\" (peer-call \"tv_control\" (dict \"action\" \"pause\")))\n(quiet-hours \"23:00\" \"07:00\")\n";
         let updated = upsert_scm_config_forms(
             src,
             Some("Hangzhou"),
@@ -514,7 +483,7 @@ mod tests {
         assert!(updated.contains("(fact city \"Hangzhou\")"));
         assert!(updated.contains("(fact language \"zh\")"));
         assert!(updated.contains("(quiet-hours \"21:30\" \"07:30\")"));
-        assert!(updated.contains("(rule r1 (at sunrise)"));
+        assert!(updated.contains("(on \"bus:phone_call\""));
         assert_eq!(updated.matches("(quiet-hours ").count(), 1);
     }
 

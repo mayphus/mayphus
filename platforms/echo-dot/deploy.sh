@@ -92,28 +92,6 @@ elif [ -n "${HUB_HOST:-}" ] && ssh -o ConnectTimeout=2 "$HUB_HOST" 'test -f ~/.m
   echo "[echo-dot] synced ~/.mayphus/mayphus.scm from $HUB_HOST"
 fi
 
-# Sync Home Assistant / TV secrets without printing secret values.
-TMP_SECRETS="$(mktemp "${TMPDIR:-/tmp}/echo-dot-secrets.env.XXXXXX")"
-chmod 600 "$TMP_SECRETS"
-if [ -n "${MAYPHUS_HA_URL:-}" ] && [ -n "${MAYPHUS_HA_TOKEN:-}" ]; then
-  {
-    printf 'MAYPHUS_HA_URL=%s\n' "$MAYPHUS_HA_URL"
-    printf 'MAYPHUS_HA_TOKEN=%s\n' "$MAYPHUS_HA_TOKEN"
-    if [ -n "${MAYPHUS_TV_URL:-}" ]; then
-      printf 'MAYPHUS_TV_URL=%s\n' "$MAYPHUS_TV_URL"
-    fi
-  } > "$TMP_SECRETS"
-elif [ -f "$HOME/.mayphus/server.env" ]; then
-  grep -E '^(MAYPHUS_HA_URL|MAYPHUS_HA_TOKEN|MAYPHUS_TV_URL)=' "$HOME/.mayphus/server.env" > "$TMP_SECRETS" || true
-elif [ -n "${HUB_HOST:-}" ] && ssh -o ConnectTimeout=2 "$HUB_HOST" 'test -f ~/.mayphus/server.env' 2>/dev/null; then
-  ssh -o ConnectTimeout=2 "$HUB_HOST" "grep -E '^(MAYPHUS_HA_URL|MAYPHUS_HA_TOKEN|MAYPHUS_TV_URL)=' ~/.mayphus/server.env" > "$TMP_SECRETS" || true
-fi
-if [ -s "$TMP_SECRETS" ]; then
-  dot_adb push "$TMP_SECRETS" /data/local/mayphus/secrets.env >/dev/null
-  dot_adb shell "chmod 600 /data/local/mayphus/secrets.env"
-  echo "[echo-dot] synced HA/TV secrets to /data/local/mayphus/secrets.env"
-fi
-
 dot_adb shell "chmod 755 /data/local/mayphus/mayphus-node /data/local/mayphus/mayphus-echo-audio /data/local/mayphus/start-mayphus.sh && chmod 644 /data/local/mayphus/services.disable /data/local/mayphus/node.env /data/local/mayphus/alexa.tflite && ([ -f /data/local/mayphus/stop.tflite ] && chmod 644 /data/local/mayphus/stop.tflite || true)"
 
 if [ -n "${WIFI_SSID:-}" ] && [[ "${ECHO_DOT_SERIAL:-}" != *:* ]]; then

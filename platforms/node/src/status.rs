@@ -1,137 +1,12 @@
+use crate::cli::{
+    default_data_dir, env_or_fallback, extract_url_flags, format_age, load_node_env_fallbacks,
+    now_ms, parse_url_json_args, resolve_status_url, short_rev, CliClient,
+};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-pub(crate) fn default_data_dir() -> PathBuf {
-    std::env::var("MAYPHUS_DATA_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".mayphus")
-        })
-}
-
-fn parse_env_file(content: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for raw in content.lines() {
-        let mut line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("export ") {
-            line = rest.trim();
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let mut val = v.trim();
-        if val.len() >= 2
-            && ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-        {
-            val = &val[1..val.len() - 1];
-        }
-        map.insert(key.to_string(), val.to_string());
-    }
-    map
-}
-
-pub(crate) fn load_node_env_fallbacks(data_dir: &Path) -> HashMap<String, String> {
-    let path = data_dir.join("node.env");
-    std::fs::read_to_string(path)
-        .map(|s| parse_env_file(&s))
-        .unwrap_or_default()
-}
-
-pub(crate) fn env_or_fallback(key: &str, file_env: &HashMap<String, String>) -> Option<String> {
-    if let Ok(v) = std::env::var(key) {
-        let t = v.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
-    file_env
-        .get(key)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn parse_url_json_args(args: &[String], usage: &str) -> Result<(Option<String>, bool), String> {
-    let mut url: Option<String> = None;
-    let mut json_mode = false;
-    for arg in args {
-        if arg == "--json" {
-            json_mode = true;
-        } else if arg.starts_with('-') {
-            return Err(format!("unknown flag: {arg} (usage: {usage})"));
-        } else if url.is_none() {
-            url = Some(arg.clone());
-        } else {
-            return Err(format!("unexpected argument: {arg} (usage: {usage})"));
-        }
-    }
-    Ok((url, json_mode))
-}
+use std::time::Duration;
 
 fn parse_status_args(args: &[String]) -> Result<(Option<String>, bool), String> {
     parse_url_json_args(args, "mayphus status [--json] [URL]")
-}
-
-pub(crate) fn resolve_status_url(arg_url: Option<&str>, file_env: &HashMap<String, String>) -> String {
-    if let Some(u) = arg_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return u.trim_end_matches('/').to_string();
-    }
-    if let Some(u) = env_or_fallback("MAYPHUS_STATUS_URL", file_env) {
-        return u.trim_end_matches('/').to_string();
-    }
-    if let Some(peers) = env_or_fallback("MAYPHUS_PEERS", file_env) {
-        if let Some(first) = peers.split(',').map(str::trim).find(|s| !s.is_empty()) {
-            return first.trim_end_matches('/').to_string();
-        }
-    }
-    let listen =
-        env_or_fallback("MAYPHUS_LISTEN", file_env).unwrap_or_else(|| "127.0.0.1:9123".into());
-    let port = listen.rsplit(':').next().unwrap_or("9123").trim();
-    format!("http://127.0.0.1:{port}")
-}
-
-pub(crate) fn short_rev(rev: &str) -> &str {
-    if rev.len() > 8 {
-        &rev[..8]
-    } else {
-        rev
-    }
-}
-
-pub(crate) fn format_age(ts_ms: Option<i64>, now_ms: i64) -> String {
-    let Some(ts) = ts_ms else {
-        return "-".into();
-    };
-    let diff_s = (now_ms - ts).max(0) / 1000;
-    if diff_s < 5 {
-        "just now".into()
-    } else if diff_s < 60 {
-        format!("{diff_s}s ago")
-    } else if diff_s < 3600 {
-        format!("{}m ago", diff_s / 60)
-    } else {
-        format!("{}h ago", diff_s / 3600)
-    }
 }
 
 pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms: i64) -> String {
@@ -152,8 +27,8 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .get("memoriesCount")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let auto_rules = health
-        .get("autoRulesCount")
+    let reflexes = health
+        .get("reflexesCount")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     let gates = health
@@ -172,7 +47,7 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         "  brain: {}{profile_badge}   voice_active: {voice_active}\n",
         if hub_rev.is_empty() { "-" } else { short_rev(hub_rev) }
     ));
-    let mut counts = format!("  memories: {memories}   auto_rules: {auto_rules}   gates: {gates}");
+    let mut counts = format!("  memories: {memories}   reflexes: {reflexes}   gates: {gates}");
     if let Some(pending) = health.get("pendingDecisions").and_then(|v| v.as_u64()) {
         counts.push_str(&format!("   pending_decisions: {pending}"));
     }
@@ -318,30 +193,8 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
 
 pub async fn run_nodes_cli(args: &[String]) -> Result<(), String> {
     let (arg_url, json_mode) = parse_url_json_args(args, "mayphus nodes [--json] [URL]")?;
-    let data_dir = default_data_dir();
-    let file_env = load_node_env_fallbacks(&data_dir);
-    let base = resolve_status_url(arg_url.as_deref(), &file_env);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
-
-    let mut req = client.get(format!("{base}/api/nodes"));
-    if !tok.is_empty() {
-        req = req.bearer_auth(&tok);
-    }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| format!("GET {base}/api/nodes failed: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("GET {base}/api/nodes HTTP {}", res.status()));
-    }
-    let nodes: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("invalid /api/nodes JSON: {e}"))?;
+    let cli = CliClient::resolve(arg_url.as_deref(), 5)?;
+    let nodes = cli.get_json("/api/nodes").await?;
 
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&nodes).unwrap_or_default());
@@ -353,53 +206,19 @@ pub async fn run_nodes_cli(args: &[String]) -> Result<(), String> {
 
 pub async fn run_status_cli(args: &[String]) -> Result<(), String> {
     let (arg_url, json_mode) = parse_status_args(args)?;
-    let data_dir = default_data_dir();
-    let file_env = load_node_env_fallbacks(&data_dir);
-    let base = resolve_status_url(arg_url.as_deref(), &file_env);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
-
-    let mut health_req = client.get(format!("{base}/health"));
-    let mut nodes_req = client.get(format!("{base}/api/nodes"));
-    if !tok.is_empty() {
-        health_req = health_req.bearer_auth(&tok);
-        nodes_req = nodes_req.bearer_auth(&tok);
-    }
-
-    let health_res = health_req
-        .send()
-        .await
-        .map_err(|e| format!("GET {base}/health failed: {e}"))?;
-    if !health_res.status().is_success() {
-        return Err(format!("GET {base}/health HTTP {}", health_res.status()));
-    }
-    let health: Value = health_res
-        .json()
-        .await
-        .map_err(|e| format!("invalid /health JSON: {e}"))?;
-
-    let nodes_res = nodes_req
-        .send()
-        .await
-        .map_err(|e| format!("GET {base}/api/nodes failed: {e}"))?;
-    let nodes: Value = if nodes_res.status().is_success() {
-        nodes_res.json().await.unwrap_or_else(|_| Value::Null)
-    } else {
-        Value::Null
-    };
+    let cli = CliClient::resolve(arg_url.as_deref(), 5)?;
+    let health = cli.get_json("/health").await?;
+    let nodes = cli.get_json("/api/nodes").await.unwrap_or(Value::Null);
 
     if json_mode {
         let payload = json!({
-            "url": base,
+            "url": cli.base_url,
             "health": health,
             "nodes": nodes,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     } else {
-        print!("{}", format_fleet_status(&health, &nodes, &base, now_ms()));
+        print!("{}", format_fleet_status(&health, &nodes, &cli.base_url, now_ms()));
     }
     Ok(())
 }
@@ -561,40 +380,8 @@ Usage:
   mayphus decisions approve <id> [NOTE...] [--url URL]
   mayphus decisions reject <id> [REASON...] [--url URL]";
 
-fn extract_url_flags(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
-    let mut rest = Vec::new();
-    let mut url: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--url" {
-            let Some(next) = args.get(i + 1) else {
-                return Err(format!("missing value for --url\n{DECISIONS_USAGE}"));
-            };
-            if url.is_some() {
-                return Err(format!("duplicate --url flag\n{DECISIONS_USAGE}"));
-            }
-            url = Some(next.clone());
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--url=") {
-            if val.is_empty() {
-                return Err(format!("empty value for --url\n{DECISIONS_USAGE}"));
-            }
-            if url.is_some() {
-                return Err(format!("duplicate --url flag\n{DECISIONS_USAGE}"));
-            }
-            url = Some(val.to_string());
-            i += 1;
-        } else {
-            rest.push(arg.clone());
-            i += 1;
-        }
-    }
-    Ok((rest, url))
-}
-
 fn parse_decisions_args(args: &[String]) -> Result<DecisionsCmd, String> {
-    let (rest, mut url) = extract_url_flags(args)?;
+    let (rest, mut url) = extract_url_flags(args, DECISIONS_USAGE)?;
     let Some(first) = rest.first().map(String::as_str) else {
         return Ok(DecisionsCmd::List {
             url,
@@ -707,65 +494,32 @@ pub fn format_decisions_list(decisions: &[Value], now_ms: i64) -> String {
     out
 }
 
-async fn fetch_decisions(
-    client: &reqwest::Client,
-    base: &str,
-    tok: &str,
-) -> Result<Value, String> {
-    let mut req = client.get(format!("{base}/api/decisions"));
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| format!("GET {base}/api/decisions failed: {e}"))?;
-    if res.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(format!(
-            "GET {base}/api/decisions HTTP 404 (target node may not be built with --features jobs)"
-        ));
-    }
-    if !res.status().is_success() {
-        return Err(format!("GET {base}/api/decisions HTTP {}", res.status()));
-    }
-    res.json()
-        .await
-        .map_err(|e| format!("invalid /api/decisions JSON: {e}"))
+async fn fetch_decisions(cli: &CliClient) -> Result<Value, String> {
+    cli.get_json("/api/decisions").await.map_err(|e| {
+        if e.contains("HTTP 404") {
+            format!("{e} (target node may not be built with --features jobs)")
+        } else {
+            e
+        }
+    })
 }
 
 async fn post_decision(
-    client: &reqwest::Client,
-    base: &str,
-    tok: &str,
+    cli: &CliClient,
     id: i64,
     approved: bool,
     answer: &str,
 ) -> Result<Value, String> {
-    let mut req = client
-        .post(format!("{base}/api/decisions/{id}"))
-        .json(&json!({ "approved": approved, "answer": answer }));
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let res = req
-        .send()
+    let body = json!({ "approved": approved, "answer": answer });
+    cli.post_json(&format!("/api/decisions/{id}"), Some(&body))
         .await
-        .map_err(|e| format!("POST {base}/api/decisions/{id} failed: {e}"))?;
-    if res.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(format!(
-            "POST {base}/api/decisions/{id} HTTP 404 (target node may not be built with --features jobs)"
-        ));
-    }
-    if !res.status().is_success() {
-        let status = res.status();
-        let body = res.text().await.unwrap_or_default();
-        return Err(format!(
-            "POST {base}/api/decisions/{id} HTTP {status}: {body}"
-        ));
-    }
-    res.json()
-        .await
-        .map_err(|e| format!("invalid /api/decisions/{id} JSON: {e}"))
+        .map_err(|e| {
+            if e.contains("HTTP 404") {
+                format!("{e} (target node may not be built with --features jobs)")
+            } else {
+                e
+            }
+        })
 }
 
 pub async fn run_decisions_cli(args: &[String]) -> Result<(), String> {
@@ -777,18 +531,11 @@ pub async fn run_decisions_cli(args: &[String]) -> Result<(), String> {
         | DecisionsCmd::Review { url }
         | DecisionsCmd::Resolve { url, .. } => url.as_deref(),
     };
-    let data_dir = default_data_dir();
-    let file_env = load_node_env_fallbacks(&data_dir);
-    let base = resolve_status_url(arg_url, &file_env);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let tok = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
+    let cli = CliClient::resolve(arg_url, 10)?;
 
     match cmd {
         DecisionsCmd::List { json_mode, .. } => {
-            let body = fetch_decisions(&client, &base, &tok).await?;
+            let body = fetch_decisions(&cli).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             } else {
@@ -806,13 +553,13 @@ pub async fn run_decisions_cli(args: &[String]) -> Result<(), String> {
             answer,
             ..
         } => {
-            let body = post_decision(&client, &base, &tok, id, approved, &answer).await?;
+            let body = post_decision(&cli, id, approved, &answer).await?;
             let job_id = body.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
             let verb = if approved { "approved" } else { "rejected" };
             println!("Decision #{id} {verb} (job #{job_id}).");
         }
         DecisionsCmd::Review { .. } => {
-            let body = fetch_decisions(&client, &base, &tok).await?;
+            let body = fetch_decisions(&cli).await?;
             let list = body
                 .get("decisions")
                 .and_then(|v| v.as_array())
@@ -841,14 +588,12 @@ pub async fn run_decisions_cli(args: &[String]) -> Result<(), String> {
                 }
                 match line.trim().to_ascii_lowercase().as_str() {
                     "a" | "approve" | "y" | "yes" => {
-                        let res = post_decision(&client, &base, &tok, id, true, "approved via cli")
-                            .await?;
+                        let res = post_decision(&cli, id, true, "approved via cli").await?;
                         let job_id = res.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
                         println!("Decision #{id} approved (job #{job_id}).");
                     }
                     "r" | "reject" | "n" | "no" => {
-                        let res = post_decision(&client, &base, &tok, id, false, "rejected via cli")
-                            .await?;
+                        let res = post_decision(&cli, id, false, "rejected via cli").await?;
                         let job_id = res.get("jobId").and_then(|v| v.as_i64()).unwrap_or(0);
                         println!("Decision #{id} rejected (job #{job_id}).");
                     }
@@ -879,7 +624,7 @@ mod tests {
             "brainRev": "abcdef1234567890",
             "activeVoiceSessions": 1,
             "memoriesCount": 14,
-            "autoRulesCount": 3,
+            "reflexesCount": 8,
             "gatesCount": 2,
             "pendingDecisions": 1
         });
@@ -933,7 +678,7 @@ mod tests {
 
     #[test]
     fn parses_env_file_and_status_args() {
-        let env = parse_env_file(
+        let env = crate::cli::parse_env_file(
             "# comment\nexport MAYPHUS_ADMIN_TOKEN=\"mnd_secret\"\nMAYPHUS_LISTEN='0.0.0.0:9200'\n\nINVALID\n",
         );
         assert_eq!(env.get("MAYPHUS_ADMIN_TOKEN").map(String::as_str), Some("mnd_secret"));

@@ -39,9 +39,19 @@ pub async fn run_node_with_tools(
 
 pub async fn run_node_with_routes(
     config: NodeConfig,
+    local_tools: Vec<Value>,
+    tool_executor: Option<ToolExecutor>,
+    extra_routes: Option<axum::Router<AppState>>,
+) -> Result<(), String> {
+    run_node_with_display(config, local_tools, tool_executor, extra_routes, None).await
+}
+
+pub async fn run_node_with_display(
+    config: NodeConfig,
     mut local_tools: Vec<Value>,
     tool_executor: Option<ToolExecutor>,
     extra_routes: Option<axum::Router<AppState>>,
+    display: Option<node::DisplayHandle>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
     let brain = Arc::new(RwLock::new(CompiledBrain::load(&config.data_dir)));
@@ -93,7 +103,9 @@ pub async fn run_node_with_routes(
         let _ = js.recover_interrupted();
         js
     };
-    let (display_tx, _) = tokio::sync::broadcast::channel(32);
+    let display_tx = display
+        .unwrap_or_else(node::DisplayHandle::new)
+        .sender();
     let state = AppState {
         config: config.clone(),
         store,

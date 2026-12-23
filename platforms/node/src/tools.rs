@@ -1,4 +1,5 @@
 use crate::led::{set_led, write_led_ring_frame};
+#[cfg(feature = "media")]
 use crate::media::{
     list_media_library, mpv_control, mpv_status, play_media_target, play_next_media,
     stop_local_media,
@@ -6,7 +7,7 @@ use crate::media::{
 use mayphus_core::{
     audio::play_tts_locally_with_client,
     config::NodeConfig,
-    node::{stop_local_audio, ToolExecutor},
+    node::{stop_local_audio, DisplayHandle, ToolExecutor},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -165,12 +166,16 @@ pub fn display_tool_decls() -> Vec<Value> {
     ]
 }
 
-pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, Option<ToolExecutor>) {
+pub fn tools_for_features(
+    features: &[String],
+    cfg: NodeConfig,
+    display: DisplayHandle,
+) -> (Vec<Value>, Option<ToolExecutor>) {
     let has = |name: &str| features.iter().any(|f| f == name);
     let mut decls = Vec::new();
     let has_shell = has("shell");
     let has_speaker = has("speaker") || has("audio") || has("tv");
-    let has_media = has("media") || has("tv");
+    let has_media = cfg!(feature = "media") && (has("media") || has("tv"));
     let has_display = has("display") || has("tv");
     let has_led = has("led") || has("edge");
 
@@ -196,7 +201,7 @@ pub fn tools_for_features(features: &[String], cfg: NodeConfig) -> (Vec<Value>, 
 
     let shell_exec = if has_shell { Some(shell_tool_executor()) } else { None };
     let tv_exec = if has_speaker || has_media || has_display {
-        Some(tv_tool_executor(cfg))
+        Some(tv_tool_executor(cfg, display))
     } else {
         None
     };
@@ -235,18 +240,14 @@ pub fn tv_tool_decls() -> Vec<Value> {
     decls
 }
 
-pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor {
     let tts_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     Arc::new(move |name, args| {
         let cfg = cfg.clone();
-        let http = http.clone();
+        let display = display.clone();
         let tts_http = tts_http.clone();
         Box::pin(async move {
             match name.as_str() {
@@ -257,16 +258,18 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                 }
                 "tv_calm" => {
                     stop_local_audio().await;
-                    let _ = post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await;
+                    display.clear_card();
                     Ok(json!({ "calmed": true }))
                 }
+                #[cfg(feature = "media")]
                 "tv_play" => {
                     stop_local_audio().await;
-                    let _ = post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await;
+                    display.clear_card();
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
                     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     play_media_target(url, query).await
                 }
+                #[cfg(feature = "media")]
                 "tv_control" => {
                     let action = args
                         .get("action")
@@ -277,7 +280,7 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                         "library" => Ok(list_media_library()),
                         "next" => {
                             stop_local_audio().await;
-                            let _ = post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await;
+                            display.clear_card();
                             play_next_media().await
                         }
                         "stop" => {
@@ -291,40 +294,25 @@ pub fn tv_tool_executor(cfg: NodeConfig) -> ToolExecutor {
                     }
                 }
                 "tv_show_card" => {
-                    post_local_display(&http, &cfg, "/api/display/card?local=1", &args).await?;
+                    let valid = args
+                        .get("a2ui")
+                        .and_then(|v| v.get("components"))
+                        .and_then(|v| v.as_array())
+                        .is_some();
+                    if !valid {
+                        return Err("a2ui surface with components array required".into());
+                    }
+                    display.show_card(args);
                     Ok(json!({ "shown": true }))
                 }
                 "tv_clear_card" => {
-                    post_local_display(&http, &cfg, "/api/display/clear?local=1", &json!({})).await?;
+                    display.clear_card();
                     Ok(json!({ "cleared": true }))
                 }
                 other => Err(format!("Unknown TV tool: {other}")),
             }
         })
     })
-}
-
-async fn post_local_display(
-    http: &reqwest::Client,
-    cfg: &NodeConfig,
-    path: &str,
-    body: &Value,
-) -> Result<(), String> {
-    let port = cfg.listen_addr.rsplit(':').next().unwrap_or("9123");
-    let url = format!("http://127.0.0.1:{port}{path}");
-    let mut req = http.post(&url).json(body);
-    let token = cfg.admin_token.trim();
-    if !token.is_empty() {
-        req = req.bearer_auth(token);
-    }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| format!("local display post {url}: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("local display request failed ({}): {url}", res.status()));
-    }
-    Ok(())
 }
 
 fn expand_tilde(path: &str) -> String {
@@ -409,7 +397,7 @@ mod tests {
 
     #[test]
     fn shell_feature_registers_cross_platform_tools() {
-        let (decls, exec) = tools_for_features(&["shell".into()], test_config());
+        let (decls, exec) = tools_for_features(&["shell".into()], test_config(), DisplayHandle::new());
         let names: Vec<&str> = decls
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -420,14 +408,14 @@ mod tests {
 
     #[test]
     fn default_features_register_no_shell_tools() {
-        let (decls, exec) = tools_for_features(&["voice".into(), "mesh".into()], test_config());
+        let (decls, exec) = tools_for_features(&["voice".into(), "mesh".into()], test_config(), DisplayHandle::new());
         assert!(decls.is_empty());
         assert!(exec.is_none());
     }
 
     #[tokio::test]
     async fn shell_tools_roundtrip() {
-        let (_, exec) = tools_for_features(&["shell".into()], test_config());
+        let (_, exec) = tools_for_features(&["shell".into()], test_config(), DisplayHandle::new());
         let exec = exec.expect("shell executor must exist");
         let path = std::env::temp_dir().join(format!(
             "mayphus-shell-test-{}-{}.txt",

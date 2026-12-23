@@ -1,5 +1,5 @@
 use crate::config::{civil_date_time, tz_offset_secs};
-use crate::gemini::{call_text_llm, extract_scm_evolution, TextLlmConfig};
+use crate::gemini::{call_text_llm, extract_scm_evolution};
 use crate::node::{now_unix_ms, reload_brain, AppState};
 use crate::scm::{
     check_output_gate, default_scm_source, match_reflex, merge_scm_evolution, parse_program,
@@ -7,7 +7,7 @@ use crate::scm::{
     IMMUTABLE_AUTO_APPLY_ALLOWLIST,
 };
 use crate::store::{EpisodeRecord, EvolutionRecord, NewEvolutionRecord};
-use crate::voice::sync_brain_to_peers;
+use crate::mesh::{broadcast_and_sync, sync_brain_to_peers, SyncKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -90,7 +90,7 @@ pub fn evaluate_scm_candidate(
     recent_episodes: &[EpisodeRecord],
 ) -> EvalReport {
     let mut failures = Vec::new();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     let defaults = default_scm_source();
     let base_full = format!("{defaults}\n\n{current_custom}");
@@ -171,14 +171,6 @@ pub fn evaluate_scm_candidate(
         failures.push("safety invariant failed: urgent speaker output must be allowed at night when not on call".into());
     }
     let safety_ok = gate_passed == gate_total;
-
-    if cand_prog.auto_rules.len() < base_prog.auto_rules.len() {
-        warnings.push(format!(
-            "auto_rules count dropped from {} to {}",
-            base_prog.auto_rules.len(),
-            cand_prog.auto_rules.len()
-        ));
-    }
 
     // Pareto Reflex Replay Checks (built-in invariants + real episodes).
     let mut reflex_passed = 0usize;
@@ -471,13 +463,7 @@ pub async fn run_reflection_cycle(state: &AppState, force: bool) -> Result<Value
         return Ok(json!({ "ok": true, "status": "no_friction", "episodes": recent_eps.len() }));
     }
 
-    let llm = TextLlmConfig {
-        deepinfra_api_key: &state.config.deepinfra_api_key,
-        deepinfra_base_url: &state.config.deepinfra_base_url,
-        deepinfra_model: &state.config.deepinfra_model,
-        gemini_api_key: &state.config.gemini_api_key,
-        gemini_model: &state.config.gemini_memory_model,
-    };
+    let llm = state.config.text_llm_config();
     if !llm.is_configured() {
         return Err("no LLM API key configured for reflection".into());
     }
@@ -589,26 +575,8 @@ pub fn spawn_rsi_scheduler(state: AppState) {
             {
                 let records = state.store.list_memory_records(0, 200).unwrap_or_default();
                 if records.len() >= 8 {
-                    let known_context: Vec<String> = {
-                        let brain = state.brain.read().await;
-                        let mut ctx: Vec<String> = brain
-                            .program
-                            .facts
-                            .iter()
-                            .map(|(k, v)| format!("fact {k} = {v}"))
-                            .collect();
-                        for r in &brain.program.auto_rules {
-                            ctx.push(format!("automation rule {} ({:?})", r.id, r.trigger));
-                        }
-                        ctx
-                    };
-                    let llm = TextLlmConfig {
-                        deepinfra_api_key: &state.config.deepinfra_api_key,
-                        deepinfra_base_url: &state.config.deepinfra_base_url,
-                        deepinfra_model: &state.config.deepinfra_model,
-                        gemini_api_key: &state.config.gemini_api_key,
-                        gemini_model: &state.config.gemini_memory_model,
-                    };
+                    let known_context = state.brain.read().await.program.known_context();
+                    let llm = state.config.text_llm_config();
                     if llm.is_configured() {
                         match crate::gemini::propose_memory_consolidation(
                             &state.http,
@@ -627,7 +595,7 @@ pub fn spawn_rsi_scheduler(state: AppState) {
                                         info!("overnight memory consolidation applied: {report}");
                                         let st_sync = state.clone();
                                         tokio::spawn(async move {
-                                            crate::mesh::broadcast_and_sync_memories(st_sync).await;
+                                            broadcast_and_sync(st_sync, SyncKind::Memories).await;
                                         });
                                     }
                                 }
@@ -698,7 +666,7 @@ mod tests {
         // Rule / tool updates -> passed + RequireDecision.
         let r_rule = evaluate_scm_candidate(
             "",
-            r#"(rule lamp-night (at "22:00") (do (ha-call "light" "turn_off" "light.desk")))"#,
+            r#"(rule lamp-night (at "22:00") (do (peer-call "tv_control" (dict "action" "pause"))))"#,
             std::slice::from_ref(&ep),
         );
         assert!(r_rule.passed);

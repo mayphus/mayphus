@@ -70,25 +70,6 @@ fn comp_badge(id: &str, text: &str, color: &str) -> Value {
     })
 }
 
-fn comp_card(id: &str, child: &str, accent: &str) -> Value {
-    json!({
-        "id": id,
-        "component": {
-            "Card": {
-                "child": child,
-                "accent": accent
-            }
-        }
-    })
-}
-
-fn comp_divider(id: &str) -> Value {
-    json!({
-        "id": id,
-        "component": { "Divider": {} }
-    })
-}
-
 fn comp_button(id: &str, label: &str, variant: &str, action_name: &str, context: Value) -> Value {
     json!({
         "id": id,
@@ -172,18 +153,13 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
 
     let accent = weather_accent_color(cond, temp);
     let mut components = vec![
-        comp_column("root", vec!["card"], "md"),
-        comp_card("card", "inner", accent),
-        comp_text("loc", location, "caption", Some("#9CA3AF")),
         comp_text("temp", &big_temp, "hero", Some("#FFFFFF")),
         comp_text("sub", &subtitle, "h2", Some("#D1D5DB")),
     ];
 
-    let mut inner_children = vec!["loc", "temp", "sub"];
+    let mut root_children = vec!["temp", "sub"];
     let mut metric_ids = Vec::new();
     if !metrics.is_empty() {
-        components.push(comp_divider("div"));
-        inner_children.push("div");
         for (i, m) in metrics.iter().enumerate() {
             let id = format!("m{i}");
             components.push(comp_badge(&id, m, accent));
@@ -191,9 +167,9 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
         }
         let metric_refs: Vec<&str> = metric_ids.iter().map(String::as_str).collect();
         components.push(comp_row("metrics", metric_refs, "sm", true));
-        inner_children.push("metrics");
+        root_children.push("metrics");
     }
-    components.push(comp_column("inner", inner_children, "md"));
+    components.push(comp_column("root", root_children, "md"));
 
     Some(json!({
         "type": "show_card",
@@ -219,10 +195,10 @@ pub fn build_timer_surface(
     };
     let hhmm = format_local_hhmm(rec.fire_at_ms, tz_offset_secs);
     let headline = if fired {
-        match rec.kind.as_str() {
-            "alarm" => "ALARM".to_string(),
-            "reminder" => "REMIND".to_string(),
-            _ => "DONE".to_string(),
+        if rec.kind == "alarm" || rec.kind == "reminder" {
+            hhmm.clone()
+        } else {
+            "00:00".to_string()
         }
     } else if rec.kind == "alarm" || rec.kind == "reminder" {
         hhmm.clone()
@@ -235,24 +211,30 @@ pub fn build_timer_surface(
         _ => "Timer",
     };
     let meta = if fired {
-        format!("{kind_label}  ·  {hhmm}")
+        match rec.kind.as_str() {
+            "alarm" => "Alarm".to_string(),
+            "reminder" => "Reminder".to_string(),
+            _ => "Timer finished".to_string(),
+        }
+    } else if rec.kind == "timer" {
+        format!("Ends {hhmm}")
     } else {
         format!(
-            "{kind_label}  ·  At {hhmm}  ·  {} left",
+            "{kind_label}  ·  in {}",
             format_remaining(rec.fire_at_ms - now_ms)
         )
     };
 
-    let mut components = vec![
-        comp_column("root", vec!["card"], "md"),
-        comp_card("card", "inner", accent),
-        comp_column("inner", vec!["kind_badge", "headline", "label", "meta", "div", "actions"], "md"),
-        comp_badge("kind_badge", &kind_label.to_uppercase(), accent),
-        comp_text("headline", &headline, "hero", Some("#FFFFFF")),
-        comp_text("label", &rec.label, "h1", Some("#E5E7EB")),
-        comp_text("meta", &meta, "caption", Some("#9CA3AF")),
-        comp_divider("div"),
-    ];
+    let headline_color = if fired { accent } else { "#FFFFFF" };
+    let mut components = vec![comp_text("headline", &headline, "hero", Some(headline_color))];
+    let mut root_children = vec!["headline"];
+
+    if !rec.label.trim().is_empty() {
+        components.push(comp_text("label", &rec.label, "h1", Some("#E5E7EB")));
+        root_children.push("label");
+    }
+    components.push(comp_text("meta", &meta, "caption", Some("#9CA3AF")));
+    root_children.push("meta");
 
     if fired {
         components.push(comp_button(
@@ -278,21 +260,18 @@ pub fn build_timer_surface(
             "timer",
             json!({ "action": "cancel", "query": rec.id }),
         ));
-        components.push(comp_button(
-            "btn_dismiss",
-            "Dismiss",
-            "secondary",
-            "dismiss",
-            json!({}),
-        ));
-        components.push(comp_row("actions", vec!["btn_cancel", "btn_dismiss"], "md", true));
+        components.push(comp_row("actions", vec!["btn_cancel"], "md", true));
     }
+    root_children.push("actions");
+    components.push(comp_column("root", root_children, "md"));
 
     json!({
         "type": "show_card",
         "kind": "timer",
         "timerId": rec.id,
         "fired": fired,
+        "fireAtMs": rec.fire_at_ms,
+        "countdown": !fired && rec.kind == "timer",
         "sticky": false,
         "ttlSecs": if fired { 45 } else { 25 },
         "a2ui": a2ui_surface(accent, "root", components)
@@ -329,26 +308,19 @@ pub fn build_search_surface(
     }
 
     let accent = "#3B82F6";
-    let mut components = vec![
-        comp_column("root", vec!["card"], "md"),
-        comp_card("card", "inner", accent),
-    ];
-    let mut inner_children = Vec::new();
-    components.push(comp_badge("badge", "SEARCH", accent));
-    inner_children.push("badge");
+    let mut components = Vec::new();
+    let mut root_children = Vec::new();
 
     if !q.is_empty() {
-        components.push(comp_text("query", q, "h2", Some("#93C5FD")));
-        inner_children.push("query");
+        components.push(comp_text("query", q, "caption", Some("#9CA3AF")));
+        root_children.push("query");
     }
     if !a.is_empty() {
-        components.push(comp_text("answer", a, "body", Some("#F9FAFB")));
-        inner_children.push("answer");
+        components.push(comp_text("answer", a, "body", Some("#F5F5F7")));
+        root_children.push("answer");
     }
     let mut chip_ids = Vec::new();
     if !source_labels.is_empty() {
-        components.push(comp_divider("div"));
-        inner_children.push("div");
         for (i, label) in source_labels.iter().enumerate() {
             let id = format!("src{i}");
             components.push(comp_badge(&id, label, "#6B7280"));
@@ -356,9 +328,9 @@ pub fn build_search_surface(
         }
         let chip_refs: Vec<&str> = chip_ids.iter().map(String::as_str).collect();
         components.push(comp_row("sources", chip_refs, "sm", true));
-        inner_children.push("sources");
+        root_children.push("sources");
     }
-    components.push(comp_column("inner", inner_children, "md"));
+    components.push(comp_column("root", root_children, "md"));
 
     Some(json!({
         "type": "show_card",
@@ -405,28 +377,21 @@ pub fn build_search_surface_from_grounding(
 
 pub fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) -> Value {
     let accent = "#34D399";
-    let mut components = vec![
-        comp_column("root", vec!["card"], "md"),
-        comp_card("card", "inner", accent),
-        comp_badge("badge", if active { "NAVIGATING" } else { "ROUTE" }, accent),
-        comp_text("title", title, "hero", Some("#FFFFFF")),
-    ];
-    let mut inner_children = vec!["badge", "title"];
+    let mut components = vec![comp_text("title", title, "hero", Some("#FFFFFF"))];
+    let mut root_children = vec!["title"];
     if !body.trim().is_empty() {
         components.push(comp_text("body", body, "h2", Some("#D1D5DB")));
-        inner_children.push("body");
+        root_children.push("body");
     }
     let mut item_ids = Vec::new();
     if !items.is_empty() {
-        components.push(comp_divider("div"));
-        inner_children.push("div");
         for (i, line) in items.iter().take(6).enumerate() {
             let id = format!("it{i}");
             components.push(comp_text(&id, line, "body", Some("#9CA3AF")));
             item_ids.push(id);
         }
         for id in &item_ids {
-            inner_children.push(id.as_str());
+            root_children.push(id.as_str());
         }
     }
     if active {
@@ -438,9 +403,9 @@ pub fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool
             json!({}),
         ));
         components.push(comp_row("actions", vec!["btn_stop"], "md", false));
-        inner_children.push("actions");
+        root_children.push("actions");
     }
-    components.push(comp_column("inner", inner_children, "md"));
+    components.push(comp_column("root", root_children, "md"));
 
     json!({
         "type": "show_card",
@@ -459,18 +424,30 @@ pub fn build_notice_surface(
     accent: &str,
     ttl_secs: u64,
 ) -> Value {
-    let mut components = vec![
-        comp_column("root", vec!["card"], "md"),
-        comp_card("card", "inner", accent),
-        comp_badge("badge", badge, accent),
-        comp_text("title", title, "h1", Some("#FFFFFF")),
-    ];
-    let mut inner_children = vec!["badge", "title"];
-    if !body.trim().is_empty() {
-        components.push(comp_text("body", body, "body", Some("#D1D5DB")));
-        inner_children.push("body");
+    let b = badge.trim();
+    let t = title.trim();
+    let bd = body.trim();
+    let mut components = Vec::new();
+    let mut root_children = Vec::new();
+
+    if !b.is_empty() && !b.eq_ignore_ascii_case(t) {
+        components.push(comp_text("eyebrow", b, "caption", Some("#9CA3AF")));
+        root_children.push("eyebrow");
     }
-    components.push(comp_column("inner", inner_children, "md"));
+    if !t.is_empty() {
+        let hint = if bd.is_empty() && t.chars().count() > 90 {
+            "h2"
+        } else {
+            "h1"
+        };
+        components.push(comp_text("title", t, hint, Some("#FFFFFF")));
+        root_children.push("title");
+    }
+    if !bd.is_empty() {
+        components.push(comp_text("body", bd, "body", Some("#D1D5DB")));
+        root_children.push("body");
+    }
+    components.push(comp_column("root", root_children, "sm"));
 
     json!({
         "type": "show_card",
@@ -504,7 +481,7 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
                         Ok(Some(timer)) => {
                             let st_bg = state.clone();
                             tokio::spawn(async move {
-                                crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                                crate::mesh::broadcast_and_sync(st_bg, crate::mesh::SyncKind::Timers).await;
                             });
                             let card =
                                 build_timer_surface(&timer, now_unix_ms(), tz_offset_secs(), false);
@@ -519,7 +496,7 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
                         if !cancelled.is_empty() {
                             let st_bg = state.clone();
                             tokio::spawn(async move {
-                                crate::mesh::broadcast_and_sync_timers(st_bg).await;
+                                crate::mesh::broadcast_and_sync(st_bg, crate::mesh::SyncKind::Timers).await;
                             });
                         }
                         json!({ "ok": true, "cancelled": cancelled, "count": cancelled.len(), "clearCard": true })
@@ -554,29 +531,14 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             }
         }
         other => {
-            // Dispatch actions matching registered local platform/MCP tools (e.g. Android `copilot_stop`).
-            let has_local = state
-                .local_tools
-                .iter()
-                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(other));
-            if has_local {
-                if !state.brain.read().await.program.tool_allowed(other) {
-                    return json!({ "ok": false, "error": format!("tool '{other}' is disabled by active policy") });
+            if state.has_local_tool(other) {
+                let mut res = state.invoke_tool(Some(&state.config.node_id), other, context, None).await;
+                if res.get("ok").and_then(|v| v.as_bool()) == Some(true) && other == "copilot_stop" {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.entry("clearCard").or_insert_with(|| json!(true));
+                    }
                 }
-                if let Some(ref exec) = state.tool_executor {
-                    return match exec(other.to_string(), context.clone()).await {
-                        Ok(mut res) => {
-                            if let Some(obj) = res.as_object_mut() {
-                                obj.entry("ok").or_insert_with(|| json!(true));
-                                if other == "copilot_stop" {
-                                    obj.entry("clearCard").or_insert_with(|| json!(true));
-                                }
-                            }
-                            res
-                        }
-                        Err(e) => json!({ "ok": false, "error": e }),
-                    };
-                }
+                return res;
             }
             json!({ "ok": false, "error": format!("unsupported a2ui action: {other}") })
         }
@@ -610,6 +572,9 @@ mod tests {
         assert!(card.get("items").is_none());
         assert!(card.get("svg").is_none());
         let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
+        assert!(!comps.iter().any(|c| c["component"].get("Divider").is_some()));
+        assert!(!comps.iter().any(|c| c["id"] == "loc"));
         assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "18°"));
         assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"]["Text"]["text"].as_str().unwrap().contains("Hangzhou & West Lake")));
         assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "Rain 70%"));
@@ -631,9 +596,13 @@ mod tests {
         let fired = build_timer_surface(&rec, 1_700_000_600_000, 28_800, true);
         assert_eq!(fired["timerId"], "t-1");
         assert_eq!(fired["fired"], true);
+        assert_eq!(fired["fireAtMs"], 1_700_000_600_000_i64);
+        assert_eq!(fired["countdown"], false);
         assert!(fired.get("title").is_none());
         assert!(fired.get("svg").is_none());
         let comps = fired["a2ui"]["components"].as_array().unwrap();
+        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
+        assert!(!comps.iter().any(|c| c["component"].get("Badge").is_some()));
         assert!(comps
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "timer"
@@ -648,6 +617,17 @@ mod tests {
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "timer"
                 && c["component"]["Button"]["action"]["context"]["action"] == "cancel"));
+        assert!(!active_comps
+            .iter()
+            .any(|c| c["component"]["Button"]["action"]["name"] == "dismiss"));
+
+        let countdown_rec = TimerRecord {
+            kind: "timer".into(),
+            ..rec
+        };
+        let countdown = build_timer_surface(&countdown_rec, 1_700_000_000_000, 28_800, false);
+        assert_eq!(countdown["countdown"], true);
+        assert_eq!(countdown["fireAtMs"], 1_700_000_600_000_i64);
     }
 
     #[test]
@@ -667,6 +647,8 @@ mod tests {
         assert!(card.get("title").is_none());
         assert!(card.get("items").is_none());
         let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
+        assert!(!comps.iter().any(|c| c["id"] == "badge"));
         assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "rust 2026 release"));
         assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "rust-lang.org"));
         assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "lwn.net"));
@@ -679,6 +661,19 @@ mod tests {
         assert_eq!(card["ttlSecs"], 12);
         assert!(card.get("title").is_none());
         assert_eq!(card["a2ui"]["styles"]["primaryColor"], "#30D158");
+        let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
+        assert!(!comps.iter().any(|c| c["component"].get("Badge").is_some()));
+        assert!(comps.iter().any(|c| c["id"] == "eyebrow" && c["component"]["Text"]["text"] == "JOB COMPLETE"));
+
+        let dup = build_notice_surface("notice", "Mayphus", "mayphus", "hi", "#4E8FD9", 10);
+        let dup_comps = dup["a2ui"]["components"].as_array().unwrap();
+        assert!(!dup_comps.iter().any(|c| c["id"] == "eyebrow"));
+
+        let empty = build_notice_surface("notice", "", "Hello", "", "#4E8FD9", 10);
+        let empty_comps = empty["a2ui"]["components"].as_array().unwrap();
+        assert!(!empty_comps.iter().any(|c| c["id"] == "eyebrow"));
+        assert!(empty_comps.iter().any(|c| c["id"] == "title" && c["component"]["Text"]["text"] == "Hello"));
     }
 
     #[test]
@@ -690,9 +685,10 @@ mod tests {
             true,
         );
         assert_eq!(active["sticky"], true);
-        assert!(active["a2ui"]["components"]
-            .as_array()
-            .unwrap()
+        let active_comps = active["a2ui"]["components"].as_array().unwrap();
+        assert!(!active_comps.iter().any(|c| c["component"].get("Card").is_some()));
+        assert!(!active_comps.iter().any(|c| c["component"].get("Badge").is_some()));
+        assert!(active_comps
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
 
