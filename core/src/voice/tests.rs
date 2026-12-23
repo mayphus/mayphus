@@ -76,38 +76,38 @@ fn bounded_pcm_buffer_drops_oldest_and_caps_size() {
 
 #[test]
 fn suppresses_media_duck_restore_on_user_playback_actions() {
-    assert!(should_suppress_tv_duck_restore_tool("tv_play", &json!({})));
-    assert!(should_suppress_tv_duck_restore_tool("tv_calm", &json!({})));
+    assert!(should_suppress_media_duck_restore_tool("media_play", &json!({})));
+    assert!(should_suppress_media_duck_restore_tool("speaker_calm", &json!({})));
     for act in ["stop", "pause", "play_pause", "next", "resume"] {
         assert!(
-            should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": act })),
-            "expected tv_control {act} to suppress TV duck restore"
+            should_suppress_media_duck_restore_tool("media_control", &json!({ "action": act })),
+            "expected media_control {act} to suppress TV duck restore"
         );
     }
-    assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "status" })));
-    assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "volume_up" })));
-    assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
+    assert!(!should_suppress_media_duck_restore_tool("media_control", &json!({ "action": "status" })));
+    assert!(!should_suppress_media_duck_restore_tool("media_control", &json!({ "action": "volume_up" })));
+    assert!(!should_suppress_media_duck_restore_tool("weather", &json!({})));
 
-    assert!(should_suppress_tv_duck_restore_delegate_result(&json!({
-        "steps": [{ "tool": "tv_control", "ok": true }]
+    assert!(should_suppress_media_duck_restore_delegate_result(&json!({
+        "steps": [{ "tool": "media_control", "ok": true }]
     })));
-    assert!(should_suppress_tv_duck_restore_delegate_result(&json!({
+    assert!(should_suppress_media_duck_restore_delegate_result(&json!({
         "steps": [{ "tool": "mcp_homeassistant_media_player_turn_off", "ok": true }]
     })));
-    assert!(!should_suppress_tv_duck_restore_delegate_result(&json!({
+    assert!(!should_suppress_media_duck_restore_delegate_result(&json!({
         "steps": [{ "tool": "mcp_homeassistant_intent__hassturnon", "ok": true }]
     })));
 
-    assert!(should_restore_ducked_tv_from_status(&json!({
+    assert!(should_restore_ducked_media_from_status(&json!({
         "output": { "active": true, "playing": false }
     })));
-    assert!(!should_restore_ducked_tv_from_status(&json!({
+    assert!(!should_restore_ducked_media_from_status(&json!({
         "output": { "active": true, "playing": true }
     })));
-    assert!(!should_restore_ducked_tv_from_status(&json!({
+    assert!(!should_restore_ducked_media_from_status(&json!({
         "output": { "active": false }
     })));
-    assert!(!should_restore_ducked_tv_from_status(&json!({
+    assert!(!should_restore_ducked_media_from_status(&json!({
         "result": { "active": false, "playing": false }
     })));
 }
@@ -189,10 +189,10 @@ async fn default_voice_toolset_stays_lean() {
         display_tx: tokio::sync::broadcast::channel(16).0,
     };
     let mut pi_tools = vec![
-        json!({ "name": "tv_play", "description": "Play", "parameters": {} }),
-        json!({ "name": "tv_control", "description": "Control", "parameters": {} }),
-        json!({ "name": "tv_show_card", "description": "Card", "voice": false, "parameters": {} }),
-        json!({ "name": "tv_speak", "description": "Speak", "voice": false, "parameters": {} }),
+        json!({ "name": "media_play", "description": "Play", "parameters": {} }),
+        json!({ "name": "media_control", "description": "Control", "parameters": {} }),
+        json!({ "name": "display_show_card", "description": "Card", "voice": false, "parameters": {} }),
+        json!({ "name": "speaker_speak", "description": "Speak", "voice": false, "parameters": {} }),
     ];
     for i in 0..10 {
         pi_tools.push(json!({
@@ -202,7 +202,7 @@ async fn default_voice_toolset_stays_lean() {
         }));
     }
     state.peers.write().await.insert(
-        "pi-tv".into(),
+        "pi4".into(),
         json!({ "tools": pi_tools }),
     );
     state.peers.write().await.insert(
@@ -225,8 +225,8 @@ async fn default_voice_toolset_stays_lean() {
         names.len()
     );
     assert!(names.contains(&"timer"));
-    assert!(names.contains(&"tv_play"));
-    assert!(names.contains(&"tv_control"));
+    assert!(names.contains(&"media_play"));
+    assert!(names.contains(&"media_control"));
     assert!(names.contains(&"delegate"));
     assert!(
         !names.iter().any(|n| n.starts_with("mcp_")),
@@ -234,9 +234,9 @@ async fn default_voice_toolset_stays_lean() {
     );
     assert_eq!(
         tool_owners.get("mcp_homeassistant_peer_0").map(String::as_str),
-        Some("pi-tv")
+        Some("pi4")
     );
-    for hidden in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule", "tv_show_card", "tv_speak", "shell_exec"] {
+    for hidden in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule", "display_show_card", "speaker_speak", "shell_exec"] {
         assert!(
             !names.contains(&hidden),
             "hidden/dev tool '{hidden}' should not be in default voice toolset: {names:?}"

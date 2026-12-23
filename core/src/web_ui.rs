@@ -98,7 +98,7 @@ pub async fn handle_display_push(
     if q.local == Some(1) {
         let _ = state.display_tx.send(card);
     } else {
-        spawn_display_forward(&state, "tv_show_card", card);
+        spawn_display_forward(&state, "display_show_card", card);
     }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -114,7 +114,7 @@ pub async fn handle_display_clear(
     if q.local == Some(1) {
         let _ = state.display_tx.send(json!({ "type": "clear_card" }));
     } else {
-        spawn_display_forward(&state, "tv_clear_card", json!({}));
+        spawn_display_forward(&state, "display_clear_card", json!({}));
     }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -447,12 +447,12 @@ mod tests {
             display_tx,
         };
         let card = crate::a2ui::build_notice_surface("notice", "INFO", "Hi", "Ready", "#3B82F6", 10);
-        spawn_display_forward(&state, "tv_show_card", card.clone());
+        spawn_display_forward(&state, "display_show_card", card.clone());
         let ev1 = rx.recv().await.expect("show_card event");
         assert_eq!(ev1["type"], "show_card");
         assert_eq!(ev1["a2ui"]["version"], "0.8");
 
-        spawn_display_forward(&state, "tv_clear_card", json!({}));
+        spawn_display_forward(&state, "display_clear_card", json!({}));
         let ev2 = rx.recv().await.expect("clear_card event");
         assert_eq!(ev2["type"], "clear_card");
         let _ = fs::remove_dir_all(&dir);

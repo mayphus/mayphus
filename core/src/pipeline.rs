@@ -332,13 +332,13 @@ pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, 
             }
         }));
     }
-    if has_peer && profile.tool_allowed("tv_control") {
-        names.push("tv_control");
+    if has_peer && profile.tool_allowed("media_control") {
+        names.push("media_control");
         tools.push(json!({
             "type": "function",
             "function": {
-                "name": "tv_control",
-                "description": "Control TV power (CEC), media playback, volume, or query status/library on pi-tv.",
+                "name": "media_control",
+                "description": "Control playback, volume, HDMI CEC display power, or query status/library on the connected media/HDMI player.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -356,13 +356,13 @@ pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, 
             }
         }));
     }
-    if has_peer && profile.tool_allowed("tv_play") {
-        names.push("tv_play");
+    if has_peer && profile.tool_allowed("media_play") {
+        names.push("media_play");
         tools.push(json!({
             "type": "function",
             "function": {
-                "name": "tv_play",
-                "description": "Play video, shows, or music fullscreen on the TV (pi-tv). Searches local library first, then YouTube.",
+                "name": "media_play",
+                "description": "Play video, shows, or music fullscreen on the connected media/HDMI player. Searches local library first, then YouTube.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1163,12 +1163,12 @@ mod tests {
         assert!(names_no_peer.contains(&"weather"));
         assert!(names_no_peer.contains(&"timer"));
         assert!(!names_no_peer.contains(&"memory_write"));
-        assert!(!names_no_peer.contains(&"tv_control"));
-        assert!(!names_no_peer.contains(&"tv_play"));
+        assert!(!names_no_peer.contains(&"media_control"));
+        assert!(!names_no_peer.contains(&"media_play"));
 
         let (_decls_p, names_peer) = standalone_tool_decls(&elder, true);
-        assert!(names_peer.contains(&"tv_control"));
-        assert!(names_peer.contains(&"tv_play"));
+        assert!(names_peer.contains(&"media_control"));
+        assert!(names_peer.contains(&"media_play"));
         assert!(!names_peer.contains(&"delegate"));
 
         let default_profile = AgentProfile::default();
@@ -1195,7 +1195,7 @@ mod tests {
                     ));
                 }
                 assert_eq!(url, "http://192.168.66.170:9123/api/tools/call");
-                assert!(body.contains(r#""tool":"tv_control""#));
+                assert!(body.contains(r#""tool":"media_control""#));
                 Ok((200, r#"{"ok":true,"status":"idle"}"#.into()))
             }
             fn post_sse(
@@ -1216,7 +1216,7 @@ mod tests {
             &mut mock,
             "http://192.168.66.170:9123",
             "",
-            "tv_control",
+            "media_control",
             &json!({ "action": "status" }),
         );
         assert_eq!(peer_res["ok"], true);

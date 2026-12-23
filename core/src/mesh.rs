@@ -64,7 +64,7 @@ impl SyncKind {
 pub fn peer_tool_timeout(tool_name: &str) -> Duration {
     match tool_name {
         "shell_exec" => Duration::from_secs(185),
-        "file_read" | "file_write" | "tv_play" => Duration::from_secs(30),
+        "file_read" | "file_write" | "media_play" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
 }
@@ -920,19 +920,19 @@ mod tests {
         assert_eq!(peer_tool_timeout("shell_exec"), Duration::from_secs(185));
         assert_eq!(peer_tool_timeout("file_read"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("file_write"), Duration::from_secs(30));
-        assert_eq!(peer_tool_timeout("tv_play"), Duration::from_secs(30));
-        assert_eq!(peer_tool_timeout("tv_speak"), Duration::from_secs(15));
+        assert_eq!(peer_tool_timeout("media_play"), Duration::from_secs(30));
+        assert_eq!(peer_tool_timeout("speaker_speak"), Duration::from_secs(15));
     }
 
     #[test]
     fn finds_tool_owner_across_direct_and_proxied_peers() {
         let mut peers = HashMap::new();
         peers.insert(
-            "pi-tv".to_string(),
+            "pi4".to_string(),
             json!({
-                "nodeId": "pi-tv",
+                "nodeId": "pi4",
                 "via": "http://hub:9123",
-                "tools": [{ "name": "tv_speak" }, { "name": "tv_show_card" }]
+                "tools": [{ "name": "speaker_speak" }, { "name": "display_show_card" }]
             }),
         );
         peers.insert(
@@ -942,7 +942,7 @@ mod tests {
                 "tools": [{ "name": "shell_exec" }]
             }),
         );
-        assert_eq!(find_tool_owner_in_map(&peers, "tv_speak").as_deref(), Some("pi-tv"));
+        assert_eq!(find_tool_owner_in_map(&peers, "speaker_speak").as_deref(), Some("pi4"));
         assert_eq!(find_tool_owner_in_map(&peers, "shell_exec").as_deref(), Some("macbook"));
         assert_eq!(find_tool_owner_in_map(&peers, "missing_tool"), None);
     }
@@ -959,11 +959,11 @@ mod tests {
             }),
         );
         peers.insert(
-            "pi-tv".to_string(),
+            "pi4".to_string(),
             json!({
-                "nodeId": "pi-tv",
+                "nodeId": "pi4",
                 "via": "http://hub:9123",
-                "tools": [{ "name": "tv_speak" }]
+                "tools": [{ "name": "speaker_speak" }]
             }),
         );
         let merged = collect_advertised_tools_from_maps(&local, &peers);
@@ -973,6 +973,6 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["local_a", "shared", "mi8_led"]);
         assert_eq!(find_direct_tool_owner_in_map(&peers, "mi8_led").as_deref(), Some("mi8-hw"));
-        assert_eq!(find_direct_tool_owner_in_map(&peers, "tv_speak"), None);
+        assert_eq!(find_direct_tool_owner_in_map(&peers, "speaker_speak"), None);
     }
 }

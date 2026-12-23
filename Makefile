@@ -1,4 +1,4 @@
-.PHONY: build test status install deploy deploy-android deploy-tv deploy-echo-dot deploy-esp32
+.PHONY: build test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32
 
 MAYPHUS_HOME ?= ../mayphus-home
 PREFIX ?= $(HOME)/.local
@@ -28,9 +28,9 @@ deploy:
 deploy-android:
 	@cd platforms/android && MAYPHUS_PROFILE=$(PROFILE) make deploy
 
-deploy-tv:
-	@test -f "$(MAYPHUS_HOME)/ops/deploy-tv.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy-tv.sh not found (set MAYPHUS_HOME)"; exit 1; }
-	@MAYPHUS_PROFILE=$(PROFILE) MAYPHUS_REPO_DIR="$(CURDIR)" bash "$(MAYPHUS_HOME)/ops/deploy-tv.sh"
+deploy-pi4:
+	@test -f "$(MAYPHUS_HOME)/ops/deploy-pi4.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy-pi4.sh not found (set MAYPHUS_HOME)"; exit 1; }
+	@MAYPHUS_PROFILE=$(PROFILE) MAYPHUS_REPO_DIR="$(CURDIR)" bash "$(MAYPHUS_HOME)/ops/deploy-pi4.sh"
 
 deploy-echo-dot:
 	@cd platforms/echo-dot && MAYPHUS_PROFILE=$(PROFILE) make deploy

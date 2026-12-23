@@ -117,10 +117,10 @@ pub(super) async fn run_pipeline_ws_loop(
                                     json!({ "type": "clear_card" }).to_string().into(),
                                 ))
                                 .await;
-                            spawn_display_forward(&state, "tv_clear_card", json!({}));
+                            spawn_display_forward(&state, "display_clear_card", json!({}));
                         } else if let Some(card) = res.get("card").cloned() {
                             let _ = c_tx.send(Message::Text(card.to_string().into())).await;
-                            spawn_display_forward(&state, "tv_show_card", card);
+                            spawn_display_forward(&state, "display_show_card", card);
                         }
                     }
                     _ => {}
@@ -228,7 +228,7 @@ pub(super) async fn run_pipeline_ws_loop(
                         if ok {
                             if let Some(card) = build_tool_card(&tc.name, &res) {
                                 let _ = c_tx.send(Message::Text(card.to_string().into())).await;
-                                spawn_display_forward(&state, "tv_show_card", card);
+                                spawn_display_forward(&state, "display_show_card", card);
                             }
                         }
                         msgs.push(ChatMsg::tool_result(tc.id, tc.name, res.to_string()));

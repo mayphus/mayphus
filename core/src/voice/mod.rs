@@ -4,10 +4,10 @@ mod session;
 mod tools;
 
 pub use duck::{
-    should_suppress_tv_duck_restore_delegate_result, should_suppress_tv_duck_restore_tool,
+    should_suppress_media_duck_restore_delegate_result, should_suppress_media_duck_restore_tool,
 };
 #[cfg(test)]
-use duck::should_restore_ducked_tv_from_status;
+use duck::should_restore_ducked_media_from_status;
 pub use tools::{build_tool_card, resolve_voice_speed, voice_mode_directive};
 use crate::node::{
     is_authorized, now_unix_ms, spawn_display_forward, unauthorized_response, ws_msg_to_json,
@@ -486,12 +486,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 json!({ "type": "clear_card" }).to_string().into(),
                             ))
                             .await;
-                        spawn_display_forward(&state, "tv_clear_card", json!({}));
+                        spawn_display_forward(&state, "display_clear_card", json!({}));
                     } else if let Some(card) = res.get("card").cloned() {
                         let _ = c_tx
                             .send(Message::Text(card.to_string().into()))
                             .await;
-                        spawn_display_forward(&state, "tv_show_card", card);
+                        spawn_display_forward(&state, "display_show_card", card);
                     }
                 }
                 done = tool_done_rx.recv() => {
@@ -507,7 +507,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         if let Some(steps) = res.get("steps").filter(|v| v.is_array()) {
                             entry["steps"] = steps.clone();
                         }
-                        if should_suppress_tv_duck_restore_delegate_result(&res) {
+                        if should_suppress_media_duck_restore_delegate_result(&res) {
                             media_duck.suppress_tv_restore();
                         }
                     }
@@ -523,13 +523,13 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     json!({ "type": "clear_card" }).to_string().into(),
                                 ))
                                 .await;
-                            spawn_display_forward(&state, "tv_clear_card", json!({}));
+                            spawn_display_forward(&state, "display_clear_card", json!({}));
                         }
                         if let Some(card) = build_tool_card(&name, &res) {
                             let _ = c_tx
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
-                            spawn_display_forward(&state, "tv_show_card", card);
+                            spawn_display_forward(&state, "display_show_card", card);
                         }
                         if name == "voice_mode" {
                             let _ = c_tx
@@ -684,7 +684,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                            if should_suppress_tv_duck_restore_tool(&name, &args) {
+                            if should_suppress_media_duck_restore_tool(&name, &args) {
                                 media_duck.suppress_tv_restore();
                             }
                             let _ = c_tx

@@ -11,10 +11,10 @@ fn media_duck_enabled() -> bool {
     }
 }
 
-pub fn should_suppress_tv_duck_restore_tool(name: &str, args: &Value) -> bool {
+pub fn should_suppress_media_duck_restore_tool(name: &str, args: &Value) -> bool {
     match name {
-        "tv_play" | "tv_calm" => true,
-        "tv_control" => matches!(
+        "media_play" | "speaker_calm" => true,
+        "media_control" => matches!(
             args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
             "stop" | "pause" | "play_pause" | "next" | "resume"
         ),
@@ -22,7 +22,7 @@ pub fn should_suppress_tv_duck_restore_tool(name: &str, args: &Value) -> bool {
     }
 }
 
-pub fn should_suppress_tv_duck_restore_delegate_result(res: &Value) -> bool {
+pub fn should_suppress_media_duck_restore_delegate_result(res: &Value) -> bool {
     let Some(steps) = res.get("steps").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -31,13 +31,12 @@ pub fn should_suppress_tv_duck_restore_delegate_result(res: &Value) -> bool {
             return false;
         };
         let lower = tool.to_ascii_lowercase();
-        matches!(lower.as_str(), "tv_play" | "tv_calm" | "tv_control")
-            || lower.contains("tv")
-            || lower.contains("media_player")
+        matches!(lower.as_str(), "media_play" | "speaker_calm" | "media_control")
+            || lower.contains("media")
     })
 }
 
-pub(super) fn should_restore_ducked_tv_from_status(status: &Value) -> bool {
+pub(super) fn should_restore_ducked_media_from_status(status: &Value) -> bool {
     let data = status
         .get("output")
         .or_else(|| status.get("result"))
@@ -88,7 +87,7 @@ impl MediaDuckGuard {
                                 .iter()
                                 .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(want))
                         };
-                        if has("tv_control") {
+                        if has("media_control") {
                             Some(id.clone())
                         } else {
                             None
@@ -101,7 +100,7 @@ impl MediaDuckGuard {
                 let status = call_peer_tool_with_timeout(
                     &s,
                     &peer_id,
-                    "tv_control",
+                    "media_control",
                     &json!({ "action": "status" }),
                     duck_timeout,
                 )
@@ -116,7 +115,7 @@ impl MediaDuckGuard {
                     let res = call_peer_tool_with_timeout(
                         &s,
                         &peer_id,
-                        "tv_control",
+                        "media_control",
                         &json!({ "action": "pause" }),
                         duck_timeout,
                     )
@@ -162,19 +161,19 @@ impl Drop for MediaDuckGuard {
                 let status = call_peer_tool_with_timeout(
                     &s,
                     peer_id,
-                    "tv_control",
+                    "media_control",
                     &json!({ "action": "status" }),
                     restore_timeout,
                 )
                 .await;
-                if !should_restore_ducked_tv_from_status(&status) {
+                if !should_restore_ducked_media_from_status(&status) {
                     skipped_peers.push((peer_id.clone(), "not_paused"));
                     continue;
                 }
                 let _ = call_peer_tool_with_timeout(
                     &s,
                     peer_id,
-                    "tv_control",
+                    "media_control",
                     &json!({ "action": "resume" }),
                     restore_timeout,
                 )

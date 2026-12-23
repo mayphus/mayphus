@@ -180,7 +180,7 @@ impl AppState {
     /// Show an optional A2UI surface and speak aloud if output gates allow.
     pub async fn announce_or_display(&self, urgency: &str, spoken_text: &str, card: Option<Value>) {
         if let Some(c) = card {
-            spawn_display_forward(self, "tv_show_card", c);
+            spawn_display_forward(self, "display_show_card", c);
         }
         let gate = check_node_gate(self, "speaker", urgency).await;
         if !gate.allowed {
@@ -196,11 +196,11 @@ impl AppState {
         .await
         .is_ok();
         if !local_ok {
-            if let Some(owner) = crate::mesh::find_tool_owner(self, "tv_speak").await {
+            if let Some(owner) = crate::mesh::find_tool_owner(self, "speaker_speak").await {
                 let _ = crate::mesh::call_peer_tool(
                     self,
                     &owner,
-                    "tv_speak",
+                    "speaker_speak",
                     &json!({ "text": spoken_text }),
                 )
                 .await;
@@ -235,7 +235,7 @@ fn pick_display_peer_from_map(
 }
 
 pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
-    let event = if tool == "tv_clear_card" {
+    let event = if tool == "display_clear_card" {
         json!({ "type": "clear_card" })
     } else {
         args.clone()

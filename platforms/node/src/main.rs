@@ -155,7 +155,7 @@ async fn main() {
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
     #[cfg(feature = "media")]
-    let extra_routes = if config.features.iter().any(|f| f == "media" || f == "tv") {
+    let extra_routes = if config.features.iter().any(|f| f == "media") {
         Some(media::media_routes())
     } else {
         None

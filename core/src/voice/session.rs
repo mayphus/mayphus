@@ -222,7 +222,9 @@ pub(super) fn is_control_only_turn(tools: &[Value]) -> bool {
     }
     tools.iter().all(|t| {
         let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        name.starts_with("tv_")
+        name.starts_with("media_")
+            || name.starts_with("display_")
+            || name.starts_with("speaker_")
             || name.starts_with("mcp_")
             || matches!(
                 name,

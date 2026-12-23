@@ -13,7 +13,7 @@ A calm, local-first **Personal Agent Core** written in Rust — running across r
 ```
 core/                 mayphus-core (agent, voice, pipeline, profile, memory, mesh, a2ui, mcp)
 platforms/
-  node/               mayphus binary (hub, macbook, pi-tv, echo-dot)
+  node/               mayphus binary (hub, macbook, pi4, echo-dot)
   android/            Mi 8: jni/ (.so) + headless Java shell + OLED cards + GPS
   echo-dot/           Echo Dot 2: ARMv7 ALSA/AEC/wake C + Fire OS scripts
   esp32/              ESP32-S3: unified core ASR+LLM+TTS + A2UI OLED cube
@@ -28,7 +28,7 @@ examples/             generic env & systemd templates
 | Echo Dot 2 | Standalone speaker (Amazon daemons disabled, 7-mic wake/AEC) |
 | ESP32-S3 cube | Standalone voice cube (shared ASR+LLM+TTS pipeline, A2UI cards, hub RPC) |
 | Xiaomi Mi 8 | Handheld voice + car copilot (Amap + GCJ-02 + sticky nav card) |
-| Pi TV | Native Wayland display + media + local `/card` overlay |
+| Pi 4 (`pi4`) | HDMI display + media + speaker (`display,media,speaker`) |
 | MacBook | Workstation (`shell` tools + `mayphus ask` CLI) |
 
 ## Quickstart
@@ -46,7 +46,7 @@ make deploy           # deploy hub node
 make deploy-android   # build & deploy Android
 make deploy-echo-dot  # cross-build & deploy Echo Dot 2
 make deploy-esp32     # cross-build & flash ESP32-S3 cube (FLASH=0 to build only)
-make deploy-tv        # cross-build & deploy Pi TV
+make deploy-pi4       # cross-build & deploy pi4 (HDMI display + media node)
 ```
 
 ---

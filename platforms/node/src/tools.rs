@@ -117,24 +117,24 @@ pub fn shell_tool_executor() -> ToolExecutor {
 
 pub fn speaker_tool_decls() -> Vec<Value> {
     vec![
-        json!({ "name": "tv_speak", "description": "Speak text aloud on this node's speaker.", "voice": false, "parameters": { "text": { "type": "string" } } }),
-        json!({ "name": "tv_calm", "description": "Stop speech/audio and dismiss any active card on this node.", "voice": false, "parameters": {} }),
+        json!({ "name": "speaker_speak", "description": "Speak text aloud on this node's speaker.", "voice": false, "parameters": { "text": { "type": "string" } } }),
+        json!({ "name": "speaker_calm", "description": "Stop speech/audio and dismiss any active card on this node.", "voice": false, "parameters": {} }),
     ]
 }
 
 pub fn media_tool_decls() -> Vec<Value> {
     vec![
         json!({
-            "name": "tv_play",
-            "description": "Play video, shows, or music fullscreen on the TV (pi-tv) via mpv. Automatically remembers playback progress and resumes where you left off (or advances to the next episode if finished). Pass either a direct media url OR a search query (searches local TV media library first, then YouTube).",
+            "name": "media_play",
+            "description": "Play video, shows, or music fullscreen on this HDMI/media node via mpv. Automatically remembers playback progress and resumes where you left off (or advances to the next episode if finished). Pass either a direct media url OR a search query (searches local media library first, then YouTube).",
             "parameters": {
                 "url": { "type": "string", "description": "Optional direct media URL (http/https/file)" },
                 "query": { "type": "string", "description": "Show, video, or music search query (searches local library first, then YouTube)" }
             }
         }),
         json!({
-            "name": "tv_control",
-            "description": "Control TV power (CEC), media playback, or query the local media library.",
+            "name": "media_control",
+            "description": "Control media playback, volume, HDMI CEC power, or query the local media library.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -152,7 +152,7 @@ pub fn media_tool_decls() -> Vec<Value> {
 pub fn display_tool_decls() -> Vec<Value> {
     vec![
         json!({
-            "name": "tv_show_card",
+            "name": "display_show_card",
             "description": "Display a pure A2UI v0.8 surface on this node's #000000 OLED canvas. Auto-dismisses after ttlSecs unless sticky is true.",
             "voice": false,
             "parameters": {
@@ -162,7 +162,7 @@ pub fn display_tool_decls() -> Vec<Value> {
                 "ttlSecs": { "type": "integer" }
             }
         }),
-        json!({ "name": "tv_clear_card", "description": "Dismiss any active card on this node's display.", "voice": false, "parameters": {} }),
+        json!({ "name": "display_clear_card", "description": "Dismiss any active card on this node's display.", "voice": false, "parameters": {} }),
     ]
 }
 
@@ -174,9 +174,9 @@ pub fn tools_for_features(
     let has = |name: &str| features.iter().any(|f| f == name);
     let mut decls = Vec::new();
     let has_shell = has("shell");
-    let has_speaker = has("speaker") || has("audio") || has("tv");
-    let has_media = cfg!(feature = "media") && (has("media") || has("tv"));
-    let has_display = has("display") || has("tv");
+    let has_speaker = has("speaker") || has("audio");
+    let has_media = cfg!(feature = "media") && has("media");
+    let has_display = has("display");
     let has_led = has("led") || has("edge");
 
     if has_shell {
@@ -200,8 +200,8 @@ pub fn tools_for_features(
     }
 
     let shell_exec = if has_shell { Some(shell_tool_executor()) } else { None };
-    let tv_exec = if has_speaker || has_media || has_display {
-        Some(tv_tool_executor(cfg, display))
+    let io_exec = if has_speaker || has_media || has_display {
+        Some(node_io_tool_executor(cfg, display))
     } else {
         None
     };
@@ -209,15 +209,18 @@ pub fn tools_for_features(
 
     let exec: ToolExecutor = Arc::new(move |name, args| {
         let shell_exec = shell_exec.clone();
-        let tv_exec = tv_exec.clone();
+        let io_exec = io_exec.clone();
         let led_exec = led_exec.clone();
         Box::pin(async move {
             if matches!(name.as_str(), "shell_exec" | "file_read" | "file_write") {
                 if let Some(e) = shell_exec {
                     return e(name, args).await;
                 }
-            } else if name.starts_with("tv_") {
-                if let Some(e) = tv_exec {
+            } else if name.starts_with("media_")
+                || name.starts_with("display_")
+                || name.starts_with("speaker_")
+            {
+                if let Some(e) = io_exec {
                     return e(name, args).await;
                 }
             } else if name.starts_with("echo_") {
@@ -231,16 +234,7 @@ pub fn tools_for_features(
     (decls, Some(exec))
 }
 
-#[allow(dead_code)]
-pub fn tv_tool_decls() -> Vec<Value> {
-    let mut decls = Vec::new();
-    decls.extend(speaker_tool_decls());
-    decls.extend(media_tool_decls());
-    decls.extend(display_tool_decls());
-    decls
-}
-
-pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor {
+pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor {
     let tts_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -251,18 +245,18 @@ pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor
         let tts_http = tts_http.clone();
         Box::pin(async move {
             match name.as_str() {
-                "tv_speak" => {
+                "speaker_speak" => {
                     let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     play_tts_locally_with_client(&tts_http, &cfg, text, None).await?;
                     Ok(json!({ "spoken": true }))
                 }
-                "tv_calm" => {
+                "speaker_calm" => {
                     stop_local_audio().await;
                     display.clear_card();
                     Ok(json!({ "calmed": true }))
                 }
                 #[cfg(feature = "media")]
-                "tv_play" => {
+                "media_play" => {
                     stop_local_audio().await;
                     display.clear_card();
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -270,7 +264,7 @@ pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor
                     play_media_target(url, query).await
                 }
                 #[cfg(feature = "media")]
-                "tv_control" => {
+                "media_control" => {
                     let action = args
                         .get("action")
                         .and_then(|v| v.as_str())
@@ -295,10 +289,10 @@ pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor
                         "status" => Ok(mpv_status().await),
                         "play_pause" | "pause" | "resume" | "mute" | "volume_up"
                         | "volume_down" => mpv_control(action).await,
-                        other => Err(format!("Unknown tv_control action: {other}")),
+                        other => Err(format!("Unknown media_control action: {other}")),
                     }
                 }
-                "tv_show_card" => {
+                "display_show_card" => {
                     let valid = args
                         .get("a2ui")
                         .and_then(|v| v.get("components"))
@@ -310,11 +304,11 @@ pub fn tv_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExecutor
                     display.show_card(args);
                     Ok(json!({ "shown": true }))
                 }
-                "tv_clear_card" => {
+                "display_clear_card" => {
                     display.clear_card();
                     Ok(json!({ "cleared": true }))
                 }
-                other => Err(format!("Unknown TV tool: {other}")),
+                other => Err(format!("Unknown node I/O tool: {other}")),
             }
         })
     })

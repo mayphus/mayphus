@@ -8,7 +8,7 @@ use mayphus_core::timers::{
 };
 use mayphus_core::voice::{
     build_tool_card, encode_realtime_image_frame, resolve_voice_speed,
-    should_suppress_tv_duck_restore_tool, voice_mode_directive,
+    should_suppress_media_duck_restore_tool, voice_mode_directive,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -155,9 +155,9 @@ fn bench_05_reminder_cancel_and_lww_mesh_merge() {
 
 #[test]
 fn bench_07_tv_ducking_guard() {
-    assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "pause" })));
-    assert!(should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "stop" })));
-    assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
+    assert!(should_suppress_media_duck_restore_tool("media_control", &json!({ "action": "pause" })));
+    assert!(should_suppress_media_duck_restore_tool("media_control", &json!({ "action": "stop" })));
+    assert!(!should_suppress_media_duck_restore_tool("weather", &json!({})));
 }
 
 #[test]

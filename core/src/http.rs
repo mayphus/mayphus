@@ -796,9 +796,9 @@ async fn handle_a2ui_action(
     }
     let res = crate::a2ui::execute_a2ui_action(&state, &req.name, &req.context).await;
     if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
-        spawn_display_forward(&state, "tv_clear_card", json!({}));
+        spawn_display_forward(&state, "display_clear_card", json!({}));
     } else if let Some(card) = res.get("card").cloned() {
-        spawn_display_forward(&state, "tv_show_card", card);
+        spawn_display_forward(&state, "display_show_card", card);
     }
     let status = if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         StatusCode::OK
@@ -841,7 +841,7 @@ async fn handle_bus_publish(
                     let state_bg = state.clone();
                     tokio::spawn(async move {
                         let _ = state_bg
-                            .invoke_tool(None, "tv_control", &json!({ "action": "pause" }), None)
+                            .invoke_tool(None, "media_control", &json!({ "action": "pause" }), None)
                             .await;
                     });
                 }
@@ -881,7 +881,7 @@ async fn handle_local_speak(
         if gate.redirect.as_deref() == Some("ui_mosaic") {
             spawn_display_forward(
                 &state,
-                "tv_show_card",
+                "display_show_card",
                 crate::a2ui::build_notice_surface("notice", "", &req.text, "", "#4E8FD9", 15),
             );
         }

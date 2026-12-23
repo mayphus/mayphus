@@ -334,7 +334,7 @@ mod tests {
         let nodes = json!({
             "peers": [
                 {
-                    "nodeId": "pi-tv",
+                    "nodeId": "pi4",
                     "profileRev": "abcdef1234567890",
                     "lastSeenMs": now - 2_000,
                     "features": ["display", "media"]
@@ -390,7 +390,7 @@ mod tests {
             },
             "peers": [
                 {
-                    "nodeId": "pi-tv",
+                    "nodeId": "pi4",
                     "profileRev": "abcdef1234567890",
                     "lastSeenMs": now - 5_000,
                     "features": ["display", "media"]
@@ -407,6 +407,6 @@ mod tests {
         let rendered = format_nodes_list(&nodes, now);
         assert!(rendered.contains("pb62"));
         assert!(rendered.contains("abcdef12"));
-        assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi-tv").unwrap());
+        assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi4").unwrap());
     }
 }

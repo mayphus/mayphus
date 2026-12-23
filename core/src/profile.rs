@@ -319,17 +319,17 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
     if has("delegate") {
         parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests.".into());
     }
-    if has("tv_play") || has("tv_control") {
-        let mut tv_bits = Vec::new();
-        if has("tv_play") {
-            tv_bits.push("`tv_play` (query or url) to play shows, videos, or music on the TV (pi-tv)");
+    if has("media_play") || has("media_control") {
+        let mut media_bits = Vec::new();
+        if has("media_play") {
+            media_bits.push("`media_play` (query or url) to play shows, videos, or music on the connected HDMI/media player");
         }
-        if has("tv_control") {
-            tv_bits.push("`tv_control` (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for TV playback and library browsing");
+        if has("media_control") {
+            media_bits.push("`media_control` (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for playback, volume, HDMI CEC display power, and library browsing");
         }
         parts.push(format!(
-            "Use {}. tv_play and tv_control automatically remember where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly.",
-            tv_bits.join(" and ")
+            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked to play something, pick a local item or pleasant video/music and call media_play directly.",
+            media_bits.join(" and ")
         ));
     }
     if has("end_session") {

@@ -185,7 +185,7 @@ impl<'a> PipelineHost for EspHost<'a> {
                 }
                 json!({ "ok": true, "saved": note })
             }
-            "tv_control" | "tv_play" | "delegate" => {
+            "media_control" | "media_play" | "delegate" => {
                 let mut peer_http = EspHttpTransport::new();
                 call_peer_tool(
                     &mut peer_http,
