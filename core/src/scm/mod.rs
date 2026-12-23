@@ -828,13 +828,22 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let recent = vec![crate::store::ThreadMessage {
-            id: 1,
-            thread_id: "general".into(),
-            role: "user".into(),
-            text: "Turn off the desk lamp.".into(),
-            created_at_ms: now_ms - 120_000,
-        }];
+        let recent = vec![
+            crate::store::ThreadMessage {
+                id: 1,
+                thread_id: "general".into(),
+                role: "user".into(),
+                text: "Turn off the desk lamp.".into(),
+                created_at_ms: now_ms - 120_000,
+            },
+            crate::store::ThreadMessage {
+                id: 2,
+                thread_id: "general".into(),
+                role: "assistant".into(),
+                text: "Lamp's off.".into(),
+                created_at_ms: now_ms - 115_000,
+            },
+        ];
         let out = build_voice_instructions_with_context(
             &prog,
             &mems,
@@ -848,6 +857,10 @@ mod tests {
         assert!(out.contains("User prefers concise answers."));
         assert!(out.contains("Recent conversation (last few hours):"));
         assert!(out.contains("Turn off the desk lamp."));
+        assert!(!out.contains("You are Mayphus"));
+        assert!(out.contains("You are the voice interface of the user's personal system."));
+        assert!(out.contains("Assistant: Lamp's off."));
+        assert!(!out.contains("] Mayphus:"));
         // Living principles from core/life.scm must flow into the voice system prompt.
         assert!(out.contains("Living principles:"));
         assert!(out.contains("quiet-default-ui"));
