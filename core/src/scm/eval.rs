@@ -38,6 +38,12 @@ pub struct ScmRuntimeCtx {
 const DEFAULT_MAX_EVAL_STEPS: usize = 100_000;
 const DEFAULT_MAX_EVAL_DEPTH: usize = 256;
 
+pub const KNOWN_SCM_SPECIAL_FORMS: &[&str] = &[
+    "do", "begin", "lambda", "fn", "defmacro", "quasiquote", "try", "catch",
+    "import", "define", "if", "cond", "else", "and", "or", "when", "let",
+    "quote", "map", "filter",
+];
+
 #[derive(Debug, Clone)]
 struct EvalBudget {
     steps: usize,

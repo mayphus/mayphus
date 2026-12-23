@@ -5,10 +5,11 @@ mod parse;
 mod policy;
 mod prompt;
 
+pub use builtins::KNOWN_SCM_BUILTINS;
 pub use eval::{
     eval_scm_block, eval_scm_block_with_prog, eval_scm_string, eval_scm_string_with_prog,
     eval_scm_tool, eval_scm_tool_with_prog, GateChecker, MemorySyncNotifier, PeerToolCaller,
-    ScmRuntimeCtx, Val,
+    ScmRuntimeCtx, Val, KNOWN_SCM_SPECIAL_FORMS,
 };
 pub use merge::{
     append_scm_memory, merge_scm_evolution, merge_scm_three_way, parse_top_level_heads,
@@ -22,7 +23,8 @@ pub use policy::{
     IMMUTABLE_AUTO_APPLY_ALLOWLIST,
 };
 pub use prompt::{
-    build_voice_instructions, build_voice_instructions_with_context, format_local_time,
+    build_voice_instructions, build_voice_instructions_with_context, build_voice_tool_guidance,
+    format_local_time,
 };
 
 use policy::extract_gate_when;
@@ -116,11 +118,182 @@ impl ScmProgram {
     }
 
     pub fn known_context(&self) -> Vec<String> {
-        self.facts
+        let mut out: Vec<String> = self
+            .facts
             .iter()
             .map(|(k, v)| format!("fact {k} = {v}"))
-            .collect()
+            .collect();
+        for r in self.reflexes.iter().take(12) {
+            out.push(format!("reflex {}", r.id));
+        }
+        if !self.schedules.is_empty() {
+            out.push(format!("{} scheduled scm rule(s)", self.schedules.len()));
+        }
+        out
     }
+}
+
+fn collect_def_names(defs: &[Sexp]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for def in defs {
+        if let Sexp::List(items) = def {
+            let head = items.first().and_then(|s| match s {
+                Sexp::Atom(a) => Some(a.as_str()),
+                _ => None,
+            });
+            if matches!(head, Some("define") | Some("defmacro")) {
+                match items.get(1) {
+                    Some(Sexp::Atom(n)) => {
+                        names.insert(n.clone());
+                    }
+                    Some(Sexp::List(sig)) => {
+                        if let Some(Sexp::Atom(n)) = sig.first() {
+                            names.insert(n.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    names
+}
+
+fn walk_unknown_calls(
+    expr: &Sexp,
+    known: &std::collections::HashSet<String>,
+    locals: &std::collections::HashSet<String>,
+    unknown: &mut Vec<String>,
+) {
+    let Sexp::List(items) = expr else {
+        return;
+    };
+    let Some(Sexp::Atom(head)) = items.first() else {
+        for item in items {
+            walk_unknown_calls(item, known, locals, unknown);
+        }
+        return;
+    };
+    if head == "quote" {
+        return;
+    }
+    if !known.contains(head) && !locals.contains(head) && !unknown.contains(head) {
+        unknown.push(head.clone());
+    }
+    match head.as_str() {
+        "lambda" | "fn" if items.len() >= 3 => {
+            let mut next_locals = locals.clone();
+            if let Sexp::List(params) = &items[1] {
+                for p in params {
+                    if let Sexp::Atom(name) = p {
+                        next_locals.insert(name.clone());
+                    }
+                }
+            }
+            for body in &items[2..] {
+                walk_unknown_calls(body, known, &next_locals, unknown);
+            }
+        }
+        "let" if items.len() >= 3 => {
+            let mut next_locals = locals.clone();
+            if let Sexp::List(bindings) = &items[1] {
+                for b in bindings {
+                    if let Sexp::List(pair) = b {
+                        if pair.len() == 2 {
+                            walk_unknown_calls(&pair[1], known, &next_locals, unknown);
+                            if let Sexp::Atom(var) = &pair[0] {
+                                next_locals.insert(var.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for body in &items[2..] {
+                walk_unknown_calls(body, known, &next_locals, unknown);
+            }
+        }
+        "define" if items.len() >= 3 => {
+            let mut next_locals = locals.clone();
+            if let Sexp::List(sig) = &items[1] {
+                for p in sig {
+                    if let Sexp::Atom(name) = p {
+                        next_locals.insert(name.clone());
+                    }
+                }
+            }
+            for body in &items[2..] {
+                walk_unknown_calls(body, known, &next_locals, unknown);
+            }
+        }
+        _ => {
+            for item in &items[1..] {
+                walk_unknown_calls(item, known, locals, unknown);
+            }
+        }
+    }
+}
+
+pub fn validate_reflex_calls(prog: &ScmProgram, reflex: &ScmReflex) -> Vec<String> {
+    let mut known: std::collections::HashSet<String> = KNOWN_SCM_BUILTINS
+        .iter()
+        .chain(KNOWN_SCM_SPECIAL_FORMS.iter())
+        .map(|s| (*s).to_string())
+        .collect();
+    known.extend(collect_def_names(&prog.defs));
+    let locals = std::collections::HashSet::new();
+    let mut unknown = Vec::new();
+    for expr in &reflex.body {
+        walk_unknown_calls(expr, &known, &locals, &mut unknown);
+    }
+    unknown
+}
+
+const KNOWN_TOP_LEVEL_HEADS: &[&str] = &[
+    "define", "defmacro", "import", "principle", "quiet-hours", "gate",
+    "reflex", "rsi", "rule", "prompt", "fact", "tools-allow", "tools-deny",
+    "self-evolve", "memory", "tool", "on", "every",
+];
+
+pub fn diagnose_scm_source(custom_source: &str) -> Vec<String> {
+    let mut diags = Vec::new();
+    if custom_source.trim().is_empty() {
+        return diags;
+    }
+    let exprs = match parse_sexp(custom_source) {
+        Ok(e) => e,
+        Err(err) => {
+            diags.push(format!("syntax error: {err}"));
+            return diags;
+        }
+    };
+    for expr in &exprs {
+        let Sexp::List(items) = expr else {
+            continue;
+        };
+        let Some(Sexp::Atom(head)) = items.first() else {
+            continue;
+        };
+        if !KNOWN_TOP_LEVEL_HEADS.contains(&head.as_str()) {
+            diags.push(format!(
+                "unrecognized top-level form '({head} ...)' (ignored by runtime)"
+            ));
+            continue;
+        }
+        if head == "rule" && !matches!(items.as_slice(), [_, Sexp::Atom(_), Sexp::Str(_)]) {
+            diags.push(
+                "unsupported (rule ...) form is ignored by runtime; use (every ...) or (on ...) for automations"
+                    .to_string(),
+            );
+        }
+    }
+    let custom_prog = parse_program(custom_source);
+    let eff_prog = parse_program(&format!("{}\n\n{custom_source}", default_scm_source()));
+    for r in &custom_prog.reflexes {
+        for unknown in validate_reflex_calls(&eff_prog, r) {
+            diags.push(format!("reflex '{}' calls unknown function '{unknown}'", r.id));
+        }
+    }
+    diags
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +319,9 @@ impl CompiledBrain {
         let defaults = default_scm_source();
         let mut program = parse_program(&defaults);
         let effective_source = if !custom_source.trim().is_empty() {
+            for diag in diagnose_scm_source(&custom_source) {
+                tracing::warn!("mayphus.scm diagnostic: {diag}");
+            }
             match parse_sexp(&custom_source) {
                 Ok(exprs) => {
                     let mut rules_map: BTreeMap<String, LifeRule> = program
@@ -1138,5 +1314,68 @@ mod tests {
             }
         }
         assert!(count > 0, "expected at least one profile in profiles/");
+    }
+
+    #[test]
+    fn voice_instructions_keep_top_ranked_memories_and_filter_eng_principles() {
+        let prog = parse_program(DEFAULT_MAYPHUS_SCM);
+        let mems: Vec<String> = (0..15).map(|i| format!("mem-rank-{i}")).collect();
+        let out = build_voice_instructions_with_context(
+            &prog,
+            &mems,
+            &[],
+            "",
+            "macbook",
+            "Wed 2026-12-23 12:00 (UTC+8)",
+        );
+        assert!(out.contains("mem-rank-0"));
+        assert!(out.contains("mem-rank-9"));
+        assert!(!out.contains("mem-rank-10"));
+        assert!(!out.contains("mem-rank-14"));
+
+        // Engineering-only principles omitted; user-facing principles kept.
+        assert!(!out.contains("no-redundant-docs"));
+        assert!(!out.contains("fast-invariant-tests"));
+        assert!(!out.contains("simplicity-budget"));
+        assert!(out.contains("quiet-default-ui"));
+        assert!(out.contains("edge-autonomy"));
+
+        let guidance = build_voice_tool_guidance(&["timer", "delegate"], false);
+        assert!(guidance.contains("`timer`"));
+        assert!(guidance.contains("`delegate`"));
+        assert!(!guidance.contains("`camera_look`"));
+        assert!(!guidance.contains("Google Search"));
+        assert!(guidance.contains("Never claim a tool action"));
+    }
+
+    #[test]
+    fn validates_reflex_calls_against_known_builtins() {
+        let bad = parse_program(r#"(reflex stop-speech (match "stop") (do (speech stop)))"#);
+        assert_eq!(validate_reflex_calls(&bad, &bad.reflexes[0]), vec!["speech"]);
+
+        let ok = parse_program(r#"(reflex tv-pause (match "pause tv") (do (peer-call "tv_control" (dict "action" "pause"))))"#);
+        assert!(validate_reflex_calls(&ok, &ok.reflexes[0]).is_empty());
+    }
+
+    #[test]
+    fn diagnoses_legacy_forms_and_unknown_reflex_builtins() {
+        let legacy = r#"
+(fact city "Hangzhou")
+(situation at_desk (priority 50))
+(rule desk-lamp-sunrise (at sunrise) (do (ha-call "light" "turn_on")))
+(reflex stop-speech (match "stop") (do (speech stop)))
+"#;
+        let diags = diagnose_scm_source(legacy);
+        assert!(diags.iter().any(|d| d.contains("unrecognized top-level form '(situation")));
+        assert!(diags.iter().any(|d| d.contains("unsupported (rule ...) form")));
+        assert!(diags.iter().any(|d| d.contains("reflex 'stop-speech' calls unknown function 'speech'")));
+
+        let clean = r#"
+(fact city "Hangzhou")
+(principle quiet-default-ui "Stay calm.")
+(gate custom-tv-block (priority 95) (when (= (get organ) tv_popup)) (redirect notify) (reason "blocked"))
+(reflex tv-chill (match "chill tv") (do (peer-call "tv_control" (dict "action" "pause"))))
+"#;
+        assert!(diagnose_scm_source(clean).is_empty(), "unexpected diagnostics: {:?}", diagnose_scm_source(clean));
     }
 }

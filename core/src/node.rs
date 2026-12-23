@@ -100,6 +100,37 @@ impl AppState {
             .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool))
     }
 
+    pub async fn known_context(&self) -> Vec<String> {
+        let mut ctx = self.brain.read().await.program.known_context();
+        let mut mcp_servers = std::collections::BTreeSet::new();
+        let collect_mcp = |tools: &[Value], out: &mut std::collections::BTreeSet<String>| {
+            for t in tools {
+                if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                    if let Some(rest) = name.strip_prefix("mcp_") {
+                        if let Some((srv, _)) = rest.split_once('_') {
+                            if !srv.is_empty() {
+                                out.insert(srv.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        collect_mcp(&self.local_tools, &mut mcp_servers);
+        {
+            let peers = self.peers.read().await;
+            for meta in peers.values() {
+                if let Some(tools) = meta.get("tools").and_then(|v| v.as_array()) {
+                    collect_mcp(tools, &mut mcp_servers);
+                }
+            }
+        }
+        for srv in mcp_servers {
+            ctx.push(format!("configured MCP integration: {srv}"));
+        }
+        ctx
+    }
+
     /// Unified local-or-peer tool invocation with active `.scm` policy enforcement.
     pub async fn invoke_tool(
         &self,

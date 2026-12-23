@@ -13,6 +13,69 @@ pub fn build_voice_instructions(prog: &ScmProgram, legacy_memory: &str) -> Strin
     build_voice_instructions_with_context(prog, &[], &[], legacy_memory, "mayphus-node", "")
 }
 
+const DEFAULT_VOICE_PERSONA: &str = "You are the voice interface of the user's personal system. Speak calmly, naturally, and concisely—never chatty, never robotic. Give only the essential fact, answer, or confirmation using the fewest natural words. Avoid all filler: no pleasantries, flattery, apologies, send-offs, or follow-up offers. Keep action confirmations brief and natural (e.g. \"Lamp's on.\", \"Set for five minutes.\"), and close goodbyes with a single word or silence. Match the user's language, and elaborate only when asked. Do not use markdown, bullet lists, or URLs when speaking. Ignore brief unintelligible background noise or stray fragments instead of guessing.";
+
+const ENGINEERING_ONLY_PRINCIPLES: &[&str] = &[
+    "no-redundant-docs",
+    "fast-invariant-tests",
+    "simplicity-budget",
+    "uniform-nodes",
+];
+
+pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool) -> String {
+    let has = |name: &str| tool_names.contains(&name);
+    let mut parts: Vec<String> = Vec::new();
+    if has("timer") {
+        parts.push("Use `timer` (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders.".into());
+    }
+    if enable_google_search {
+        parts.push("Built-in Google Search grounding is available directly for current news, prices, sports, or live facts.".into());
+    }
+    if has("voice_mode") {
+        parts.push("Use `voice_mode` to switch speaking mood/style or speed.".into());
+    }
+    if has("camera_look") {
+        parts.push("Use `camera_look` to inspect what the device camera sees.".into());
+    }
+    if has("weather") {
+        parts.push("Use `weather` for forecasts and sunrise/sunset times; if the user does not name a city, use the city in Context directly without asking.".into());
+    }
+    if has("memory_write") || has("memory_forget") || has("memory_search") {
+        let mut mem_bits = Vec::new();
+        if has("memory_write") {
+            mem_bits.push("`memory_write` only for durable personal facts");
+        }
+        if has("memory_forget") {
+            mem_bits.push("`memory_forget` to delete incorrect or outdated saved memories");
+        }
+        if has("memory_search") {
+            mem_bits.push("`memory_search` for earlier conversations");
+        }
+        parts.push(format!("Use {}.", mem_bits.join(", ")));
+    }
+    if has("delegate") {
+        parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests.".into());
+    }
+    if has("tv_play") || has("tv_control") {
+        let mut tv_bits = Vec::new();
+        if has("tv_play") {
+            tv_bits.push("`tv_play` (query or url) to play shows, videos, or music on the TV (pi-tv)");
+        }
+        if has("tv_control") {
+            tv_bits.push("`tv_control` (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for TV playback and library browsing");
+        }
+        parts.push(format!(
+            "Use {}. tv_play and tv_control resume automatically remember where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly.",
+            tv_bits.join(" and ")
+        ));
+    }
+    if has("end_session") {
+        parts.push("Use `end_session` when the user says goodbye or wants to stop listening.".into());
+    }
+    parts.push("Never claim a tool action, timer, alarm, or reminder succeeded if the tool returned ok=false or was not called.".into());
+    format!("\n\nTool contract:\n- {}", parts.join("\n- "))
+}
+
 pub fn build_voice_instructions_with_context(
     prog: &ScmProgram,
     store_memories: &[String],
@@ -24,10 +87,9 @@ pub fn build_voice_instructions_with_context(
     let base_prompt = prog
         .prompts
         .get("voice")
+        .filter(|s| !s.trim().is_empty())
         .cloned()
-        .unwrap_or_else(|| {
-            "You are the voice interface of the user's personal system. Speak calmly, naturally, and concisely—never chatty, never robotic. Give only the essential fact, answer, or confirmation using the fewest natural words. Avoid all filler: no pleasantries, flattery, apologies, send-offs, or follow-up offers. Keep action confirmations brief and natural (e.g. \"Lamp's on.\", \"Set for five minutes.\"), and close goodbyes with a single word or silence. Match the user's language, and elaborate only when asked. Do not use markdown, bullet lists, or URLs when speaking. Use timer (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders; built-in Google Search grounding is available directly when enabled for current news, prices, sports, or live facts; voice_mode to switch speaking mood/style or speed; camera_look (when available) to see through the device camera; weather for forecasts and sunrise/sunset times; memory_write only for durable personal facts; memory_forget to delete incorrect or outdated saved memories; memory_search for earlier conversations; and delegate (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests. Use tv_play (passing a query or url) to play shows, videos, or music on the TV (pi-tv), and tv_control (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for TV playback control and browsing the local library; tv_play and tv_control resume automatically remember and resume where you left off (or advance to the next episode if finished). When asked to play something on the TV, pick a local show or pleasant video/music and call tv_play directly. When the user asks for weather without naming a city, use the city in Context directly without asking. Never claim a tool action, timer, alarm, or reminder succeeded if the tool returned ok=false or was not called.".into()
-        });
+        .unwrap_or_else(|| DEFAULT_VOICE_PERSONA.into());
     let mut out = format!("{base_prompt}\n");
 
     if !node_id.trim().is_empty() || !local_time.trim().is_empty() || !prog.facts.is_empty() {
@@ -43,9 +105,15 @@ pub fn build_voice_instructions_with_context(
         }
     }
 
-    if !prog.rules.is_empty() {
+    let voice_rules: Vec<_> = prog
+        .rules
+        .iter()
+        .filter(|r| !ENGINEERING_ONLY_PRINCIPLES.contains(&r.id.as_str()))
+        .take(8)
+        .collect();
+    if !voice_rules.is_empty() {
         out.push_str("\nLiving principles:\n");
-        for r in prog.rules.iter().take(8) {
+        for r in voice_rules {
             out.push_str(&format!("- {}: {}\n", r.id, r.description));
         }
     }
@@ -58,7 +126,7 @@ pub fn build_voice_instructions_with_context(
             merged_mems.push(m.trim().to_string());
         }
     }
-    for m in store_memories.iter().rev().take(10).rev() {
+    for m in store_memories.iter().take(10) {
         let key = m.trim().to_lowercase();
         if !key.is_empty() && seen.insert(key) {
             merged_mems.push(m.trim().to_string());

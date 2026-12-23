@@ -295,6 +295,9 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
                 format!("built-in defaults ({} missing)", scm_path.display())
             };
             println!("  [ok] brain: {label} (rev {})", short_rev(&rev));
+            for diag in mayphus_core::scm::diagnose_scm_source(&custom_scm) {
+                println!("  [warn] brain: {diag}");
+            }
         }
         Err(e) => {
             failed = true;

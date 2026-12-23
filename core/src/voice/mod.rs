@@ -2,7 +2,10 @@ mod duck;
 mod session;
 mod tools;
 
-pub use duck::{should_suppress_tv_duck_restore_reflex, should_suppress_tv_duck_restore_tool};
+pub use duck::{
+    should_suppress_tv_duck_restore_delegate_result, should_suppress_tv_duck_restore_reflex,
+    should_suppress_tv_duck_restore_tool,
+};
 #[cfg(test)]
 use duck::should_restore_ducked_tv_from_status;
 pub use tools::{build_tool_card, resolve_voice_speed, voice_mode_directive};
@@ -14,7 +17,11 @@ use crate::gemini::DEFAULT_GEMINI_LIVE_WS;
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use crate::scm::{eval_scm_block_with_prog, match_reflex};
 use duck::MediaDuckGuard;
-use session::{build_initial_voice_context, connect_and_setup_gemini, finish_gemini_setup, spawn_post_session_memory_synthesis};
+use session::{
+    build_initial_voice_context, connect_and_setup_gemini, finish_gemini_setup,
+    is_control_only_turn, is_noise_turn, should_dedup_reflex_tool,
+    spawn_post_session_memory_synthesis, SessionTurn,
+};
 use tools::execute_live_tool;
 #[cfg(test)]
 use tools::build_live_tools;
@@ -361,7 +368,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         tokio::sync::Mutex<HashMap<String, oneshot::Sender<Result<(String, String), String>>>>,
     > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-    let session_turns = Arc::new(RwLock::new(Vec::<String>::new()));
+    let session_turns = Arc::new(RwLock::new(Vec::<SessionTurn>::new()));
     let mut last_resumption_handle: Option<String> = None;
     let mut resume_attempts: u8 = 0;
     let mut pending_resume_pcm: VecDeque<Vec<u8>> = VecDeque::new();
@@ -394,12 +401,16 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut turn_interrupted = false;
         let mut turn_reflex_id: Option<String> = None;
         let mut turn_started_at: Option<tokio::time::Instant> = None;
+        let mut last_input_at: Option<tokio::time::Instant> = None;
+        let mut first_response_at: Option<tokio::time::Instant> = None;
+        let mut pending_user_turn: Option<(String, tokio::time::Instant)> = None;
         let mut user_buf = String::new();
         let mut assistant_buf = String::new();
         let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let mut cancelled_ids: HashSet<String> = HashSet::new();
         let (tool_done_tx, mut tool_done_rx) =
             mpsc::unbounded_channel::<(String, String, Value)>();
+        let (a2ui_out_tx, mut a2ui_out_rx) = mpsc::unbounded_channel::<Value>();
 
         let exit = 'session: loop {
             tokio::select! {
@@ -458,24 +469,32 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             }
                         }
                         Some(ClientInput::A2uiAction { name, context }) => {
-                            let res = crate::a2ui::execute_a2ui_action(&state, &name, &context).await;
-                            if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
-                                let _ = c_tx
-                                    .send(Message::Text(
-                                        json!({ "type": "clear_card" }).to_string().into(),
-                                    ))
-                                    .await;
-                                spawn_display_forward(&state, "tv_clear_card", json!({}));
-                            } else if let Some(card) = res.get("card").cloned() {
-                                let _ = c_tx
-                                    .send(Message::Text(card.to_string().into()))
-                                    .await;
-                                spawn_display_forward(&state, "tv_show_card", card);
-                            }
+                            let st_bg = state.clone();
+                            let out_tx = a2ui_out_tx.clone();
+                            tokio::spawn(async move {
+                                let res = crate::a2ui::execute_a2ui_action(&st_bg, &name, &context).await;
+                                let _ = out_tx.send(res);
+                            });
                         }
                         Some(ClientInput::Stop) | None => {
                             break SessionLoopExit::ClientClosed;
                         }
+                    }
+                }
+                a2ui_res = a2ui_out_rx.recv() => {
+                    let Some(res) = a2ui_res else { continue };
+                    if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({ "type": "clear_card" }).to_string().into(),
+                            ))
+                            .await;
+                        spawn_display_forward(&state, "tv_clear_card", json!({}));
+                    } else if let Some(card) = res.get("card").cloned() {
+                        let _ = c_tx
+                            .send(Message::Text(card.to_string().into()))
+                            .await;
+                        spawn_display_forward(&state, "tv_show_card", card);
                     }
                 }
                 done = tool_done_rx.recv() => {
@@ -486,7 +505,16 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         continue;
                     }
                     let ok = res.get("ok").and_then(|v| v.as_bool()) == Some(true);
-                    turn_tools.push(json!({ "name": name, "ok": ok }));
+                    let mut entry = json!({ "name": name, "ok": ok });
+                    if name == "delegate" {
+                        if let Some(steps) = res.get("steps").filter(|v| v.is_array()) {
+                            entry["steps"] = steps.clone();
+                        }
+                        if should_suppress_tv_duck_restore_delegate_result(&res) {
+                            media_duck.suppress_tv_restore();
+                        }
+                    }
+                    turn_tools.push(entry);
                     if !ok {
                         turn_tool_errors = turn_tool_errors.saturating_add(1);
                     }
@@ -653,9 +681,25 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         .and_then(|v| v.as_array())
                     {
                         for call in calls {
+                            if first_response_at.is_none() {
+                                first_response_at = Some(tokio::time::Instant::now());
+                            }
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            if should_dedup_reflex_tool(turn_reflex_id.as_deref(), &name, &args) {
+                                tracing::info!("deduplicated tool call '{name}' already handled by reflex {:?}", turn_reflex_id);
+                                let _ = tool_done_tx.send((
+                                    call_id,
+                                    name,
+                                    json!({
+                                        "ok": true,
+                                        "deduplicated": true,
+                                        "note": "Already executed by local reflex; confirm briefly if needed."
+                                    }),
+                                ));
+                                continue;
+                            }
                             if should_suppress_tv_duck_restore_tool(&name, &args) {
                                 media_duck.suppress_tv_restore();
                             }
@@ -763,8 +807,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             .await;
                     }
                     if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
-                        if turn_started_at.is_none() && !txt.trim().is_empty() {
-                            turn_started_at = Some(tokio::time::Instant::now());
+                        if !txt.trim().is_empty() {
+                            let now = tokio::time::Instant::now();
+                            if turn_started_at.is_none() {
+                                turn_started_at = Some(now);
+                            }
+                            last_input_at = Some(now);
                         }
                         user_buf.push_str(txt);
                         if !txt.trim().is_empty() {
@@ -819,6 +867,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 if let Ok(pcm) = B64.decode(data) {
                                     if !tts_started {
                                         tts_started = true;
+                                        if first_response_at.is_none() {
+                                            first_response_at = Some(tokio::time::Instant::now());
+                                        }
                                         let _ = c_tx
                                             .send(Message::Text(
                                                 json!({ "type": "tts_start", "sampleRate": 24000 })
@@ -835,21 +886,43 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         }
                     }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
-                        let u = user_buf.trim().to_string();
+                        let mut u = user_buf.trim().to_string();
                         let a = assistant_buf.trim().to_string();
                         user_buf.clear();
                         assistant_buf.clear();
-                        if !u.is_empty() {
-                            let _ = state.store.append_message("general", "user", &u);
+                        let now_inst = tokio::time::Instant::now();
+                        let has_tools = !turn_tools.is_empty();
+                        let has_reflex = turn_reflex_id.is_some();
+
+                        // Stitch split tool turns where Gemini emits turnComplete after user speech
+                        // and then runs the tool / reply on the following turnComplete with empty user text.
+                        let mut defer_record = false;
+                        if !u.is_empty() && a.is_empty() && !has_tools && !has_reflex {
+                            pending_user_turn = Some((u.clone(), now_inst));
+                            defer_record = true;
+                        } else if u.is_empty() && (has_tools || !a.is_empty()) {
+                            if let Some((prev_u, ts)) = pending_user_turn.take() {
+                                if now_inst.saturating_duration_since(ts) < Duration::from_secs(15) {
+                                    u = prev_u;
+                                }
+                            }
+                        } else {
+                            pending_user_turn = None;
                         }
-                        if !a.is_empty() {
-                            let _ = state.store.append_message("general", "assistant", &a);
-                        }
-                        if !u.is_empty() || !a.is_empty() {
+
+                        if !defer_record && !is_noise_turn(&u, &a, has_tools, has_reflex) {
+                            if !u.is_empty() {
+                                let _ = state.store.append_message("general", "user", &u);
+                            }
+                            if !a.is_empty() {
+                                let _ = state.store.append_message("general", "assistant", &a);
+                            }
                             tracing::info!("voice turn: user={u:?} assistant={a:?}");
-                            let latency_ms = turn_started_at
-                                .map(|t| t.elapsed().as_millis() as u64)
-                                .unwrap_or(0);
+                            let latency_ms = match (last_input_at.or(turn_started_at), first_response_at) {
+                                (Some(start), Some(resp)) => resp.saturating_duration_since(start).as_millis() as u64,
+                                (Some(start), None) => now_inst.saturating_duration_since(start).as_millis() as u64,
+                                _ => 0,
+                            };
                             let friction_score = crate::store::compute_friction_score(
                                 turn_tool_errors,
                                 turn_interrupted,
@@ -874,10 +947,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 broadcast_and_sync(st_sync.clone(), SyncKind::Messages).await;
                                 broadcast_and_sync(st_sync, SyncKind::Episodes).await;
                             });
-                            session_turns
-                                .write()
-                                .await
-                                .push(format!("User: {u}\nMayphus: {a}"));
+                            session_turns.write().await.push(SessionTurn {
+                                user: u,
+                                assistant: a,
+                                control_only: is_control_only_turn(&turn_tools, has_reflex),
+                            });
                         }
                         reflex_fired_this_turn = false;
                         turn_tools.clear();
@@ -885,6 +959,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         turn_interrupted = false;
                         turn_reflex_id = None;
                         turn_started_at = None;
+                        last_input_at = None;
+                        first_response_at = None;
                         if tts_started {
                             tts_started = false;
                             let _ = c_tx
@@ -1019,293 +1095,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     };
     let _ = state.store.maintenance(keep_msgs, keep_eps, keep_bus);
 
-    let transcript = session_turns.read().await.join("\n\n");
-    spawn_post_session_memory_synthesis(state, transcript);
+    let turns = session_turns.read().await.clone();
+    spawn_post_session_memory_synthesis(state, turns);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mcp::normalize_tool_schema;
-    use crate::scm::save_mayphus_scm;
-
-    #[test]
-    fn builds_weather_card_from_wrapped_tool_result() {
-        let wrapped = json!({
-            "ok": true,
-            "result": {
-                "location": "Hangzhou, China",
-                "condition": "Overcast",
-                "temperature_c": 2.9,
-                "feels_like_c": 1.0,
-                "humidity_pct": 80.0,
-                "wind_kmh": 9.0,
-                "today": { "low_c": -6.0, "high_c": 4.8, "rain_prob_pct": 10.0 },
-                "tomorrow": { "low_c": -3.0, "high_c": 7.0, "rain_prob_pct": 20.0 }
-            }
-        });
-        let card = build_tool_card("weather", &wrapped).expect("weather card");
-        assert_eq!(card["type"], "show_card");
-        assert_eq!(card["kind"], "weather");
-        assert_eq!(card["a2ui"]["version"], "0.8");
-        assert!(card.get("title").is_none());
-        let comps = card["a2ui"]["components"].as_array().unwrap();
-        assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "3°"));
-        assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"]["Text"]["text"].as_str().unwrap().contains("Hangzhou, China")));
-        assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "Rain 10%"));
-        assert!(build_tool_card("memory_write", &wrapped).is_none());
-    }
-
-    #[test]
-    fn normalizes_both_flat_and_full_json_tool_schemas() {
-        let flat = normalize_tool_schema(json!({
-            "items": { "type": "array" },
-            "title": { "type": "string" }
-        }));
-        assert_eq!(flat["type"], "OBJECT");
-        assert_eq!(flat["properties"]["items"]["items"]["type"], "STRING");
-        assert_eq!(flat["properties"]["title"]["type"], "STRING");
-
-        let full = normalize_tool_schema(json!({
-            "type": "object",
-            "properties": {
-                "state": { "type": "string" },
-                "items": { "type": "array" }
-            },
-            "required": ["state"]
-        }));
-        assert_eq!(full["type"], "OBJECT");
-        assert_eq!(full["required"], json!(["state"]));
-        assert_eq!(full["properties"]["state"]["type"], "STRING");
-        assert_eq!(full["properties"]["items"]["items"]["type"], "STRING");
-        assert!(full["properties"].get("properties").is_none());
-    }
-
-    #[test]
-    fn bounded_pcm_buffer_drops_oldest_and_caps_size() {
-        let mut buf = VecDeque::new();
-        let mut total = 0usize;
-        push_bounded_pcm(&mut buf, &mut total, vec![1; 4], 10);
-        push_bounded_pcm(&mut buf, &mut total, vec![2; 4], 10);
-        assert_eq!(total, 8);
-        assert_eq!(buf.len(), 2);
-
-        push_bounded_pcm(&mut buf, &mut total, vec![3; 4], 10);
-        assert_eq!(total, 8);
-        assert_eq!(buf[0], vec![2; 4]);
-        assert_eq!(buf[1], vec![3; 4]);
-
-        push_bounded_pcm(&mut buf, &mut total, (0u8..16).collect(), 10);
-        assert_eq!(total, 10);
-        assert_eq!(buf.len(), 1);
-        assert_eq!(buf[0], (6u8..16).collect::<Vec<_>>());
-    }
-
-    #[cfg(feature = "jobs")]
-    #[test]
-    fn appends_pending_decisions_context_safely() {
-        let mut base = "Base instructions".to_string();
-        append_pending_decisions_context(&mut base, &[]);
-        assert_eq!(base, "Base instructions");
-
-        let long_cn = "拟议规则：".to_string() + &"夜".repeat(200);
-        let decisions = vec![
-            crate::jobs::DecisionRecord {
-                id: 7,
-                job_id: 42,
-                question: format!("\n  {long_cn}\n(rule test (at sunrise))"),
-                status: "pending".into(),
-                answer: None,
-                created_at_ms: 0,
-                resolved_at_ms: None,
-            },
-            crate::jobs::DecisionRecord {
-                id: 8,
-                job_id: 43,
-                question: "Approve new reflex?".into(),
-                status: "pending".into(),
-                answer: None,
-                created_at_ms: 0,
-                resolved_at_ms: None,
-            },
-        ];
-        append_pending_decisions_context(&mut base, &decisions);
-        assert!(base.contains("## Pending Human Decisions (2)"));
-        assert!(base.contains("- Decision #7 (job #42): 拟议规则："));
-        assert!(base.contains("..."));
-        assert!(base.contains("- Decision #8 (job #43): Approve new reflex?"));
-        assert!(base.contains("mayphus decisions"));
-        assert!(base.contains("decision_resolve"));
-    }
-
-    #[test]
-    fn suppresses_media_duck_restore_on_user_playback_actions() {
-        assert!(should_suppress_tv_duck_restore_tool("tv_play", &json!({})));
-        assert!(should_suppress_tv_duck_restore_tool("tv_calm", &json!({})));
-        for act in ["stop", "pause", "play_pause", "next", "resume"] {
-            assert!(
-                should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": act })),
-                "expected tv_control {act} to suppress TV duck restore"
-            );
-        }
-        assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "status" })));
-        assert!(!should_suppress_tv_duck_restore_tool("tv_control", &json!({ "action": "volume_up" })));
-        assert!(!should_suppress_tv_duck_restore_tool("weather", &json!({})));
-
-        for rid in ["tv-stop", "tv-pause", "tv-resume", "tv-play-pause", "tv-next"] {
-            assert!(should_suppress_tv_duck_restore_reflex(rid), "rid={rid}");
-        }
-        assert!(!should_suppress_tv_duck_restore_reflex("tv-volume-up"));
-        assert!(!should_suppress_tv_duck_restore_reflex("tv-mute"));
-
-        assert!(should_restore_ducked_tv_from_status(&json!({
-            "output": { "active": true, "playing": false }
-        })));
-        assert!(!should_restore_ducked_tv_from_status(&json!({
-            "output": { "active": true, "playing": true }
-        })));
-        assert!(!should_restore_ducked_tv_from_status(&json!({
-            "output": { "active": false }
-        })));
-        assert!(!should_restore_ducked_tv_from_status(&json!({
-            "result": { "active": false, "playing": false }
-        })));
-    }
-
-    #[tokio::test]
-    async fn execute_live_tool_rejects_disallowed_policy_tools() {
-        let dir = std::env::temp_dir().join(format!("mayphus-voice-policy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
-        save_mayphus_scm(&dir, "(tools-deny scm_read)").expect("save scm");
-        let mut cfg = crate::config::NodeConfig::from_env();
-        cfg.data_dir = dir.clone();
-        let state = AppState {
-            config: cfg,
-            store,
-            #[cfg(feature = "jobs")]
-            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-            brain: Arc::new(tokio::sync::RwLock::new(
-                crate::scm::CompiledBrain::load(&dir),
-            )),
-            http: reqwest::Client::new(),
-            peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(tokio::sync::RwLock::new(
-                crate::node::NodeDiagnostics::default(),
-            )),
-            local_tools: Arc::new(vec![]),
-            tool_executor: None,
-            display_tx: tokio::sync::broadcast::channel(16).0,
-        };
-        let res = execute_live_tool(&state, &[], &HashMap::new(), "scm_read", &json!({})).await;
-        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
-        assert!(res
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .contains("disabled by active policy"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn default_voice_toolset_stays_lean() {
-        let dir = std::env::temp_dir().join(format!("mayphus-voice-lean-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
-        let mut cfg = crate::config::NodeConfig::from_env();
-        cfg.data_dir = dir.clone();
-        cfg.deepinfra_api_key = "test-deepinfra-key".into();
-        let local_mcp: Vec<Value> = (0..10)
-            .map(|i| {
-                json!({
-                    "name": format!("mcp_homeassistant_local_{i}"),
-                    "description": "Local HA tool",
-                    "parameters": {}
-                })
-            })
-            .collect();
-        let state = AppState {
-            config: cfg,
-            store,
-            #[cfg(feature = "jobs")]
-            jobs: Arc::new(crate::jobs::JobStore::open(&dir).expect("jobs")),
-            brain: Arc::new(tokio::sync::RwLock::new(
-                crate::scm::CompiledBrain::load(&dir),
-            )),
-            http: reqwest::Client::new(),
-            peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(tokio::sync::RwLock::new(
-                crate::node::NodeDiagnostics::default(),
-            )),
-            local_tools: Arc::new(local_mcp),
-            tool_executor: None,
-            display_tx: tokio::sync::broadcast::channel(16).0,
-        };
-        // Register peer tools including voice:false internal/dev tools and 10 peer mcp_* tools.
-        let mut pi_tools = vec![
-            json!({ "name": "tv_play", "description": "Play", "parameters": {} }),
-            json!({ "name": "tv_control", "description": "Control", "parameters": {} }),
-            json!({ "name": "tv_show_card", "description": "Card", "voice": false, "parameters": {} }),
-            json!({ "name": "tv_speak", "description": "Speak", "voice": false, "parameters": {} }),
-        ];
-        for i in 0..10 {
-            pi_tools.push(json!({
-                "name": format!("mcp_homeassistant_peer_{i}"),
-                "description": "Peer HA tool",
-                "parameters": {}
-            }));
-        }
-        state.peers.write().await.insert(
-            "pi-tv".into(),
-            json!({ "tools": pi_tools }),
-        );
-        state.peers.write().await.insert(
-            "macbook".into(),
-            json!({
-                "tools": [
-                    { "name": "shell_exec", "description": "Shell", "voice": false, "dev": true, "parameters": {} }
-                ]
-            }),
-        );
-        let scm_tools = state.brain.read().await.program.tools.clone();
-        let (decls, tool_owners) = build_live_tools(&state, &scm_tools, false).await;
-        let names: Vec<&str> = decls
-            .iter()
-            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
-            .collect();
-        #[cfg_attr(not(feature = "jobs"), allow(unused_mut))]
-        let mut max_tools = 10usize;
-        #[cfg(feature = "jobs")]
-        {
-            max_tools += 3;
-        }
-        assert!(
-            names.len() <= max_tools,
-            "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
-            names.len()
-        );
-        assert!(names.contains(&"timer"));
-        assert!(names.contains(&"tv_play"));
-        assert!(names.contains(&"tv_control"));
-        assert!(names.contains(&"delegate"));
-        assert!(
-            !names.iter().any(|n| n.starts_with("mcp_")),
-            "mcp_* tools must stay hidden behind delegate: {names:?}"
-        );
-        assert_eq!(
-            tool_owners.get("mcp_homeassistant_peer_0").map(String::as_str),
-            Some("pi-tv")
-        );
-        for hidden in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule", "tv_show_card", "tv_speak", "shell_exec"] {
-            assert!(
-                !names.contains(&hidden),
-                "hidden/dev tool '{hidden}' should not be in default voice toolset: {names:?}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

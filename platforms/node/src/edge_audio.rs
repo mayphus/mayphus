@@ -564,6 +564,88 @@ fn is_speech_rms(rms: u32, noise_floor: &mut f32) -> bool {
     r >= (*noise_floor * 2.6).max(900.0)
 }
 
+fn edge_noise_gate_enabled() -> bool {
+    match std::env::var("MAYPHUS_EDGE_NOISE_GATE") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Err(_) => true,
+    }
+}
+
+struct EdgeNoiseGate {
+    open_until: Option<tokio::time::Instant>,
+    onset_streak: u8,
+    preroll: std::collections::VecDeque<Vec<u8>>,
+    preroll_bytes: usize,
+}
+
+impl EdgeNoiseGate {
+    const HANGOVER: std::time::Duration = std::time::Duration::from_millis(1200);
+    const PREROLL_MAX_BYTES: usize = 7680; // ~240ms at 16kHz PCM16 mono
+
+    fn new(now: tokio::time::Instant, initial_open: std::time::Duration) -> Self {
+        Self {
+            open_until: Some(now + initial_open),
+            onset_streak: 0,
+            preroll: std::collections::VecDeque::new(),
+            preroll_bytes: 0,
+        }
+    }
+
+    fn force_open(&mut self, now: tokio::time::Instant, dur: std::time::Duration) {
+        self.open_until = Some(now + dur);
+        self.onset_streak = 0;
+    }
+
+    fn push_preroll(&mut self, pcm: Vec<u8>) {
+        if pcm.is_empty() {
+            return;
+        }
+        while self.preroll_bytes + pcm.len() > Self::PREROLL_MAX_BYTES {
+            if let Some(old) = self.preroll.pop_front() {
+                self.preroll_bytes = self.preroll_bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        self.preroll_bytes += pcm.len();
+        self.preroll.push_back(pcm);
+    }
+
+    fn process(
+        &mut self,
+        pcm: Vec<u8>,
+        is_speech: bool,
+        rms: u32,
+        now: tokio::time::Instant,
+    ) -> Vec<Vec<u8>> {
+        let is_open = self.open_until.is_some_and(|u| now < u);
+        if is_speech {
+            self.onset_streak = self.onset_streak.saturating_add(1);
+            if is_open {
+                self.open_until = Some(now + Self::HANGOVER);
+                return vec![pcm];
+            }
+            if self.onset_streak >= 2 || rms >= 1800 {
+                self.open_until = Some(now + Self::HANGOVER);
+                let mut out: Vec<Vec<u8>> = self.preroll.drain(..).collect();
+                self.preroll_bytes = 0;
+                out.push(pcm);
+                return out;
+            }
+            let silence = vec![0u8; pcm.len()];
+            self.push_preroll(pcm);
+            return vec![silence];
+        }
+        self.onset_streak = 0;
+        if is_open {
+            return vec![pcm];
+        }
+        let silence = vec![0u8; pcm.len()];
+        self.push_preroll(pcm);
+        vec![silence]
+    }
+}
+
 fn parse_barge_in_line(line: &str) -> Option<String> {
     let rest = line.trim_start().strip_prefix("BARGE_IN")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
@@ -887,6 +969,11 @@ async fn run_edge_voice_session(
     let (mut play, mut play_tx, mut play_task) = spawn_playback_pipeline(play_cmd.as_deref());
 
     let echo_guard = echo_guard_duration();
+    let noise_gate_on = edge_noise_gate_enabled();
+    let mut noise_gate = EdgeNoiseGate::new(
+        tokio::time::Instant::now(),
+        std::time::Duration::from_millis(2500),
+    );
     let duplex_aec = duplex_aec_enabled();
     let idle_timeout = voice_idle_timeout(has_wake);
     let mut ready = false;
@@ -997,20 +1084,44 @@ async fn run_edge_voice_session(
                         }
                         let still_playing = speaking || now < playback_end_at;
                         if duplex_aec {
-                            if !still_playing && is_speech_rms(pcm16_rms(&pcm), &mut noise_floor_rms) {
-                                speech_streak = speech_streak.saturating_add(1);
-                                if speech_streak >= 12 {
-                                    last_activity = now;
+                            if !still_playing {
+                                let rms = pcm16_rms(&pcm);
+                                let speech = is_speech_rms(rms, &mut noise_floor_rms);
+                                if speech {
+                                    speech_streak = speech_streak.saturating_add(1);
+                                    if speech_streak >= 12 {
+                                        last_activity = now;
+                                    }
+                                } else {
+                                    speech_streak = 0;
+                                }
+                                let frames = if noise_gate_on {
+                                    noise_gate.process(pcm, speech, rms, now)
+                                } else {
+                                    vec![pcm]
+                                };
+                                let mut send_err = false;
+                                for frame in frames {
+                                    if tx.send(Message::Binary(frame.into())).await.is_err() {
+                                        send_err = true;
+                                        break;
+                                    }
+                                }
+                                if send_err {
+                                    exit_reason = "ws_send_err";
+                                    break;
                                 }
                             } else {
                                 speech_streak = 0;
-                            }
-                            if tx.send(Message::Binary(pcm.into())).await.is_err() {
-                                exit_reason = "ws_send_err";
-                                break;
+                                if tx.send(Message::Binary(pcm.into())).await.is_err() {
+                                    exit_reason = "ws_send_err";
+                                    break;
+                                }
                             }
                         } else if !still_playing && now >= mute_mic_until {
-                            if is_speech_rms(pcm16_rms(&pcm), &mut noise_floor_rms) {
+                            let rms = pcm16_rms(&pcm);
+                            let speech = is_speech_rms(rms, &mut noise_floor_rms);
+                            if speech {
                                 speech_streak = speech_streak.saturating_add(1);
                                 if speech_streak >= 8 {
                                     last_activity = now;
@@ -1018,7 +1129,19 @@ async fn run_edge_voice_session(
                             } else {
                                 speech_streak = 0;
                             }
-                            if tx.send(Message::Binary(pcm.into())).await.is_err() {
+                            let frames = if noise_gate_on {
+                                noise_gate.process(pcm, speech, rms, now)
+                            } else {
+                                vec![pcm]
+                            };
+                            let mut send_err = false;
+                            for frame in frames {
+                                if tx.send(Message::Binary(frame.into())).await.is_err() {
+                                    send_err = true;
+                                    break;
+                                }
+                            }
+                            if send_err {
                                 exit_reason = "ws_send_err";
                                 break;
                             }
@@ -1080,6 +1203,7 @@ async fn run_edge_voice_session(
                                     }
                                     if !speaking && now >= playback_end_at {
                                         led_is_speaking = false;
+                                        noise_gate.force_open(now, std::time::Duration::from_millis(2500));
                                         update_led_state(&current_led, "listening");
                                     }
                                 }
@@ -1390,6 +1514,46 @@ mod tests {
             started,
             Some(ended)
         ));
+    }
+
+    #[test]
+    fn edge_noise_gate_silences_ambient_and_flushes_preroll_on_speech() {
+        let t0 = tokio::time::Instant::now();
+        let mut gate = EdgeNoiseGate::new(t0, std::time::Duration::from_millis(100));
+        // Still within initial open window -> passes through.
+        let loud = vec![10u8; 640];
+        let out_init = gate.process(loud.clone(), false, 100, t0 + std::time::Duration::from_millis(50));
+        assert_eq!(out_init, vec![loud]);
+
+        // After initial open expires, ambient noise becomes equal-length digital silence.
+        let ambient = vec![3u8; 640];
+        let t_closed = t0 + std::time::Duration::from_millis(200);
+        let out_closed = gate.process(ambient.clone(), false, 120, t_closed);
+        assert_eq!(out_closed.len(), 1);
+        assert_eq!(out_closed[0].len(), 640);
+        assert!(out_closed[0].iter().all(|&b| b == 0));
+
+        // First soft speech frame buffers into preroll and emits silence.
+        let speech1 = vec![7u8; 640];
+        let out_s1 = gate.process(speech1.clone(), true, 1000, t_closed + std::time::Duration::from_millis(20));
+        assert_eq!(out_s1.len(), 1);
+        assert!(out_s1[0].iter().all(|&b| b == 0));
+
+        // Second consecutive speech frame opens gate and flushes preroll (ambient + speech1) + speech2.
+        let speech2 = vec![9u8; 640];
+        let t_open = t_closed + std::time::Duration::from_millis(40);
+        let out_s2 = gate.process(speech2.clone(), true, 1100, t_open);
+        assert_eq!(out_s2, vec![ambient, speech1, speech2]);
+
+        // Stays open inside 1200ms hangover.
+        let tail = vec![2u8; 640];
+        let out_hang = gate.process(tail.clone(), false, 80, t_open + std::time::Duration::from_millis(800));
+        assert_eq!(out_hang, vec![tail]);
+
+        // Closes again after hangover expires.
+        let out_reclosed = gate.process(vec![4u8; 640], false, 80, t_open + std::time::Duration::from_millis(1300));
+        assert_eq!(out_reclosed.len(), 1);
+        assert!(out_reclosed[0].iter().all(|&b| b == 0));
     }
 
 }

@@ -31,30 +31,40 @@ pub async fn call_text_llm(
     if !llm.deepinfra_api_key.trim().is_empty() {
         let base = llm.deepinfra_base_url.trim().trim_end_matches('/');
         let url = format!("{base}/chat/completions");
-        let res = client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .bearer_auth(llm.deepinfra_api_key.trim())
-            .json(&json!({
-                "model": llm.deepinfra_model.trim(),
-                "messages": [{ "role": "user", "content": prompt }],
-                "temperature": 0.2
-            }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let body = res.text().await.unwrap_or_default();
-            return Err(format!("DeepInfra HTTP {status}: {body}"));
+        let deep_res: Result<String, String> = async {
+            let res = client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(timeout_secs))
+                .bearer_auth(llm.deepinfra_api_key.trim())
+                .json(&json!({
+                    "model": llm.deepinfra_model.trim(),
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "temperature": 0.2
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
+                return Err(format!("DeepInfra HTTP {status}: {body}"));
+            }
+            let body: Value = res.json().await.map_err(|e| e.to_string())?;
+            Ok(body
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string())
         }
-        let body: Value = res.json().await.map_err(|e| e.to_string())?;
-        return Ok(body
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string());
+        .await;
+        match deep_res {
+            Ok(text) => return Ok(text),
+            Err(err) if !llm.gemini_api_key.trim().is_empty() => {
+                tracing::warn!("DeepInfra text LLM failed ({err}); falling back to Gemini");
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     if llm.gemini_api_key.trim().is_empty() {
@@ -238,15 +248,33 @@ fn openai_messages_to_gemini_contents(messages: &[Value]) -> Vec<Value> {
                     .ok()
                     .filter(|v| v.is_object())
                     .unwrap_or_else(|| json!({ "result": raw }));
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": name,
-                            "response": resp_obj
+                let part = json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": resp_obj
+                    }
+                });
+                let merged_into_prev = contents
+                    .last_mut()
+                    .and_then(|last| {
+                        let is_user = last.get("role").and_then(|v| v.as_str()) == Some("user");
+                        let parts = last.get_mut("parts")?.as_array_mut()?;
+                        let is_tool_turn =
+                            !parts.is_empty() && parts.iter().all(|p| p.get("functionResponse").is_some());
+                        if is_user && is_tool_turn {
+                            parts.push(part.clone());
+                            Some(())
+                        } else {
+                            None
                         }
-                    }]
-                }));
+                    })
+                    .is_some();
+                if !merged_into_prev {
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [part]
+                    }));
+                }
             }
             _ => {}
         }
@@ -331,21 +359,31 @@ pub async fn call_text_llm_tool_step(
             payload["tools"] = Value::Array(to_openai_tool_decls(tools));
             payload["tool_choice"] = json!("auto");
         }
-        let res = client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .bearer_auth(llm.deepinfra_api_key.trim())
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let body = res.text().await.unwrap_or_default();
-            return Err(format!("DeepInfra HTTP {status}: {body}"));
+        let deep_res: Result<LlmToolStep, String> = async {
+            let res = client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(timeout_secs))
+                .bearer_auth(llm.deepinfra_api_key.trim())
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
+                return Err(format!("DeepInfra HTTP {status}: {body}"));
+            }
+            let body: Value = res.json().await.map_err(|e| e.to_string())?;
+            parse_openai_tool_step(&body)
         }
-        let body: Value = res.json().await.map_err(|e| e.to_string())?;
-        return parse_openai_tool_step(&body);
+        .await;
+        match deep_res {
+            Ok(step) => return Ok(step),
+            Err(err) if !llm.gemini_api_key.trim().is_empty() => {
+                tracing::warn!("DeepInfra tool-step LLM failed ({err}); falling back to Gemini");
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     if llm.gemini_api_key.trim().is_empty() {
@@ -400,6 +438,20 @@ pub fn build_gemini_live_setup(
         Some(h) => json!({ "handle": h }),
         None => json!({}),
     };
+    let start_sensitivity = match std::env::var("MAYPHUS_VAD_START_SENSITIVITY")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "HIGH" | "START_SENSITIVITY_HIGH" => "START_SENSITIVITY_HIGH",
+        _ => "START_SENSITIVITY_LOW",
+    };
+    let silence_duration_ms = std::env::var("MAYPHUS_VAD_SILENCE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(300, 2000))
+        .unwrap_or(600);
     let mut setup = json!({
         "model": normalize_gemini_model(model),
         "generationConfig": {
@@ -414,13 +466,16 @@ pub fn build_gemini_live_setup(
             "parts": [{ "text": instructions }]
         },
         "sessionResumption": session_resumption,
+        "contextWindowCompression": {
+            "slidingWindow": {}
+        },
         "realtimeInputConfig": {
             "automaticActivityDetection": {
                 "disabled": false,
-                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "startOfSpeechSensitivity": start_sensitivity,
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                 "prefixPaddingMs": 120,
-                "silenceDurationMs": 600
+                "silenceDurationMs": silence_duration_ms
             }
         },
         "inputAudioTranscription": {},
@@ -793,9 +848,7 @@ pub async fn synthesize_session_memory_updates(
     }
     let existing = existing_memories
         .iter()
-        .rev()
-        .take(25)
-        .rev()
+        .take(40)
         .cloned()
         .collect::<Vec<_>>()
         .join("\n- ");
@@ -952,6 +1005,14 @@ mod tests {
         assert_eq!(
             setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
             "END_SENSITIVITY_LOW"
+        );
+        assert_eq!(
+            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["startOfSpeechSensitivity"],
+            "START_SENSITIVITY_LOW"
+        );
+        assert_eq!(
+            setup["setup"]["contextWindowCompression"],
+            json!({ "slidingWindow": {} })
         );
         assert_eq!(
             setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
@@ -1150,5 +1211,29 @@ Unprefixed note to ignore
             }
             _ => panic!("expected tool calls"),
         }
+    }
+
+    #[test]
+    fn groups_consecutive_tool_responses_for_gemini() {
+        let messages = vec![
+            json!({ "role": "user", "content": "Check lights and weather" }),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "light_get", "arguments": "{}" } },
+                    { "id": "c2", "type": "function", "function": { "name": "weather", "arguments": "{\"city\":\"Hangzhou\"}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "c1", "name": "light_get", "content": "{\"on\":true}" }),
+            json!({ "role": "tool", "tool_call_id": "c2", "name": "weather", "content": "{\"temp\":18}" }),
+        ];
+        let contents = openai_messages_to_gemini_contents(&messages);
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[2]["role"], "user");
+        let parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["functionResponse"]["name"], "light_get");
+        assert_eq!(parts[1]["functionResponse"]["name"], "weather");
     }
 }

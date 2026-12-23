@@ -780,4 +780,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn voice_memory_quotas_and_curly_apostrophe_dedup() {
+        let dir = std::env::temp_dir().join(format!("mayphus-voice-mem-quota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = NodeStore::open(&dir).expect("open store");
+
+        // Curly vs straight apostrophe must deduplicate into one record.
+        assert!(store.add_memory_tiered("User’s desk lamp is dim", "voice_synthesis", "profile").unwrap());
+        assert!(!store.add_memory_tiered("User's desk lamp is dim", "voice_synthesis", "profile").unwrap());
+        assert_eq!(store.count_memories().unwrap(), 1);
+
+        // Add 2 preferences, 2 profiles, and 6 strong working memories.
+        store.add_memory_tiered("Never apologize unnecessarily", "voice_synthesis", "preference").unwrap();
+        store.add_memory_tiered("Keep answers brief", "voice_synthesis", "preference").unwrap();
+        store.add_memory_tiered("Lives in Hangzhou", "voice_synthesis", "profile").unwrap();
+        for i in 0..6 {
+            let note = format!("Working task number {i}");
+            store.add_memory_tiered(&note, "voice_synthesis", "working").unwrap();
+            // Boost working notes so raw score would crowd out profile/preference without quotas.
+            for _ in 0..8 {
+                let _ = store.reinforce_memory(&note);
+            }
+        }
+
+        let voice = store.list_active_memories_for_voice(6).unwrap();
+        assert_eq!(voice.len(), 6);
+        assert!(voice.iter().any(|m| m.contains("Never apologize")));
+        assert!(voice.iter().any(|m| m.contains("Keep answers brief")));
+        assert!(voice.iter().any(|m| m.contains("Lives in Hangzhou")));
+        assert!(voice.iter().any(|m| m.contains("desk lamp")));
+        let working_count = voice.iter().filter(|m| m.starts_with("Working task")).count();
+        assert_eq!(working_count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

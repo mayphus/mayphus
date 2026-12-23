@@ -29,6 +29,21 @@ pub fn should_suppress_tv_duck_restore_reflex(id: &str) -> bool {
     )
 }
 
+pub fn should_suppress_tv_duck_restore_delegate_result(res: &Value) -> bool {
+    let Some(steps) = res.get("steps").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    steps.iter().any(|step| {
+        let Some(tool) = step.get("tool").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let lower = tool.to_ascii_lowercase();
+        matches!(lower.as_str(), "tv_play" | "tv_calm" | "tv_control")
+            || lower.contains("tv")
+            || lower.contains("media_player")
+    })
+}
+
 pub(super) fn should_restore_ducked_tv_from_status(status: &Value) -> bool {
     let data = status
         .get("output")

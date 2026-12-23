@@ -3,7 +3,10 @@ use super::GeminiWs;
 use crate::gemini::{build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate};
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
-use crate::scm::{build_voice_instructions_with_context, format_local_time, ScmProgram, ScmTool};
+use crate::scm::{
+    build_voice_instructions_with_context, build_voice_tool_guidance, format_local_time,
+    ScmProgram, ScmTool,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -153,7 +156,7 @@ pub(super) async fn build_initial_voice_context(
     f32,
 ) {
     let prog = state.brain.read().await.program.clone();
-    let store_mems = state.store.list_active_memories_ranked(30).unwrap_or_default();
+    let store_mems = state.store.list_active_memories_for_voice(10).unwrap_or_default();
     let recent_msgs = state
         .store
         .list_recent_messages("general", 8, 4 * 3600 * 1000)
@@ -221,6 +224,15 @@ pub(super) async fn build_initial_voice_context(
             .map(|name| prog.tool_allowed(name))
             .unwrap_or(false)
     });
+    let active_tool_names: Vec<&str> = tool_decls
+        .iter()
+        .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+        .collect();
+    let enable_google_search = prog.tool_allowed("web_search");
+    instructions.push_str(&build_voice_tool_guidance(
+        &active_tool_names,
+        enable_google_search,
+    ));
     (
         Arc::new(prog),
         instructions,
@@ -232,22 +244,143 @@ pub(super) async fn build_initial_voice_context(
     )
 }
 
+pub(super) fn should_dedup_reflex_tool(
+    reflex_id: Option<&str>,
+    tool_name: &str,
+    args: &Value,
+) -> bool {
+    if tool_name != "tv_control" {
+        return false;
+    }
+    let Some(rid) = reflex_id else {
+        return false;
+    };
+    let expected_action = match rid {
+        "tv-pause" => "pause",
+        "tv-resume" => "resume",
+        "tv-play-pause" => "play_pause",
+        "tv-stop" => "stop",
+        "tv-mute" => "mute",
+        "tv-volume-up" => "volume_up",
+        "tv-volume-down" => "volume_down",
+        "tv-next" => "next",
+        _ => return false,
+    };
+    args.get("action")
+        .and_then(|v| v.as_str())
+        .map(|a| a.eq_ignore_ascii_case(expected_action))
+        .unwrap_or(false)
+}
 
-pub(super) fn spawn_post_session_memory_synthesis(state: AppState, transcript: String) {
+pub(super) fn is_noise_turn(
+    user_text: &str,
+    assistant_text: &str,
+    has_tools: bool,
+    has_reflex: bool,
+) -> bool {
+    if has_tools || has_reflex {
+        return false;
+    }
+    let u = user_text.trim();
+    let a = assistant_text.trim();
+    if u.is_empty() && a.is_empty() {
+        return true;
+    }
+    u.chars().count() <= 2 && a.chars().count() <= 20
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SessionTurn {
+    pub(super) user: String,
+    pub(super) assistant: String,
+    pub(super) control_only: bool,
+}
+
+pub(super) fn is_control_only_turn(tools: &[Value], has_reflex: bool) -> bool {
+    if has_reflex {
+        return true;
+    }
+    if tools.is_empty() {
+        return false;
+    }
+    tools.iter().all(|t| {
+        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        name.starts_with("tv_")
+            || name.starts_with("mcp_")
+            || name.starts_with("job_")
+            || name.starts_with("decision_")
+            || matches!(
+                name,
+                "timer" | "weather" | "end_session" | "voice_mode" | "delegate" | "camera_look"
+            )
+    })
+}
+
+pub(super) fn should_synthesize_session_memory_turns(turns: &[SessionTurn]) -> bool {
+    const MEMORY_CUES: &[&str] = &[
+        "remember", "forget", "prefer", "always", "never", "allergic",
+        "my name", "i like", "i live", "i moved", "switch",
+        "记住", "忘掉", "别忘", "以后", "喜欢", "不喜欢", "过敏", "搬到",
+    ];
+    let mut user_chars = 0usize;
+    let mut user_words = 0usize;
+    for t in turns {
+        let clean = t.user.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        if MEMORY_CUES.iter().any(|c| lower.contains(c)) {
+            return true;
+        }
+        if !t.control_only {
+            user_chars += clean.chars().count();
+            user_words += clean.split_whitespace().count();
+        }
+    }
+    user_chars >= 15 || user_words >= 4
+}
+
+#[cfg(test)]
+pub(super) fn should_synthesize_session_memory(transcript: &str) -> bool {
+    let turns: Vec<SessionTurn> = transcript
+        .lines()
+        .filter_map(|line| line.strip_prefix("User:"))
+        .map(|rest| SessionTurn {
+            user: rest.trim().to_string(),
+            assistant: String::new(),
+            control_only: false,
+        })
+        .collect();
+    should_synthesize_session_memory_turns(&turns)
+}
+
+pub(super) fn spawn_post_session_memory_synthesis(state: AppState, turns: Vec<SessionTurn>) {
     let has_text_llm = !state.config.deepinfra_api_key.trim().is_empty()
         || !state.config.gemini_api_key.trim().is_empty();
-    if transcript.trim().is_empty() || !has_text_llm {
+    if turns.is_empty() || !has_text_llm || !should_synthesize_session_memory_turns(&turns) {
         return;
     }
+    let transcript = turns
+        .iter()
+        .map(|t| format!("User: {}\nMayphus: {}", t.user, t.assistant))
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let state_bg = state;
     tokio::spawn(async move {
             let llm = state_bg.config.text_llm_config();
-            let (mut existing, known_context) = {
+            let known_context = state_bg.known_context().await;
+            let mut existing = state_bg
+                .store
+                .list_active_memories_ranked(50)
+                .unwrap_or_default();
+            {
                 let brain = state_bg.brain.read().await;
-                (brain.program.memories.clone(), brain.program.known_context())
-            };
-            if let Ok(dynamic) = state_bg.store.list_memories(50) {
-                existing.extend(dynamic);
+                for m in &brain.program.memories {
+                    if !existing.iter().any(|e| e.eq_ignore_ascii_case(m)) {
+                        existing.push(m.clone());
+                    }
+                }
             }
             if let Ok(updates) = synthesize_session_memory_updates(
                 &state_bg.http,

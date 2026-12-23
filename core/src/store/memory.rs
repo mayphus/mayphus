@@ -17,6 +17,16 @@ fn default_memory_tier() -> String {
     "working".to_string()
 }
 
+pub fn normalize_memory_key(raw: &str) -> String {
+    raw.trim()
+        .replace(['’', '‘'], "'")
+        .replace(['“', '”'], "\"")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn normalize_memory_tier(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "preference" | "pref" => "preference",
@@ -211,7 +221,7 @@ impl NodeStore {
             return Ok(false);
         }
         let eff_tier = normalize_memory_tier(tier);
-        let norm_key = clean.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm_key = normalize_memory_key(clean);
         let now = now_ms();
         let init_strength = memory_tier_min_strength(eff_tier, source);
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
@@ -287,7 +297,7 @@ impl NodeStore {
         }
         let eff_tier = normalize_memory_tier(tier);
         let min_strength = memory_tier_min_strength(eff_tier, "consolidation");
-        let norm_q = q.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm_q = normalize_memory_key(q);
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let exact = conn
             .execute(
@@ -317,7 +327,7 @@ impl NodeStore {
         if q.chars().count() < 2 {
             return Ok(0);
         }
-        let norm_q = q.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm_q = normalize_memory_key(q);
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let now = now_ms();
         let exact = conn
@@ -388,6 +398,97 @@ impl NodeStore {
         Ok(scored.into_iter().take(limit).map(|(_, _, _, n)| n).collect())
     }
 
+    /// Returns highest-scoring active memories for voice injection with reserved tier quotas
+    /// (up to 4 preference, 4 profile, 2 working), filling any remaining capacity by score.
+    pub fn list_active_memories_for_voice(&self, limit: usize) -> Result<Vec<String>, String> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, note, source, hits, strength, last_seen_ms, tier
+                 FROM memories
+                 WHERE deleted_at_ms IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?.max(1) as u32,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut scored: Vec<(f64, i64, i64, String, String)> = Vec::new();
+        for row in rows {
+            let (id, note, source, hits, strength, last_seen_ms, tier) =
+                row.map_err(|e| e.to_string())?;
+            let score = memory_recall_score_tiered(&tier, &source, hits, strength, last_seen_ms, now);
+            if score >= MEMORY_VOICE_MIN_SCORE {
+                scored.push((score, last_seen_ms, id, normalize_memory_tier(&tier).to_string(), note));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+
+        let mut picked = vec![false; scored.len()];
+        let mut out: Vec<String> = Vec::with_capacity(limit.min(scored.len()));
+        let mut pref_cnt = 0usize;
+        let mut prof_cnt = 0usize;
+        let mut work_cnt = 0usize;
+
+        // Pass 1: reserve tier slots in score order.
+        for (idx, (_, _, _, tier, note)) in scored.iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            let take = match tier.as_str() {
+                "preference" if pref_cnt < 4 => {
+                    pref_cnt += 1;
+                    true
+                }
+                "profile" if prof_cnt < 4 => {
+                    prof_cnt += 1;
+                    true
+                }
+                "working" if work_cnt < 2 => {
+                    work_cnt += 1;
+                    true
+                }
+                _ => false,
+            };
+            if take {
+                picked[idx] = true;
+                out.push(note.clone());
+            }
+        }
+
+        // Pass 2: fill any remaining capacity with highest-scoring leftovers.
+        if out.len() < limit {
+            for (idx, (_, _, _, _, note)) in scored.iter().enumerate() {
+                if out.len() >= limit {
+                    break;
+                }
+                if !picked[idx] {
+                    out.push(note.clone());
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     pub fn prune_decayed_memories(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         prune_decayed_memories_conn(&conn)
@@ -398,7 +499,7 @@ impl NodeStore {
         if q.chars().count() < 2 {
             return Err("query must be at least 2 characters".into());
         }
-        let norm_q = q.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm_q = normalize_memory_key(q);
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
 
         // 1) Exact norm_key match.
@@ -558,9 +659,9 @@ impl NodeStore {
                 continue;
             }
             let norm_key = if rec.norm_key.trim().is_empty() {
-                clean.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+                normalize_memory_key(clean)
             } else {
-                rec.norm_key.trim().to_lowercase()
+                normalize_memory_key(&rec.norm_key)
             };
             let source = if rec.source.trim().is_empty() {
                 "sync"

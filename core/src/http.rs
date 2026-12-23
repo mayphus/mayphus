@@ -603,7 +603,7 @@ async fn handle_memory_consolidate(
                 .into_response();
         }
     };
-    let known_context = state.brain.read().await.program.known_context();
+    let known_context = state.known_context().await;
     let llm = state.config.text_llm_config();
     if !llm.is_configured() {
         return (

@@ -3,7 +3,7 @@ use crate::gemini::{call_text_llm, extract_scm_evolution};
 use crate::node::{now_unix_ms, reload_brain, AppState};
 use crate::scm::{
     check_output_gate, default_scm_source, match_reflex, merge_scm_evolution, parse_program,
-    parse_top_level_heads, save_mayphus_scm, scm_rev_hash, ScmRsiPolicy,
+    parse_top_level_heads, save_mayphus_scm, scm_rev_hash, validate_reflex_calls, ScmRsiPolicy,
     IMMUTABLE_AUTO_APPLY_ALLOWLIST,
 };
 use crate::store::{EpisodeRecord, EvolutionRecord, NewEvolutionRecord};
@@ -207,6 +207,35 @@ pub fn evaluate_scm_candidate(
                 "reflex Pareto regression: candidate misfires on past utterance {:?}",
                 ep.user_text
             ));
+        }
+    }
+
+    // Validate new or modified reflexes only call known builtins/special forms/defs.
+    for reflex in &cand_prog.reflexes {
+        let unchanged = base_prog
+            .reflexes
+            .iter()
+            .any(|b| b.id == reflex.id && format!("{:?}", b.body) == format!("{:?}", reflex.body));
+        if unchanged {
+            continue;
+        }
+        for unknown in validate_reflex_calls(&cand_prog, reflex) {
+            failures.push(format!(
+                "reflex '{}' calls unknown function '{unknown}'",
+                reflex.id
+            ));
+        }
+    }
+
+    // Bound evolvable voice persona prompt length (tool contract is injected separately).
+    if cand_prog.prompts.get("voice") != base_prog.prompts.get("voice") {
+        if let Some(vp) = cand_prog.prompts.get("voice") {
+            let len = vp.trim().chars().count();
+            if !(10..=1200).contains(&len) {
+                failures.push(format!(
+                    "voice prompt length {len} outside allowed range 10..=1200 chars"
+                ));
+            }
         }
     }
 
@@ -499,12 +528,13 @@ pub async fn run_reflection_cycle(state: &AppState, force: bool) -> Result<Value
     let prompt = format!(
         "{evolve_prompt}\n\n\
          Allowed top-level forms (reply ONLY with new/updated form(s) or exact word NO_CHANGE):\n\
-         - (prompt voice \"...\")\n\
+         - (prompt voice \"...\")  (persona/style only; tool contracts are injected automatically)\n\
          - (prompt evolve \"...\")\n\
          - (principle id \"...\")\n\
          - (fact key value)\n\
          - (reflex id (match \"p1\" \"p2\") (do (peer-call \"tool\" (dict))))\n\
-         - (rule id (at sunrise|sunset|\"HH:MM\") (do ...)) or (rule id (on \"entity\" \"state\") (do ...))\n\
+         - (every \"15m\" body...)\n\
+         - (on \"bus:event\" body...)\n\
          - (tool name \"desc\" (params (arg \"desc\")) body...)\n\n\
          Evolution history (learn from what worked, rolled back, or was rejected):\n{archive_text}\n\n\
          Friction traces (last 48h, avg={baseline_friction:.2}):\n{traces_text}\n\n\
@@ -575,7 +605,7 @@ pub fn spawn_rsi_scheduler(state: AppState) {
             {
                 let records = state.store.list_memory_records(0, 200).unwrap_or_default();
                 if records.len() >= 8 {
-                    let known_context = state.brain.read().await.program.known_context();
+                    let known_context = state.known_context().await;
                     let llm = state.config.text_llm_config();
                     if llm.is_configured() {
                         match crate::gemini::propose_memory_consolidation(
@@ -699,6 +729,33 @@ mod tests {
             assert!(!r_policy.passed, "expected rejection for {form}");
             assert_eq!(r_policy.layer, ProposalLayer::Rejected, "form={form}");
         }
+
+        // Reflex calling unknown builtin -> rejected.
+        let r_unknown_builtin = evaluate_scm_candidate(
+            "",
+            r#"(reflex bad-stop (match "halt now") (do (speech stop)))"#,
+            &[],
+        );
+        assert!(!r_unknown_builtin.passed);
+        assert!(r_unknown_builtin
+            .failures
+            .iter()
+            .any(|f| f.contains("unknown function 'speech'")));
+
+        // Reflex calling valid builtin -> accepted.
+        let r_valid_reflex = evaluate_scm_candidate(
+            "",
+            r#"(reflex tv-chill (match "chill tv") (do (peer-call "tv_control" (dict "action" "pause"))))"#,
+            &[],
+        );
+        assert!(r_valid_reflex.passed, "failures: {:?}", r_valid_reflex.failures);
+
+        // Degenerate or bloated voice prompt -> rejected.
+        let r_empty_prompt = evaluate_scm_candidate("", r#"(prompt voice "")"#, &[]);
+        assert!(!r_empty_prompt.passed);
+        let huge = "a".repeat(1250);
+        let r_huge_prompt = evaluate_scm_candidate("", &format!(r#"(prompt voice "{huge}")"#), &[]);
+        assert!(!r_huge_prompt.passed);
     }
 
     #[tokio::test]

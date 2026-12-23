@@ -48,7 +48,7 @@ pub fn resolve_voice_speed(speed_arg: Option<&Value>, current: f32) -> Option<f3
         }
         return match lower.as_str() {
             "slower" | "slow" => Some((current - 0.12).clamp(0.65, 1.4)),
-            "normal" | "default" | "reset" => Some(0.85),
+            "normal" | "default" | "reset" => Some(crate::config::DEFAULT_PLAYBACK_SPEED),
             "faster" | "fast" => Some((current + 0.12).clamp(0.65, 1.4)),
             _ => None,
         };
@@ -222,6 +222,8 @@ pub(super) async fn build_live_tools(
 
     let delegate_enabled = state.config.text_llm_config().is_configured()
         && state.brain.read().await.program.tool_allowed("delegate");
+    const MAX_DIRECT_MCP_TOOLS: usize = 3;
+    let mut direct_mcp_count = 0usize;
     let mut mcp_count = 0usize;
 
     let mut seen: HashSet<String> = decls
@@ -241,12 +243,18 @@ pub(super) async fn build_live_tools(
         if is_voice_hidden && !(dev_tools && is_dev_tool) {
             continue;
         }
-        if name.starts_with("mcp_") && delegate_enabled {
+        let is_direct_mcp = name.starts_with("mcp_")
+            && t.get("directVoice").and_then(|v| v.as_bool()) == Some(true)
+            && direct_mcp_count < MAX_DIRECT_MCP_TOOLS;
+        if name.starts_with("mcp_") && delegate_enabled && !is_direct_mcp {
             mcp_count += 1;
             continue;
         }
         if !seen.insert(name.to_string()) {
             continue;
+        }
+        if is_direct_mcp {
+            direct_mcp_count += 1;
         }
         let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
         let raw_params = t.get("parameters").cloned().unwrap_or_else(|| json!({}));
@@ -276,13 +284,19 @@ pub(super) async fn build_live_tools(
             if is_voice_hidden && !(dev_tools && is_dev_tool) {
                 continue;
             }
-            if name.starts_with("mcp_") && delegate_enabled {
+            let is_direct_mcp = name.starts_with("mcp_")
+                && t.get("directVoice").and_then(|v| v.as_bool()) == Some(true)
+                && direct_mcp_count < MAX_DIRECT_MCP_TOOLS;
+            if name.starts_with("mcp_") && delegate_enabled && !is_direct_mcp {
                 tool_owners.entry(name.to_string()).or_insert_with(|| node_id.clone());
                 mcp_count += 1;
                 continue;
             }
             if !seen.insert(name.to_string()) {
                 continue;
+            }
+            if is_direct_mcp {
+                direct_mcp_count += 1;
             }
             let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
             tool_owners.insert(name.to_string(), node_id.clone());
@@ -356,7 +370,18 @@ pub(super) async fn execute_live_tool(
     execute_single_tool(state, scm_tools, tool_owners, name, args).await
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}...")
+    } else {
+        out
+    }
+}
+
 async fn build_delegate_tools(state: &AppState, scm_tools: &[ScmTool]) -> Vec<Value> {
+    const MAX_DESC_CHARS: usize = 220;
     let prog = state.brain.read().await.program.clone();
     let allowed = |n: &str| {
         !matches!(n, "delegate" | "end_session" | "voice_mode" | "camera_look")
@@ -375,7 +400,10 @@ async fn build_delegate_tools(state: &AppState, scm_tools: &[ScmTool]) -> Vec<Va
         if !seen.insert(name.to_string()) {
             continue;
         }
-        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+        let desc = truncate_chars(
+            t.get("description").and_then(|v| v.as_str()).unwrap_or(name),
+            MAX_DESC_CHARS,
+        );
         let schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
         decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
     }
@@ -395,7 +423,10 @@ async fn build_delegate_tools(state: &AppState, scm_tools: &[ScmTool]) -> Vec<Va
             if !seen.insert(name.to_string()) {
                 continue;
             }
-            let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+            let desc = truncate_chars(
+                t.get("description").and_then(|v| v.as_str()).unwrap_or(name),
+                MAX_DESC_CHARS,
+            );
             let schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
             decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
         }
@@ -452,6 +483,8 @@ async fn run_delegated_task(
 ) -> Value {
     const MAX_DELEGATE_STEPS: usize = 5;
     const MAX_TOOL_OUTPUT_CHARS: usize = 8000;
+    const DELEGATE_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+    const DELEGATE_STEP_MAX_TIMEOUT_SECS: u64 = 12;
 
     let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
     if task.is_empty() {
@@ -474,7 +507,15 @@ async fn run_delegated_task(
         .get("city")
         .cloned()
         .unwrap_or_default();
-    let system = format!(
+    let top_mems = state
+        .store
+        .list_active_memories_for_voice(6)
+        .unwrap_or_default();
+    let recent_msgs = state
+        .store
+        .list_recent_messages("general", 4, 30 * 60 * 1000)
+        .unwrap_or_default();
+    let mut system = format!(
         "You are the backend tool executor for a personal voice system.\n\
          Local time: {local_time}\n\
          City: {city}\n\
@@ -482,19 +523,61 @@ async fn run_delegated_task(
          Never claim an action succeeded if its tool returned ok=false or was not called.\n\
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
+    if !top_mems.is_empty() {
+        system.push_str("\n\nUser memories:\n");
+        for m in &top_mems {
+            system.push_str(&format!("- {m}\n"));
+        }
+    }
+    if !recent_msgs.is_empty() {
+        let mut lines = Vec::new();
+        let mut total_chars = 0usize;
+        for msg in &recent_msgs {
+            let speaker = if msg.role == "user" { "User" } else { "Assistant" };
+            let text = truncate_chars(msg.text.trim(), 140);
+            if text.is_empty() {
+                continue;
+            }
+            let line = format!("- {speaker}: {text}\n");
+            if total_chars + line.len() > 400 && !lines.is_empty() {
+                break;
+            }
+            total_chars += line.len();
+            lines.push(line);
+        }
+        if !lines.is_empty() {
+            system.push_str("\nRecent turns (last 30m):\n");
+            for l in lines {
+                system.push_str(&l);
+            }
+        }
+    }
 
+    let started = tokio::time::Instant::now();
     let mut messages = vec![json!({ "role": "user", "content": task })];
     let mut steps: Vec<Value> = Vec::new();
     let mut last_card: Option<Value> = None;
 
     for _ in 0..MAX_DELEGATE_STEPS {
+        let elapsed = started.elapsed();
+        let rem_secs = DELEGATE_TOTAL_BUDGET
+            .saturating_sub(elapsed)
+            .as_secs();
+        if rem_secs < 2 {
+            return json!({
+                "ok": false,
+                "error": "delegate timed out",
+                "steps": steps
+            });
+        }
+        let step_timeout = rem_secs.min(DELEGATE_STEP_MAX_TIMEOUT_SECS);
         let step = match crate::gemini::call_text_llm_tool_step(
             &state.http,
             llm,
             &system,
             &messages,
             &tools,
-            20,
+            step_timeout,
         )
         .await
         {
@@ -521,7 +604,7 @@ async fn run_delegated_task(
                 calls,
             } => {
                 messages.push(assistant_message);
-                for call in calls {
+                let futs = calls.into_iter().map(|call| async move {
                     let allowed_now = call.name != "delegate"
                         && state.brain.read().await.program.tool_allowed(&call.name);
                     let res = if !allowed_now {
@@ -530,6 +613,10 @@ async fn run_delegated_task(
                         execute_single_tool(state, scm_tools, tool_owners, &call.name, &call.args)
                             .await
                     };
+                    (call, res)
+                });
+                let results = futures_util::future::join_all(futs).await;
+                for (call, res) in results {
                     let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
                     if let Some(card) = build_tool_card(&call.name, &res) {
                         last_card = Some(card);
@@ -552,8 +639,8 @@ async fn run_delegated_task(
     }
 
     let mut out = json!({
-        "ok": true,
-        "summary": "Reached max reasoning steps before finishing.",
+        "ok": false,
+        "error": "Reached max reasoning steps before finishing.",
         "steps": steps,
     });
     if let Some(card) = last_card {

@@ -37,6 +37,8 @@ pub struct McpServerConfig {
     pub allow_tools: Vec<String>,
     #[serde(default, alias = "denyTools")]
     pub deny_tools: Vec<String>,
+    #[serde(default, alias = "directTools")]
+    pub direct_tools: Vec<String>,
 }
 
 pub fn mcp_pattern_matches(pattern: &str, name: &str) -> bool {
@@ -70,6 +72,14 @@ pub fn mcp_tool_allowed(scfg: &McpServerConfig, remote_name: &str, full_name: &s
         return false;
     }
     true
+}
+
+pub fn mcp_tool_is_direct(scfg: &McpServerConfig, remote_name: &str, full_name: &str) -> bool {
+    !scfg.direct_tools.is_empty()
+        && scfg
+            .direct_tools
+            .iter()
+            .any(|p| mcp_pattern_matches(p, remote_name) || mcp_pattern_matches(p, full_name))
 }
 
 #[derive(Clone)]
@@ -652,11 +662,14 @@ impl McpManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or(remote_name);
                 let parameters = normalize_mcp_input_schema(rt.get("inputSchema"));
-                let decl = json!({
+                let mut decl = json!({
                     "name": full_name,
                     "description": description,
                     "parameters": parameters
                 });
+                if mcp_tool_is_direct(&scfg, remote_name, &full_name) {
+                    decl["directVoice"] = json!(true);
+                }
                 decls.push(decl.clone());
                 tools_map.insert(
                     full_name,
@@ -845,6 +858,7 @@ mod tests {
             disabled: false,
             allow_tools: vec![],
             deny_tools: vec![],
+            direct_tools: vec![],
         };
         let client = McpClient::connect_http("demo".into(), &cfg)
             .await
@@ -869,5 +883,19 @@ mod tests {
         assert!(mcp_tool_allowed(&cfg, "light__HassLightSet", "mcp_ha_light_HassLightSet"));
         assert!(mcp_tool_allowed(&cfg, "frigate_query", "mcp_ha_frigate_query"));
         assert!(!mcp_tool_allowed(&cfg, "config__delete_area", "mcp_ha_config_delete_area"));
+    }
+
+    #[test]
+    fn marks_direct_voice_mcp_tools() {
+        let cfg: McpServerConfig = serde_json::from_value(json!({
+            "url": "http://127.0.0.1:8123/api/mcp",
+            "allowTools": ["intent__*"],
+            "directTools": ["intent__HassTurnOn", "intent__HassTurnOff"]
+        }))
+        .expect("parse mcp server cfg");
+
+        assert!(mcp_tool_is_direct(&cfg, "intent__HassTurnOn", "mcp_ha_intent__hassturnon"));
+        assert!(mcp_tool_is_direct(&cfg, "intent__HassTurnOff", "mcp_ha_intent__hassturnoff"));
+        assert!(!mcp_tool_is_direct(&cfg, "intent__HassGetState", "mcp_ha_intent__hassgetstate"));
     }
 }

@@ -4,6 +4,15 @@ use crate::gemini::{ask_gemini_text, TextLlmConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub const KNOWN_SCM_BUILTINS: &[&str] = &[
+    "list", "cons", "car", "first", "cdr", "rest", "null?", "empty?", "len",
+    "dict", "get", "assoc", "keys", "cat", "str", "contains?", "trim", "lower",
+    "upper", "split", "json-get", "not", "eq?", "=", "<", ">", "<=", ">=",
+    "+", "*", "-", "/", "weather", "tv-speak", "tv-calm", "peer-call",
+    "remember", "forget-memory", "search-memory", "ask", "bus-publish",
+    "http-get", "http-post", "sh",
+];
+
 pub(super) async fn eval_builtin(name: &str, args: &[Val], ctx: &ScmRuntimeCtx) -> Result<Val, String> {
     match name {
         "list" => Ok(Val::List(args.to_vec())),
