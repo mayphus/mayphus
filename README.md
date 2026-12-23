@@ -16,17 +16,20 @@ platforms/
   node/               mayphus binary (hub, macbook, pi-tv, echo-dot)
   android/            Mi 8: jni/ (.so) + headless Java shell + OLED cards + GPS
   echo-dot/           Echo Dot 2: ARMv7 ALSA/AEC/wake C + Fire OS scripts
+  esp32/              ESP32-S3: unified core ASR+LLM+TTS + A2UI OLED cube
+profiles/             build-time family .scm overlays (brother, niece, old-man)
 examples/             generic env & systemd templates
 ```
 
 ## Fleet
 | Device | Role | Features |
 |---|---|---|
-| Hub server | HA automations, durable job queue, decisions & `agent-browser` | `jobs, browser` |
+| Hub server | HA/MCP automations, dual-brain `delegate`, durable job queue & decisions | `jobs` |
 | Echo Dot 2 | Standalone speaker (Amazon daemons disabled, 7-mic wake/AEC) | minimal |
+| ESP32-S3 cube | Standalone voice cube (shared ASR+LLM+TTS pipeline, A2UI cards, hub RPC) | `esp32` |
 | Xiaomi Mi 8 | Handheld voice + car copilot (Amap + GCJ-02 + sticky nav card) | `copilot` |
 | Pi TV | Native Wayland display + media + local `/card` overlay | minimal |
-| MacBook | Workstation (`shell` tools + `browser-login --sync pb62`) | minimal |
+| MacBook | Workstation (`shell` tools) | minimal |
 
 ## Quickstart
 ```sh
@@ -42,6 +45,7 @@ make test             # Rust, Android, and Echo Dot tests
 make deploy           # deploy hub node (with --features jobs)
 make deploy-android   # build & deploy Android (with --features copilot)
 make deploy-echo-dot  # cross-build & deploy Echo Dot 2
+make deploy-esp32     # cross-build & flash ESP32-S3 cube (FLASH=0 to build only)
 make deploy-tv        # cross-build & deploy Pi TV
 ```
 

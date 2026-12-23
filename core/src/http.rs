@@ -1172,6 +1172,51 @@ async fn handle_tool_call(
     } else {
         json!({})
     };
+    if tool == "delegate" {
+        let res = crate::voice::execute_delegate_rpc(&state, &args).await;
+        return (StatusCode::OK, Json(res)).into_response();
+    }
+    if tool == "memory_write" {
+        if !state.brain.read().await.program.tool_allowed("memory_write") {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": false, "error": "tool 'memory_write' is disabled by active policy" })),
+            )
+                .into_response();
+        }
+        let note = args.get("note").and_then(Value::as_str).unwrap_or("").trim();
+        if note.is_empty() {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": false, "error": "empty note" })),
+            )
+                .into_response();
+        }
+        let saved = match args.get("tier").and_then(Value::as_str) {
+            Some(tier) => state.store.add_memory_tiered(note, "api", tier),
+            None => state.store.add_memory(note, "api"),
+        };
+        return match saved {
+            Ok(changed) => {
+                if changed {
+                    let st_bg = state.clone();
+                    tokio::spawn(async move {
+                        broadcast_and_sync(st_bg, SyncKind::Memories).await;
+                    });
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "saved": note, "changed": changed })),
+                )
+                    .into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response(),
+        };
+    }
     let res = state
         .invoke_tool(req.node_id.as_deref(), tool, &args, None)
         .await;

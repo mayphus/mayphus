@@ -167,6 +167,7 @@ impl NodeStore {
              UPDATE memories SET tier = 'profile' WHERE tier = 'working' AND source IN ('scm', 'api');",
         )
         .map_err(|e| e.to_string())?;
+        memory::dedup_memory_norm_keys_conn(&conn)?;
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_sync_key ON messages(sync_key) WHERE sync_key IS NOT NULL;
              CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_sync_key ON episodes(sync_key) WHERE sync_key IS NOT NULL;
@@ -813,6 +814,55 @@ mod tests {
         assert!(voice.iter().any(|m| m.contains("desk lamp")));
         let working_count = voice.iter().filter(|m| m.starts_with("Working task")).count();
         assert_eq!(working_count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_legacy_memory_norm_keys_on_open() {
+        let dir = std::env::temp_dir().join(format!("mayphus-mem-dedup-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = now_ms();
+        {
+            let store = NodeStore::open(&dir).expect("open store");
+            let conn = store.conn.lock().unwrap();
+            // Simulate a legacy row whose norm_key still contains a curly apostrophe.
+            conn.execute(
+                "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier)
+                 VALUES (?1, ?2, 'voice_synthesis', ?3, NULL, ?4, 3, 2.5, 'preference')",
+                params![
+                    "User’s smart-home setup includes Home Assistant.",
+                    "user’s smart-home setup includes home assistant.",
+                    now - 10_000,
+                    now - 1_000
+                ],
+            )
+            .unwrap();
+            // Simulate a canonical row synced later with lower hits/strength/tier.
+            conn.execute(
+                "INSERT INTO memories (note, norm_key, source, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier)
+                 VALUES (?1, ?2, 'voice_synthesis', ?3, NULL, ?4, 1, 2.0, 'profile')",
+                params![
+                    "User's smart-home setup includes Home Assistant.",
+                    "user's smart-home setup includes home assistant.",
+                    now - 5_000,
+                    now - 5_000
+                ],
+            )
+            .unwrap();
+        }
+
+        let reopened = NodeStore::open(&dir).expect("reopen store");
+        assert_eq!(reopened.count_memories().unwrap(), 1);
+        let recs = reopened.list_memory_records(0, 10).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].norm_key, "user's smart-home setup includes home assistant.");
+        assert_eq!(recs[0].hits, 3);
+        assert!((recs[0].strength - 2.5).abs() < 1e-6);
+        assert_eq!(recs[0].tier, "preference");
+        assert_eq!(recs[0].last_seen_ms, now - 1_000);
+        let found = reopened.search_memories("Home Assistant", 5).unwrap();
+        assert_eq!(found.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

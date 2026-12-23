@@ -374,6 +374,23 @@ pub fn standalone_tool_decls(prog: &ScmProgram, has_peer: bool) -> (Value, Vec<&
             }
         }));
     }
+    if has_peer && prog.tool_allowed("delegate") {
+        names.push("delegate");
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "delegate",
+                "description": "Delegate smart-home control (Home Assistant/MCP), cross-device actions, or multi-step queries to the hub reasoning backend. Returns a concise spoken summary.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "Clear natural-language task description" }
+                    },
+                    "required": ["task"]
+                }
+            }
+        }));
+    }
     (Value::Array(tools), names)
 }
 
@@ -473,6 +490,65 @@ pub fn call_peer_tool<T: HttpTransport>(
         }
         Err(e) => json!({ "ok": false, "error": format!("peer request failed: {e}") }),
     }
+}
+
+/// Pull active durable memories from a Mayphus hub peer via `POST {peer_url}/api/sync/memories`.
+pub fn pull_peer_memories<T: HttpTransport>(
+    http: &mut T,
+    peer_url: &str,
+    peer_token: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    let base = peer_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("no peer_url configured".into());
+    }
+    let url = format!("{base}/api/sync/memories");
+    let body = r#"{"records":[],"sinceMs":0}"#;
+    let tok = peer_token.trim();
+    let auth_header;
+    let headers: Vec<(&str, &str)> = if tok.is_empty() {
+        vec![("Content-Type", "application/json")]
+    } else {
+        auth_header = format!("Bearer {tok}");
+        vec![
+            ("Content-Type", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ]
+    };
+    let (status, resp) = http.post_json(&url, &headers, body)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "peer /api/sync/memories HTTP {status}: {}",
+            truncate_utf8(&resp, 160)
+        ));
+    }
+    let v: Value =
+        serde_json::from_str(&resp).map_err(|e| format!("peer memories json error: {e}"))?;
+    let Some(records) = v.get("records").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let cap = limit.max(1);
+    let mut seen = std::collections::HashSet::new();
+    let mut notes = Vec::new();
+    for rec in records.iter().rev() {
+        if rec.get("deletedAtMs").is_some_and(|d| !d.is_null()) {
+            continue;
+        }
+        let note = rec.get("note").and_then(Value::as_str).unwrap_or("").trim();
+        if note.is_empty() {
+            continue;
+        }
+        let key = note.to_lowercase();
+        if seen.insert(key) {
+            notes.push(note.to_string());
+            if notes.len() >= cap {
+                break;
+            }
+        }
+    }
+    notes.reverse();
+    Ok(notes)
 }
 
 /// Convert Mayphus/Gemini-style uppercase JSON schema tool declarations into OpenAI `tools` format.
@@ -1182,6 +1258,11 @@ mod tests {
         let (_decls_p, names_peer) = standalone_tool_decls(&prog, true);
         assert!(names_peer.contains(&"tv_control"));
         assert!(names_peer.contains(&"tv_play"));
+        assert!(!names_peer.contains(&"delegate"));
+
+        let default_prog = parse_program(life);
+        let (_decls_d, names_default_peer) = standalone_tool_decls(&default_prog, true);
+        assert!(names_default_peer.contains(&"delegate"));
 
         struct MockHttp;
         impl HttpTransport for MockHttp {
@@ -1194,6 +1275,14 @@ mod tests {
                 _headers: &[(&str, &str)],
                 body: &str,
             ) -> Result<(u16, String), String> {
+                if url.ends_with("/api/sync/memories") {
+                    assert_eq!(body, r#"{"records":[],"sinceMs":0}"#);
+                    return Ok((
+                        200,
+                        r#"{"ok":true,"records":[{"note":"Keep answers brief.","deletedAtMs":null},{"note":"Old deleted note","deletedAtMs":123},{"note":"keep answers brief.","deletedAtMs":null},{"note":"Lives in Hangzhou.","deletedAtMs":null}]}"#
+                            .into(),
+                    ));
+                }
                 assert_eq!(url, "http://192.168.66.170:9123/api/tools/call");
                 assert!(body.contains(r#""tool":"tv_control""#));
                 Ok((200, r#"{"ok":true,"status":"idle"}"#.into()))
@@ -1209,6 +1298,9 @@ mod tests {
             }
         }
         let mut mock = MockHttp;
+        let synced =
+            pull_peer_memories(&mut mock, "http://192.168.66.170:9123", "", 10).expect("sync mems");
+        assert_eq!(synced, vec!["keep answers brief.", "Lives in Hangzhou."]);
         let peer_res = call_peer_tool(
             &mut mock,
             "http://192.168.66.170:9123",

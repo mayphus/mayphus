@@ -773,6 +773,86 @@ impl NodeStore {
 }
 
 
+pub(super) fn dedup_memory_norm_keys_conn(conn: &Connection) -> Result<usize, String> {
+    let rows: Vec<(i64, String, String, i64, Option<i64>, i64, i64, f64, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, note, norm_key, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier
+                 FROM memories
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        iter.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut fixed = 0usize;
+    for (id, note, norm_key, row_created, row_deleted, row_seen, row_hits, row_strength, row_tier) in rows {
+        let canon = normalize_memory_key(&note);
+        if canon.is_empty() || norm_key == canon {
+            continue;
+        }
+        let existing: Option<(i64, Option<i64>, i64, i64, f64, String)> = conn
+            .query_row(
+                "SELECT id, deleted_at_ms, last_seen_ms, hits, strength, tier
+                 FROM memories
+                 WHERE norm_key = ?1",
+                params![canon],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        match existing {
+            None => {
+                conn.execute(
+                    "UPDATE memories SET norm_key = ?1 WHERE id = ?2",
+                    params![canon, id],
+                )
+                .map_err(|e| e.to_string())?;
+                fixed += 1;
+            }
+            Some((keep_id, keep_deleted, keep_seen, keep_hits, keep_strength, keep_tier))
+                if keep_id != id =>
+            {
+                let next_seen = keep_seen.max(row_seen);
+                let next_hits = keep_hits.max(row_hits);
+                let next_strength = keep_strength.max(row_strength);
+                let next_tier = higher_memory_tier(&keep_tier, &row_tier);
+                let next_deleted = match (keep_deleted, row_deleted) {
+                    (Some(kd), None) if row_created >= kd => None,
+                    (kd, _) => kd,
+                };
+                conn.execute(
+                    "UPDATE memories
+                     SET last_seen_ms = ?1, hits = ?2, strength = ?3, tier = ?4, deleted_at_ms = ?5
+                     WHERE id = ?6",
+                    params![next_seen, next_hits, next_strength, next_tier, next_deleted, keep_id],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute("DELETE FROM memories WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                fixed += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(fixed)
+}
+
 pub(super) fn prune_decayed_memories_conn(conn: &Connection) -> Result<usize, String> {
     let now = now_ms();
     let mut stmt = conn

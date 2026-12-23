@@ -16,8 +16,8 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_sys as sys;
 use mayphus_core::a2ui::{build_notice_surface, build_timer_surface};
 use mayphus_core::pipeline::{
-    call_peer_tool, encode_wav_16k_mono, run_text_turn, speak_text, transcribe_wav, ChatMsg,
-    PipelineHost, PipelineState,
+    call_peer_tool, encode_wav_16k_mono, pull_peer_memories, run_text_turn, speak_text,
+    transcribe_wav, ChatMsg, PipelineHost, PipelineState,
 };
 use mayphus_core::scm::{format_local_time, load_embedded_program, ScmProgram, BUILD_PROFILE};
 use mayphus_core::timers::LocalTimerStore;
@@ -164,11 +164,28 @@ impl<'a> PipelineHost for EspHost<'a> {
                 if note.is_empty() {
                     return json!({ "ok": false, "error": "empty note" });
                 }
-                self.cfg.memories.push(note.to_string());
-                let _ = self.store.save_memories(&self.cfg.memories);
+                if !self
+                    .cfg
+                    .memories
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(note))
+                {
+                    self.cfg.memories.push(note.to_string());
+                    let _ = self.store.save_memories(&self.cfg.memories);
+                }
+                if !self.cfg.peer_url.trim().is_empty() {
+                    let mut peer_http = EspHttpTransport::new();
+                    let _ = call_peer_tool(
+                        &mut peer_http,
+                        &self.cfg.peer_url,
+                        &self.cfg.peer_token,
+                        "memory_write",
+                        args,
+                    );
+                }
                 json!({ "ok": true, "saved": note })
             }
-            "tv_control" | "tv_play" => {
+            "tv_control" | "tv_play" | "delegate" => {
                 let mut peer_http = EspHttpTransport::new();
                 call_peer_tool(
                     &mut peer_http,
@@ -298,6 +315,18 @@ fn main() -> Result<()> {
             Ok(wh) => {
                 ip = wh.ip.clone();
                 _wifi_handle = Some(wh);
+                if !cfg.peer_url.trim().is_empty() {
+                    let mut peer_http = EspHttpTransport::new();
+                    match pull_peer_memories(&mut peer_http, &cfg.peer_url, &cfg.peer_token, 20) {
+                        Ok(mems) if !mems.is_empty() => {
+                            cfg.memories = mems;
+                            let _ = store.save_memories(&cfg.memories);
+                            write_usb_line(&format!("EVT;mem_sync={}", cfg.memories.len()));
+                        }
+                        Ok(_) => {}
+                        Err(e) => log::warn!("peer memory sync skipped: {e}"),
+                    }
+                }
                 display.set_state(IndicatorState::Idle);
             }
             Err(e) => {

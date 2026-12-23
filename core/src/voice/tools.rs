@@ -351,6 +351,33 @@ pub(super) async fn build_live_tools(
     (decls, tool_owners)
 }
 
+pub async fn execute_delegate_rpc(state: &AppState, args: &Value) -> Value {
+    let (allowed, scm_tools) = {
+        let brain = state.brain.read().await;
+        (brain.program.tool_allowed("delegate"), brain.program.tools.clone())
+    };
+    if !allowed {
+        return json!({
+            "ok": false,
+            "error": "tool 'delegate' is disabled by active policy"
+        });
+    }
+    let mut tool_owners = HashMap::new();
+    let peers = state.peers.read().await;
+    for (node_id, meta) in peers.iter() {
+        let Some(tools) = meta.get("tools").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for t in tools {
+            if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                tool_owners.entry(name.to_string()).or_insert_with(|| node_id.clone());
+            }
+        }
+    }
+    drop(peers);
+    run_delegated_task(state, &scm_tools, &tool_owners, args).await
+}
+
 pub(super) async fn execute_live_tool(
     state: &AppState,
     scm_tools: &[ScmTool],

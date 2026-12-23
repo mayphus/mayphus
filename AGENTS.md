@@ -7,6 +7,8 @@ Mayphus is a unified **Rust + `.scm`** personal assistant monorepo:
 - `platforms/node/` (`mayphus-node` package, `mayphus` CLI/daemon binary) — Uniform CLI/daemon binary configured by `MAYPHUS_FEATURES` (`display`, `media`, `speaker`, `led`, `shell`, etc.; plus `init` wizard, CLI commands, and edge ALSA/`evdev`/LED I/O). Optional Cargo features: `media`, `eval-memory`, `jobs`, `echo-dsp`.
 - `platforms/android/` — `jni/` (`mayphus-android` → `libmayphus_core.so`, `arm64-v8a` JNI with driving copilot) + `org.mayphus.node` headless Java APK + `native/mayphus-hw.c` + WebView A2UI display.
 - `platforms/echo-dot/` — ARMv7 cross-build (`--no-default-features --features echo-dsp`), `native/mayphus-echo-audio.c` (ALSA/AEC/beamforming/wake word), `native/ntp.c`, models, and Fire OS runtime scripts.
+- `platforms/esp32/` — ESP32-S3 firmware reusing `mayphus-core`'s shared `pipeline` + A2UI cards, with hub `/api/tools/call` RPC and `/api/sync/memories` sync.
+- `profiles/` — Build-time family `.scm` overlays (`brother`, `niece`, `old-man`) selected via `MAYPHUS_PROFILE`.
 - `~/.mayphus/mayphus.scm` — Living brain (prompts, rules, memory, and executable tools), synced across nodes and hot-reloaded without recompiling.
 
 ## Verification & Deploy
@@ -15,6 +17,7 @@ Mayphus is a unified **Rust + `.scm`** personal assistant monorepo:
 - `make deploy` — builds and deploys hub node (with `--features jobs`).
 - `make deploy-android` — builds `libmayphus_core.so` (with `copilot`) + `mayphus-node.apk` and deploys over USB or wireless ADB.
 - `make deploy-echo-dot` — cross-compiles ARMv7 `mayphus-node` + `mayphus-echo-audio` and deploys to Echo Dot 2 (`RS03QR`).
+- `make deploy-esp32` — cross-compiles and flashes ESP32-S3 firmware on `pb62` (`FLASH=0` to build only).
 
 ## Simplicity Guardrails
 - **3-day hardware rule:** Live with shipped changes on real devices before stacking new subsystems.

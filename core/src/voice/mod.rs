@@ -9,7 +9,7 @@ pub use duck::{
 };
 #[cfg(test)]
 use duck::should_restore_ducked_tv_from_status;
-pub use tools::{build_tool_card, resolve_voice_speed, voice_mode_directive};
+pub use tools::{build_tool_card, execute_delegate_rpc, resolve_voice_speed, voice_mode_directive};
 use crate::node::{
     is_authorized, now_unix_ms, scm_ctx, spawn_display_forward, unauthorized_response,
     ws_msg_to_json, AppState, NodeDiagnostics,
