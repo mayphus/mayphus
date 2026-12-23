@@ -1,4 +1,4 @@
-.PHONY: build test status install deploy deploy-android deploy-tv deploy-echo-dot
+.PHONY: build test status install deploy deploy-android deploy-tv deploy-echo-dot deploy-mac
 
 MAYPHUS_HOME ?= ../mayphus-home
 PREFIX ?= $(HOME)/.local
@@ -11,6 +11,7 @@ test:
 	@cargo test --workspace --exclude mayphus-android
 	@cd platforms/android && python3 -m unittest discover -s test -p "test_*.py"
 	@cd platforms/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
+	@if [ "$$(uname -s)" = "Darwin" ]; then $(MAKE) -C platforms/mac test; fi
 
 status:
 	@cargo run -q -p mayphus-node -- status $(STATUS_URL)
@@ -34,3 +35,6 @@ deploy-tv:
 
 deploy-echo-dot:
 	@cd platforms/echo-dot && MAYPHUS_PROFILE=$(PROFILE) make deploy
+
+deploy-mac:
+	@$(MAKE) -C platforms/mac deploy

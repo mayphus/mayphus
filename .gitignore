@@ -15,4 +15,5 @@ target/
 platforms/android/build/
 platforms/echo-dot/build/
 platforms/echo-dot/.env.local
+platforms/mac/build/
 .cloudflare/
