@@ -1,4 +1,3 @@
-pub use crate::audio::stop_local_audio;
 pub use crate::http::build_router;
 pub use crate::mesh::run_peer_connectors;
 
@@ -187,26 +186,11 @@ impl AppState {
             tracing::info!("announcement speech gated ({:?}): {spoken_text}", gate.reason);
             return;
         }
-        let local_ok = crate::audio::play_tts_locally_with_client(
-            &self.http,
-            &self.config,
-            spoken_text,
-            None,
-        )
-        .await
-        .is_ok();
-        if !local_ok {
-            if let Some(owner) = crate::mesh::find_tool_owner(self, "speaker_speak").await {
-                let _ = crate::mesh::call_peer_tool(
-                    self,
-                    &owner,
-                    "speaker_speak",
-                    &json!({ "text": spoken_text }),
-                )
-                .await;
-            } else {
-                warn!("announcement had no speaker available: {spoken_text}");
-            }
+        let res = self
+            .invoke_tool(None, "speaker_speak", &json!({ "text": spoken_text }), None)
+            .await;
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            warn!("announcement had no speaker available ({res}): {spoken_text}");
         }
     }
 }

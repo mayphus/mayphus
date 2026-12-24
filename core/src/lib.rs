@@ -132,17 +132,17 @@ pub async fn run_node_with_display(
         display_tx,
     };
 
-    let (keep_msgs, keep_bus) = (1000, 300);
-    if let Err(err) = state.store.maintenance(keep_msgs, keep_bus) {
+    let keep_msgs = 1000usize;
+    if let Err(err) = state.store.maintenance(keep_msgs) {
         tracing::warn!("initial sqlite maintenance failed: {err}");
     }
     let maint_store = state.store.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
-            match maint_store.maintenance(keep_msgs, keep_bus) {
-                Ok((pm, pb)) if pm > 0 || pb > 0 => {
-                    info!("sqlite maintenance pruned msgs={pm} bus={pb} and truncated WAL");
+            match maint_store.maintenance(keep_msgs) {
+                Ok(pm) if pm > 0 => {
+                    info!("sqlite maintenance pruned msgs={pm} and truncated WAL");
                 }
                 Ok(_) => {}
                 Err(err) => tracing::warn!("sqlite maintenance failed: {err}"),

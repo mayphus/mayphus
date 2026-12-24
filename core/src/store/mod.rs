@@ -47,13 +47,6 @@ impl NodeStore {
                device_kind TEXT NOT NULL,
                created_at_ms INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS bus_frames (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               kind TEXT NOT NULL,
-               sender TEXT NOT NULL,
-               payload TEXT NOT NULL,
-               created_at_ms INTEGER NOT NULL
-             );
              CREATE TABLE IF NOT EXISTS memories (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                note TEXT NOT NULL,
@@ -202,42 +195,6 @@ impl NodeStore {
         .ok()
     }
 
-    pub fn publish_bus(&self, kind: &str, sender: &str, payload: &str) -> Result<i64, String> {
-        let now = now_ms();
-        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        conn.execute(
-            "INSERT INTO bus_frames (kind, sender, payload, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![kind, sender, payload, now],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn tail_bus(&self, limit: usize) -> Result<Vec<serde_json::Value>, String> {
-        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT id, kind, sender, payload, created_at_ms FROM bus_frames ORDER BY id DESC LIMIT ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                let id: i64 = row.get(0)?;
-                let kind: String = row.get(1)?;
-                let sender: String = row.get(2)?;
-                let payload_str: String = row.get(3)?;
-                let ts: i64 = row.get(4)?;
-                let payload: serde_json::Value =
-                    serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::String(payload_str));
-                Ok(serde_json::json!({ "id": id, "kind": kind, "sender": sender, "payload": payload, "ts": ts }))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
-        }
-        out.reverse();
-        Ok(out)
-    }
-
     pub fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         let mut stmt = conn
@@ -265,17 +222,6 @@ impl NodeStore {
     }
 
 
-    pub fn prune_old_bus_frames(&self, keep_last: usize) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM bus_frames WHERE id NOT IN (SELECT id FROM bus_frames ORDER BY id DESC LIMIT ?1)",
-                params![keep_last as i64],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(deleted)
-    }
-
     pub fn checkpoint_wal(&self) -> Result<(i64, i64), String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -284,11 +230,7 @@ impl NodeStore {
         .map_err(|e| e.to_string())
     }
 
-    pub fn maintenance(
-        &self,
-        keep_messages: usize,
-        keep_bus_frames: usize,
-    ) -> Result<(usize, usize), String> {
+    pub fn maintenance(&self, keep_messages: usize) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         ensure_fts_healthy(&conn, "messages_fts");
         let pruned_msgs = match conn.execute(
@@ -305,15 +247,9 @@ impl NodeStore {
                 .map_err(|e| e.to_string())?
             }
         };
-        let pruned_bus = conn
-            .execute(
-                "DELETE FROM bus_frames WHERE id NOT IN (SELECT id FROM bus_frames ORDER BY id DESC LIMIT ?1)",
-                params![keep_bus_frames as i64],
-            )
-            .map_err(|e| e.to_string())?;
         let _ = prune_decayed_memories_conn(&conn);
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
-        Ok((pruned_msgs, pruned_bus))
+        Ok(pruned_msgs)
     }
 }
 
@@ -434,11 +370,6 @@ mod tests {
         let mems = store.list_memories(10).expect("list mems");
         assert_eq!(mems.len(), 1);
         assert!(store.read_memory().contains("User prefers dark mode"));
-
-        store.publish_bus("sense", "mi8", r#"{"ok":true}"#).expect("publish");
-        let frames = store.tail_bus(5).expect("tail");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0]["kind"], "sense");
 
         store.append_message("general", "user", "third").expect("insert 3");
         store.append_message("general", "assistant", "fourth").expect("insert 4");
@@ -583,14 +514,9 @@ mod tests {
         assert!(recs.iter().all(|r| !r.sync_key.is_empty()));
         assert_eq!(store.merge_messages(&recs).unwrap(), 0);
 
-        // Maintenance prunes messages and bus_frames and truncates WAL.
-        for i in 0..5 {
-            store.publish_bus("sense", "echo-dot", &format!("{{\"i\":{i}}}")).unwrap();
-        }
-        let (pm, pb) = store.maintenance(2, 2).unwrap();
+        // Maintenance prunes messages and truncates WAL.
+        let pm = store.maintenance(2).unwrap();
         assert_eq!(pm, 1);
-        assert_eq!(pb, 3);
-        assert_eq!(store.tail_bus(10).unwrap().len(), 2);
         let _ = store.checkpoint_wal().unwrap();
 
         // Simulate a drifted/corrupt messages_fts entry and verify maintenance self-heals.
@@ -607,7 +533,7 @@ mod tests {
                 )
                 .is_err());
         }
-        assert!(store.maintenance(1, 2).is_ok());
+        assert!(store.maintenance(1).is_ok());
         {
             let conn = store.conn.lock().unwrap();
             assert!(conn

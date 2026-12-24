@@ -593,7 +593,77 @@ pub fn build_nav_card(res: &Value) -> Value {
             items.push(format!("Destination: {cond} {t:.0}°C"));
         }
     }
-    mayphus_core::a2ui::build_nav_surface(&title, &body, &items, active)
+    build_nav_surface(&title, &body, &items, active)
+}
+
+fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) -> Value {
+    let accent = "#34D399";
+    let mut components = vec![json!({
+        "id": "title",
+        "component": { "Text": { "text": title, "usageHint": "hero", "color": "#FFFFFF" } }
+    })];
+    let mut root_children = vec!["title".to_string()];
+    if !body.trim().is_empty() {
+        components.push(json!({
+            "id": "body",
+            "component": { "Text": { "text": body, "usageHint": "h2", "color": "#D1D5DB" } }
+        }));
+        root_children.push("body".to_string());
+    }
+    for (i, line) in items.iter().take(6).enumerate() {
+        let id = format!("it{i}");
+        components.push(json!({
+            "id": id,
+            "component": { "Text": { "text": line, "usageHint": "body", "color": "#9CA3AF" } }
+        }));
+        root_children.push(id);
+    }
+    if active {
+        components.push(json!({
+            "id": "btn_stop",
+            "component": {
+                "Button": {
+                    "label": "Stop",
+                    "variant": "danger",
+                    "action": { "name": "copilot_stop", "context": {} }
+                }
+            }
+        }));
+        components.push(json!({
+            "id": "actions",
+            "component": {
+                "Row": {
+                    "children": { "explicitList": ["btn_stop"] },
+                    "gap": "md",
+                    "wrap": false
+                }
+            }
+        }));
+        root_children.push("actions".to_string());
+    }
+    components.push(json!({
+        "id": "root",
+        "component": {
+            "Column": {
+                "children": { "explicitList": root_children },
+                "gap": "md"
+            }
+        }
+    }));
+
+    json!({
+        "type": "show_card",
+        "kind": "nav",
+        "sticky": active,
+        "ttlSecs": if active { 0 } else { 10 },
+        "a2ui": {
+            "version": "0.8",
+            "surfaceId": "mayphus",
+            "root": "root",
+            "styles": { "primaryColor": accent },
+            "components": components
+        }
+    })
 }
 
 pub fn copilot_tool_decls() -> Vec<Value> {
@@ -1114,5 +1184,13 @@ mod tests {
         assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");
         assert_eq!(turn_arrow("左转"), "↰");
         assert_eq!(turn_arrow("掉头"), "↺");
+
+        let idle = build_nav_surface("Station", "Summary", &[], false);
+        assert_eq!(idle["sticky"], false);
+        assert!(!idle["a2ui"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
     }
 }

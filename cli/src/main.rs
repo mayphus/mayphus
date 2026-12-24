@@ -1,14 +1,17 @@
 mod cli;
+#[cfg(feature = "edge")]
 mod edge_audio;
 #[cfg(feature = "echo-dsp")]
 mod echo_dsp;
 mod init;
 mod inspect;
+#[cfg(feature = "edge")]
 mod led;
 #[cfg(feature = "media")]
 mod media;
 #[cfg(feature = "eval-memory")]
 mod memory_eval;
+mod speaker;
 mod status;
 mod tools;
 
@@ -126,29 +129,33 @@ async fn main() {
         )
         .init();
 
+    #[cfg_attr(not(feature = "edge"), allow(unused_mut))]
     let mut config = NodeConfig::from_env();
-    let has_nonempty_env = |key: &str| {
-        std::env::var(key)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-    };
-    let edge_io = std::env::var("MAYPHUS_EDGE_AUDIO").as_deref() == Ok("1")
-        || has_nonempty_env("MAYPHUS_EVDEV_PATH")
-        || has_nonempty_env("MAYPHUS_WAKE_CMD")
-        || has_nonempty_env("MAYPHUS_LED_RING_PATH");
-
-    if edge_io {
-        let local_addr = config.listen_addr.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            edge_audio::watch_edge_io(&local_addr).await;
-        });
-    }
-
-    if has_nonempty_env("MAYPHUS_LED_RING_PATH")
-        && !config.features.iter().any(|f| f == "led")
+    #[cfg(feature = "edge")]
     {
-        config.features.push("led".to_string());
+        let has_nonempty_env = |key: &str| {
+            std::env::var(key)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        };
+        let edge_io = std::env::var("MAYPHUS_EDGE_AUDIO").as_deref() == Ok("1")
+            || has_nonempty_env("MAYPHUS_EVDEV_PATH")
+            || has_nonempty_env("MAYPHUS_WAKE_CMD")
+            || has_nonempty_env("MAYPHUS_LED_RING_PATH");
+
+        if edge_io {
+            let local_addr = config.listen_addr.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                edge_audio::watch_edge_io(&local_addr).await;
+            });
+        }
+
+        if has_nonempty_env("MAYPHUS_LED_RING_PATH")
+            && !config.features.iter().any(|f| f == "led")
+        {
+            config.features.push("led".to_string());
+        }
     }
 
     let display = DisplayHandle::new();

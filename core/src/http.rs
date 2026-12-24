@@ -1,4 +1,4 @@
-use crate::audio::{cached_tts_wav, play_tts_locally_with_client, stop_local_audio};
+use crate::audio::cached_tts_wav;
 use crate::config::tz_offset_secs;
 use crate::mesh::{
     broadcast_and_sync, broadcast_state_updated, handle_mesh_ws, sync_profile_to_peers, SyncKind,
@@ -139,13 +139,6 @@ pub struct EnrollRequest {
 }
 
 #[derive(Deserialize)]
-pub struct BusPublishRequest {
-    pub kind: String,
-    pub sender: Option<String>,
-    pub payload: Value,
-}
-
-#[derive(Deserialize)]
 pub struct SpeakRequest {
     pub text: String,
     pub voice: Option<String>,
@@ -210,8 +203,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/timers/cancel", post(handle_timers_cancel))
         .route("/api/timers/snooze", post(handle_timers_snooze))
         .route("/api/sync/{kind}", post(handle_sync))
-        .route("/api/bus/publish", post(handle_bus_publish))
-        .route("/api/bus/tail", get(handle_bus_tail))
         .route("/api/voice/tts", post(handle_tts))
         .route("/speak", post(handle_local_speak))
         .route("/audio/stop", post(handle_audio_stop))
@@ -786,55 +777,6 @@ async fn handle_a2ui_action(
     (status, Json(res)).into_response()
 }
 
-async fn handle_bus_publish(
-    State(state): State<AppState>,
-    Json(req): Json<BusPublishRequest>,
-) -> impl IntoResponse {
-    let sender = req.sender.as_deref().unwrap_or(&state.config.node_id);
-    let payload_str = req.payload.to_string();
-    match state.store.publish_bus(&req.kind, sender, &payload_str) {
-        Ok(id) => {
-            let call_active = if req.kind == "phone_call" {
-                match req.payload.get("value") {
-                    Some(Value::String(s)) => s.eq_ignore_ascii_case("active"),
-                    Some(Value::Bool(b)) => *b,
-                    _ => false,
-                }
-            } else if let Some(pc) = req.payload.get("phone_call") {
-                match pc {
-                    Value::String(s) => s.eq_ignore_ascii_case("active"),
-                    Value::Bool(b) => *b,
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            if req.kind == "phone_call" || req.payload.get("phone_call").is_some() {
-                state.diagnostics.write().await.phone_call_active = call_active;
-                if call_active {
-                    let state_bg = state.clone();
-                    tokio::spawn(async move {
-                        let _ = state_bg
-                            .invoke_tool(None, "media_control", &json!({ "action": "pause" }), None)
-                            .await;
-                    });
-                }
-            }
-            (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response()
-        }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_bus_tail(State(state): State<AppState>) -> impl IntoResponse {
-    let frames = state.store.tail_bus(40).unwrap_or_default();
-    (StatusCode::OK, Json(json!({ "ok": true, "frames": frames }))).into_response()
-}
-
 async fn handle_local_speak(
     State(state): State<AppState>,
     Json(req): Json<SpeakRequest>,
@@ -860,16 +802,27 @@ async fn handle_local_speak(
         )
             .into_response();
     }
-    match play_tts_locally_with_client(&state.http, &state.config, &req.text, req.voice.as_deref())
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    let res = state
+        .invoke_tool(
+            Some(&state.config.node_id),
+            "speaker_speak",
+            &json!({ "text": req.text, "voice": req.voice }),
+            None,
+        )
+        .await;
+    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+        (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+    } else {
+        (StatusCode::BAD_GATEWAY, Json(res)).into_response()
     }
 }
 
-async fn handle_audio_stop() -> impl IntoResponse {
-    stop_local_audio().await;
+async fn handle_audio_stop(State(state): State<AppState>) -> impl IntoResponse {
+    if state.has_local_tool("speaker_calm") {
+        let _ = state
+            .invoke_tool(Some(&state.config.node_id), "speaker_calm", &json!({}), None)
+            .await;
+    }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 

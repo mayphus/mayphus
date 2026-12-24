@@ -9,10 +9,11 @@ name = "mayphus"
 path = "src/main.rs"
 
 [features]
-default = ["media", "eval-memory"]
+default = ["eval-memory"]
 media = []
+edge = []
 eval-memory = []
-echo-dsp = ["dep:sonora", "dep:nnnoiseless"]
+echo-dsp = ["edge", "dep:sonora", "dep:nnnoiseless"]
 
 [dependencies]
 axum = { workspace = true }

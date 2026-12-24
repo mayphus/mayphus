@@ -374,17 +374,6 @@ pub fn spawn_timer_scheduler(state: AppState) {
                     _ => continue,
                 }
                 info!("timer fired: {} ({}) '{}'", rec.id, rec.kind, rec.label);
-                let _ = state.store.publish_bus(
-                    "action",
-                    &state.config.node_id,
-                    &json!({
-                        "event": "timer_fired",
-                        "id": rec.id,
-                        "kind": rec.kind,
-                        "label": rec.label,
-                    })
-                    .to_string(),
-                );
                 let st_sync = state.clone();
                 tokio::spawn(async move {
                     broadcast_and_sync(st_sync, SyncKind::Timers).await;

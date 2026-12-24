@@ -1004,7 +1004,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
     client_reader.abort();
 
-    let _ = state.store.maintenance(1000, 300);
+    let _ = state.store.maintenance(1000);
 
     let turns = session_turns.read().await.clone();
     spawn_post_session_memory_synthesis(state, turns);

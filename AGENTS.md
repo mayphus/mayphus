@@ -10,7 +10,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
   - `pipeline/` — Shared synchronous ASR → LLM → TTS loop for standalone devices (ESP32-S3).
   - `store/` — SQLite living memory (tiered Ebbinghaus decay + FTS5 + tombstone sync), messages, timers.
   - `mesh.rs` / `http.rs` / `mcp.rs` / `a2ui.rs` / `web_ui.rs` — HTTP/WS mesh, `/api/sync/{memories,messages,timers}`, `/api/agent`, `/api/tools/call`, MCP client, and embedded onboarding UI + SSE display events.
-- `cli/` (`mayphus-cli`, `mayphus` CLI/daemon) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `eval-memory`) and edge ALSA/`evdev`/LED I/O. Optional Cargo features: `media`, `eval-memory`, `echo-dsp`.
+- `cli/` (`mayphus-cli`, `mayphus` CLI/daemon) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `eval-memory`) and local speaker playback (`speaker.rs`). Optional Cargo features: `media`, `edge`, `eval-memory`, `echo-dsp`.
 - `devices/android/` — `jni/` (`mayphus-android` → `libmayphus_android.so`, `arm64-v8a` JNI with driving copilot) + `org.mayphus.node` headless Java APK + `native/mayphus-hw.c` + WebView A2UI display.
 - `devices/echo-dot/` — ARMv7 cross-build (`--no-default-features --features echo-dsp`), `native/mayphus-echo-audio.c` (ALSA/AEC/beamforming/wake word), `native/ntp.c`, models, and Fire OS runtime scripts.
 - `devices/esp32/` — ESP32-S3 firmware reusing `mayphus-core`'s shared `pipeline`, `profile`, `timers`, and A2UI cards, with hub `/api/tools/call` RPC and `/api/sync/memories` sync.

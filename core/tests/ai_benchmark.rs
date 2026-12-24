@@ -1,4 +1,4 @@
-use mayphus_core::a2ui::build_search_surface_from_grounding;
+use mayphus_core::a2ui::build_dynamic_surface;
 use mayphus_core::agent::builtin_agent_tool_decls;
 use mayphus_core::llm::build_gemini_live_setup;
 use mayphus_core::profile::{check_output_gate, AgentProfile, ProfilePatch};
@@ -54,26 +54,29 @@ fn bench_01_weather_card_pure_a2ui() {
 }
 
 #[test]
-fn bench_02_grounding_a2ui_surface() {
-    let grounding = json!({
-        "webSearchQueries": ["今天杭州亚运会新闻 & 动态"],
-        "groundingChunks": [
-            { "web": { "title": "Example News", "uri": "https://www.example.com/news" } }
+fn bench_02_dynamic_ui_surface() {
+    let card = build_dynamic_surface(&json!({
+        "kind": "status",
+        "title": "Living Room",
+        "metrics": [{ "value": "23°C", "label": "Temp" }],
+        "items": [{ "title": "Desk Lamp", "trailing": "On" }],
+        "actions": [
+            { "label": "Off", "variant": "danger", "name": "agent", "context": { "task": "turn off desk lamp" } },
+            { "label": "Blocked", "name": "shell_exec", "context": { "command": "id" } }
         ]
-    });
-    let card = build_search_surface_from_grounding(
-        "fallback",
-        "Hangzhou announced new transit lines opening next quarter with expanded night service.",
-        &grounding,
-    )
-    .expect("search card");
-    assert_eq!(card["kind"], "search");
+    }))
+    .expect("dynamic card");
+    assert_eq!(card["kind"], "status");
     assert_eq!(card["a2ui"]["version"], "0.8");
-    assert!(card.get("title").is_none());
-    assert!(card.get("svg").is_none());
     let comps = card["a2ui"]["components"].as_array().unwrap();
-    assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "今天杭州亚运会新闻 & 动态"));
-    assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "example.com"));
+    assert!(comps.iter().any(|c| c["component"].get("Metric").is_some()));
+    assert!(comps.iter().any(|c| c["component"].get("ListItem").is_some()));
+    assert!(comps
+        .iter()
+        .any(|c| c["component"]["Button"]["action"]["name"] == "agent"));
+    assert!(!comps
+        .iter()
+        .any(|c| c["component"]["Button"]["action"]["name"] == "shell_exec"));
 }
 
 #[test]
@@ -244,7 +247,7 @@ fn bench_13_profile_policy_enforcement_and_known_tools() {
 }
 
 #[test]
-fn bench_16_native_google_search_and_grounding_a2ui_card() {
+fn bench_16_native_google_search_setup() {
     let setup = build_gemini_live_setup(
         "gemini-live-1",
         "Aoede",
@@ -256,21 +259,6 @@ fn bench_16_native_google_search_and_grounding_a2ui_card() {
     let tools = setup["setup"]["tools"].as_array().unwrap();
     assert_eq!(tools[0], json!({ "googleSearch": {} }));
     assert_eq!(tools[1]["functionDeclarations"][0]["name"], "timer");
-
-    let grounding = json!({
-        "webSearchQueries": ["hangzhou weather weekend"],
-        "groundingChunks": [
-            { "web": { "title": "Weather", "uri": "https://www.weather.com/hangzhou" } }
-        ]
-    });
-    let card = build_search_surface_from_grounding("weather", "Sunny and cool.", &grounding)
-        .expect("grounding card");
-    assert_eq!(card["kind"], "search");
-    assert_eq!(card["a2ui"]["version"], "0.8");
-    assert!(card.get("title").is_none());
-    let comps = card["a2ui"]["components"].as_array().unwrap();
-    assert!(comps.iter().any(|c| c["id"] == "query" && c["component"]["Text"]["text"] == "hangzhou weather weekend"));
-    assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "weather.com"));
 }
 
 #[test]
