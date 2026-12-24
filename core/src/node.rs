@@ -243,7 +243,8 @@ pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) 
     let _ = state.display_tx.send(event);
     let state = state.clone();
     tokio::spawn(async move {
-        let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
+        let profile_pref = state.profile.read().await.preferred_peers.get("display").cloned();
+        let preferred = profile_pref.or_else(|| std::env::var("MAYPHUS_DISPLAY_PEER").ok());
         let owner = {
             let peers = state.peers.read().await;
             pick_display_peer_from_map(&peers, preferred.as_deref())

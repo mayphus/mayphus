@@ -6,7 +6,7 @@ pub use memory::{
     memory_recall_score, memory_recall_score_tiered, normalize_memory_tier, MemoryRecord,
     MEMORY_PRUNE_MIN_SCORE, MEMORY_VOICE_MIN_SCORE,
 };
-pub use messages::{MessageSyncRecord, ThreadMessage};
+pub use messages::{MessageSyncRecord, ThreadMessage, CONTEXT_WINDOW_MS};
 pub use timers::TimerRecord;
 
 pub(crate) use crate::node::now_unix_ms as now_ms;
@@ -503,6 +503,46 @@ mod tests {
             store.search_messages("third", 5).expect("fts msg").len(),
             1
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_reset_cuts_off_prior_turns_without_wiping_memories() {
+        let dir = std::env::temp_dir().join(format!("mayphus-ctx-reset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = NodeStore::open(&dir).expect("open store");
+
+        store.add_memory("User prefers black coffee", "voice").unwrap();
+        store.append_message("general", "user", "earlier question").unwrap();
+        store.append_message("general", "assistant", "earlier answer").unwrap();
+        assert_eq!(
+            store.list_recent_context_messages("general", 10, CONTEXT_WINDOW_MS).unwrap().len(),
+            2
+        );
+
+        let reset_ts = store.reset_conversation_context().unwrap();
+        // Force cutoff strictly after pre-reset messages (same-millisecond test safety).
+        store.kv_set("context:reset_ms", &(reset_ts + 1).to_string()).unwrap();
+        assert_eq!(
+            store.list_recent_context_messages("general", 10, CONTEXT_WINDOW_MS).unwrap().len(),
+            0
+        );
+        // Long-term memory is untouched.
+        assert_eq!(store.count_memories().unwrap(), 1);
+
+        // Post-reset message with timestamp >= reset_ms appears.
+        let m = MessageSyncRecord {
+            sync_key: String::new(),
+            thread_id: "general".into(),
+            role: "user".into(),
+            text: "fresh turn".into(),
+            created_at_ms: reset_ts + 5,
+        };
+        store.merge_messages(&[m]).unwrap();
+        let after = store.list_recent_context_messages("general", 10, CONTEXT_WINDOW_MS).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text, "fresh turn");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

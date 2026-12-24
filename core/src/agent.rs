@@ -34,18 +34,25 @@ pub struct AgentResult {
 }
 
 pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, String> {
-    let mut owners = HashMap::new();
+    let preferred = state.profile.read().await.preferred_peers.clone();
+    let display_env = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
     let peers = state.peers.read().await;
-    for (node_id, meta) in peers.iter() {
-        let Some(tools) = meta.get("tools").and_then(Value::as_array) else {
-            continue;
-        };
-        for t in tools {
-            if let Some(name) = t.get("name").and_then(Value::as_str) {
-                owners
-                    .entry(name.to_string())
-                    .or_insert_with(|| node_id.clone());
+    let mut tool_names = HashSet::new();
+    for meta in peers.values() {
+        if let Some(tools) = meta.get("tools").and_then(Value::as_array) {
+            for t in tools {
+                if let Some(name) = t.get("name").and_then(Value::as_str) {
+                    tool_names.insert(name.to_string());
+                }
             }
+        }
+    }
+    let mut owners = HashMap::new();
+    for name in tool_names {
+        if let Some(owner) =
+            crate::mesh::find_tool_owner_in_map(&peers, &name, &preferred, display_env.as_deref())
+        {
+            owners.insert(name, owner);
         }
     }
     owners
@@ -57,6 +64,45 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
         !matches!(n, "delegate" | "end_session" | "voice_mode" | "camera_look")
             && profile.tool_allowed(n)
     };
+    let mut tool_node_counts: HashMap<String, usize> = HashMap::new();
+    for t in state.local_tools.iter() {
+        if let Some(name) = t.get("name").and_then(Value::as_str) {
+            *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
+        }
+    }
+    let peers = state.peers.read().await;
+    let mut peer_ids: Vec<&String> = peers.keys().collect();
+    peer_ids.sort();
+    for id in &peer_ids {
+        let mut seen_on_peer = HashSet::new();
+        if let Some(tools) = peers.get(*id).and_then(|m| m.get("tools")).and_then(Value::as_array) {
+            for t in tools {
+                if let Some(name) = t.get("name").and_then(Value::as_str) {
+                    if seen_on_peer.insert(name) {
+                        *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let maybe_add_target_node = |name: &str, mut schema: Value| -> Value {
+        if tool_node_counts.get(name).copied().unwrap_or(0) >= 2 {
+            if let Some(obj) = schema.as_object_mut() {
+                let props = obj.entry("properties".to_string()).or_insert_with(|| json!({}));
+                if let Some(props_obj) = props.as_object_mut() {
+                    props_obj.entry("targetNode".to_string()).or_insert_with(|| {
+                        json!({
+                            "type": "STRING",
+                            "description": "Optional target nodeId when multiple devices support this tool."
+                        })
+                    });
+                }
+            }
+        }
+        schema
+    };
+
     let mut seen = HashSet::new();
     let mut decls = Vec::new();
 
@@ -74,13 +120,15 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
             t.get("description").and_then(Value::as_str).unwrap_or(name),
             MAX_DESC_CHARS,
         );
-        let schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
+        let schema = maybe_add_target_node(
+            name,
+            normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({}))),
+        );
         decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
     }
 
-    let peers = state.peers.read().await;
-    for meta in peers.values() {
-        let Some(tools) = meta.get("tools").and_then(Value::as_array) else {
+    for id in peer_ids {
+        let Some(tools) = peers.get(id).and_then(|m| m.get("tools")).and_then(Value::as_array) else {
             continue;
         };
         for t in tools {
@@ -97,8 +145,10 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
                 t.get("description").and_then(Value::as_str).unwrap_or(name),
                 MAX_DESC_CHARS,
             );
-            let schema =
-                normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
+            let schema = maybe_add_target_node(
+                name,
+                normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({}))),
+            );
             decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
         }
     }
@@ -204,13 +254,61 @@ pub async fn execute_core_tool(
             Err(e) => json!({ "ok": false, "error": e }),
         },
         _ => {
+            let explicit_target = args
+                .get("targetNode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let stripped_args = if explicit_target.is_some() {
+                args.as_object().map(|obj| {
+                    let mut m = obj.clone();
+                    m.remove("targetNode");
+                    Value::Object(m)
+                })
+            } else {
+                None
+            };
+            let clean_args = stripped_args.as_ref().unwrap_or(args);
+
+            // Tier 1: explicit targetNode requested by user/agent.
+            if let Some(target) = explicit_target {
+                if target.eq_ignore_ascii_case(&state.config.node_id) {
+                    return state
+                        .invoke_tool(Some(&state.config.node_id), name, clean_args, None)
+                        .await;
+                }
+                let resolved_peer = {
+                    let peers = state.peers.read().await;
+                    peers
+                        .keys()
+                        .find(|id| id.as_str() == target)
+                        .or_else(|| peers.keys().find(|id| id.eq_ignore_ascii_case(target)))
+                        .cloned()
+                };
+                if let Some(peer_id) = resolved_peer {
+                    return call_peer_tool(state, &peer_id, name, clean_args).await;
+                }
+                return json!({
+                    "ok": false,
+                    "error": format!("targetNode '{target}' is not online")
+                });
+            }
+
+            // Tier 2: local-first execution.
             if state.has_local_tool(name) {
                 return state
-                    .invoke_tool(Some(&state.config.node_id), name, args, None)
+                    .invoke_tool(Some(&state.config.node_id), name, clean_args, None)
                     .await;
             }
-            if let Some(owner) = tool_owners.get(name) {
-                return call_peer_tool(state, owner, name, args).await;
+
+            // Tier 3: preferred / deterministic peer routing.
+            let owner = tool_owners.get(name).cloned();
+            let owner = match owner {
+                Some(o) => Some(o),
+                None => crate::mesh::find_tool_owner(state, name).await,
+            };
+            if let Some(owner) = owner {
+                return call_peer_tool(state, &owner, name, clean_args).await;
             }
             json!({
                 "ok": false,
@@ -325,6 +423,54 @@ fn execute_timer_tool(state: &AppState, args: &Value) -> Value {
     }
 }
 
+const CONTEXT_RESET_CUES: &[&str] = &[
+    "new topic",
+    "fresh topic",
+    "start over",
+    "start fresh",
+    "reset context",
+    "clear context",
+    "换个话题",
+    "新话题",
+    "重新开始聊",
+    "清空上下文",
+];
+
+pub fn parse_context_reset_intent(task: &str) -> Option<&str> {
+    let trimmed = task.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for cue in CONTEXT_RESET_CUES {
+        if lower == *cue {
+            return Some("");
+        }
+        if lower.starts_with(cue) {
+            // Find the byte boundary in `trimmed` matching `cue.len()` safely (all cues are ASCII
+            // or UTF-8 phrases unchanged by `to_ascii_lowercase`).
+            if let Some(rest) = trimmed.get(cue.len()..) {
+                if let Some(first) = rest.chars().next() {
+                    if first.is_whitespace()
+                        || matches!(first, ',' | '，' | ':' | '：' | '.' | '。' | ';' | '；' | '!' | '！' | '?' | '？' | '-' | '—')
+                    {
+                        let cleaned = rest.trim_start_matches(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, ',' | '，' | ':' | '：' | '.' | '。' | ';' | '；' | '!' | '！' | '-' | '—')
+                        });
+                        return Some(cleaned);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
 pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let task = task.trim();
     if task.is_empty() {
@@ -336,6 +482,26 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             error: Some("task is required".into()),
         };
     }
+    let effective_task = if let Some(remainder) = parse_context_reset_intent(task) {
+        let _ = state.store.reset_conversation_context();
+        if remainder.is_empty() {
+            let reply = if contains_cjk(task) {
+                "好的，已开启新话题。"
+            } else {
+                "Fresh topic."
+            };
+            return AgentResult {
+                ok: true,
+                reply: reply.into(),
+                steps: vec![json!({ "tool": "context_reset", "ok": true })],
+                a2ui_card: None,
+                error: None,
+            };
+        }
+        remainder
+    } else {
+        task
+    };
     let profile = state.profile.read().await.clone();
     if !profile.tool_allowed("delegate") {
         return AgentResult {
@@ -366,7 +532,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         .unwrap_or_default();
     let recent_msgs = state
         .store
-        .list_recent_messages("general", 6, 30 * 60 * 1000)
+        .list_recent_context_messages("general", 6, crate::store::CONTEXT_WINDOW_MS)
         .unwrap_or_default();
 
     let mut system = format!(
@@ -382,6 +548,36 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler).",
         profile.owner, profile.city, profile.language
     );
+    {
+        let peers = state.peers.read().await;
+        if !peers.is_empty() {
+            let mut nodes = vec![format!(
+                "{} [{}]",
+                state.config.node_id,
+                state.config.features.join(", ")
+            )];
+            let mut peer_ids: Vec<&String> = peers.keys().collect();
+            peer_ids.sort();
+            for id in peer_ids {
+                let feats = peers
+                    .get(id)
+                    .and_then(|m| m.get("features"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                nodes.push(format!("{id} [{feats}]"));
+            }
+            system.push_str(&format!(
+                "\nNodes: {}\nWhen the user names a specific device, pass its nodeId as targetNode if the tool accepts targetNode.",
+                nodes.join(", ")
+            ));
+        }
+    }
     if let Some(ref persona) = profile.persona {
         system.push_str(&format!("\nPersona: {persona}"));
     }
@@ -416,7 +612,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     }
 
     let started = tokio::time::Instant::now();
-    let mut messages = vec![json!({ "role": "user", "content": task })];
+    let mut messages = vec![json!({ "role": "user", "content": effective_task })];
     let mut steps = Vec::new();
     let mut last_card: Option<Value> = None;
 
@@ -811,5 +1007,89 @@ mod tests {
         assert!(!comps
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "shell_exec"));
+    }
+
+    #[test]
+    fn parses_explicit_context_reset_cues_without_false_positives() {
+        assert_eq!(parse_context_reset_intent("new topic"), Some(""));
+        assert_eq!(parse_context_reset_intent("  Start Over. "), Some(""));
+        assert_eq!(parse_context_reset_intent("换个话题"), Some(""));
+        assert_eq!(
+            parse_context_reset_intent("new topic, what's the weather?"),
+            Some("what's the weather?")
+        );
+        assert_eq!(
+            parse_context_reset_intent("换个话题：明天会下雨吗？"),
+            Some("明天会下雨吗？")
+        );
+        assert_eq!(
+            parse_context_reset_intent("let's discuss a new topic for my presentation"),
+            None
+        );
+        assert_eq!(parse_context_reset_intent("new topic ideas"), Some("ideas"));
+        assert_eq!(parse_context_reset_intent("turn off the lamp"), None);
+    }
+
+    #[tokio::test]
+    async fn execute_core_tool_respects_explicit_target_and_local_first() {
+        let dir = std::env::temp_dir().join(format!("mayphus-agent-route-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).expect("store"));
+        let mut cfg = NodeConfig::from_env();
+        cfg.node_id = "local-node".into();
+        cfg.data_dir = dir.clone();
+
+        let local_exec: crate::node::ToolExecutor = Arc::new(|name, args| {
+            Box::pin(async move {
+                Ok(json!({ "ranOn": "local-node", "tool": name, "hasTarget": args.get("targetNode").is_some() }))
+            })
+        });
+        let state = AppState {
+            config: cfg,
+            store,
+            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
+            http: reqwest::Client::new(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+            local_tools: Arc::new(vec![json!({
+                "name": "speaker_speak",
+                "description": "Speak text",
+                "parameters": { "text": { "type": "string" } }
+            })]),
+            tool_executor: Some(local_exec),
+            display_tx: broadcast::channel(16).0,
+        };
+        let owners = HashMap::new();
+
+        // Tier 2: local-first
+        let local = execute_core_tool(&state, &owners, "speaker_speak", &json!({ "text": "hi" })).await;
+        assert_eq!(local["ok"], true);
+        assert_eq!(local["ranOn"], "local-node");
+
+        // Tier 1: explicit target matching local strips targetNode
+        let self_target = execute_core_tool(
+            &state,
+            &owners,
+            "speaker_speak",
+            &json!({ "text": "hi", "targetNode": "local-node" }),
+        )
+        .await;
+        assert_eq!(self_target["ok"], true);
+        assert_eq!(self_target["hasTarget"], false);
+
+        // Tier 1: explicit offline peer fails cleanly instead of falling back locally
+        let missing = execute_core_tool(
+            &state,
+            &owners,
+            "speaker_speak",
+            &json!({ "text": "hi", "targetNode": "ghost-node" }),
+        )
+        .await;
+        assert_eq!(missing["ok"], false);
+        assert!(missing["error"].as_str().unwrap().contains("ghost-node"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

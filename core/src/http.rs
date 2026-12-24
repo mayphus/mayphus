@@ -181,6 +181,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/status", get(handle_auth_status))
         .route("/api/profile", get(handle_profile_get).post(handle_profile_save))
         .route("/api/agent", post(handle_agent))
+        .route("/api/context/reset", post(handle_context_reset))
         .route(
             "/api/memory",
             get(handle_memory_read)
@@ -287,6 +288,27 @@ async fn handle_profile_save(
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_context_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers) {
+        return unauthorized_response();
+    }
+    match state.store.reset_conversation_context() {
+        Ok(ts) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "resetAtMs": ts })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": err })),
         )
             .into_response(),

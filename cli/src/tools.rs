@@ -215,15 +215,15 @@ pub fn tools_for_features(
                 if let Some(e) = shell_exec {
                     return e(name, args).await;
                 }
+            } else if matches!(name.as_str(), "led_set" | "speaker_tone") {
+                if let Some(e) = led_exec {
+                    return e(name, args).await;
+                }
             } else if name.starts_with("media_")
                 || name.starts_with("display_")
                 || name.starts_with("speaker_")
             {
                 if let Some(e) = io_exec {
-                    return e(name, args).await;
-                }
-            } else if name.starts_with("echo_") {
-                if let Some(e) = led_exec {
                     return e(name, args).await;
                 }
             }
@@ -325,8 +325,8 @@ fn expand_tilde(path: &str) -> String {
 pub fn edge_tool_decls() -> Vec<Value> {
     vec![
         json!({
-            "name": "echo_led",
-            "description": "Set Echo Dot LED ring state or raw 72-char RGB hex frame.",
+            "name": "led_set",
+            "description": "Set hardware LED ring/indicator state or raw 72-char RGB hex frame.",
             "voice": false,
             "parameters": {
                 "state": { "type": "string" },
@@ -334,8 +334,8 @@ pub fn edge_tool_decls() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "echo_tone",
-            "description": "Play a short chime tone on Echo Dot speaker.",
+            "name": "speaker_tone",
+            "description": "Play a short chime tone on this node's speaker.",
             "voice": false,
             "parameters": {
                 "freq": { "type": "integer" },
@@ -349,7 +349,7 @@ pub fn edge_tool_executor() -> ToolExecutor {
     Arc::new(|name, args| {
         Box::pin(async move {
             match name.as_str() {
-                "echo_led" => {
+                "led_set" => {
                     if let Some(frame) = args.get("frame").and_then(|v| v.as_str()) {
                         let trimmed = frame.trim();
                         if trimmed.len() == 72 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -362,7 +362,7 @@ pub fn edge_tool_executor() -> ToolExecutor {
                     set_led(state);
                     Ok(json!({ "ok": true, "state": state }))
                 }
-                "echo_tone" => {
+                "speaker_tone" => {
                     let freq = args.get("freq").and_then(|v| v.as_u64()).unwrap_or(660);
                     let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(140);
                     let Ok(bin) = std::env::var("MAYPHUS_AUDIO_BIN") else {
@@ -409,6 +409,39 @@ mod tests {
         let (decls, exec) = tools_for_features(&["voice".into(), "mesh".into()], test_config(), DisplayHandle::new());
         assert!(decls.is_empty());
         assert!(exec.is_none());
+    }
+
+    #[tokio::test]
+    async fn led_feature_registers_and_routes_capability_verbs_without_conflict() {
+        let (decls, exec) = tools_for_features(&["led".into()], test_config(), DisplayHandle::new());
+        let names: Vec<&str> = decls
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names, vec!["led_set", "speaker_tone"]);
+        assert!(exec.is_some());
+
+        let (both_decls, both_exec) = tools_for_features(
+            &["speaker".into(), "led".into()],
+            test_config(),
+            DisplayHandle::new(),
+        );
+        let both_names: Vec<&str> = both_decls
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(both_names.contains(&"speaker_speak"));
+        assert!(both_names.contains(&"speaker_tone"));
+        assert!(both_names.contains(&"led_set"));
+
+        let exec = both_exec.expect("combined executor must exist");
+        let err = exec("speaker_tone".into(), json!({ "freq": 440, "ms": 50 }))
+            .await
+            .expect_err("routes to edge_tool_executor, not node_io_tool_executor");
+        assert!(
+            !err.contains("Unknown node I/O tool"),
+            "speaker_tone should route to edge_tool_executor, got: {err}"
+        );
     }
 
     #[tokio::test]

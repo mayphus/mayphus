@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 #[cfg(feature = "server")]
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,8 @@ pub struct AgentProfile {
     pub persona: Option<String>,
     pub tools_allow: Option<Vec<String>>,
     pub tools_deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preferred_peers: BTreeMap<String, String>,
 }
 
 impl Default for AgentProfile {
@@ -39,6 +42,7 @@ impl Default for AgentProfile {
             persona: None,
             tools_allow: None,
             tools_deny: Vec::new(),
+            preferred_peers: BTreeMap::new(),
         }
     }
 }
@@ -53,6 +57,8 @@ pub struct ProfilePatch {
     pub persona: Option<Option<String>>,
     pub tools_allow: Option<Option<Vec<String>>>,
     pub tools_deny: Option<Vec<String>>,
+    #[serde(default)]
+    pub preferred_peers: Option<BTreeMap<String, String>>,
 }
 
 impl AgentProfile {
@@ -106,6 +112,20 @@ impl AgentProfile {
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(ref pref) = patch.preferred_peers {
+            self.preferred_peers = pref
+                .iter()
+                .filter_map(|(k, v)| {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if k.is_empty() || v.is_empty() {
+                        None
+                    } else {
+                        Some((k.to_string(), v.to_string()))
+                    }
+                })
                 .collect();
         }
     }
@@ -206,6 +226,9 @@ pub fn save_profile_patch(data_dir: &Path, patch: &ProfilePatch) -> Result<Agent
     }
     if patch.tools_deny.is_some() {
         merged.tools_deny = patch.tools_deny.clone();
+    }
+    if patch.preferred_peers.is_some() {
+        merged.preferred_peers = patch.preferred_peers.clone();
     }
 
     let encoded = serde_json::to_string_pretty(&merged).map_err(|e| format!("encode profile: {e}"))?;

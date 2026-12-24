@@ -408,6 +408,8 @@
     askBtn.type = 'button';
     var clearBtn = el('button', 'btn btn-sm', 'Clear');
     clearBtn.type = 'button';
+    var newBtn = el('button', 'btn btn-sm', 'New');
+    newBtn.type = 'button';
 
     var replyBox = el('div', 'msg', lastReply || '');
     var stage = el('div', 'live-stage');
@@ -444,10 +446,23 @@
       renderCardInto(stage, null);
       try { await api('/api/display/clear', { method: 'POST' }); } catch (e) {}
     });
+    newBtn.addEventListener('click', async function () {
+      try {
+        await api('/api/context/reset', { method: 'POST' });
+        lastCard = null;
+        lastReply = '';
+        replyBox.textContent = '';
+        renderCardInto(stage, null);
+        setMsg('Fresh topic.');
+      } catch (e) {
+        setMsg(e.message, true);
+      }
+    });
 
     askRow.appendChild(askInput);
     askRow.appendChild(askBtn);
     askRow.appendChild(clearBtn);
+    askRow.appendChild(newBtn);
     panelBody.appendChild(askRow);
     panelBody.appendChild(replyBox);
     panelBody.appendChild(stage);

@@ -15,7 +15,57 @@ pub struct MessageSyncRecord {
 }
 
 
+pub const CONTEXT_WINDOW_MS: i64 = 30 * 60 * 1000;
+const CONTEXT_RESET_KV_KEY: &str = "context:reset_ms";
+
 impl NodeStore {
+    pub fn reset_conversation_context(&self) -> Result<i64, String> {
+        let ts = now_ms();
+        self.kv_set(CONTEXT_RESET_KV_KEY, &ts.to_string())?;
+        Ok(ts)
+    }
+
+    pub fn list_recent_context_messages(
+        &self,
+        thread_id: &str,
+        limit: usize,
+        max_age_ms: i64,
+    ) -> Result<Vec<ThreadMessage>, String> {
+        let reset_ms = self
+            .kv_get(CONTEXT_RESET_KV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let cutoff = now_ms().saturating_sub(max_age_ms).max(reset_ms);
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, role, text, created_at_ms
+                 FROM messages
+                 WHERE thread_id = ?1 AND created_at_ms >= ?2
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id, cutoff, limit as i64], |row| {
+                Ok(ThreadMessage {
+                    id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    role: row.get(2)?,
+                    text: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn append_message(&self, thread_id: &str, role: &str, text: &str) -> Result<i64, String> {
         let now = now_ms();
         let sync_key = message_sync_key(thread_id, role, text, now);

@@ -86,7 +86,14 @@ pub async fn call_text_llm(
         .await
         .map_err(|e| e.to_string())?;
     if !res.status().is_success() {
-        return Err(format!("Gemini text HTTP {}", res.status()));
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        let snippet = crate::types::truncate_chars_ellipsis(body.trim(), 300);
+        return Err(if snippet.is_empty() {
+            format!("Gemini text HTTP {status}")
+        } else {
+            format!("Gemini text HTTP {status}: {snippet}")
+        });
     }
     let body: Value = res.json().await.map_err(|e| e.to_string())?;
     Ok(body
@@ -372,7 +379,14 @@ pub async fn call_text_llm_tool_step(
         .await
         .map_err(|e| e.to_string())?;
     if !res.status().is_success() {
-        return Err(format!("Gemini text HTTP {}", res.status()));
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        let snippet = crate::types::truncate_chars_ellipsis(body.trim(), 300);
+        return Err(if snippet.is_empty() {
+            format!("Gemini text HTTP {status}")
+        } else {
+            format!("Gemini text HTTP {status}: {snippet}")
+        });
     }
     let body: Value = res.json().await.map_err(|e| e.to_string())?;
     parse_gemini_tool_step(&body)

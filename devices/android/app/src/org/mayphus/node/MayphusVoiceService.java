@@ -444,37 +444,36 @@ public final class MayphusVoiceService extends Service {
         if (ws == null || !ws.isOpen()) return;
         try {
             JSONArray caps = new JSONArray();
-            caps.put("android");
-            caps.put("headless");
-            caps.put("breath-light");
-            caps.put("physical-buttons");
             caps.put("mic");
             caps.put("speaker");
+            caps.put("display");
+            caps.put("led");
+            caps.put("android");
 
             JSONArray tools = new JSONArray();
             tools.put(makeTool(
-                    "mi8_led",
-                    "Set Mi 8 hardware white breath LED state (idle | connecting | listening | thinking | speaking | alert | error | pulse).",
+                    "led_set",
+                    "Set hardware white breath LED state (idle | connecting | listening | thinking | speaking | alert | error | pulse).",
                     new String[]{"state"},
                     new JSONObject().put("state", new JSONObject().put("type", "string"))));
             tools.put(makeTool(
-                    "mi8_say",
-                    "Speak a phrase aloud through Mi 8's speaker.",
+                    "speaker_speak",
+                    "Speak a phrase aloud through this node's speaker.",
                     new String[]{"text"},
                     new JSONObject().put("text", new JSONObject().put("type", "string"))));
             tools.put(makeTool(
-                    "mi8_status",
-                    "Report Mi 8 headless status (battery, voice session state, LED state, volume).",
+                    "device_status",
+                    "Report headless device status (battery, voice session state, LED state, volume).",
                     new String[]{},
                     new JSONObject()));
             tools.put(makeTool(
-                    "mi8_volume",
-                    "Get or set Mi 8 speaker volume percentage (0-100).",
+                    "speaker_volume",
+                    "Get or set speaker volume percentage (0-100).",
                     new String[]{"percent"},
                     new JSONObject().put("percent", new JSONObject().put("type", "number"))));
             tools.put(makeTool(
-                    "mi8_show_card",
-                    "Show an ephemeral pure A2UI v0.8 surface on Mi 8's #000000 screen (auto-dismisses unless sticky).",
+                    "display_show_card",
+                    "Show an ephemeral pure A2UI v0.8 surface on this node's #000000 screen (auto-dismisses unless sticky).",
                     new String[]{"a2ui"},
                     new JSONObject()
                             .put("kind", new JSONObject().put("type", "string"))
@@ -482,8 +481,8 @@ public final class MayphusVoiceService extends Service {
                             .put("sticky", new JSONObject().put("type", "boolean"))
                             .put("ttlSecs", new JSONObject().put("type", "number"))));
             tools.put(makeTool(
-                    "mi8_clear_card",
-                    "Dismiss any active card on Mi 8's screen and return to pure black.",
+                    "display_clear_card",
+                    "Dismiss any active card on this node's screen and return to pure black.",
                     new String[]{},
                     new JSONObject()));
 
@@ -542,20 +541,20 @@ public final class MayphusVoiceService extends Service {
             boolean ok = true;
             String output;
             try {
-                if ("mi8_led".equals(toolName)) {
+                if ("led_set".equals(toolName)) {
                     String state = args.optString("state", "idle").trim();
                     sendLed(state);
-                    output = "Mi 8 LED set to " + state;
-                } else if ("mi8_say".equals(toolName)) {
+                    output = "LED set to " + state;
+                } else if ("speaker_speak".equals(toolName)) {
                     String text = args.optString("text", "").trim();
                     if (text.isEmpty()) {
                         ok = false;
                         output = "text is required";
                     } else {
                         speakTts(text);
-                        output = "Spoke on Mi 8";
+                        output = "Spoke on " + nodeId;
                     }
-                } else if ("mi8_status".equals(toolName)) {
+                } else if ("device_status".equals(toolName)) {
                     BatteryManager bm = getSystemService(BatteryManager.class);
                     int level = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
                     JSONObject st = new JSONObject();
@@ -566,19 +565,19 @@ public final class MayphusVoiceService extends Service {
                     st.put("volumePct", getSpeakerVolumePct());
                     st.put("wakeWord", false);
                     output = st.toString();
-                } else if ("mi8_volume".equals(toolName)) {
+                } else if ("speaker_volume".equals(toolName)) {
                     int pct = args.optInt("percent", targetVolumePct);
                     if (pct < 0) pct = 0;
                     if (pct > 100) pct = 100;
                     targetVolumePct = pct;
                     int appliedPct = applySpeakerVolume(pct, true);
-                    output = "Mi 8 speaker volume set to " + appliedPct + "%";
-                } else if ("mi8_show_card".equals(toolName)) {
+                    output = "Speaker volume set to " + appliedPct + "%";
+                } else if ("display_show_card".equals(toolName)) {
                     dispatchShowCard(args, true);
-                    output = "Shown card on Mi 8";
-                } else if ("mi8_clear_card".equals(toolName)) {
+                    output = "Shown card on " + nodeId;
+                } else if ("display_clear_card".equals(toolName)) {
                     dispatchClearCard(true);
-                    output = "Cleared card on Mi 8";
+                    output = "Cleared card on " + nodeId;
                 } else {
                     ok = false;
                     output = "Unknown tool: " + toolName;

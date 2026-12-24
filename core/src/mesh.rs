@@ -73,13 +73,40 @@ pub fn peer_tool_timeout(tool_name: &str) -> Duration {
     }
 }
 
-pub async fn find_tool_owner(state: &AppState, tool_name: &str) -> Option<String> {
-    let peers = state.peers.read().await;
-    find_tool_owner_in_map(&peers, tool_name)
+pub fn tool_capability(tool_name: &str) -> Option<&'static str> {
+    if tool_name.starts_with("display_") {
+        Some("display")
+    } else if tool_name.starts_with("media_") {
+        Some("media")
+    } else if tool_name.starts_with("speaker_") {
+        Some("speaker")
+    } else if tool_name.starts_with("led_") {
+        Some("led")
+    } else if matches!(tool_name, "shell_exec" | "file_read" | "file_write") {
+        Some("shell")
+    } else if tool_name.starts_with("camera_") {
+        Some("camera")
+    } else if tool_name.starts_with("mcp_") {
+        Some("mcp")
+    } else {
+        None
+    }
 }
 
-fn find_tool_owner_in_map(peers: &HashMap<String, Value>, tool_name: &str) -> Option<String> {
-    let mut matches: Vec<&str> = peers
+pub async fn find_tool_owner(state: &AppState, tool_name: &str) -> Option<String> {
+    let preferred = state.profile.read().await.preferred_peers.clone();
+    let display_env = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
+    let peers = state.peers.read().await;
+    find_tool_owner_in_map(&peers, tool_name, &preferred, display_env.as_deref())
+}
+
+pub(crate) fn find_tool_owner_in_map(
+    peers: &HashMap<String, Value>,
+    tool_name: &str,
+    preferred_peers: &std::collections::BTreeMap<String, String>,
+    display_peer_env: Option<&str>,
+) -> Option<String> {
+    let mut matches: Vec<(&str, bool)> = peers
         .iter()
         .filter(|(_, meta)| {
             meta.get("tools")
@@ -90,10 +117,31 @@ fn find_tool_owner_in_map(peers: &HashMap<String, Value>, tool_name: &str) -> Op
                 })
                 .unwrap_or(false)
         })
-        .map(|(id, _)| id.as_str())
+        .map(|(id, meta)| (id.as_str(), meta.get("via").is_none()))
         .collect();
-    matches.sort();
-    matches.first().map(|s| (*s).to_string())
+    if matches.is_empty() {
+        return None;
+    }
+
+    let cap = tool_capability(tool_name);
+    let preferred_candidates = [
+        preferred_peers.get(tool_name).map(String::as_str),
+        cap.and_then(|c| preferred_peers.get(c).map(String::as_str)),
+        if cap == Some("display") {
+            display_peer_env
+        } else {
+            None
+        },
+    ];
+    for pref in preferred_candidates.into_iter().flatten() {
+        let pref = pref.trim();
+        if !pref.is_empty() && matches.iter().any(|(id, _)| *id == pref) {
+            return Some(pref.to_string());
+        }
+    }
+
+    matches.sort_by_key(|(id, is_direct)| (!*is_direct, *id));
+    matches.first().map(|(id, _)| (*id).to_string())
 }
 
 fn find_direct_tool_owner_in_map(
@@ -963,9 +1011,88 @@ mod tests {
                 "tools": [{ "name": "shell_exec" }]
             }),
         );
-        assert_eq!(find_tool_owner_in_map(&peers, "speaker_speak").as_deref(), Some("pi4"));
-        assert_eq!(find_tool_owner_in_map(&peers, "shell_exec").as_deref(), Some("macbook"));
-        assert_eq!(find_tool_owner_in_map(&peers, "missing_tool"), None);
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(find_tool_owner_in_map(&peers, "speaker_speak", &empty, None).as_deref(), Some("pi4"));
+        assert_eq!(find_tool_owner_in_map(&peers, "shell_exec", &empty, None).as_deref(), Some("macbook"));
+        assert_eq!(find_tool_owner_in_map(&peers, "missing_tool", &empty, None), None);
+    }
+
+    #[test]
+    fn routes_by_exact_override_capability_env_then_direct_alpha() {
+        assert_eq!(tool_capability("display_show_card"), Some("display"));
+        assert_eq!(tool_capability("media_play"), Some("media"));
+        assert_eq!(tool_capability("speaker_tone"), Some("speaker"));
+        assert_eq!(tool_capability("led_set"), Some("led"));
+        assert_eq!(tool_capability("shell_exec"), Some("shell"));
+        assert_eq!(tool_capability("camera_look"), Some("camera"));
+        assert_eq!(tool_capability("mcp_ha_call"), Some("mcp"));
+        assert_eq!(tool_capability("weather"), None);
+
+        let mut peers = HashMap::new();
+        peers.insert(
+            "alpha".to_string(),
+            json!({
+                "nodeId": "alpha",
+                "via": "http://hub:9123",
+                "tools": [{ "name": "media_play" }, { "name": "display_show_card" }]
+            }),
+        );
+        peers.insert(
+            "pi4".to_string(),
+            json!({
+                "nodeId": "pi4",
+                "tools": [{ "name": "media_play" }, { "name": "display_show_card" }]
+            }),
+        );
+        peers.insert(
+            "zeta".to_string(),
+            json!({
+                "nodeId": "zeta",
+                "tools": [{ "name": "media_play" }, { "name": "display_show_card" }]
+            }),
+        );
+
+        let empty = std::collections::BTreeMap::new();
+        // Direct peers win over proxied ("alpha" has via), then alphabetical ("pi4" < "zeta").
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "media_play", &empty, None).as_deref(),
+            Some("pi4")
+        );
+
+        // Capability preference overrides default ordering.
+        let mut pref = std::collections::BTreeMap::new();
+        pref.insert("media".to_string(), "zeta".to_string());
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "media_play", &pref, None).as_deref(),
+            Some("zeta")
+        );
+
+        // Exact tool preference overrides capability preference.
+        pref.insert("media_play".to_string(), "alpha".to_string());
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "media_play", &pref, None).as_deref(),
+            Some("alpha")
+        );
+
+        // Offline preferred peer falls back cleanly to direct alphabetical.
+        let mut offline_pref = std::collections::BTreeMap::new();
+        offline_pref.insert("media".to_string(), "offline-node".to_string());
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "media_play", &offline_pref, None).as_deref(),
+            Some("pi4")
+        );
+
+        // MAYPHUS_DISPLAY_PEER applies to display_* when profile has no override.
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "display_show_card", &empty, Some("zeta")).as_deref(),
+            Some("zeta")
+        );
+        let mut disp_pref = std::collections::BTreeMap::new();
+        disp_pref.insert("display".to_string(), "alpha".to_string());
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "display_show_card", &disp_pref, Some("zeta")).as_deref(),
+            Some("alpha")
+        );
     }
 
     #[test]
@@ -976,7 +1103,7 @@ mod tests {
             "mi8-hw".to_string(),
             json!({
                 "nodeId": "mi8-hw",
-                "tools": [{ "name": "mi8_led" }, { "name": "shared" }]
+                "tools": [{ "name": "led_set" }, { "name": "shared" }]
             }),
         );
         peers.insert(
@@ -992,8 +1119,8 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
             .collect();
-        assert_eq!(names, vec!["local_a", "shared", "mi8_led"]);
-        assert_eq!(find_direct_tool_owner_in_map(&peers, "mi8_led").as_deref(), Some("mi8-hw"));
+        assert_eq!(names, vec!["local_a", "shared", "led_set"]);
+        assert_eq!(find_direct_tool_owner_in_map(&peers, "led_set").as_deref(), Some("mi8-hw"));
         assert_eq!(find_direct_tool_owner_in_map(&peers, "speaker_speak"), None);
     }
 }

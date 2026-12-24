@@ -176,10 +176,12 @@ pub(super) async fn build_live_tools(
         decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
     }
 
-    let mut tool_owners = HashMap::new();
+    let tool_owners = crate::agent::collect_peer_tool_owners(state).await;
     let peers = state.peers.read().await;
-    for (node_id, meta) in peers.iter() {
-        let Some(tools) = meta.get("tools").and_then(Value::as_array) else {
+    let mut peer_ids: Vec<&String> = peers.keys().collect();
+    peer_ids.sort();
+    for id in peer_ids {
+        let Some(tools) = peers.get(id).and_then(|m| m.get("tools")).and_then(Value::as_array) else {
             continue;
         };
         for t in tools {
@@ -195,9 +197,6 @@ pub(super) async fn build_live_tools(
                 && t.get("directVoice").and_then(Value::as_bool) == Some(true)
                 && direct_mcp_count < MAX_DIRECT_MCP_TOOLS;
             if name.starts_with("mcp_") && delegate_enabled && !is_direct_mcp {
-                tool_owners
-                    .entry(name.to_string())
-                    .or_insert_with(|| node_id.clone());
                 mcp_count += 1;
                 continue;
             }
@@ -208,7 +207,6 @@ pub(super) async fn build_live_tools(
                 direct_mcp_count += 1;
             }
             let desc = t.get("description").and_then(Value::as_str).unwrap_or(name);
-            tool_owners.insert(name.to_string(), node_id.clone());
             let schema =
                 normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
             decls.push(json!({ "name": name, "description": desc, "parameters": schema }));

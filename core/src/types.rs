@@ -233,7 +233,16 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
                                 "label": { "type": "STRING" },
                                 "variant": { "type": "STRING" },
                                 "name": { "type": "STRING" },
-                                "context": { "type": "OBJECT" }
+                                "context": {
+                                    "type": "OBJECT",
+                                    "description": "Optional action arguments (e.g. task for agent, action/query/minutes for timer)",
+                                    "properties": {
+                                        "task": { "type": "STRING" },
+                                        "action": { "type": "STRING" },
+                                        "query": { "type": "STRING" },
+                                        "minutes": { "type": "INTEGER" }
+                                    }
+                                }
                             },
                             "required": ["label", "name"]
                         }

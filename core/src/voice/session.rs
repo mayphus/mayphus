@@ -123,7 +123,7 @@ pub(super) async fn build_initial_voice_context(
     let store_mems = state.store.list_active_memories_for_voice(10).unwrap_or_default();
     let recent_msgs = state
         .store
-        .list_recent_messages("general", 8, 4 * 3600 * 1000)
+        .list_recent_context_messages("general", 8, crate::store::CONTEXT_WINDOW_MS)
         .unwrap_or_default();
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
