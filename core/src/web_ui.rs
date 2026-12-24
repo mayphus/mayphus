@@ -24,6 +24,10 @@ pub async fn handle_index() -> Html<&'static str> {
     Html(include_str!("web_ui.html"))
 }
 
+pub async fn handle_display() -> Html<&'static str> {
+    Html(include_str!("display_ui.html"))
+}
+
 #[derive(Deserialize)]
 pub struct DisplayEventsQuery {
     pub token: Option<String>,

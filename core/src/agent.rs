@@ -250,10 +250,36 @@ pub async fn execute_core_tool(
                 Err(e) => json!({ "ok": false, "error": format!("memory forget failed: {e}") }),
             }
         }
-        "ui_show" => match crate::a2ui::build_dynamic_surface(args) {
-            Ok(card) => json!({ "ok": true, "shown": true, "a2uiCard": card }),
-            Err(e) => json!({ "ok": false, "error": e }),
-        },
+        "ui_show" => {
+            let mut effective_args = args.clone();
+            let has_img_url = effective_args
+                .get("imageUrl")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_img_url {
+                if let Some(q) = effective_args
+                    .get("imageQuery")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                {
+                    if let Ok(pic) =
+                        crate::visuals::fetch_real_picture(&state.http, &state.config.data_dir, &q)
+                            .await
+                    {
+                        if let Some(obj) = effective_args.as_object_mut() {
+                            obj.insert("imageUrl".into(), json!(pic.image_src));
+                        }
+                    }
+                }
+            }
+            match crate::a2ui::build_dynamic_surface(&effective_args) {
+                Ok(card) => json!({ "ok": true, "shown": true, "a2uiCard": card }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
         _ => {
             let explicit_target = args
                 .get("targetNode")

@@ -5,6 +5,8 @@ pub mod agent;
 pub mod audio;
 pub mod config;
 #[cfg(feature = "server")]
+pub mod display_director;
+#[cfg(feature = "server")]
 pub mod llm;
 #[cfg(feature = "server")]
 pub mod http;
@@ -22,6 +24,8 @@ pub mod timers;
 pub mod types;
 #[cfg(feature = "server")]
 pub mod voice;
+#[cfg(feature = "server")]
+pub mod visuals;
 pub mod weather;
 #[cfg(feature = "server")]
 pub mod web_ui;

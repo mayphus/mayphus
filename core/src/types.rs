@@ -224,6 +224,14 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
                         "description": "Up to 6 short pill chips",
                         "items": { "type": "STRING" }
                     },
+                    "imageQuery": {
+                        "type": "STRING",
+                        "description": "Optional English noun phrase to display a real photograph, e.g. 'Cat', 'Red apple'"
+                    },
+                    "svg": {
+                        "type": "STRING",
+                        "description": "Optional minimal self-contained <svg> diagram on transparent/dark background"
+                    },
                     "actions": {
                         "type": "ARRAY",
                         "description": "Up to 3 safe quick-action buttons (name: 'agent', 'timer', 'dismiss', or a safe tool)",

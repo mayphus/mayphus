@@ -15,7 +15,10 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
@@ -34,6 +37,7 @@ type CachedDisplayCard = Option<(Value, Option<std::time::Instant>)>;
 pub struct DisplayHandle {
     tx: broadcast::Sender<Value>,
     latest: Arc<std::sync::RwLock<CachedDisplayCard>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl DisplayHandle {
@@ -42,6 +46,7 @@ impl DisplayHandle {
         Self {
             tx,
             latest: Arc::new(std::sync::RwLock::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -49,7 +54,16 @@ impl DisplayHandle {
         Self {
             tx,
             latest: Arc::new(std::sync::RwLock::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
     }
 
     pub fn sender(&self) -> broadcast::Sender<Value> {
@@ -61,6 +75,7 @@ impl DisplayHandle {
     }
 
     pub fn show_card(&self, mut card: Value) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(obj) = card.as_object_mut() {
             obj.entry("type".to_string())
                 .or_insert_with(|| json!("show_card"));
@@ -83,6 +98,7 @@ impl DisplayHandle {
     }
 
     pub fn clear_card(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.latest.write() {
             *guard = None;
         }
@@ -275,16 +291,16 @@ impl AppState {
     }
 }
 
-fn pick_display_peer_from_map(
+pub(crate) fn pick_display_peers_from_map(
     peers: &HashMap<String, Value>,
     preferred: Option<&str>,
-) -> Option<String> {
+) -> Vec<String> {
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         if peers.contains_key(pref) {
-            return Some(pref.to_string());
+            return vec![pref.to_string()];
         }
     }
-    let mut display_peers: Vec<&str> = peers
+    let mut display_peers: Vec<String> = peers
         .iter()
         .filter(|(_, meta)| {
             meta.get("features")
@@ -292,10 +308,10 @@ fn pick_display_peer_from_map(
                 .map(|arr| arr.iter().any(|f| f.as_str() == Some("display")))
                 .unwrap_or(false)
         })
-        .map(|(id, _)| id.as_str())
+        .map(|(id, _)| id.clone())
         .collect();
     display_peers.sort();
-    display_peers.first().map(|s| (*s).to_string())
+    display_peers
 }
 
 pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
@@ -308,16 +324,24 @@ pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) 
     tokio::spawn(async move {
         let profile_pref = state.profile.read().await.preferred_peers.get("display").cloned();
         let preferred = profile_pref.or_else(|| std::env::var("MAYPHUS_DISPLAY_PEER").ok());
-        let owner = {
+        let owners = {
             let peers = state.peers.read().await;
-            pick_display_peer_from_map(&peers, preferred.as_deref())
+            pick_display_peers_from_map(&peers, preferred.as_deref())
         };
-        if let Some(owner) = owner {
-            let res = crate::mesh::call_peer_tool(&state, &owner, tool, &args).await;
-            if res.get("ok").and_then(Value::as_bool) != Some(true) {
-                warn!("display forward {tool} -> {owner} failed: {res}");
-            }
+        if owners.is_empty() {
+            return;
         }
+        let futs = owners.into_iter().map(|owner| {
+            let st = state.clone();
+            let args_c = args.clone();
+            async move {
+                let res = crate::mesh::call_peer_tool(&st, &owner, tool, &args_c).await;
+                if res.get("ok").and_then(Value::as_bool) != Some(true) {
+                    warn!("display forward {tool} -> {owner} failed: {res}");
+                }
+            }
+        });
+        futures_util::future::join_all(futs).await;
     });
 }
 
@@ -450,5 +474,34 @@ mod tests {
         assert!(is_authorized(&locked, &dev));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_all_display_peers_or_preferred_override() {
+        let mut peers = HashMap::new();
+        peers.insert(
+            "pi4".into(),
+            json!({ "features": ["display", "media", "speaker"] }),
+        );
+        peers.insert(
+            "mi8".into(),
+            json!({ "features": ["display", "voice"] }),
+        );
+        peers.insert(
+            "echo-dot".into(),
+            json!({ "features": ["voice", "speaker"] }),
+        );
+        assert_eq!(
+            pick_display_peers_from_map(&peers, None),
+            vec!["mi8".to_string(), "pi4".to_string()]
+        );
+        assert_eq!(
+            pick_display_peers_from_map(&peers, Some("pi4")),
+            vec!["pi4".to_string()]
+        );
+        assert_eq!(
+            pick_display_peers_from_map(&peers, Some("offline")),
+            vec!["mi8".to_string(), "pi4".to_string()]
+        );
     }
 }

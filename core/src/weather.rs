@@ -155,17 +155,25 @@ pub fn parse_forecast_response(body: &str, location_label: &str) -> Result<Value
             .and_then(|a| a.get(i))
             .cloned()
     };
+    let daily_cond = |i: usize| -> Option<&'static str> {
+        daily_idx("weather_code", i)
+            .and_then(|v| v.as_i64())
+            .map(weather_code_label)
+    };
 
     Ok(json!({
         "ok": true,
         "location": location_label,
         "condition": weather_code_label(code),
+        "code": code,
         "temperature_c": cur.get("temperature_2m"),
         "feels_like_c": cur.get("apparent_temperature"),
         "humidity_pct": cur.get("relative_humidity_2m"),
         "wind_kmh": cur.get("wind_speed_10m"),
         "precipitation_mm": cur.get("precipitation"),
         "today": {
+            "condition": daily_cond(0),
+            "code": daily_idx("weather_code", 0),
             "high_c": daily_idx("temperature_2m_max", 0),
             "low_c": daily_idx("temperature_2m_min", 0),
             "rain_prob_pct": daily_idx("precipitation_probability_max", 0),
@@ -173,6 +181,8 @@ pub fn parse_forecast_response(body: &str, location_label: &str) -> Result<Value
             "sunset": daily_idx("sunset", 0),
         },
         "tomorrow": {
+            "condition": daily_cond(1),
+            "code": daily_idx("weather_code", 1),
             "high_c": daily_idx("temperature_2m_max", 1),
             "low_c": daily_idx("temperature_2m_min", 1),
             "rain_prob_pct": daily_idx("precipitation_probability_max", 1),

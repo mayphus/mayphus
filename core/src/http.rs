@@ -170,6 +170,7 @@ async fn require_auth(
 pub fn build_router(state: AppState) -> Router {
     let public = Router::new()
         .route("/", get(crate::web_ui::handle_index))
+        .route("/display", get(crate::web_ui::handle_display))
         .route("/health", get(handle_health))
         .route("/api/nodes", get(handle_nodes))
         .route("/api/auth/status", get(handle_auth_status))

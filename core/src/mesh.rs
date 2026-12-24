@@ -590,6 +590,14 @@ fn dispatch_inbound_tool_call(
 
     let st = state.clone();
     tokio::spawn(async move {
+        // Mirror display events locally on hub/relay nodes so passive /display viewers stay in sync.
+        let mirror_display = |st: &AppState, tool: &str, args: &Value| {
+            if tool == "display_show_card" {
+                st.display.show_card(args.clone());
+            } else if tool == "display_clear_card" {
+                st.display.clear_card();
+            }
+        };
         let reply = if prefer_direct_relay {
             if st.has_local_tool(&tool_name) {
                 exec_local_tool(&st, &call_id, tool_name, args).await
@@ -599,6 +607,7 @@ fn dispatch_inbound_tool_call(
                     find_direct_tool_owner_in_map(&peers, &tool_name)
                 };
                 if let Some(owner) = direct_owner {
+                    mirror_display(&st, &tool_name, &args);
                     let mut res =
                         call_peer_tool_with_timeout(&st, &owner, &tool_name, &args, timeout).await;
                     if let Some(obj) = res.as_object_mut() {
@@ -620,6 +629,7 @@ fn dispatch_inbound_tool_call(
         } else if target_node.is_empty() || target_node == st.config.node_id {
             exec_local_tool(&st, &call_id, tool_name, args).await
         } else {
+            mirror_display(&st, &tool_name, &args);
             let mut res =
                 call_peer_tool_with_timeout(&st, &target_node, &tool_name, &args, timeout).await;
             if let Some(obj) = res.as_object_mut() {

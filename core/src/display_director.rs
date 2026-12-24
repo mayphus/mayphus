@@ -1,0 +1,420 @@
+use crate::a2ui::{build_dynamic_surface, build_picture_surface, build_weather_surface};
+use crate::llm::call_text_llm;
+use crate::node::{now_unix_ms, spawn_display_forward, AppState};
+use crate::visuals::{fetch_real_picture, has_cached_picture};
+use serde_json::{json, Value};
+
+const SKIP_EXACT_PHRASES: &[&str] = &[
+    "ok",
+    "okay",
+    "yes",
+    "no",
+    "yeah",
+    "yep",
+    "nope",
+    "sure",
+    "thanks",
+    "thank you",
+    "bye",
+    "goodbye",
+    "see you",
+    "hello",
+    "hi",
+    "hey",
+    "good night",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "stop",
+    "never mind",
+    "nevermind",
+    "nothing",
+    "got it",
+    "alright",
+    "all right",
+    "hm",
+    "hmm",
+    "uh",
+    "um",
+    "好的",
+    "好",
+    "行",
+    "嗯",
+    "哦",
+    "谢谢",
+    "多谢",
+    "再见",
+    "拜拜",
+    "你好",
+    "嗨",
+    "没事",
+    "不用了",
+    "停",
+    "停止",
+    "晚安",
+    "早上好",
+];
+
+const WEATHER_KEYWORDS: &[&str] = &[
+    "weather",
+    "forecast",
+    "temperature",
+    "raining",
+    "rain today",
+    "rain tomorrow",
+    "humidity",
+    "天气",
+    "气温",
+    "温度",
+    "下雨",
+    "预报",
+    "几度",
+];
+
+fn strip_edge_punct(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '。' | '，' | '！' | '？' | '；' | '：' | '、'
+                )
+        })
+        .to_lowercase()
+}
+
+/// Fast 0ms filter: skip obvious conversational filler while keeping short concrete nouns like "cat" or "猫".
+pub fn should_skip_visual_director(user_text: &str, assistant_text: &str) -> bool {
+    let u = strip_edge_punct(user_text);
+    let a = strip_edge_punct(assistant_text);
+    if u.is_empty() && a.is_empty() {
+        return true;
+    }
+    if u.is_empty() && SKIP_EXACT_PHRASES.contains(&a.as_str()) {
+        return true;
+    }
+    if SKIP_EXACT_PHRASES.contains(&u.as_str()) {
+        return true;
+    }
+    false
+}
+
+pub fn looks_like_weather_query(user_text: &str) -> bool {
+    let lower = user_text.to_lowercase();
+    WEATHER_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn extract_weather_city(user_text: &str, default_city: &str) -> String {
+    let trimmed = user_text.trim();
+    if let Some(known) = [
+        "hangzhou", "杭州", "beijing", "北京", "shanghai", "上海", "shenzhen", "深圳",
+        "guangzhou", "广州", "chengdu", "成都", "hong kong", "香港", "taipei", "台北",
+        "tokyo", "东京", "singapore", "新加坡", "san francisco", "new york", "london",
+    ]
+    .into_iter()
+    .find(|c| trimmed.to_lowercase().contains(c))
+    {
+        return known.to_string();
+    }
+    // Check simple English "in <City>" phrase.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find(" in ") {
+        let rest = trimmed[idx + 4..].trim();
+        let cleaned: String = rest
+            .split(&['?', '!', '.', ',', ';'][..])
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .take(3)
+            .filter(|w| {
+                !matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "today" | "tomorrow" | "now" | "tonight" | "right"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    default_city.to_string()
+}
+
+pub fn parse_director_decision(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        after_lang
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+    let parsed: Value = serde_json::from_str(unfenced).ok().or_else(|| {
+        let start = unfenced.find('{')?;
+        let end = unfenced.rfind('}')?;
+        if end > start {
+            serde_json::from_str(&unfenced[start..=end]).ok()
+        } else {
+            None
+        }
+    })?;
+    if !parsed.is_object() {
+        return None;
+    }
+    let action = parsed
+        .get("action")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "none" | "picture" | "card" | "svg" => Some(parsed),
+        _ => None,
+    }
+}
+
+fn build_director_prompt(user_text: &str, assistant_text: &str) -> String {
+    format!(
+        r##"You are the silent Visual Companion Director for a calm #000000 home display running alongside a voice assistant.
+Decide whether this voice turn deserves a visual on screen right now. Keep the display QUIET whenever a visual does not genuinely help.
+
+Return ONLY ONE valid JSON object (no markdown, no explanation):
+1) Quiet / no display needed (default for chit-chat, opinions, confirmations, simple Q&A):
+   {{"action":"none"}}
+
+2) Real photograph flashcard (use when the user or a child names, teaches, or asks about a concrete animal, fruit, food, object, vehicle, plant, nature thing, landmark, planet, or asks to see something):
+   {{"action":"picture","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief bilingual or kid-friendly caption>","accent":"#RRGGBB","ttlSecs":35}}
+   Example: User="cat" or "猫" -> {{"action":"picture","query":"Cat","title":"Cat","subtitle":"猫","accent":"#F59E0B","ttlSecs":35}}
+
+3) Minimal glanceable structured card (ONLY when the spoken answer has key numbers, comparisons, lists, steps, or schedules worth glancing at):
+   {{"action":"card","kind":"info","title":"...","subtitle":"...","body":"...","metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":35}}
+
+4) Minimal dark-mode SVG diagram (ONLY when a crisp vector visual like a clock face, simple chart, math grouping, or geometry diagram communicates better than a photo or text):
+   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":35}}
+
+Turn:
+User: {user_text}
+Assistant: {assistant_text}"##
+    )
+}
+
+pub fn spawn_visual_director(
+    state: AppState,
+    user_text: String,
+    assistant_text: String,
+    expected_gen: u64,
+) {
+    tokio::spawn(async move {
+        let profile = state.profile.read().await.clone();
+        let mode = profile.effective_display_mode();
+        if mode == "off" || mode == "explicit" {
+            return;
+        }
+
+        // Guaranteed weather card safety net even if Gemini Live bypassed the weather tool via googleSearch.
+        if looks_like_weather_query(&user_text) {
+            let city = extract_weather_city(&user_text, &profile.city);
+            if let Ok(wx) = crate::weather::fetch_weather(&state.http, &city).await {
+                if state.display.generation() == expected_gen {
+                    if let Some(card) = build_weather_surface(&wx) {
+                        tracing::info!("visual director: weather fallback card for '{city}'");
+                        spawn_display_forward(&state, "display_show_card", card);
+                    }
+                }
+            }
+            return;
+        }
+
+        if should_skip_visual_director(&user_text, &assistant_text) {
+            return;
+        }
+        let llm = state.config.text_llm_config();
+        if !llm.is_configured() {
+            return;
+        }
+        let prompt = build_director_prompt(&user_text, &assistant_text);
+        let raw = match call_text_llm(&state.http, llm, &prompt, 6).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("visual director skipped (llm): {e}");
+                return;
+            }
+        };
+        if state.display.generation() != expected_gen {
+            return;
+        }
+        let Some(decision) = parse_director_decision(&raw) else {
+            return;
+        };
+        let action = decision
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "picture" => {
+                let query = decision
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if query.is_empty() {
+                    return;
+                }
+                let title = decision
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(query);
+                let subtitle = decision
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let accent = decision
+                    .get("accent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("#3B82F6");
+                let ttl_secs = decision
+                    .get("ttlSecs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(35);
+                let card_id = format!("pic-{}", now_unix_ms());
+
+                if has_cached_picture(&state.config.data_dir, query) {
+                    if let Ok(pic) =
+                        fetch_real_picture(&state.http, &state.config.data_dir, query).await
+                    {
+                        if state.display.generation() == expected_gen {
+                            let card = build_picture_surface(
+                                title,
+                                subtitle,
+                                Some(&pic.image_src),
+                                &pic.alt,
+                                accent,
+                                ttl_secs,
+                                Some(&card_id),
+                            );
+                            tracing::info!("visual director: cached picture '{query}'");
+                            spawn_display_forward(&state, "display_show_card", card);
+                        }
+                        return;
+                    }
+                }
+
+                // Progressive reveal: show clean word card immediately, then cross-fade in the real photo.
+                let placeholder = build_picture_surface(
+                    title,
+                    subtitle,
+                    None,
+                    query,
+                    accent,
+                    ttl_secs,
+                    Some(&card_id),
+                );
+                spawn_display_forward(&state, "display_show_card", placeholder);
+                let placeholder_gen = state.display.generation();
+
+                match fetch_real_picture(&state.http, &state.config.data_dir, query).await {
+                    Ok(pic) => {
+                        if state.display.generation() == placeholder_gen {
+                            let full_card = build_picture_surface(
+                                title,
+                                subtitle,
+                                Some(&pic.image_src),
+                                &pic.alt,
+                                accent,
+                                ttl_secs,
+                                Some(&card_id),
+                            );
+                            tracing::info!("visual director: real picture '{query}'");
+                            spawn_display_forward(&state, "display_show_card", full_card);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!("visual director: no picture for '{query}': {e}");
+                    }
+                }
+            }
+            "card" => {
+                if let Ok(card) = build_dynamic_surface(&decision) {
+                    tracing::info!("visual director: dynamic card");
+                    spawn_display_forward(&state, "display_show_card", card);
+                }
+            }
+            "svg" => {
+                let args = json!({
+                    "kind": "diagram",
+                    "title": decision.get("title").cloned().unwrap_or_else(|| json!("")),
+                    "subtitle": decision.get("subtitle").cloned().unwrap_or_else(|| json!("")),
+                    "svg": decision.get("svg").cloned().unwrap_or_else(|| json!("")),
+                    "accent": decision.get("accent").cloned().unwrap_or_else(|| json!("#3B82F6")),
+                    "ttlSecs": decision.get("ttlSecs").cloned().unwrap_or_else(|| json!(35))
+                });
+                if let Ok(card) = build_dynamic_surface(&args) {
+                    tracing::info!("visual director: svg diagram");
+                    spawn_display_forward(&state, "display_show_card", card);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_filler_but_keeps_concrete_nouns() {
+        assert!(should_skip_visual_director("ok", "Got it."));
+        assert!(should_skip_visual_director("Thanks!", "You're welcome."));
+        assert!(should_skip_visual_director("Goodbye.", "Bye."));
+        assert!(should_skip_visual_director("好的", "好的。"));
+        assert!(should_skip_visual_director("   ", ""));
+
+        assert!(!should_skip_visual_director("cat", "That's a cat."));
+        assert!(!should_skip_visual_director("猫", "这是猫。"));
+        assert!(!should_skip_visual_director("What is photosynthesis?", "Plants convert light..."));
+        assert!(!should_skip_visual_director("apple", "An apple is a fruit."));
+    }
+
+    #[test]
+    fn detects_weather_queries_and_city_override() {
+        assert!(looks_like_weather_query("What's the weather?"));
+        assert!(looks_like_weather_query("Will it rain today?"));
+        assert!(looks_like_weather_query("今天杭州天气怎么样"));
+        assert!(!looks_like_weather_query("cat"));
+
+        assert_eq!(extract_weather_city("What's the weather?", "Hangzhou"), "Hangzhou");
+        assert_eq!(extract_weather_city("Weather in Tokyo tomorrow?", "Hangzhou"), "tokyo");
+        assert_eq!(extract_weather_city("上海今天几度", "Hangzhou"), "上海");
+    }
+
+    #[test]
+    fn parses_director_json_with_or_without_fences() {
+        assert_eq!(
+            parse_director_decision(r#"{"action":"none"}"#).unwrap()["action"],
+            "none"
+        );
+        let fenced = "```json\n{\"action\":\"picture\",\"query\":\"Cat\",\"title\":\"Cat\",\"subtitle\":\"猫\"}\n```";
+        let pic = parse_director_decision(fenced).expect("fenced picture");
+        assert_eq!(pic["action"], "picture");
+        assert_eq!(pic["query"], "Cat");
+
+        let card = parse_director_decision(r#"prefix {"action":"card","title":"Steps","items":[{"title":"Boil water"}]} suffix"#)
+            .expect("card decision");
+        assert_eq!(card["action"], "card");
+
+        assert!(parse_director_decision(r#"{"action":"unknown"}"#).is_none());
+        assert!(parse_director_decision("not json").is_none());
+    }
+}

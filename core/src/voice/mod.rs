@@ -391,6 +391,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut turn_tools: Vec<Value> = Vec::new();
         let mut turn_tool_errors: u32 = 0;
         let mut turn_interrupted = false;
+        let mut turn_emitted_card = false;
         let mut turn_started_at: Option<tokio::time::Instant> = None;
         let mut first_response_at: Option<tokio::time::Instant> = None;
         let mut pending_user_turn: Option<(String, tokio::time::Instant)> = None;
@@ -511,6 +512,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     if ok {
                         tracing::info!("voice tool call: {name} -> ok");
                         if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
+                            turn_emitted_card = true;
                             let _ = c_tx
                                 .send(Message::Text(
                                     json!({ "type": "clear_card" }).to_string().into(),
@@ -519,6 +521,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             spawn_display_forward(&state, "display_clear_card", json!({}));
                         }
                         if let Some(card) = build_tool_card(&name, &res) {
+                            turn_emitted_card = true;
                             let _ = c_tx
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
@@ -765,6 +768,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         continue;
                     };
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
+                        state.display.bump_generation();
                         assistant_buf.clear();
                         tts_started = false;
                         turn_interrupted = true;
@@ -865,16 +869,27 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             tokio::spawn(async move {
                                 broadcast_and_sync(st_sync, SyncKind::Messages).await;
                             });
+                            let control_only = is_control_only_turn(&turn_tools);
+                            if !turn_emitted_card && !control_only {
+                                let expected_gen = state.display.generation();
+                                crate::display_director::spawn_visual_director(
+                                    state.clone(),
+                                    u.clone(),
+                                    a.clone(),
+                                    expected_gen,
+                                );
+                            }
                             session_turns.write().await.push(SessionTurn {
                                 user: u,
                                 assistant: a,
-                                control_only: is_control_only_turn(&turn_tools),
+                                control_only,
                             });
                         }
                         turn_tools.clear();
                         let _ = (&turn_tool_errors, &turn_interrupted);
                         turn_tool_errors = 0;
                         turn_interrupted = false;
+                        turn_emitted_card = false;
                         turn_started_at = None;
                         first_response_at = None;
                         if tts_started {

@@ -7,9 +7,12 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -24,9 +27,14 @@ import java.util.Properties;
 
 public final class BlackHomeActivity extends Activity {
     public static final String ACTION_STAGE_EMPTY = "org.mayphus.node.STAGE_EMPTY";
+    private static final String DISPLAY_URL = "http://127.0.0.1:9123/display?mode=touch";
+    private static final int MAX_LOAD_RETRIES = 3;
 
     private WebView a2uiView;
     private String authToken = "";
+    private int loadRetries = 0;
+    private boolean usingFallbackHtml = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -65,6 +73,36 @@ public final class BlackHomeActivity extends Activity {
                 String host = uri != null ? uri.getHost() : null;
                 return !"127.0.0.1".equals(host);
             }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request == null || !request.isForMainFrame() || usingFallbackHtml) {
+                    return;
+                }
+                if (loadRetries < MAX_LOAD_RETRIES) {
+                    loadRetries++;
+                    mainHandler.postDelayed(() -> {
+                        if (a2uiView != null && !isDestroyed()) {
+                            a2uiView.loadUrl(DISPLAY_URL);
+                        }
+                    }, 1500);
+                } else {
+                    usingFallbackHtml = true;
+                    a2uiView.loadDataWithBaseURL(
+                            "http://127.0.0.1:9123/",
+                            loadDisplayHtml(),
+                            "text/html",
+                            "utf-8",
+                            null);
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (url != null && url.startsWith("http://127.0.0.1:9123/display")) {
+                    loadRetries = 0;
+                }
+            }
         });
         root.addView(a2uiView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -77,12 +115,13 @@ public final class BlackHomeActivity extends Activity {
         }
         hideSystemBars();
         startMayphusService();
-        a2uiView.loadDataWithBaseURL(
-                "http://127.0.0.1:9123/",
-                loadDisplayHtml(),
-                "text/html",
-                "utf-8",
-                null);
+        a2uiView.loadUrl(DISPLAY_URL);
+    }
+
+    @Override
+    protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     @Override

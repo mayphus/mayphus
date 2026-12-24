@@ -30,6 +30,8 @@ pub struct AgentProfile {
     pub tools_deny: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub preferred_peers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<String>,
 }
 
 impl Default for AgentProfile {
@@ -43,6 +45,7 @@ impl Default for AgentProfile {
             tools_allow: None,
             tools_deny: Vec::new(),
             preferred_peers: BTreeMap::new(),
+            display_mode: None,
         }
     }
 }
@@ -59,6 +62,8 @@ pub struct ProfilePatch {
     pub tools_deny: Option<Vec<String>>,
     #[serde(default)]
     pub preferred_peers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub display_mode: Option<Option<String>>,
 }
 
 impl AgentProfile {
@@ -127,6 +132,22 @@ impl AgentProfile {
                     }
                 })
                 .collect();
+        }
+        if let Some(ref dm) = patch.display_mode {
+            self.display_mode = dm.as_deref().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "smart" => Some("smart".to_string()),
+                "explicit" => Some("explicit".to_string()),
+                "off" => Some("off".to_string()),
+                _ => None,
+            });
+        }
+    }
+
+    pub fn effective_display_mode(&self) -> &str {
+        match self.display_mode.as_deref().unwrap_or("smart") {
+            "explicit" => "explicit",
+            "off" => "off",
+            _ => "smart",
         }
     }
 

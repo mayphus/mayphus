@@ -282,6 +282,122 @@ fn comp_progress(id: &str, label: &str, value: u8, color: Option<&str>) -> Value
     })
 }
 
+fn comp_image(id: &str, url: &str, alt: &str) -> Value {
+    json!({
+        "id": id,
+        "component": {
+            "Image": {
+                "url": url,
+                "alt": alt
+            }
+        }
+    })
+}
+
+fn comp_svg(id: &str, svg: &str) -> Value {
+    json!({
+        "id": id,
+        "component": {
+            "Svg": {
+                "markup": svg
+            }
+        }
+    })
+}
+
+/// Validate and reject unsafe inline SVG markup before placing it in an A2UI surface.
+pub fn sanitize_svg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 16_000 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<svg") || !lower.ends_with("</svg>") {
+        return None;
+    }
+    for forbidden in ["<script", "</script", "<foreignobject", "javascript:", "vbscript:", "data:text/html"] {
+        if lower.contains(forbidden) {
+            return None;
+        }
+    }
+    // Reject inline event handler attributes such as onclick=, onload=, onerror=.
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'"' | b'\'')
+            && bytes[i + 1] == b'o'
+            && bytes[i + 2] == b'n'
+            && bytes[i + 3].is_ascii_alphabetic()
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\n' | b'\r') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'=' {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn build_picture_surface(
+    title: &str,
+    subtitle: &str,
+    image_src: Option<&str>,
+    alt: &str,
+    accent: &str,
+    ttl_secs: u64,
+    card_id: Option<&str>,
+) -> Value {
+    let t = title.trim();
+    let s = subtitle.trim();
+    let clean_accent = sanitize_hex_color(Some(accent), "#3B82F6");
+    let eff_ttl = ttl_secs.clamp(10, 90);
+    let clean_src = image_src.map(str::trim).filter(|u| !u.is_empty());
+    let clean_alt = if alt.trim().is_empty() { t } else { alt.trim() };
+
+    let mut components = Vec::new();
+    let mut root_children = Vec::new();
+    if let Some(src) = clean_src {
+        components.push(comp_image("image", src, clean_alt));
+        root_children.push("image");
+    }
+    if !t.is_empty() {
+        components.push(comp_text("title", t, "h1", Some("#FFFFFF")));
+        root_children.push("title");
+    }
+    if !s.is_empty() {
+        components.push(comp_text("subtitle", s, "h2", Some("#9CA3AF")));
+        root_children.push("subtitle");
+    }
+    components.push(comp_column("root", root_children, "md"));
+
+    let mut envelope = json!({
+        "type": "show_card",
+        "kind": "picture",
+        "sticky": false,
+        "ttlSecs": eff_ttl,
+        "picture": {
+            "title": t,
+            "subtitle": s,
+            "imageSrc": clean_src,
+            "alt": clean_alt,
+            "loading": clean_src.is_none()
+        },
+        "a2ui": a2ui_surface(&clean_accent, "root", components)
+    });
+    if let Some(cid) = card_id.map(str::trim).filter(|v| !v.is_empty()) {
+        envelope["cardId"] = json!(cid);
+    }
+    envelope
+}
+
 pub fn is_safe_ui_action(name: &str) -> bool {
     let n = name.trim();
     !n.is_empty() && !matches!(n, "shell_exec" | "file_read" | "file_write" | "ui_show")
@@ -327,12 +443,35 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         .unwrap_or(30)
         .clamp(10, 90);
 
+    let image_url = args
+        .get("imageUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            s.starts_with("https://")
+                || s.starts_with("http://")
+                || s.starts_with("data:image/")
+        });
+    let safe_svg = args
+        .get("svg")
+        .and_then(Value::as_str)
+        .and_then(sanitize_svg);
+
     let mut components = Vec::new();
     let mut root_children: Vec<String> = Vec::new();
 
     if !eyebrow.is_empty() {
         components.push(comp_text("eyebrow", eyebrow, "caption", Some("#9CA3AF")));
         root_children.push("eyebrow".into());
+    }
+    if let Some(src) = image_url {
+        let alt = if !title.is_empty() { title } else { &kind };
+        components.push(comp_image("image", src, alt));
+        root_children.push("image".into());
+    }
+    if let Some(ref svg) = safe_svg {
+        components.push(comp_svg("svg", svg));
+        root_children.push("svg".into());
     }
     if !hero.is_empty() {
         components.push(comp_text("hero", hero, "hero", Some("#FFFFFF")));
@@ -419,12 +558,14 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     if hero.is_empty()
         && title.is_empty()
         && body.is_empty()
+        && image_url.is_none()
+        && safe_svg.is_none()
         && metric_ids.is_empty()
         && item_ids.is_empty()
         && progress_count == 0
     {
         return Err(
-            "ui_show requires at least one of title, hero, body, metrics, items, or progress"
+            "ui_show requires at least one of title, hero, body, imageUrl, svg, metrics, items, or progress"
                 .into(),
         );
     }
@@ -569,11 +710,37 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
     }
     components.push(comp_column("root", root_children, "md"));
 
+    let forecast_day = |ptr: &str| -> Option<Value> {
+        let day = data.pointer(ptr)?;
+        if !day.is_object() {
+            return None;
+        }
+        Some(json!({
+            "condition": day.get("condition").cloned().unwrap_or(Value::Null),
+            "code": day.get("code").cloned().unwrap_or(Value::Null),
+            "lowC": day.get("low_c").cloned().unwrap_or(Value::Null),
+            "highC": day.get("high_c").cloned().unwrap_or(Value::Null),
+            "rainProbPct": day.get("rain_prob_pct").cloned().unwrap_or(Value::Null),
+        }))
+    };
+    let weather_meta = json!({
+        "location": location,
+        "condition": cond,
+        "code": data.get("code").cloned().unwrap_or(Value::Null),
+        "temperatureC": temp,
+        "feelsLikeC": feels,
+        "humidityPct": hum,
+        "windKmh": wind,
+        "today": forecast_day("/today"),
+        "tomorrow": forecast_day("/tomorrow"),
+    });
+
     Some(json!({
         "type": "show_card",
         "kind": "weather",
         "sticky": false,
         "ttlSecs": 25,
+        "weather": weather_meta,
         "a2ui": a2ui_surface(accent, "root", components)
     }))
 }
@@ -971,5 +1138,52 @@ mod tests {
         assert!(sum.badges.iter().any(|b| b == "Temp 23°C"));
         assert!(sum.badges.iter().any(|b| b == "Battery 82%"));
         assert!(sum.badges.iter().any(|b| b == "Quiet Mode"));
+    }
+
+    #[test]
+    fn sanitizes_svg_and_rejects_scripts_or_handlers() {
+        let safe = r##"<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="#3B82F6"/></svg>"##;
+        assert!(sanitize_svg(safe).is_some());
+        assert!(sanitize_svg(r#"<svg><script>alert(1)</script></svg>"#).is_none());
+        assert!(sanitize_svg(r#"<svg onload="alert(1)"></svg>"#).is_none());
+        assert!(sanitize_svg(r#"<svg><foreignObject>hi</foreignObject></svg>"#).is_none());
+        assert!(sanitize_svg("not an svg").is_none());
+    }
+
+    #[test]
+    fn builds_picture_surface_and_weather_metadata() {
+        let pic = build_picture_surface(
+            "Cat",
+            "猫",
+            Some("data:image/jpeg;base64,abc"),
+            "Domestic cat",
+            "#F59E0B",
+            35,
+            Some("pic-1"),
+        );
+        assert_eq!(pic["type"], "show_card");
+        assert_eq!(pic["kind"], "picture");
+        assert_eq!(pic["cardId"], "pic-1");
+        assert_eq!(pic["picture"]["loading"], false);
+        assert_eq!(pic["picture"]["title"], "Cat");
+        assert_eq!(pic["picture"]["subtitle"], "猫");
+        let sum = extract_card_summary(&pic).expect("picture summary");
+        assert_eq!(sum.kind, "picture");
+        assert_eq!(sum.heading.as_deref(), Some("Cat"));
+        assert_eq!(sum.subtitle.as_deref(), Some("猫"));
+
+        let wx = build_weather_surface(&json!({
+            "ok": true,
+            "location": "Hangzhou",
+            "condition": "Drizzle",
+            "code": 51,
+            "temperature_c": 8.0,
+            "today": { "low_c": 5.0, "high_c": 10.0, "rain_prob_pct": 80.0, "condition": "Drizzle" },
+            "tomorrow": { "low_c": 4.0, "high_c": 12.0, "rain_prob_pct": 20.0, "condition": "Partly cloudy" }
+        }))
+        .expect("weather card");
+        assert_eq!(wx["weather"]["code"], 51);
+        assert_eq!(wx["weather"]["tomorrow"]["condition"], "Partly cloudy");
+        assert_eq!(wx["weather"]["tomorrow"]["highC"], 12.0);
     }
 }
