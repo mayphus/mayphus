@@ -632,7 +632,7 @@
     reconnectTimer = setTimeout(function () {
       reconnectTimer = null;
       showIdle();
-  connectDisplayStream();
+      connectDisplayStream();
     }, 1500);
   }
 
@@ -652,6 +652,15 @@
         else if (msg.a2ui || msg.weather || msg.picture) renderA2UI(msg);
       } catch (e) {}
     };
+  }
+
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && (!eventSource || eventSource.readyState !== 1)) {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        connectDisplayStream();
+      }
+    });
   }
 
   showIdle();

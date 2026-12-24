@@ -7,6 +7,7 @@ pub use memory::*;
 use serde_json::{json, Value};
 
 pub const DEFAULT_GEMINI_TTS_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const DEFAULT_FAST_GEMINI_MODEL: &str = "gemini-2.5-flash-lite";
 pub const DEFAULT_GEMINI_LIVE_WS: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
@@ -23,6 +24,77 @@ impl<'a> TextLlmConfig<'a> {
     pub fn is_configured(&self) -> bool {
         !self.llm_api_key.trim().is_empty() || !self.gemini_api_key.trim().is_empty()
     }
+}
+
+fn extract_gemini_text(body: &Value) -> String {
+    body.pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn call_fast_json_llm(
+    client: &reqwest::Client,
+    llm: TextLlmConfig<'_>,
+    prompt: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    if !llm.gemini_api_key.trim().is_empty() {
+        let model = std::env::var("MAYPHUS_FAST_LLM_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_FAST_GEMINI_MODEL.into());
+        let model = model.trim_start_matches("models/");
+        let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
+        let fast_res: Result<String, String> = async {
+            let res = client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(timeout_secs))
+                .header("x-goog-api-key", llm.gemini_api_key.trim())
+                .json(&json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                    "generationConfig": {
+                        "thinkingConfig": { "thinkingBudget": 0 },
+                        "responseMimeType": "application/json",
+                        "temperature": 0.1,
+                        "maxOutputTokens": 400
+                    }
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
+                return Err(format!("Gemini fast JSON HTTP {status}: {body}"));
+            }
+            let body: Value = res.json().await.map_err(|e| e.to_string())?;
+            let text = extract_gemini_text(&body);
+            if text.is_empty() {
+                return Err("Gemini fast JSON returned empty text".into());
+            }
+            Ok(text)
+        }
+        .await;
+        match fast_res {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                tracing::debug!("fast JSON LLM ({model}) failed ({err}); falling back to text LLM");
+            }
+        }
+    }
+    call_text_llm(client, llm, prompt, timeout_secs).await
 }
 
 pub async fn call_text_llm(
@@ -96,12 +168,7 @@ pub async fn call_text_llm(
         });
     }
     let body: Value = res.json().await.map_err(|e| e.to_string())?;
-    Ok(body
-        .pointer("/candidates/0/content/parts/0/text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string())
+    Ok(extract_gemini_text(&body))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -696,5 +763,23 @@ Unprefixed note to ignore
         assert_eq!(contents[1]["parts"][0]["thought"], true);
         assert_eq!(contents[1]["parts"][1]["thoughtSignature"], "sig_abc");
         assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "weather");
+    }
+
+    #[test]
+    fn extract_gemini_text_skips_thought_parts() {
+        let body = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "let me think..." },
+                        { "text": "{\"action\":\"picture\",\"query\":\"Cat\"}" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_gemini_text(&body),
+            "{\"action\":\"picture\",\"query\":\"Cat\"}"
+        );
     }
 }

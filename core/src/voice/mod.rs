@@ -392,6 +392,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut turn_tool_errors: u32 = 0;
         let mut turn_interrupted = false;
         let mut turn_emitted_card = false;
+        let mut early_director_fired = false;
+        let mut early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut turn_started_at: Option<tokio::time::Instant> = None;
         let mut first_response_at: Option<tokio::time::Instant> = None;
         let mut pending_user_turn: Option<(String, tokio::time::Instant)> = None;
@@ -769,6 +771,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     };
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         state.display.bump_generation();
+                        early_director_fired = false;
+                        early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         assistant_buf.clear();
                         tts_started = false;
                         turn_interrupted = true;
@@ -825,6 +829,37 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                                     .into(),
                                             ))
                                             .await;
+                                        if !turn_emitted_card
+                                            && !early_director_fired
+                                            && !is_control_only_turn(&turn_tools)
+                                        {
+                                            let early_u = {
+                                                let cur = user_buf.trim();
+                                                if !cur.is_empty() {
+                                                    cur.to_string()
+                                                } else if let Some((prev_u, ts)) = &pending_user_turn {
+                                                    if tokio::time::Instant::now().saturating_duration_since(*ts)
+                                                        < Duration::from_secs(15)
+                                                    {
+                                                        prev_u.clone()
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                } else {
+                                                    String::new()
+                                                }
+                                            };
+                                            if !early_u.is_empty() {
+                                                early_director_fired = true;
+                                                crate::display_director::spawn_visual_director_with_flag(
+                                                    state.clone(),
+                                                    early_u,
+                                                    String::new(),
+                                                    state.display.generation(),
+                                                    early_director_emitted.clone(),
+                                                );
+                                            }
+                                        }
                                     }
                                     if c_tx.send(Message::Binary(pcm.into())).await.is_err() {
                                         break 'session SessionLoopExit::ClientClosed;
@@ -870,7 +905,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 broadcast_and_sync(st_sync, SyncKind::Messages).await;
                             });
                             let control_only = is_control_only_turn(&turn_tools);
-                            if !turn_emitted_card && !control_only {
+                            let early_emitted = early_director_emitted
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let should_run_post_director = !early_director_fired
+                                || crate::display_director::looks_like_weather_query(&u)
+                                || a.chars().count() >= 60;
+                            if !turn_emitted_card && !control_only && !early_emitted && should_run_post_director {
                                 let expected_gen = state.display.generation();
                                 crate::display_director::spawn_visual_director(
                                     state.clone(),
@@ -890,6 +930,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         turn_tool_errors = 0;
                         turn_interrupted = false;
                         turn_emitted_card = false;
+                        early_director_fired = false;
+                        early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         turn_started_at = None;
                         first_response_at = None;
                         if tts_started {

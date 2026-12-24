@@ -1,8 +1,12 @@
 use crate::a2ui::{build_dynamic_surface, build_picture_surface, build_weather_surface};
-use crate::llm::call_text_llm;
+use crate::llm::call_fast_json_llm;
 use crate::node::{now_unix_ms, spawn_display_forward, AppState};
 use crate::visuals::{fetch_real_picture, has_cached_picture};
 use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 const SKIP_EXACT_PHRASES: &[&str] = &[
     "ok",
@@ -183,6 +187,12 @@ pub fn parse_director_decision(raw: &str) -> Option<Value> {
 }
 
 fn build_director_prompt(user_text: &str, assistant_text: &str) -> String {
+    let assistant_line = if assistant_text.trim().is_empty() {
+        "Assistant: (currently speaking — decide from User request alone; return \"none\" unless User clearly wants a visual/picture)"
+            .to_string()
+    } else {
+        format!("Assistant: {assistant_text}")
+    };
     format!(
         r##"You are the silent Visual Companion Director for a calm #000000 home display running alongside a voice assistant.
 Decide whether this voice turn deserves a visual on screen right now. Keep the display QUIET whenever a visual does not genuinely help.
@@ -203,7 +213,7 @@ Return ONLY ONE valid JSON object (no markdown, no explanation):
 
 Turn:
 User: {user_text}
-Assistant: {assistant_text}"##
+{assistant_line}"##
     )
 }
 
@@ -212,6 +222,22 @@ pub fn spawn_visual_director(
     user_text: String,
     assistant_text: String,
     expected_gen: u64,
+) {
+    spawn_visual_director_with_flag(
+        state,
+        user_text,
+        assistant_text,
+        expected_gen,
+        Arc::new(AtomicBool::new(false)),
+    );
+}
+
+pub fn spawn_visual_director_with_flag(
+    state: AppState,
+    user_text: String,
+    assistant_text: String,
+    expected_gen: u64,
+    emitted: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mode = std::env::var("MAYPHUS_DISPLAY_MODE")
@@ -238,6 +264,7 @@ pub fn spawn_visual_director(
                     if state.display.generation() == expected_gen {
                         if let Some(card) = build_weather_surface(&wx) {
                             tracing::info!("visual director: weather fallback card for '{city}'");
+                            emitted.store(true, Ordering::Relaxed);
                             spawn_display_forward(&state, "display_show_card", card);
                         }
                     }
@@ -254,7 +281,7 @@ pub fn spawn_visual_director(
             return;
         }
         let prompt = build_director_prompt(&user_text, &assistant_text);
-        let raw = match call_text_llm(&state.http, llm, &prompt, 6).await {
+        let raw = match call_fast_json_llm(&state.http, llm, &prompt, 6).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::debug!("visual director skipped (llm): {e}");
@@ -316,6 +343,7 @@ pub fn spawn_visual_director(
                                 Some(&card_id),
                             );
                             tracing::info!("visual director: cached picture '{query}'");
+                            emitted.store(true, Ordering::Relaxed);
                             spawn_display_forward(&state, "display_show_card", card);
                         }
                         return;
@@ -332,6 +360,7 @@ pub fn spawn_visual_director(
                     ttl_secs,
                     Some(&card_id),
                 );
+                emitted.store(true, Ordering::Relaxed);
                 spawn_display_forward(&state, "display_show_card", placeholder);
                 let placeholder_gen = state.display.generation();
 
@@ -359,6 +388,7 @@ pub fn spawn_visual_director(
             "card" => {
                 if let Ok(card) = build_dynamic_surface(&decision) {
                     tracing::info!("visual director: dynamic card");
+                    emitted.store(true, Ordering::Relaxed);
                     spawn_display_forward(&state, "display_show_card", card);
                 }
             }
@@ -373,6 +403,7 @@ pub fn spawn_visual_director(
                 });
                 if let Ok(card) = build_dynamic_surface(&args) {
                     tracing::info!("visual director: svg diagram");
+                    emitted.store(true, Ordering::Relaxed);
                     spawn_display_forward(&state, "display_show_card", card);
                 }
             }
@@ -436,5 +467,15 @@ mod tests {
 
         assert!(parse_director_decision(r#"{"action":"unknown"}"#).is_none());
         assert!(parse_director_decision("not json").is_none());
+    }
+
+    #[test]
+    fn prompt_handles_empty_assistant_for_early_launch() {
+        let early = build_director_prompt("cat", "");
+        assert!(early.contains("User: cat"));
+        assert!(early.contains("currently speaking"));
+
+        let full = build_director_prompt("cat", "That is a cat.");
+        assert!(full.contains("Assistant: That is a cat."));
     }
 }
