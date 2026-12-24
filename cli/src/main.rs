@@ -36,7 +36,7 @@ Commands:
   memory [list|search|add|forget]    Inspect, add, or forget synced living memories
   timers [list|set|cancel|snooze]    Manage synced timers, alarms, and reminders
   nodes [--json] [URL]       List all nodes (self + connected peers)
-  doctor [--e2e] [URL]       Check local config, profile, daemon health (and live E2E)
+  doctor [--e2e] [URL]       Check local config and daemon health (and live E2E)
   eval-memory [--json]       Run 20-case golden memory synthesis eval against LLM
   eval-interactions [--json] Run golden weather/UI/smart-home interaction eval against LLM
   help, -h, --help           Show this help message
@@ -118,13 +118,7 @@ async fn main() {
             return;
         }
         Some("version") | Some("-V") | Some("--version") => {
-            let profile = mayphus_core::profile::BUILD_PROFILE;
-            let profile_suffix = if profile != "default" && !profile.is_empty() {
-                format!(" [profile: {profile}]")
-            } else {
-                String::new()
-            };
-            println!("mayphus {}{profile_suffix}", env!("CARGO_PKG_VERSION"));
+            println!("mayphus {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         Some(other) => {

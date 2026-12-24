@@ -10,7 +10,6 @@ use crate::config::{
     DEFAULT_DASHSCOPE_BASE_URL, DEFAULT_PIPELINE_ASR_MODEL, DEFAULT_PIPELINE_LLM_MODEL,
     DEFAULT_PIPELINE_TTS_MODEL, DEFAULT_PIPELINE_VOICE,
 };
-use crate::profile::AgentProfile;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -139,22 +138,20 @@ pub fn parse_asr_response(body: &str) -> Result<String, String> {
         .to_string())
 }
 
-pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, Vec<&'static str>) {
+pub fn standalone_tool_decls(has_peer: bool) -> (Value, Vec<&'static str>) {
     let builtins = crate::types::builtin_agent_tool_decls();
     let mut selected = Vec::new();
     let mut names = Vec::new();
     for tool_name in ["timer", "weather", "memory_write"] {
-        if profile.tool_allowed(tool_name) {
-            if let Some(decl) = builtins
-                .iter()
-                .find(|d| d.get("name").and_then(Value::as_str) == Some(tool_name))
-            {
-                names.push(tool_name);
-                selected.push(decl.clone());
-            }
+        if let Some(decl) = builtins
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some(tool_name))
+        {
+            names.push(tool_name);
+            selected.push(decl.clone());
         }
     }
-    if has_peer && profile.tool_allowed("media_control") {
+    if has_peer {
         names.push("media_control");
         selected.push(json!({
             "name": "media_control",
@@ -174,8 +171,6 @@ pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, 
                 "required": ["action"]
             }
         }));
-    }
-    if has_peer && profile.tool_allowed("media_play") {
         names.push("media_play");
         selected.push(json!({
             "name": "media_play",
@@ -188,8 +183,6 @@ pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, 
                 }
             }
         }));
-    }
-    if has_peer && profile.tool_allowed("delegate") {
         names.push("delegate");
         selected.push(json!({
             "name": "delegate",
@@ -337,30 +330,21 @@ pub fn build_llm_request(
 mod tests {
     use super::*;
     use crate::a2ui::extract_card_summary;
-    use crate::profile::ProfilePatch;
 
     #[test]
-    fn parses_profile_and_builds_a2ui_summaries() {
-        let patch: ProfilePatch =
-            serde_json::from_str(include_str!("../../../profiles/old-man.json")).expect("old-man");
-        let mut elder = AgentProfile::default();
-        elder.apply_patch(&patch);
-        assert_eq!(elder.language, "zh");
-        let (_decls, names_no_peer) = standalone_tool_decls(&elder, false);
+    fn builds_standalone_tools_and_a2ui_summaries() {
+        let (_decls, names_no_peer) = standalone_tool_decls(false);
         assert!(names_no_peer.contains(&"weather"));
         assert!(names_no_peer.contains(&"timer"));
-        assert!(!names_no_peer.contains(&"memory_write"));
+        assert!(names_no_peer.contains(&"memory_write"));
         assert!(!names_no_peer.contains(&"media_control"));
         assert!(!names_no_peer.contains(&"media_play"));
+        assert!(!names_no_peer.contains(&"delegate"));
 
-        let (_decls_p, names_peer) = standalone_tool_decls(&elder, true);
+        let (_decls_p, names_peer) = standalone_tool_decls(true);
         assert!(names_peer.contains(&"media_control"));
         assert!(names_peer.contains(&"media_play"));
-        assert!(!names_peer.contains(&"delegate"));
-
-        let default_profile = AgentProfile::default();
-        let (_decls_d, names_default_peer) = standalone_tool_decls(&default_profile, true);
-        assert!(names_default_peer.contains(&"delegate"));
+        assert!(names_peer.contains(&"delegate"));
 
         struct MockHttp;
         impl HttpTransport for MockHttp {

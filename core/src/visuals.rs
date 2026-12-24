@@ -59,7 +59,7 @@ fn cache_dir(data_dir: &Path) -> PathBuf {
 }
 
 fn cache_paths(data_dir: &Path, norm_key: &str) -> (PathBuf, PathBuf) {
-    let hash = crate::profile::fnv1a_hex(norm_key);
+    let hash = crate::prompt::fnv1a_hex(norm_key);
     let dir = cache_dir(data_dir);
     (dir.join(format!("{hash}.json")), dir.join(format!("{hash}.bin")))
 }

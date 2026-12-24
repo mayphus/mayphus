@@ -1,5 +1,4 @@
 use mayphus_core::config::set_mode_600;
-use mayphus_core::profile::AgentProfile;
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
@@ -91,20 +90,11 @@ pub fn run_init_wizard() -> Result<(), String> {
         set_mode_600(&auth_path);
     }
 
-    let profile_path = data_dir.join("profile.json");
-    if !profile_path.exists() {
-        let default_json =
-            serde_json::to_string_pretty(&AgentProfile::default()).unwrap_or_else(|_| "{}".into());
-        fs::write(&profile_path, format!("{default_json}\n"))
-            .map_err(|e| format!("write profile.json: {e}"))?;
-    }
-
     println!("\nWrote:");
     println!("  {} (chmod 600)", env_path.display());
     if !gemini_key.is_empty() {
         println!("  {} (chmod 600)", data_dir.join("auth.json").display());
     }
-    println!("  {}", profile_path.display());
     println!("\nStart with: set -a && . {} && set +a && mayphus", env_path.display());
     Ok(())
 }

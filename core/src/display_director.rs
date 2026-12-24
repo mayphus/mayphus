@@ -104,7 +104,7 @@ pub fn looks_like_weather_query(user_text: &str) -> bool {
     WEATHER_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-fn extract_weather_city(user_text: &str, default_city: &str) -> String {
+fn extract_weather_city(user_text: &str) -> Option<String> {
     let trimmed = user_text.trim();
     if let Some(known) = [
         "hangzhou", "杭州", "beijing", "北京", "shanghai", "上海", "shenzhen", "深圳",
@@ -114,7 +114,7 @@ fn extract_weather_city(user_text: &str, default_city: &str) -> String {
     .into_iter()
     .find(|c| trimmed.to_lowercase().contains(c))
     {
-        return known.to_string();
+        return Some(known.to_string());
     }
     // Check simple English "in <City>" phrase.
     let lower = trimmed.to_ascii_lowercase();
@@ -135,10 +135,10 @@ fn extract_weather_city(user_text: &str, default_city: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ");
         if !cleaned.is_empty() {
-            return cleaned;
+            return Some(cleaned);
         }
     }
-    default_city.to_string()
+    None
 }
 
 pub fn parse_director_decision(raw: &str) -> Option<Value> {
@@ -214,20 +214,30 @@ pub fn spawn_visual_director(
     expected_gen: u64,
 ) {
     tokio::spawn(async move {
-        let profile = state.profile.read().await.clone();
-        let mode = profile.effective_display_mode();
+        let mode = std::env::var("MAYPHUS_DISPLAY_MODE")
+            .unwrap_or_else(|_| "smart".into())
+            .trim()
+            .to_ascii_lowercase();
         if mode == "off" || mode == "explicit" {
             return;
         }
 
         // Guaranteed weather card safety net even if Gemini Live bypassed the weather tool via googleSearch.
         if looks_like_weather_query(&user_text) {
-            let city = extract_weather_city(&user_text, &profile.city);
-            if let Ok(wx) = crate::weather::fetch_weather(&state.http, &city).await {
-                if state.display.generation() == expected_gen {
-                    if let Some(card) = build_weather_surface(&wx) {
-                        tracing::info!("visual director: weather fallback card for '{city}'");
-                        spawn_display_forward(&state, "display_show_card", card);
+            let city = extract_weather_city(&user_text).or_else(|| {
+                state
+                    .store
+                    .list_active_memories_for_voice(10)
+                    .ok()
+                    .and_then(|mems| mems.into_iter().find_map(|m| extract_weather_city(&m)))
+            });
+            if let Some(city) = city {
+                if let Ok(wx) = crate::weather::fetch_weather(&state.http, &city).await {
+                    if state.display.generation() == expected_gen {
+                        if let Some(card) = build_weather_surface(&wx) {
+                            tracing::info!("visual director: weather fallback card for '{city}'");
+                            spawn_display_forward(&state, "display_show_card", card);
+                        }
                     }
                 }
             }
@@ -394,9 +404,9 @@ mod tests {
         assert!(looks_like_weather_query("今天杭州天气怎么样"));
         assert!(!looks_like_weather_query("cat"));
 
-        assert_eq!(extract_weather_city("What's the weather?", "Hangzhou"), "Hangzhou");
-        assert_eq!(extract_weather_city("Weather in Tokyo tomorrow?", "Hangzhou"), "tokyo");
-        assert_eq!(extract_weather_city("上海今天几度", "Hangzhou"), "上海");
+        assert_eq!(extract_weather_city("What's the weather?"), None);
+        assert_eq!(extract_weather_city("Weather in Tokyo tomorrow?").as_deref(), Some("tokyo"));
+        assert_eq!(extract_weather_city("上海今天几度").as_deref(), Some("上海"));
     }
 
     #[test]

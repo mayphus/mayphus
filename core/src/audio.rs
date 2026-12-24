@@ -11,7 +11,7 @@ fn tts_cache_dir(data_dir: &std::path::Path) -> PathBuf {
 }
 
 fn tts_cache_key(model: &str, voice: &str, text: &str) -> String {
-    crate::profile::fnv1a_hex(&format!("{}:{}:{}", model.trim(), voice.trim(), text.trim()))
+    crate::prompt::fnv1a_hex(&format!("{}:{}:{}", model.trim(), voice.trim(), text.trim()))
 }
 
 async fn write_tts_cache_entry(dir: &std::path::Path, key: &str, wav: &[u8]) {

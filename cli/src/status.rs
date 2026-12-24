@@ -1,6 +1,6 @@
 use crate::cli::{
     default_data_dir, env_or_fallback, format_age, load_node_env_fallbacks, now_ms,
-    parse_url_json_args, resolve_status_url, short_rev, CliClient,
+    parse_url_json_args, resolve_status_url, CliClient,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -15,10 +15,6 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .get("nodeId")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
-    let hub_rev = health
-        .get("profileRev")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
     let voice_active = health
         .get("activeVoiceSessions")
         .and_then(|v| v.as_u64())
@@ -32,18 +28,9 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let profile_name = health
-        .get("profile")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
     out.push_str(&format!("Mayphus Node: {node_id} ({base_url})\n"));
     out.push_str(&format!(
-        "  profile: {profile_name} ({})   voice_active: {voice_active}\n",
-        if hub_rev.is_empty() { "-" } else { short_rev(hub_rev) }
-    ));
-    out.push_str(&format!(
-        "  memories: {memories}   mcp_tools: {mcp_tools}\n"
+        "  voice_active: {voice_active}   memories: {memories}   mcp_tools: {mcp_tools}\n"
     ));
 
     let peers = nodes
@@ -56,19 +43,11 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
         out.push_str("Peers: (none connected)\n");
     } else {
         out.push_str(&format!(
-            "{:<18} {:<16} {:<10} {:<24} {}\n",
-            "NODE", "PROFILE", "SEEN", "ROUTE", "FEATURES"
+            "{:<18} {:<10} {:<24} {}\n",
+            "NODE", "SEEN", "ROUTE", "FEATURES"
         ));
         for p in peers {
             let pid = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-            let prev = p.get("profileRev").and_then(|v| v.as_str()).unwrap_or("");
-            let sync_badge = if prev.is_empty() {
-                "-".to_string()
-            } else if !hub_rev.is_empty() && prev == hub_rev {
-                "sync".to_string()
-            } else {
-                format!("drift({})", short_rev(prev))
-            };
             let seen = format_age(p.get("lastSeenMs").and_then(|v| v.as_i64()), now_ms);
             let route = match p.get("via").and_then(|v| v.as_str()) {
                 Some(via) if !via.is_empty() => format!("via {via}"),
@@ -85,7 +64,7 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
                 })
                 .unwrap_or_default();
             out.push_str(&format!(
-                "{pid:<18} {sync_badge:<16} {seen:<10} {route:<24} {features}\n"
+                "{pid:<18} {seen:<10} {route:<24} {features}\n"
             ));
         }
     }
@@ -96,10 +75,6 @@ pub fn format_fleet_status(health: &Value, nodes: &Value, base_url: &str, now_ms
 pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
     let mut out = String::new();
     let self_node = nodes.get("self");
-    let hub_rev = self_node
-        .and_then(|s| s.get("profileRev"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
 
     let features_str = |v: &Value| -> String {
         v.get("features")
@@ -114,19 +89,14 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
     };
 
     out.push_str(&format!(
-        "{:<18} {:<16} {:<10} {:<24} {}\n",
-        "NODE", "PROFILE", "SEEN", "ROUTE", "FEATURES"
+        "{:<18} {:<10} {:<24} {}\n",
+        "NODE", "SEEN", "ROUTE", "FEATURES"
     ));
 
     if let Some(s) = self_node {
         let nid = s.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-        let rev = if hub_rev.is_empty() {
-            "-".to_string()
-        } else {
-            short_rev(hub_rev).to_string()
-        };
         out.push_str(&format!(
-            "{nid:<18} {rev:<16} {:<10} {:<24} {}\n",
+            "{nid:<18} {:<10} {:<24} {}\n",
             "self",
             "local",
             features_str(s)
@@ -146,21 +116,13 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
 
     for p in peers {
         let pid = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
-        let prev = p.get("profileRev").and_then(|v| v.as_str()).unwrap_or("");
-        let sync_badge = if prev.is_empty() {
-            "-".to_string()
-        } else if !hub_rev.is_empty() && prev == hub_rev {
-            "sync".to_string()
-        } else {
-            format!("drift({})", short_rev(prev))
-        };
         let seen = format_age(p.get("lastSeenMs").and_then(|v| v.as_i64()), now_ms);
         let route = match p.get("via").and_then(|v| v.as_str()) {
             Some(via) if !via.is_empty() => format!("via {via}"),
             _ => "direct".to_string(),
         };
         out.push_str(&format!(
-            "{pid:<18} {sync_badge:<16} {seen:<10} {route:<24} {}\n",
+            "{pid:<18} {seen:<10} {route:<24} {}\n",
             features_str(&p)
         ));
     }
@@ -379,31 +341,6 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
         println!("  [warn] auth.json: missing at {}", auth_path.display());
     }
 
-    let profile_path = mayphus_core::profile::profile_path(&data_dir);
-    let profile = mayphus_core::profile::load_profile(&data_dir);
-    if profile_path.exists() {
-        match std::fs::read_to_string(&profile_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<mayphus_core::profile::ProfilePatch>(&s).ok())
-        {
-            Some(_) => println!(
-                "  [ok] profile: {} (rev {})",
-                profile_path.display(),
-                short_rev(&profile.rev())
-            ),
-            None => {
-                failed = true;
-                println!("  [fail] profile: invalid JSON at {}", profile_path.display());
-            }
-        }
-    } else {
-        println!(
-            "  [ok] profile: built-in '{}' defaults (rev {})",
-            mayphus_core::profile::BUILD_PROFILE,
-            short_rev(&profile.rev())
-        );
-    }
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -416,11 +353,7 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
         Ok(res) if res.status().is_success() => match res.json::<Value>().await {
             Ok(h) => {
                 let nid = h.get("nodeId").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let hrev = h.get("profileRev").and_then(|v| v.as_str()).unwrap_or("");
-                println!(
-                    "  [ok] daemon: {base} (node={nid}, profile={})",
-                    if hrev.is_empty() { "-" } else { short_rev(hrev) }
-                );
+                println!("  [ok] daemon: {base} (node={nid})");
             }
             Err(e) => println!("  [warn] daemon: {base} returned invalid JSON ({e})"),
         },
@@ -584,12 +517,10 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn formats_fleet_status_with_sync_and_drift() {
+    fn formats_fleet_status_with_peers() {
         let now = 1_700_000_060_000i64;
         let health = json!({
             "nodeId": "pb62",
-            "profile": "default",
-            "profileRev": "abcdef1234567890",
             "activeVoiceSessions": 1,
             "memoriesCount": 14,
             "mcpTools": 14
@@ -598,13 +529,11 @@ mod tests {
             "peers": [
                 {
                     "nodeId": "pi4",
-                    "profileRev": "abcdef1234567890",
                     "lastSeenMs": now - 2_000,
                     "features": ["display", "media"]
                 },
                 {
                     "nodeId": "echo-dot",
-                    "profileRev": "9999888877776666",
                     "lastSeenMs": now - 120_000,
                     "via": "http://pb62:9123",
                     "features": ["speaker", "led"]
@@ -613,11 +542,11 @@ mod tests {
         });
         let rendered = format_fleet_status(&health, &nodes, "http://pb62:9123", now);
         assert!(rendered.contains("Mayphus Node: pb62 (http://pb62:9123)"));
-        assert!(rendered.contains("profile: default (abcdef12)"));
-        assert!(rendered.contains("memories: 14   mcp_tools: 14"));
-        assert!(rendered.contains("sync"));
-        assert!(rendered.contains("drift(99998888)"));
+        assert!(rendered.contains("voice_active: 1   memories: 14   mcp_tools: 14"));
+        assert!(rendered.contains("direct"));
         assert!(rendered.contains("via http://pb62:9123"));
+        assert!(rendered.contains("pi4"));
+        assert!(rendered.contains("echo-dot"));
     }
 
     #[test]
@@ -648,19 +577,16 @@ mod tests {
         let nodes = json!({
             "self": {
                 "nodeId": "pb62",
-                "profileRev": "abcdef1234567890",
                 "features": ["voice", "mesh"]
             },
             "peers": [
                 {
                     "nodeId": "pi4",
-                    "profileRev": "abcdef1234567890",
                     "lastSeenMs": now - 5_000,
                     "features": ["display", "media"]
                 },
                 {
                     "nodeId": "echo-dot",
-                    "profileRev": "1111222233334444",
                     "lastSeenMs": now - 10_000,
                     "via": "http://pb62:9123",
                     "features": ["speaker", "led"]
@@ -669,7 +595,8 @@ mod tests {
         });
         let rendered = format_nodes_list(&nodes, now);
         assert!(rendered.contains("pb62"));
-        assert!(rendered.contains("abcdef12"));
+        assert!(rendered.contains("self"));
+        assert!(rendered.contains("local"));
         assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi4").unwrap());
     }
 

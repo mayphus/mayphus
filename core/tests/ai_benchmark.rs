@@ -1,7 +1,7 @@
 use mayphus_core::a2ui::build_dynamic_surface;
 use mayphus_core::agent::builtin_agent_tool_decls;
 use mayphus_core::llm::build_gemini_live_setup;
-use mayphus_core::profile::{check_output_gate, AgentProfile, ProfilePatch};
+use mayphus_core::prompt::check_output_gate;
 use mayphus_core::store::{memory_recall_score, NodeStore, MEMORY_VOICE_MIN_SCORE};
 use mayphus_core::timers::{
     build_timer_card, format_local_hhmm, format_remaining, parse_timer_schedule,
@@ -221,29 +221,14 @@ fn bench_11_multimodal_vision_frame_encoding_and_validation() {
 
 #[test]
 fn bench_12_output_safety_gates_call_and_quiet_hours() {
-    let profile = AgentProfile::default();
-    let call = check_output_gate(&profile, "speaker", "urgent", 14 * 60, true);
+    let call = check_output_gate("speaker", "urgent", 14 * 60, true);
     assert!(!call.allowed && call.reason.as_deref() == Some("phone_call_active"));
 
-    let night = check_output_gate(&profile, "speaker", "normal", 23 * 60 + 30, false);
+    let night = check_output_gate("speaker", "normal", 23 * 60 + 30, false);
     assert!(!night.allowed && night.reason.as_deref() == Some("quiet_hours"));
 
-    let urgent_night = check_output_gate(&profile, "speaker", "urgent", 2 * 60, false);
+    let urgent_night = check_output_gate("speaker", "urgent", 2 * 60, false);
     assert!(urgent_night.allowed);
-}
-
-#[test]
-fn bench_13_profile_policy_enforcement_and_known_tools() {
-    let patch: ProfilePatch = serde_json::from_str(
-        r#"{"toolsAllow":["weather","timer","end_session"],"toolsDeny":["timer_admin"]}"#,
-    )
-    .unwrap();
-    let mut profile = AgentProfile::default();
-    profile.apply_patch(&patch);
-    assert!(profile.tool_allowed("weather"));
-    assert!(profile.tool_allowed("timer"));
-    assert!(!profile.tool_allowed("timer_admin"));
-    assert!(!profile.tool_allowed("shell_exec"));
 }
 
 #[test]
@@ -259,36 +244,4 @@ fn bench_16_native_google_search_setup() {
     let tools = setup["setup"]["tools"].as_array().unwrap();
     assert_eq!(tools[0], json!({ "googleSearch": {} }));
     assert_eq!(tools[1]["functionDeclarations"][0]["name"], "timer");
-}
-
-#[test]
-fn bench_17_standalone_profile_gates_google_search() {
-    let niece_patch: ProfilePatch =
-        serde_json::from_str(include_str!("../../profiles/niece.json")).unwrap();
-    let mut niece = AgentProfile::default();
-    niece.apply_patch(&niece_patch);
-    assert!(niece.tool_allowed("timer"));
-    assert!(!niece.tool_allowed("web_search"));
-
-    let old_man_patch: ProfilePatch =
-        serde_json::from_str(include_str!("../../profiles/old-man.json")).unwrap();
-    let mut old_man = AgentProfile::default();
-    old_man.apply_patch(&old_man_patch);
-    assert!(old_man.tool_allowed("timer"));
-    assert!(!old_man.tool_allowed("web_search"));
-
-    let setup = build_gemini_live_setup(
-        "gemini-live-1",
-        "Aoede",
-        "Hi",
-        &[],
-        None,
-        niece.tool_allowed("web_search"),
-    );
-    let has_search = setup["setup"]
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().any(|t| t.get("googleSearch").is_some()))
-        .unwrap_or(false);
-    assert!(!has_search);
 }

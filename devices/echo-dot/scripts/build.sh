@@ -43,11 +43,9 @@ if command -v rustup >/dev/null 2>&1; then
   fi
 fi
 
-MAYPHUS_PROFILE="${MAYPHUS_PROFILE:-default}"
-echo "[echo-dot/build] cross-compiling mayphus-node (armv7-linux-androideabi, profile=$MAYPHUS_PROFILE)..."
+echo "[echo-dot/build] cross-compiling mayphus-node (armv7-linux-androideabi)..."
 (
   cd "$RUST_DIR"
-  MAYPHUS_PROFILE="$MAYPHUS_PROFILE" \
   ANDROID_NDK_HOME="$NDK_DIR" \
   CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_CC" \
   CC_armv7_linux_androideabi="$NDK_CC" \

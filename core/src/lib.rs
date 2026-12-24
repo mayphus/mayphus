@@ -17,7 +17,7 @@ pub mod mesh;
 #[cfg(feature = "server")]
 pub mod node;
 pub mod pipeline;
-pub mod profile;
+pub mod prompt;
 #[cfg(feature = "server")]
 pub mod store;
 pub mod timers;
@@ -37,7 +37,6 @@ pub use server_run::*;
 mod server_run {
 use crate::config::NodeConfig;
 use crate::node::{build_router, run_peer_connectors, AppState, NodeDiagnostics, ToolExecutor};
-use crate::profile::load_profile;
 use crate::store::NodeStore;
 use crate::{agent, timers};
 use serde_json::Value;
@@ -74,7 +73,6 @@ pub async fn run_node_with_display(
     display: Option<crate::node::DisplayHandle>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
-    let profile = Arc::new(RwLock::new(load_profile(&config.data_dir)));
     let mcp = crate::mcp::McpManager::load_from_dir(&config.data_dir).await;
     let has_pending_mcp = mcp.has_pending().await;
     let tool_executor = if !mcp.is_empty() || has_pending_mcp {
@@ -129,7 +127,6 @@ pub async fn run_node_with_display(
     let state = AppState {
         config: config.clone(),
         store,
-        profile,
         http,
         peers: Arc::new(RwLock::new(HashMap::new())),
         peer_senders: Arc::new(RwLock::new(HashMap::new())),

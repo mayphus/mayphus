@@ -4,7 +4,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 
 - `core/` (`mayphus-core`) — Shared immutable peer core:
   - `agent.rs` — Unified Personal Agent Core (`run_agent_turn`, `execute_core_tool`, `build_agent_tools`, sleep-time memory consolidation loop) powering voice `delegate`, `POST /api/agent`, and `mayphus ask`.
-  - `profile.rs` — JSON `AgentProfile` (build-time embedded profile + `~/.mayphus/profile.json`), tool allow/deny policy (with build-time safety floor), speaker output gates (`phone_call_active`, `quiet_hours`), and prompt builders. Compiles with and without `server` feature.
+  - `prompt.rs` — Default voice persona, prompt builders, `fnv1a_hex`, and hard-coded speaker output gates (`phone_call_active`, default quiet hours `23:00–06:00`). Compiles with and without `server` feature.
   - `llm/` — OpenAI-compatible text LLM + tool-step adapter, Gemini Live setup/TTS (`gemini_live.rs`), and memory synthesis/consolidation (`memory.rs`).
   - `voice/` — Gemini Live duplex voice + DashScope streaming pipeline, barge-in, media ducking, lean voice toolset (≤ 12 default tools).
   - `pipeline/` — Shared synchronous ASR → LLM → TTS loop for standalone devices (ESP32-S3).
@@ -13,9 +13,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `cli/` (`mayphus-cli`, `mayphus` CLI/daemon) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `eval-memory`) and local speaker playback (`speaker.rs`). Optional Cargo features: `media`, `edge`, `eval-memory`, `echo-dsp`.
 - `devices/android/` — `jni/` (`mayphus-android` → `libmayphus_android.so`, `arm64-v8a` JNI with driving copilot) + `org.mayphus.node` headless Java APK + `native/mayphus-hw.c` + WebView A2UI display.
 - `devices/echo-dot/` — ARMv7 cross-build (`--no-default-features --features echo-dsp`), `native/mayphus-echo-audio.c` (ALSA/AEC/beamforming/wake word), `native/ntp.c`, models, and Fire OS runtime scripts.
-- `devices/esp32/` — ESP32-S3 firmware reusing `mayphus-core`'s shared `pipeline`, `profile`, `timers`, and A2UI cards, with hub `/api/tools/call` RPC and `/api/sync/memories` sync.
-- `profiles/` — Build-time family JSON overlays (`brother.json`, `niece.json`, `old-man.json`) selected via `MAYPHUS_PROFILE`.
-- `~/.mayphus/profile.json` — Local runtime profile override (owner, city, language, quietHours, persona, toolsAllow/toolsDeny).
+- `devices/esp32/` — ESP32-S3 firmware reusing `mayphus-core`'s shared `pipeline`, `prompt`, `timers`, and A2UI cards, with hub `/api/tools/call` RPC and `/api/sync/memories` sync.
 
 ## Verification & Deploy
 - `make build` — builds `mayphus-core` and `mayphus-cli`.

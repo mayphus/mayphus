@@ -3,7 +3,6 @@ use mayphus_core::a2ui::build_weather_surface;
 use mayphus_core::config::NodeConfig;
 use mayphus_core::mcp::McpManager;
 use mayphus_core::node::{build_router, run_peer_connectors, AppState, DisplayHandle, NodeDiagnostics, ToolExecutor};
-use mayphus_core::profile::AgentProfile;
 use mayphus_core::store::NodeStore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -77,7 +76,6 @@ async fn spawn_node(
     let state = AppState {
         config: cfg,
         store,
-        profile: Arc::new(RwLock::new(AgentProfile::default())),
         http: reqwest::Client::new(),
         peers: Arc::new(RwLock::new(HashMap::new())),
         peer_senders: Arc::new(RwLock::new(HashMap::new())),

@@ -1,7 +1,6 @@
 use mayphus_core::agent::run_agent_turn;
 use mayphus_core::config::NodeConfig;
 use mayphus_core::node::{AppState, DisplayHandle, NodeDiagnostics, ToolExecutor};
-use mayphus_core::profile::AgentProfile;
 use mayphus_core::store::NodeStore;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -334,7 +333,6 @@ pub async fn run_interaction_eval(mut cfg: NodeConfig) -> Result<InteractionEval
         let state = AppState {
             config: cfg.clone(),
             store,
-            profile: Arc::new(RwLock::new(AgentProfile::default())),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),

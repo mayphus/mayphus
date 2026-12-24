@@ -8,9 +8,7 @@ use super::{
     standalone_tool_decls, ChatMsg, PipelineConfig,
 };
 use crate::a2ui::{build_timer_surface, build_weather_surface};
-use crate::profile::{
-    build_voice_instructions_with_context, build_voice_tool_guidance, AgentProfile,
-};
+use crate::prompt::{build_voice_instructions_with_context, build_voice_tool_guidance};
 use crate::timers::TimerRecord;
 use crate::types::ThreadMessage;
 use serde_json::{json, Value};
@@ -145,7 +143,6 @@ pub fn speak_text<T: HttpTransport, H: PipelineHost>(
 }
 
 pub fn build_standalone_system_prompt(
-    profile: &AgentProfile,
     node_id: &str,
     local_time: &str,
     memories: &[String],
@@ -153,7 +150,6 @@ pub fn build_standalone_system_prompt(
     tool_names: &[&str],
 ) -> String {
     let mut sys = build_voice_instructions_with_context(
-        profile,
         memories,
         recent_messages,
         node_id,
@@ -186,7 +182,6 @@ pub fn card_from_tool_result(
 pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
     http: &mut T,
     cfg: &PipelineConfig,
-    profile: &AgentProfile,
     node_id: &str,
     local_time: &str,
     now_ms: i64,
@@ -201,9 +196,9 @@ pub fn run_text_turn<T: HttpTransport, H: PipelineHost>(
         return Ok(String::new());
     }
     let has_peer = !cfg.peer_url.trim().is_empty();
-    let (tool_decls, tool_names) = standalone_tool_decls(profile, has_peer);
+    let (tool_decls, tool_names) = standalone_tool_decls(has_peer);
     let sys_prompt =
-        build_standalone_system_prompt(profile, node_id, local_time, memories, &[], &tool_names);
+        build_standalone_system_prompt(node_id, local_time, memories, &[], &tool_names);
 
     history.push(ChatMsg::user(user_text));
     trim_history(history, cfg.max_history);

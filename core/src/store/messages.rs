@@ -316,5 +316,5 @@ impl NodeStore {
 }
 
 pub(super) fn message_sync_key(thread_id: &str, role: &str, text: &str, created_at_ms: i64) -> String {
-    crate::profile::fnv1a_hex(&format!("{thread_id}\0{role}\0{created_at_ms}\0{}", text.trim()))
+    crate::prompt::fnv1a_hex(&format!("{thread_id}\0{role}\0{created_at_ms}\0{}", text.trim()))
 }

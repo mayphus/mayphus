@@ -158,14 +158,6 @@ pub(crate) fn split_json_and_terms(
     Ok((terms, json_mode))
 }
 
-pub(crate) fn short_rev(rev: &str) -> &str {
-    if rev.len() > 8 {
-        &rev[..8]
-    } else {
-        rev
-    }
-}
-
 pub(crate) fn format_age(ts_ms: Option<i64>, now_ms: i64) -> String {
     let Some(ts) = ts_ms else {
         return "-".into();

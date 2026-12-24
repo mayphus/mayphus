@@ -3,7 +3,7 @@ use super::GeminiWs;
 use crate::llm::{build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate};
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
-use crate::profile::{
+use crate::prompt::{
     build_voice_instructions_with_context, build_voice_tool_guidance, format_local_time,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -119,7 +119,6 @@ pub(super) async fn build_initial_voice_context(
     String,
     f32,
 ) {
-    let profile = state.profile.read().await.clone();
     let store_mems = state.store.list_active_memories_for_voice(10).unwrap_or_default();
     let recent_msgs = state
         .store
@@ -132,7 +131,6 @@ pub(super) async fn build_initial_voice_context(
     let tz_offset_secs = crate::config::tz_offset_secs();
     let local_time = format_local_time(now_secs, tz_offset_secs);
     let mut instructions = build_voice_instructions_with_context(
-        &profile,
         &store_mems,
         &recent_msgs,
         &state.config.node_id,
@@ -172,18 +170,12 @@ pub(super) async fn build_initial_voice_context(
             }
         }
     }
-    let (mut tool_decls, tool_owners_map) = build_live_tools(state, has_camera).await;
-    tool_decls.retain(|decl| {
-        decl.get("name")
-            .and_then(Value::as_str)
-            .map(|name| profile.tool_allowed(name))
-            .unwrap_or(false)
-    });
+    let (tool_decls, tool_owners_map) = build_live_tools(state, has_camera).await;
     let active_tool_names: Vec<&str> = tool_decls
         .iter()
         .filter_map(|d| d.get("name").and_then(Value::as_str))
         .collect();
-    let enable_google_search = profile.tool_allowed("web_search");
+    let enable_google_search = true;
     instructions.push_str(&build_voice_tool_guidance(
         &active_tool_names,
         enable_google_search,

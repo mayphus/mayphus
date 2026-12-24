@@ -1,13 +1,10 @@
 use crate::audio::cached_tts_wav;
 use crate::config::tz_offset_secs;
-use crate::mesh::{
-    broadcast_and_sync, broadcast_state_updated, handle_mesh_ws, sync_profile_to_peers, SyncKind,
-};
+use crate::mesh::{broadcast_and_sync, broadcast_state_updated, handle_mesh_ws, SyncKind};
 use crate::node::{
-    check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms, reload_profile,
+    check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms,
     spawn_display_forward, unauthorized_response, AppState,
 };
-use crate::profile::{save_profile_patch, ProfilePatch};
 use crate::store::{MemoryRecord, MessageSyncRecord};
 use crate::voice::handle_voice_ws;
 use axum::{
@@ -189,7 +186,6 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::web_ui::handle_mcp_config_get).post(crate::web_ui::handle_mcp_config_save),
         )
         .route("/api/auth/enroll", post(handle_enroll))
-        .route("/api/profile", get(handle_profile_get).post(handle_profile_save))
         .route("/api/agent", post(handle_agent))
         .route("/api/context/reset", post(handle_context_reset))
         .route(
@@ -218,7 +214,6 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     let peer_count = state.peers.read().await.len();
-    let profile_rev = state.profile.read().await.rev();
     let diag = state.diagnostics.read().await.clone();
     let memories_count = state.store.count_memories().unwrap_or(0);
     let mcp_tools_count = state
@@ -233,8 +228,6 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "engine": "mayphus",
-        "profile": crate::profile::BUILD_PROFILE,
-        "profileRev": profile_rev,
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "voice": state.config.voice,
@@ -246,51 +239,6 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "memoriesCount": memories_count,
         "mcpTools": mcp_tools_count,
     }))
-}
-
-async fn handle_profile_get(State(state): State<AppState>) -> impl IntoResponse {
-    let profile = state.profile.read().await.clone();
-    let patch: Value = std::fs::read_to_string(crate::profile::profile_path(&state.config.data_dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "buildProfile": crate::profile::BUILD_PROFILE,
-            "rev": profile.rev(),
-            "profile": profile,
-            "patch": patch,
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_profile_save(
-    State(state): State<AppState>,
-    Json(patch): Json<ProfilePatch>,
-) -> impl IntoResponse {
-    match save_profile_patch(&state.config.data_dir, &patch) {
-        Ok(updated) => {
-            let rev = reload_profile(&state).await;
-            let st_bg = state.clone();
-            let rev_bg = rev.clone();
-            tokio::spawn(async move {
-                sync_profile_to_peers(&st_bg, &rev_bg).await;
-            });
-            (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "rev": rev, "profile": updated })),
-            )
-                .into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-    }
 }
 
 async fn handle_context_reset(State(state): State<AppState>) -> impl IntoResponse {
@@ -692,7 +640,6 @@ async fn handle_timers_snooze(
 
 async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
     let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
-    let profile_rev = state.profile.read().await.rev();
     let diag = state.diagnostics.read().await.clone();
     Json(json!({
         "ok": true,
@@ -700,7 +647,6 @@ async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
             "nodeId": state.config.node_id,
             "features": state.config.features,
             "engine": "mayphus",
-            "profileRev": profile_rev,
             "listenAddr": state.config.listen_addr,
             "activeVoiceSessions": diag.active_voice_sessions,
         },
@@ -867,13 +813,6 @@ async fn handle_tool_call(
         return (StatusCode::OK, Json(out)).into_response();
     }
     if tool == "memory_write" {
-        if !state.profile.read().await.tool_allowed("memory_write") {
-            return (
-                StatusCode::OK,
-                Json(json!({ "ok": false, "error": "tool 'memory_write' is disabled by active policy" })),
-            )
-                .into_response();
-        }
         let note = args.get("note").and_then(Value::as_str).unwrap_or("").trim();
         if note.is_empty() {
             return (
@@ -960,7 +899,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
@@ -990,7 +928,7 @@ mod tests {
         }
 
         // Protected routes reject anonymous requests and accept valid Bearer tokens.
-        for path in ["/api/profile", "/api/config", "/mesh/ws"] {
+        for path in ["/api/config", "/mesh/ws"] {
             let unauth = client.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "unauth {path}");
         }
@@ -1001,7 +939,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_reset.status(), StatusCode::UNAUTHORIZED);
 
-        for path in ["/api/profile", "/api/config"] {
+        for path in ["/api/config"] {
             let auth = client
                 .get(format!("{base}{path}"))
                 .bearer_auth("secret-tok")

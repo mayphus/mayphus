@@ -249,7 +249,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
     };
 
-    let enable_google_search = state.profile.read().await.tool_allowed("web_search");
+    let enable_google_search = true;
     let mut active_gemini = match finish_gemini_setup(
         initial_ws,
         &state.config.gemini_live_model,

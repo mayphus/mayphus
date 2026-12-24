@@ -138,8 +138,7 @@ pub(super) async fn build_live_tools(
         }));
     }
 
-    let delegate_enabled = state.config.text_llm_config().is_configured()
-        && state.profile.read().await.tool_allowed("delegate");
+    let delegate_enabled = state.config.text_llm_config().is_configured();
     const MAX_DIRECT_MCP_TOOLS: usize = 3;
     let mut direct_mcp_count = 0usize;
     let mut mcp_count = 0usize;
@@ -255,12 +254,6 @@ pub(super) async fn execute_live_tool(
     name: &str,
     args: &Value,
 ) -> Value {
-    if !state.profile.read().await.tool_allowed(name) {
-        return json!({
-            "ok": false,
-            "error": format!("tool '{name}' is blocked by active profile policy")
-        });
-    }
     match name {
         "delegate" => {
             let task = args.get("task").and_then(Value::as_str).unwrap_or("");

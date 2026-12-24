@@ -1,5 +1,4 @@
 use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
-use crate::profile::{save_profile_patch, ProfilePatch};
 use crate::store::{MemoryRecord, MessageSyncRecord, TimerRecord};
 use axum::{
     extract::{
@@ -93,16 +92,14 @@ pub fn tool_capability(tool_name: &str) -> Option<&'static str> {
 }
 
 pub async fn find_tool_owner(state: &AppState, tool_name: &str) -> Option<String> {
-    let preferred = state.profile.read().await.preferred_peers.clone();
     let display_env = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
     let peers = state.peers.read().await;
-    find_tool_owner_in_map(&peers, tool_name, &preferred, display_env.as_deref())
+    find_tool_owner_in_map(&peers, tool_name, display_env.as_deref())
 }
 
 pub(crate) fn find_tool_owner_in_map(
     peers: &HashMap<String, Value>,
     tool_name: &str,
-    preferred_peers: &std::collections::BTreeMap<String, String>,
     display_peer_env: Option<&str>,
 ) -> Option<String> {
     let cap = tool_capability(tool_name);
@@ -135,19 +132,11 @@ pub(crate) fn find_tool_owner_in_map(
         return None;
     }
 
-    let preferred_candidates = [
-        preferred_peers.get(tool_name).map(String::as_str),
-        cap.and_then(|c| preferred_peers.get(c).map(String::as_str)),
-        if cap == Some("display") {
-            display_peer_env
-        } else {
-            None
-        },
-    ];
-    for pref in preferred_candidates.into_iter().flatten() {
-        let pref = pref.trim();
-        if !pref.is_empty() && matches.iter().any(|(id, _, _, _)| *id == pref) {
-            return Some(pref.to_string());
+    if cap == Some("display") {
+        if let Some(pref) = display_peer_env.map(str::trim).filter(|s| !s.is_empty()) {
+            if matches.iter().any(|(id, _, _, _)| *id == pref) {
+                return Some(pref.to_string());
+            }
         }
     }
 
@@ -263,7 +252,6 @@ pub(crate) async fn refresh_outbound_registrations(state: &AppState) {
     if outbound_targets.is_empty() {
         return;
     }
-    let profile_rev = state.profile.read().await.rev();
     for (hub_id, tx) in outbound_targets {
         let tools = collect_advertised_tools(state, hub_id.as_deref()).await;
         let reg = json!({
@@ -271,7 +259,6 @@ pub(crate) async fn refresh_outbound_registrations(state: &AppState) {
             "nodeId": state.config.node_id,
             "features": state.config.features,
             "tools": tools,
-            "profileRev": profile_rev,
         })
         .to_string();
         let _ = tx.send(reg);
@@ -283,34 +270,6 @@ async fn broadcast_frame(state: &AppState, frame: String) {
     for tx in senders {
         let _ = tx.send(frame.clone());
     }
-}
-
-pub async fn broadcast_profile_updated(state: &AppState, rev: &str) {
-    let frame = json!({ "type": "profile.updated", "rev": rev }).to_string();
-    broadcast_frame(state, frame).await;
-}
-
-pub async fn sync_profile_to_peers(state: &AppState, rev: &str) {
-    broadcast_profile_updated(state, rev).await;
-    let patch_path = crate::profile::profile_path(&state.config.data_dir);
-    let Ok(raw) = std::fs::read_to_string(&patch_path) else {
-        return;
-    };
-    let Ok(body) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let futs = state.config.peers.iter().map(|peer| {
-        let url = format!("{}/api/profile", peer.trim().trim_end_matches('/'));
-        let mut req = state.http.post(&url).timeout(Duration::from_secs(3)).json(&body);
-        let tok = state.config.admin_token.trim();
-        if !tok.is_empty() {
-            req = req.bearer_auth(tok);
-        }
-        async move {
-            let _ = req.send().await;
-        }
-    });
-    futures_util::future::join_all(futs).await;
 }
 
 pub async fn broadcast_state_updated(state: &AppState, kind: SyncKind) {
@@ -414,12 +373,10 @@ pub async fn broadcast_and_sync(state: AppState, kind: SyncKind) {
 }
 
 pub async fn broadcast_peers_snapshot(state: &AppState) {
-    let profile_rev = state.profile.read().await.rev();
     let mut snapshot: Vec<Value> = vec![json!({
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "tools": state.local_tools_snapshot(),
-        "profileRev": profile_rev,
         "lastSeenMs": now_unix_ms(),
     })];
     let direct_ids: Vec<String> = {
@@ -668,14 +625,11 @@ async fn exec_local_tool(st: &AppState, call_id: &str, tool: String, args: Value
     }
 }
 
-async fn refresh_peer_seen(state: &AppState, peer_id: Option<&str>, profile_rev: Option<&str>) {
+async fn refresh_peer_seen(state: &AppState, peer_id: Option<&str>) {
     let Some(id) = peer_id else { return };
     let mut peers = state.peers.write().await;
     if let Some(meta) = peers.get_mut(id).and_then(|v| v.as_object_mut()) {
         meta.insert("lastSeenMs".into(), json!(now_unix_ms()));
-        if let Some(rev) = profile_rev.filter(|s| !s.is_empty()) {
-            meta.insert("profileRev".into(), json!(rev));
-        }
     }
 }
 
@@ -707,7 +661,7 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
                 last_seen = tokio::time::Instant::now();
                 match msg {
                     Message::Pong(_) | Message::Ping(_) => {
-                        refresh_peer_seen(&state, peer_id.as_deref(), None).await;
+                        refresh_peer_seen(&state, peer_id.as_deref()).await;
                     }
                     Message::Text(text) => {
                         let Ok(frame) = serde_json::from_str::<Value>(&text) else {
@@ -736,8 +690,7 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
                                 }
                             }
                             "node.heartbeat" => {
-                                let rev = frame.get("profileRev").and_then(|v| v.as_str());
-                                refresh_peer_seen(&state, peer_id.as_deref(), rev).await;
+                                refresh_peer_seen(&state, peer_id.as_deref()).await;
                                 let _ = tx.send(json!({ "type": "node.pong" }).to_string());
                             }
                             "tool.result" => resolve_tool_result(&state, frame).await,
@@ -780,25 +733,6 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
     }
 }
 
-async fn sync_profile_from_peer_if_needed(state: &AppState, peer_url: &str) {
-    let url = format!("{}/api/profile", peer_url.trim().trim_end_matches('/'));
-    let mut req = state.http.get(&url).timeout(Duration::from_secs(3));
-    let tok = state.config.admin_token.trim();
-    if !tok.is_empty() {
-        req = req.bearer_auth(tok);
-    }
-    let Ok(res) = req.send().await else { return };
-    if !res.status().is_success() {
-        return;
-    }
-    let Ok(body) = res.json::<Value>().await else { return };
-    let Some(remote_patch) = body.get("patch").cloned() else { return };
-    let Ok(patch) = serde_json::from_value::<ProfilePatch>(remote_patch) else { return };
-    if let Ok(updated) = save_profile_patch(&state.config.data_dir, &patch) {
-        *state.profile.write().await = updated;
-    }
-}
-
 pub async fn run_peer_connectors(state: AppState) {
     for peer_url in state.config.peers.clone() {
         let state = state.clone();
@@ -825,7 +759,6 @@ pub async fn run_peer_connectors(state: AppState) {
                 match conn {
                     Ok((ws, _)) => {
                         info!("connected to peer {target}");
-                        sync_profile_from_peer_if_needed(&state, &peer_url).await;
                         let init_syncs = SyncKind::ALL.into_iter().map(|kind| {
                             let st = &state;
                             let url = &peer_url;
@@ -846,30 +779,25 @@ pub async fn run_peer_connectors(state: AppState) {
                             || TgMessage::Ping(vec![].into()),
                         );
 
-                        let profile_rev = state.profile.read().await.rev();
                         let advertised_tools = collect_advertised_tools(&state, None).await;
                         let reg = json!({
                             "type": "node.register",
                             "nodeId": state.config.node_id,
                             "features": state.config.features,
                             "tools": advertised_tools,
-                            "profileRev": profile_rev,
                         });
                         let _ = out_tx.send(reg.to_string());
 
                         let hb_tx = out_tx.clone();
                         let hb_id = state.config.node_id.clone();
-                        let hb_profile = state.profile.clone();
                         let hb = tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(PING_INTERVAL).await;
-                                let rev = hb_profile.read().await.rev();
                                 if hb_tx
                                     .send(
                                         json!({
                                             "type": "node.heartbeat",
                                             "nodeId": hb_id,
-                                            "profileRev": rev,
                                         })
                                         .to_string(),
                                     )
@@ -906,14 +834,6 @@ pub async fn run_peer_connectors(state: AppState) {
                                                 if let Some(meta) = peers.get_mut(hub_id).and_then(Value::as_object_mut) {
                                                     meta.insert("hubFor".into(), json!(peer_url));
                                                 }
-                                            }
-                                        }
-                                        "profile.updated" => {
-                                            let remote_rev = frame.get("rev").and_then(|v| v.as_str()).unwrap_or("");
-                                            let local_rev = state.profile.read().await.rev();
-                                            if !remote_rev.is_empty() && remote_rev != local_rev {
-                                                sync_profile_from_peer_if_needed(&state, &peer_url).await;
-                                                info!("synced profile update from peer (rev={remote_rev})");
                                             }
                                         }
                                         "state.updated" => {
@@ -1065,14 +985,13 @@ mod tests {
                 "tools": [{ "name": "shell_exec" }]
             }),
         );
-        let empty = std::collections::BTreeMap::new();
-        assert_eq!(find_tool_owner_in_map(&peers, "speaker_speak", &empty, None).as_deref(), Some("pi4"));
-        assert_eq!(find_tool_owner_in_map(&peers, "shell_exec", &empty, None).as_deref(), Some("macbook"));
-        assert_eq!(find_tool_owner_in_map(&peers, "missing_tool", &empty, None), None);
+        assert_eq!(find_tool_owner_in_map(&peers, "speaker_speak", None).as_deref(), Some("pi4"));
+        assert_eq!(find_tool_owner_in_map(&peers, "shell_exec", None).as_deref(), Some("macbook"));
+        assert_eq!(find_tool_owner_in_map(&peers, "missing_tool", None), None);
     }
 
     #[test]
-    fn routes_by_exact_override_capability_env_then_direct_alpha() {
+    fn routes_by_display_env_then_direct_alpha() {
         assert_eq!(tool_capability("display_show_card"), Some("display"));
         assert_eq!(tool_capability("media_play"), Some("media"));
         assert_eq!(tool_capability("speaker_tone"), Some("speaker"));
@@ -1106,46 +1025,21 @@ mod tests {
             }),
         );
 
-        let empty = std::collections::BTreeMap::new();
         // Direct peers win over proxied ("alpha" has via), then alphabetical ("pi4" < "zeta").
         assert_eq!(
-            find_tool_owner_in_map(&peers, "media_play", &empty, None).as_deref(),
+            find_tool_owner_in_map(&peers, "media_play", None).as_deref(),
             Some("pi4")
         );
 
-        // Capability preference overrides default ordering.
-        let mut pref = std::collections::BTreeMap::new();
-        pref.insert("media".to_string(), "zeta".to_string());
+        // MAYPHUS_DISPLAY_PEER applies to display_* when peer is online.
         assert_eq!(
-            find_tool_owner_in_map(&peers, "media_play", &pref, None).as_deref(),
+            find_tool_owner_in_map(&peers, "display_show_card", Some("zeta")).as_deref(),
             Some("zeta")
         );
-
-        // Exact tool preference overrides capability preference.
-        pref.insert("media_play".to_string(), "alpha".to_string());
+        // Offline override falls back cleanly to direct alphabetical.
         assert_eq!(
-            find_tool_owner_in_map(&peers, "media_play", &pref, None).as_deref(),
-            Some("alpha")
-        );
-
-        // Offline preferred peer falls back cleanly to direct alphabetical.
-        let mut offline_pref = std::collections::BTreeMap::new();
-        offline_pref.insert("media".to_string(), "offline-node".to_string());
-        assert_eq!(
-            find_tool_owner_in_map(&peers, "media_play", &offline_pref, None).as_deref(),
+            find_tool_owner_in_map(&peers, "display_show_card", Some("offline-node")).as_deref(),
             Some("pi4")
-        );
-
-        // MAYPHUS_DISPLAY_PEER applies to display_* when profile has no override.
-        assert_eq!(
-            find_tool_owner_in_map(&peers, "display_show_card", &empty, Some("zeta")).as_deref(),
-            Some("zeta")
-        );
-        let mut disp_pref = std::collections::BTreeMap::new();
-        disp_pref.insert("display".to_string(), "alpha".to_string());
-        assert_eq!(
-            find_tool_owner_in_map(&peers, "display_show_card", &disp_pref, Some("zeta")).as_deref(),
-            Some("alpha")
         );
     }
 
@@ -1227,13 +1121,12 @@ mod tests {
                 "tools": [{ "name": "mcp_homeassistant_intent__hassturnoff" }]
             }),
         );
-        let empty = std::collections::BTreeMap::new();
         assert_eq!(
-            find_tool_owner_in_map(&peers, "display_show_card", &empty, None).as_deref(),
+            find_tool_owner_in_map(&peers, "display_show_card", None).as_deref(),
             Some("pi4")
         );
         assert_eq!(
-            find_tool_owner_in_map(&peers, "mcp_homeassistant_intent__hassturnoff", &empty, None)
+            find_tool_owner_in_map(&peers, "mcp_homeassistant_intent__hassturnoff", None)
                 .as_deref(),
             Some("pb62")
         );

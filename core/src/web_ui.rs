@@ -1,10 +1,7 @@
 use crate::config::{merge_env_lines, set_mode_600};
-use crate::mesh::sync_profile_to_peers;
 use crate::node::{
-    constant_time_eq, extract_bearer, reload_profile, spawn_display_forward, unauthorized_response,
-    AppState,
+    constant_time_eq, extract_bearer, spawn_display_forward, unauthorized_response, AppState,
 };
-use crate::profile::{save_profile_patch, ProfilePatch};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -136,21 +133,12 @@ pub async fn handle_display_clear(
 }
 
 pub async fn handle_config_get(State(state): State<AppState>) -> Response {
-    let (city, language, quiet_start, quiet_end) = {
-        let p = state.profile.read().await;
-        let (qs, qe) = p
-            .quiet_hours
-            .clone()
-            .unwrap_or_else(|| ("23:00".into(), "06:00".into()));
-        (p.city.clone(), p.language.clone(), qs, qe)
-    };
     (
         StatusCode::OK,
         Json(json!({
             "ok": true,
             "nodeId": state.config.node_id,
             "listenAddr": state.config.listen_addr,
-            "profile": crate::profile::BUILD_PROFILE,
             "features": state.config.features,
             "voice": state.config.voice,
             "playbackSpeed": state.config.playback_speed,
@@ -158,10 +146,6 @@ pub async fn handle_config_get(State(state): State<AppState>) -> Response {
             "peers": state.config.peers,
             "geminiKeyConfigured": !state.config.gemini_api_key.trim().is_empty(),
             "needsSetup": state.config.gemini_api_key.trim().is_empty(),
-            "city": city,
-            "language": language,
-            "quietStart": quiet_start,
-            "quietEnd": quiet_end,
         })),
     )
         .into_response()
@@ -176,14 +160,6 @@ pub struct ConfigSaveRequest {
     pub playback_speed: Option<f32>,
     pub volume: Option<u8>,
     pub peers: Option<Vec<String>>,
-    pub city: Option<String>,
-    pub language: Option<String>,
-    pub quiet_start: Option<String>,
-    pub quiet_end: Option<String>,
-}
-
-fn is_valid_hhmm(s: &str) -> bool {
-    crate::profile::parse_hhmm_mins(s).is_some()
 }
 
 pub async fn handle_config_save(
@@ -270,41 +246,10 @@ pub async fn handle_config_save(
         }
     }
 
-    let profile_requested = req.city.is_some()
-        || req.language.is_some()
-        || (req.quiet_start.is_some() && req.quiet_end.is_some());
-    let profile_rev = if profile_requested {
-        let qh = match (req.quiet_start.as_deref(), req.quiet_end.as_deref()) {
-            (Some(s), Some(e)) if is_valid_hhmm(s) && is_valid_hhmm(e) => {
-                Some(Some((s.trim().to_string(), e.trim().to_string())))
-            }
-            _ => None,
-        };
-        let patch = ProfilePatch {
-            city: req.city.clone(),
-            language: req.language.clone(),
-            quiet_hours: qh,
-            ..Default::default()
-        };
-        if let Err(e) = save_profile_patch(data_dir, &patch) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e })),
-            )
-                .into_response();
-        }
-        let rev = reload_profile(&state).await;
-        sync_profile_to_peers(&state, &rev).await;
-        rev
-    } else {
-        state.profile.read().await.rev()
-    };
-
     (
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "profileRev": profile_rev,
             "restartRecommended": env_changed
         })),
     )
@@ -431,9 +376,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::profile::load_profile(&dir),
-            )),
             http: reqwest::Client::new(),
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -480,9 +422,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::profile::load_profile(&dir),
-            )),
             http: reqwest::Client::new(),
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -545,9 +484,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::profile::load_profile(&dir),
-            )),
             http: reqwest::Client::new(),
             peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(

@@ -894,9 +894,6 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
     match action_name {
         "dismiss" => json!({ "ok": true, "clearCard": true }),
         "agent" => {
-            if !state.profile.read().await.tool_allowed("delegate") {
-                return json!({ "ok": false, "error": "tool 'delegate' is disabled by active policy" });
-            }
             let task = context.get("task").and_then(Value::as_str).unwrap_or("").trim();
             if task.is_empty() {
                 return json!({ "ok": false, "error": "task is required" });
@@ -915,9 +912,6 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             out
         }
         "timer" => {
-            if !state.profile.read().await.tool_allowed("timer") {
-                return json!({ "ok": false, "error": "tool 'timer' is disabled by active policy" });
-            }
             let op = context.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
             let query = context
                 .get("query")
@@ -960,9 +954,6 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             }
         }
         other => {
-            if !state.profile.read().await.tool_allowed(other) {
-                return json!({ "ok": false, "error": format!("tool '{other}' is disabled by active policy") });
-            }
             let mut res = state.invoke_tool(None, other, context, None).await;
             if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 if other == "copilot_stop" {

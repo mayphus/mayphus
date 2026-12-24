@@ -1,6 +1,5 @@
 use super::*;
 use crate::mcp::normalize_tool_schema;
-use crate::profile::{save_profile_patch, ProfilePatch};
 
 #[test]
 fn builds_weather_card_from_wrapped_tool_result() {
@@ -113,49 +112,6 @@ fn suppresses_media_duck_restore_on_user_playback_actions() {
 }
 
 #[tokio::test]
-async fn execute_live_tool_rejects_disallowed_policy_tools() {
-    let dir = std::env::temp_dir().join(format!("mayphus-voice-policy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
-    save_profile_patch(
-        &dir,
-        &ProfilePatch {
-            tools_deny: Some(vec!["weather".into()]),
-            ..Default::default()
-        },
-    )
-    .expect("save profile");
-    let mut cfg = crate::config::NodeConfig::from_env();
-    cfg.data_dir = dir.clone();
-    let state = AppState {
-        config: cfg,
-        store,
-        profile: Arc::new(tokio::sync::RwLock::new(
-            crate::profile::load_profile(&dir),
-        )),
-        http: reqwest::Client::new(),
-        peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        diagnostics: Arc::new(tokio::sync::RwLock::new(
-            crate::node::NodeDiagnostics::default(),
-        )),
-        local_tools: Arc::new(std::sync::RwLock::new(vec![])),
-        tool_executor: None,
-        display: crate::node::DisplayHandle::new(),
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
-    let res = execute_live_tool(&state, &HashMap::new(), "weather", &json!({})).await;
-    assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
-    assert!(res
-        .get("error")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .contains("blocked by active profile policy"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
 async fn default_voice_toolset_stays_lean() {
     let dir = std::env::temp_dir().join(format!("mayphus-voice-lean-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -175,9 +131,6 @@ async fn default_voice_toolset_stays_lean() {
     let state = AppState {
         config: cfg,
         store,
-        profile: Arc::new(tokio::sync::RwLock::new(
-            crate::profile::load_profile(&dir),
-        )),
         http: reqwest::Client::new(),
         peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -273,9 +226,6 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
     let state = AppState {
         config: cfg,
         store,
-        profile: Arc::new(tokio::sync::RwLock::new(
-            crate::profile::load_profile(&dir),
-        )),
         http: reqwest::Client::new(),
         peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),

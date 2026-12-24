@@ -2,7 +2,7 @@ pub use crate::http::build_router;
 pub use crate::mesh::run_peer_connectors;
 
 use crate::config::{civil_date_time, tz_offset_secs, NodeConfig};
-use crate::profile::{check_output_gate, load_profile, AgentProfile, GateDecision};
+use crate::prompt::{check_output_gate, GateDecision};
 use crate::store::NodeStore;
 use axum::{
     http::{header, HeaderMap, StatusCode},
@@ -135,7 +135,6 @@ pub struct NodeDiagnostics {
 pub struct AppState {
     pub config: NodeConfig,
     pub store: Arc<NodeStore>,
-    pub profile: Arc<RwLock<AgentProfile>>,
     pub http: reqwest::Client,
     pub peers: Arc<RwLock<HashMap<String, Value>>>,
     pub peer_senders: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<String>>>>,
@@ -190,13 +189,7 @@ impl AppState {
     }
 
     pub async fn known_context(&self) -> Vec<String> {
-        let p = self.profile.read().await;
-        let mut ctx = vec![
-            format!("owner: {}", p.owner),
-            format!("city: {}", p.city),
-            format!("language: {}", p.language),
-        ];
-        drop(p);
+        let mut ctx = Vec::new();
         let mut mcp_servers = std::collections::BTreeSet::new();
         let collect_mcp = |tools: &[Value], out: &mut std::collections::BTreeSet<String>| {
             for t in tools {
@@ -226,7 +219,7 @@ impl AppState {
         ctx
     }
 
-    /// Unified local-or-peer tool invocation with active profile policy enforcement.
+    /// Unified local-or-peer tool invocation.
     pub async fn invoke_tool(
         &self,
         target_node: Option<&str>,
@@ -234,12 +227,6 @@ impl AppState {
         args: &Value,
         timeout: Option<Duration>,
     ) -> Value {
-        if !self.profile.read().await.tool_allowed(tool) {
-            return json!({
-                "ok": false,
-                "error": format!("tool '{tool}' is disabled by active policy")
-            });
-        }
         let target = target_node.map(str::trim).filter(|s| !s.is_empty());
         let try_local = target.map(|n| n == self.config.node_id).unwrap_or_else(|| self.has_local_tool(tool));
         if try_local {
@@ -322,8 +309,7 @@ pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) 
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let profile_pref = state.profile.read().await.preferred_peers.get("display").cloned();
-        let preferred = profile_pref.or_else(|| std::env::var("MAYPHUS_DISPLAY_PEER").ok());
+        let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
         let owners = {
             let peers = state.peers.read().await;
             pick_display_peers_from_map(&peers, preferred.as_deref())
@@ -357,10 +343,8 @@ pub fn local_hhmm_mins(tz_offset_secs: i64) -> u16 {
 }
 
 pub async fn check_node_gate(state: &AppState, organ: &str, urgency: &str) -> GateDecision {
-    let profile = state.profile.read().await.clone();
     let phone_active = state.diagnostics.read().await.phone_call_active;
     check_output_gate(
-        &profile,
         organ,
         urgency,
         local_hhmm_mins(tz_offset_secs()),
@@ -408,13 +392,6 @@ pub fn unauthorized_response() -> Response {
         .into_response()
 }
 
-pub async fn reload_profile(state: &AppState) -> String {
-    let loaded = load_profile(&state.config.data_dir);
-    let rev = loaded.rev();
-    *state.profile.write().await = loaded;
-    rev
-}
-
 pub fn ws_msg_to_json(msg: &TgMessage) -> Option<Value> {
     match msg {
         TgMessage::Text(txt) => serde_json::from_str::<Value>(txt).ok(),
@@ -443,7 +420,6 @@ mod tests {
         let state = AppState {
             config: cfg.clone(),
             store: store.clone(),
-            profile: Arc::new(RwLock::new(load_profile(&dir))),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),

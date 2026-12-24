@@ -127,7 +127,7 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "city": { "type": "STRING", "description": "City name (defaults to user's profile city)" }
+                    "city": { "type": "STRING", "description": "City name (e.g. Hangzhou, Tokyo; use city from memory if known)" }
                 }
             }
         }),

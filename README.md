@@ -6,18 +6,17 @@ A calm, local-first **Personal Agent Core** written in Rust — running across r
 
 ## What lives here
 - **Personal Agent Core (`core/src/agent.rs`):** Unified tool-calling loop behind voice `delegate`, `POST /api/agent`, and `mayphus ask`, with active memory recall (`memory_search`, `memory_write`, `memory_forget`), MCP + peer routing, and sleep-time memory consolidation.
-- **Simple JSON profiles (`core/src/profile.rs`, `profiles/*.json`):** Build-time family overlays (`brother`, `niece`, `old-man`) + runtime `~/.mayphus/profile.json`, with hard-coded speaker output safety gates (`phone_call_active`, `quiet_hours`).
+- **Dynamic living memory & calm output gates (`core/src/prompt.rs`, `core/src/store/`):** Personal preferences and facts grow organically in synced SQLite memory; hard-coded speaker output safety gates (`phone_call_active`, quiet hours `23:00–06:00`) protect audio output without static per-user profiles.
 - **Thin hardware shells (`devices/`):** plain C DSP/ALSA on Echo Dot 2, raw `javac` + `d8` headless APK on Android, ESP32-S3 voice cube, and a single `mayphus` binary everywhere else.
 
 ## Layout
 ```
-core/                 mayphus-core (agent, voice, llm, pipeline, profile, memory, mesh, a2ui, mcp)
+core/                 mayphus-core (agent, voice, llm, pipeline, prompt, memory, mesh, a2ui, mcp)
 cli/                  mayphus-cli (`mayphus` binary for hub, macbook, pi4, echo-dot)
 devices/
   android/            Mi 8: jni/ (libmayphus_android.so) + headless Java shell + OLED cards + GPS
   echo-dot/           Echo Dot 2: ARMv7 ALSA/AEC/wake C + Fire OS scripts
   esp32/              ESP32-S3: unified core ASR+LLM+TTS + A2UI OLED cube
-profiles/             build-time family JSON overlays (brother, niece, old-man)
 examples/             generic env & systemd templates
 ```
 
@@ -33,7 +32,7 @@ examples/             generic env & systemd templates
 
 ## Quickstart
 ```sh
-cargo run -p mayphus-cli -- init   # creates ~/.mayphus/{node.env,auth.json,profile.json}
+cargo run -p mayphus-cli -- init   # creates ~/.mayphus/{node.env,auth.json}
 set -a && . ~/.mayphus/node.env && set +a
 cargo run -p mayphus-cli
 ```

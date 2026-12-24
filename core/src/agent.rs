@@ -5,7 +5,7 @@ use crate::llm::{
 use crate::mcp::normalize_tool_schema;
 use crate::mesh::{broadcast_and_sync, call_peer_tool, SyncKind};
 use crate::node::{local_hhmm_mins, now_unix_ms, AppState};
-use crate::profile::{format_local_time, is_in_quiet_hours};
+use crate::prompt::{format_local_time, is_in_quiet_hours, DEFAULT_QUIET_HOURS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -34,7 +34,6 @@ pub struct AgentResult {
 }
 
 pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, String> {
-    let preferred = state.profile.read().await.preferred_peers.clone();
     let display_env = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
     let peers = state.peers.read().await;
     let mut tool_names = HashSet::new();
@@ -50,7 +49,7 @@ pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, Strin
     let mut owners = HashMap::new();
     for name in tool_names {
         if let Some(owner) =
-            crate::mesh::find_tool_owner_in_map(&peers, &name, &preferred, display_env.as_deref())
+            crate::mesh::find_tool_owner_in_map(&peers, &name, display_env.as_deref())
         {
             owners.insert(name, owner);
         }
@@ -59,10 +58,8 @@ pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, Strin
 }
 
 pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
-    let profile = state.profile.read().await.clone();
     let allowed = |n: &str| {
         !matches!(n, "delegate" | "end_session" | "voice_mode" | "camera_look")
-            && profile.tool_allowed(n)
     };
     let local_tools = state.local_tools_snapshot();
     let mut tool_node_counts: HashMap<String, usize> = HashMap::new();
@@ -172,12 +169,6 @@ pub async fn execute_core_tool(
     name: &str,
     args: &Value,
 ) -> Value {
-    if !state.profile.read().await.tool_allowed(name) {
-        return json!({
-            "ok": false,
-            "error": format!("tool '{name}' is blocked by active profile policy")
-        });
-    }
     match name {
         "peer_list" => {
             let peers: Vec<Value> = state.peers.read().await.values().cloned().collect();
@@ -185,13 +176,17 @@ pub async fn execute_core_tool(
         }
         "timer" => execute_timer_tool(state, args),
         "weather" => {
-            let default_city = state.profile.read().await.city.clone();
-            let city = args
+            let Some(city) = args
                 .get("city")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&default_city);
+            else {
+                return json!({
+                    "ok": false,
+                    "error": "city is required; use city from memories or ask the user"
+                });
+            };
             match crate::weather::fetch_weather(&state.http, city).await {
                 Ok(v) => v,
                 Err(e) => json!({
@@ -533,16 +528,6 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     } else {
         task
     };
-    let profile = state.profile.read().await.clone();
-    if !profile.tool_allowed("delegate") {
-        return AgentResult {
-            ok: false,
-            reply: String::new(),
-            steps: vec![],
-            a2ui_card: None,
-            error: Some("tool 'delegate' is blocked by active profile policy".into()),
-        };
-    }
     let llm = state.config.text_llm_config();
     if !llm.is_configured() {
         return AgentResult {
@@ -569,16 +554,12 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let mut system = format!(
         "You are the user's personal agent.\n\
          Local time: {local_time}\n\
-         Owner: {}\n\
-         City: {}\n\
-         Language: {}\n\
          Complete requests accurately using available tools, chaining calls as needed. \
-         ALWAYS call `weather` for weather, temperature, rain, or forecast queries so the live weather card is displayed. \
+         ALWAYS call `weather` for weather, temperature, rain, or forecast queries so the live weather card is displayed (if the user omits a city, infer it from Memories when known; otherwise ask briefly and save it with `memory_write`). \
          Use `memory_search` when past context may help. \
          When the answer involves multiple metrics, device states, schedules, lists, comparisons, or useful quick-action buttons, call ui_show to display a clean visual card alongside your brief spoken summary. Keep displays quiet for simple conversational replies. \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
-         When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler).",
-        profile.owner, profile.city, profile.language
+         When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
     if tools.iter().any(|t| {
         t.get("name")
@@ -618,9 +599,6 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 nodes.join(", ")
             ));
         }
-    }
-    if let Some(ref persona) = profile.persona {
-        system.push_str(&format!("\nPersona: {persona}"));
     }
     if !top_mems.is_empty() {
         system.push_str("\n\nMemories:\n");
@@ -797,8 +775,7 @@ pub fn spawn_memory_maintenance_loop(state: AppState) {
             if now.saturating_sub(last_run_ms) < 20 * 3_600_000 {
                 continue;
             }
-            let qh = state.profile.read().await.quiet_hours_mins();
-            if !is_in_quiet_hours(local_hhmm_mins(tz_offset_secs()), qh) {
+            if !is_in_quiet_hours(local_hhmm_mins(tz_offset_secs()), Some(DEFAULT_QUIET_HOURS)) {
                 continue;
             }
             last_run_ms = now;
@@ -834,7 +811,6 @@ mod tests {
     use super::*;
     use crate::config::NodeConfig;
     use crate::node::NodeDiagnostics;
-    use crate::profile::{save_profile_patch, ProfilePatch};
     use crate::store::NodeStore;
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -842,7 +818,7 @@ mod tests {
     use tokio::sync::RwLock;
 
     #[tokio::test]
-    async fn agent_turn_runs_parallel_tools_enforces_policy_and_recovers() {
+    async fn agent_turn_runs_parallel_tools_and_recovers() {
         let round = Arc::new(AtomicUsize::new(0));
         let round_srv = round.clone();
         let app = Router::new().route(
@@ -871,7 +847,7 @@ mod tests {
                                             "type": "function",
                                             "function": {
                                                 "name": "weather",
-                                                "arguments": "{\"city\":\"Hangzhou\"}"
+                                                "arguments": "{}"
                                             }
                                         }
                                     ]
@@ -889,8 +865,8 @@ mod tests {
                             "expected memory search output in tool messages: {joined}"
                         );
                         assert!(
-                            joined.contains("blocked by active profile policy"),
-                            "expected policy block in tool messages: {joined}"
+                            joined.contains("city is required"),
+                            "expected missing-city error in tool messages: {joined}"
                         );
                         Json(json!({
                             "choices": [{
@@ -920,15 +896,6 @@ mod tests {
             .add_memory("User drinks oolong tea.", "profile")
             .expect("seed memory");
 
-        let profile = save_profile_patch(
-            &dir,
-            &ProfilePatch {
-                tools_deny: Some(vec!["weather".into()]),
-                ..Default::default()
-            },
-        )
-        .expect("save profile patch");
-
         let mut cfg = NodeConfig::from_env();
         cfg.data_dir = dir.clone();
         cfg.llm_base_url = format!("http://{addr}");
@@ -940,7 +907,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: Arc::new(RwLock::new(profile)),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
@@ -1034,7 +1000,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
@@ -1101,7 +1066,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
@@ -1232,7 +1196,6 @@ mod tests {
         let state = AppState {
             config: cfg,
             store,
-            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
             http: reqwest::Client::new(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),

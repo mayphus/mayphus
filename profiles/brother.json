@@ -1,5 +1,0 @@
-{
-  "owner": "Brother",
-  "language": "en",
-  "toolsDeny": ["shell_exec"]
-}

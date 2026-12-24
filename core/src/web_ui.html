@@ -280,10 +280,6 @@
     ['Charon', 'Aoede', 'Puck', 'Kore', 'Fenrir'].forEach(function (v) {
       var o = el('option', '', v); o.value = v; if (cfg.voice === v) o.selected = true; fVoice.appendChild(o);
     });
-    var fLang = el('input'); fLang.value = cfg.language || ''; fLang.placeholder = 'en or zh';
-    var fCity = el('input'); fCity.value = cfg.city || ''; fCity.placeholder = 'Hangzhou';
-    var fQs = el('input'); fQs.value = cfg.quietStart || '22:30'; fQs.placeholder = '22:30';
-    var fQe = el('input'); fQe.value = cfg.quietEnd || '07:00'; fQe.placeholder = '07:00';
     var fPeers = el('input'); fPeers.value = (cfg.peers || []).join(', ');
     fPeers.placeholder = 'Leave blank for standalone device';
 
@@ -295,10 +291,6 @@
     grid.appendChild(makeField('Node Name', fNode));
     grid.appendChild(makeField('Gemini API Key', fKey));
     grid.appendChild(makeField('Voice', fVoice));
-    grid.appendChild(makeField('Language', fLang));
-    grid.appendChild(makeField('City', fCity));
-    grid.appendChild(makeField('Quiet Start (HH:MM)', fQs));
-    grid.appendChild(makeField('Quiet End (HH:MM)', fQe));
     grid.appendChild(makeField('Peers (optional CSV)', fPeers));
     panelBody.appendChild(grid);
 
@@ -310,10 +302,6 @@
         var payload = {
           nodeId: fNode.value.trim(),
           voice: fVoice.value,
-          language: fLang.value.trim(),
-          city: fCity.value.trim(),
-          quietStart: fQs.value.trim(),
-          quietEnd: fQe.value.trim(),
           peers: fPeers.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean)
         };
         if (fKey.value.trim()) payload.geminiApiKey = fKey.value.trim();
@@ -440,7 +428,7 @@
 
     var selfRow = el('div', 'list-item');
     var sLeft = el('div');
-    sLeft.appendChild(el('div', '', health.nodeId + ' (self · ' + (health.profile || 'default') + ')'));
+    sLeft.appendChild(el('div', '', health.nodeId + ' (self)'));
     sLeft.appendChild(el('div', 'list-meta', 'features: ' + (health.features || []).join(', ') + ' · memories: ' + (health.memoriesCount || 0) + ' · mcp: ' + (health.mcpTools || 0)));
     selfRow.appendChild(sLeft);
     selfRow.appendChild(el('span', 'badge', 'ONLINE'));

@@ -19,7 +19,7 @@ use mayphus_core::pipeline::{
     call_peer_tool, encode_wav_16k_mono, pull_peer_memories, run_text_turn, speak_text,
     transcribe_wav, ChatMsg, PipelineHost, PipelineState,
 };
-use mayphus_core::profile::{format_local_time, AgentProfile, BUILD_PROFILE};
+use mayphus_core::prompt::format_local_time;
 use mayphus_core::timers::LocalTimerStore;
 use mayphus_core::weather::fetch_weather_with;
 use net::EspHttpTransport;
@@ -227,8 +227,7 @@ fn print_status(cfg: &RuntimeConfig, ip: &str, muted: bool, timers: &LocalTimerS
     let wifi_ok = if ip.is_empty() { 0 } else { 1 };
     let card = display.active_card_kind().unwrap_or("none");
     write_usb_line(&format!(
-        "MAYPHUS_ESP32;core=unified;profile={};wifi={};ip={};ssid={};api_key={};peer={};asr={};llm={};tts={};voice={};city={};muted={};card={};mem={};timers={};heap_int={};heap={};psram={}",
-        BUILD_PROFILE,
+        "MAYPHUS_ESP32;core=unified;wifi={};ip={};ssid={};api_key={};peer={};asr={};llm={};tts={};voice={};city={};muted={};card={};mem={};timers={};heap_int={};heap={};psram={}",
         wifi_ok,
         ip,
         cfg.ssid,
@@ -262,10 +261,8 @@ fn main() -> Result<()> {
     let sysloop = EspSystemEventLoop::take()?;
     let nvs_partition = EspDefaultNvsPartition::take()?;
 
-    let profile = AgentProfile::embedded();
-    let default_city = profile.city.as_str();
     let mut store = ConfigStore::open(nvs_partition.clone())?;
-    let mut cfg = store.load(default_city);
+    let mut cfg = store.load("");
     let mut timers = LocalTimerStore::new(NODE_ID);
     let mut history: Vec<ChatMsg> = Vec::new();
     let mut dashscope_http = EspHttpTransport::new();
@@ -338,7 +335,6 @@ fn main() -> Result<()> {
                             &cmd_str,
                             &mut cfg,
                             &mut store,
-                            &profile,
                             &mut history,
                             &mut timers,
                             &mut audio,
@@ -381,7 +377,6 @@ fn main() -> Result<()> {
             run_voice_turn(
                 &mut cfg,
                 &mut store,
-                &profile,
                 &mut history,
                 &mut timers,
                 &mut audio,
@@ -451,7 +446,6 @@ fn handle_serial_cmd(
     raw: &str,
     cfg: &mut RuntimeConfig,
     store: &mut ConfigStore,
-    profile: &AgentProfile,
     history: &mut Vec<ChatMsg>,
     timers: &mut LocalTimerStore,
     audio: &mut AudioIo,
@@ -537,7 +531,6 @@ fn handle_serial_cmd(
             match run_text_turn(
                 http,
                 &p_cfg,
-                profile,
                 NODE_ID,
                 &local_time,
                 now_ms,
@@ -570,7 +563,6 @@ fn handle_serial_cmd(
 fn run_voice_turn(
     cfg: &mut RuntimeConfig,
     store: &mut ConfigStore,
-    profile: &AgentProfile,
     history: &mut Vec<ChatMsg>,
     timers: &mut LocalTimerStore,
     audio: &mut AudioIo,
@@ -635,7 +627,6 @@ fn run_voice_turn(
     match run_text_turn(
         http,
         &p_cfg,
-        profile,
         NODE_ID,
         &local_time,
         now_ms,

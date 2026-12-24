@@ -5,18 +5,16 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ESP32_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$ESP32_DIR/../.." && pwd)"
 
-PROFILE="${MAYPHUS_PROFILE:-default}"
 REMOTE_HOST="${ESP32_BUILD_HOST:-pb62}"
 REMOTE_DIR="${ESP32_REMOTE_DIR:-~/workspace/mayphus-esp32-build}"
 PORT="${ESP32_PORT:-/dev/ttyACM2}"
 FLASH="${FLASH:-1}"
 MAX_APP_BYTES=4128768 # 0x3f0000 ota_0 slot limit
 
-echo "Syncing unified repo slice (Cargo.toml, core/, profiles/, devices/esp32/) to $REMOTE_HOST:$REMOTE_DIR (profile=$PROFILE)..."
-ssh "$REMOTE_HOST" "mkdir -p $REMOTE_DIR/core $REMOTE_DIR/profiles $REMOTE_DIR/devices/esp32"
+echo "Syncing unified repo slice (Cargo.toml, core/, devices/esp32/) to $REMOTE_HOST:$REMOTE_DIR..."
+ssh "$REMOTE_HOST" "mkdir -p $REMOTE_DIR/core $REMOTE_DIR/devices/esp32"
 rsync -az "$REPO_DIR/Cargo.toml" "$REMOTE_HOST:$REMOTE_DIR/Cargo.toml"
 rsync -az --delete --exclude target "$REPO_DIR/core/" "$REMOTE_HOST:$REMOTE_DIR/core/"
-rsync -az --delete "$REPO_DIR/profiles/" "$REMOTE_HOST:$REMOTE_DIR/profiles/"
 rsync -az --delete \
   --exclude target \
   --exclude build \
@@ -26,11 +24,10 @@ rsync -az --delete \
   "$ESP32_DIR/" "$REMOTE_HOST:$REMOTE_DIR/devices/esp32/"
 
 echo "Building unified mayphus-esp32 firmware on $REMOTE_HOST..."
-ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "$PROFILE" "$MAX_APP_BYTES" <<'REMOTE_EOF'
+ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "$MAX_APP_BYTES" <<'REMOTE_EOF'
 set -euo pipefail
 REMOTE_DIR="${1/#\~/$HOME}"
-PROFILE="$2"
-MAX_APP_BYTES="$3"
+MAX_APP_BYTES="$2"
 
 # Preserve compat libs staged in REMOTE_DIR/.compat-lib for IDF v5.3.3 esp-clang on Ubuntu 26.04.
 if [ -d "$REMOTE_DIR/.compat-lib" ]; then
@@ -42,7 +39,6 @@ cd "$REMOTE_DIR/devices/esp32"
 mkdir -p build
 printf 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="%s/partitions.csv"\n' "$PWD" > build/partitions.defaults
 export ESP_IDF_SDKCONFIG_DEFAULTS="$PWD/sdkconfig.defaults;$PWD/build/partitions.defaults"
-export MAYPHUS_PROFILE="$PROFILE"
 
 cargo +esp build --release
 espflash save-image --chip esp32s3 target/xtensa-esp32s3-espidf/release/mayphus-esp32 build/mayphus-esp32.bin
