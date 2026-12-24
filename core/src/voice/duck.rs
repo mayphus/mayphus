@@ -46,6 +46,27 @@ pub(super) fn should_restore_ducked_media_from_status(status: &Value) -> bool {
     active && !playing
 }
 
+pub(super) fn is_native_media_peer(meta: &Value) -> bool {
+    let has_native_tool = meta
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools.iter().any(|t| {
+                t.get("name").and_then(Value::as_str) == Some("media_control")
+                    && t.get("relayed").and_then(Value::as_bool) != Some(true)
+            })
+        })
+        .unwrap_or(false);
+    if !has_native_tool {
+        return false;
+    }
+    meta.get("features")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| arr.iter().any(|f| f.as_str() == Some("media")))
+        .unwrap_or(true)
+}
+
 struct MediaDuckState {
     paused_peers: Vec<String>,
 }
@@ -80,51 +101,50 @@ impl MediaDuckGuard {
                 let peers = s.peers.read().await;
                 peers
                     .iter()
-                    .filter_map(|(id, meta)| {
-                        let tools = meta.get("tools")?.as_array()?;
-                        let has = |want: &str| {
-                            tools
-                                .iter()
-                                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(want))
-                        };
-                        if has("media_control") {
-                            Some(id.clone())
-                        } else {
-                            None
-                        }
-                    })
+                    .filter(|(_, meta)| is_native_media_peer(meta))
+                    .map(|(id, _)| id.clone())
                     .collect()
             };
 
-            for peer_id in media_peers {
-                let status = call_peer_tool_with_timeout(
-                    &s,
-                    &peer_id,
-                    "media_control",
-                    &json!({ "action": "status" }),
-                    duck_timeout,
-                )
-                .await;
-                let data = status
-                    .get("output")
-                    .or_else(|| status.get("result"))
-                    .unwrap_or(&status);
-                let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
-                let paused = data.get("paused").and_then(|v| v.as_bool()) == Some(true);
-                if playing && !paused {
-                    let res = call_peer_tool_with_timeout(
+            let futs = media_peers.into_iter().map(|peer_id| {
+                let s = s.clone();
+                async move {
+                    let status = call_peer_tool_with_timeout(
                         &s,
                         &peer_id,
                         "media_control",
-                        &json!({ "action": "pause" }),
+                        &json!({ "action": "status" }),
                         duck_timeout,
                     )
                     .await;
-                    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        paused_peers.push(peer_id);
+                    let data = status
+                        .get("output")
+                        .or_else(|| status.get("result"))
+                        .unwrap_or(&status);
+                    let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
+                    let paused = data.get("paused").and_then(|v| v.as_bool()) == Some(true);
+                    if playing && !paused {
+                        let res = call_peer_tool_with_timeout(
+                            &s,
+                            &peer_id,
+                            "media_control",
+                            &json!({ "action": "pause" }),
+                            duck_timeout,
+                        )
+                        .await;
+                        if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            return Some(peer_id);
+                        }
                     }
+                    None
                 }
-            }
+            });
+            paused_peers.extend(
+                futures_util::future::join_all(futs)
+                    .await
+                    .into_iter()
+                    .flatten(),
+            );
 
             if !paused_peers.is_empty() {
                 tracing::info!("voice media duck: peers={:?}", paused_peers);

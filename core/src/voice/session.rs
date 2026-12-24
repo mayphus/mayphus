@@ -119,10 +119,70 @@ pub(super) async fn build_initial_voice_context(
     String,
     f32,
 ) {
+    let media_peer: Option<String> = {
+        let peers = state.peers.read().await;
+        let mut ids: Vec<&String> = peers
+            .iter()
+            .filter(|(_, meta)| super::duck::is_native_media_peer(meta))
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        ids.into_iter().next().cloned()
+    };
+
+    let sync_fut = async {
+        let futs = state.config.peers.iter().flat_map(|peer_url| {
+            SyncKind::ALL.into_iter().map(move |kind| {
+                let st = state.clone();
+                let url = peer_url.clone();
+                async move {
+                    let _ = crate::mesh::sync_kind_with_peer_timeout(
+                        &st,
+                        &url,
+                        kind,
+                        Duration::from_millis(450),
+                    )
+                    .await;
+                }
+            })
+        });
+        futures_util::future::join_all(futs).await;
+    };
+
+    let media_status_fut = async {
+        let peer_id = media_peer?;
+        let res = crate::mesh::call_peer_tool_with_timeout(
+            state,
+            &peer_id,
+            "media_control",
+            &serde_json::json!({ "action": "status" }),
+            Duration::from_millis(350),
+        )
+        .await;
+        let data = res.get("output").or_else(|| res.get("result")).unwrap_or(&res);
+        if data.get("active").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let title = data
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let state_label = if data.get("playing").and_then(Value::as_bool) == Some(true) {
+            "playing"
+        } else {
+            "paused"
+        };
+        Some((peer_id, state_label, title))
+    };
+
+    let (_, active_media) = tokio::join!(sync_fut, media_status_fut);
+
     let store_mems = state.store.list_active_memories_for_voice(10).unwrap_or_default();
     let recent_msgs = state
         .store
-        .list_recent_context_messages("general", 8, crate::store::CONTEXT_WINDOW_MS)
+        .list_recent_context_messages("general", 12, crate::store::CONTEXT_WINDOW_MS)
         .unwrap_or_default();
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -136,6 +196,11 @@ pub(super) async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
+    if let Some((peer_id, state_label, title)) = active_media {
+        instructions.push_str(&format!(
+            "\n- Active TV media on {peer_id}: {state_label} \"{title}\"\n"
+        ));
+    }
     let active_mode = state
         .store
         .kv_get("voice:mode")

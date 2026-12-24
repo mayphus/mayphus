@@ -63,6 +63,15 @@ pub async fn sync_kind_with_peer(
     peer_url: &str,
     kind: SyncKind,
 ) -> Result<usize, String> {
+    sync_kind_with_peer_timeout(state, peer_url, kind, Duration::from_secs(3)).await
+}
+
+pub async fn sync_kind_with_peer_timeout(
+    state: &AppState,
+    peer_url: &str,
+    kind: SyncKind,
+    timeout: Duration,
+) -> Result<usize, String> {
     let base = peer_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Ok(0);
@@ -102,7 +111,7 @@ pub async fn sync_kind_with_peer(
     let mut req = state
         .http
         .post(&url)
-        .timeout(Duration::from_secs(3))
+        .timeout(timeout)
         .json(&payload);
     let tok = state.config.admin_token.trim();
     if !tok.is_empty() {

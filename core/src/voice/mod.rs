@@ -121,6 +121,7 @@ enum ClientInput {
 
 struct TurnState {
     tts_started: bool,
+    has_activity: bool,
     tools: Vec<Value>,
     emitted_card: bool,
     early_director_fired: bool,
@@ -134,6 +135,7 @@ impl TurnState {
     fn new() -> Self {
         Self {
             tts_started: false,
+            has_activity: false,
             tools: Vec::new(),
             emitted_card: false,
             early_director_fired: false,
@@ -145,6 +147,7 @@ impl TurnState {
     }
 
     fn reset_turn(&mut self) {
+        self.has_activity = false;
         self.tools.clear();
         self.emitted_card = false;
         self.early_director_fired = false;
@@ -429,6 +432,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         });
 
         let mut turn = TurnState::new();
+        let mut session_had_completed_turn = false;
         let mut pending_go_away_resume = false;
         let mut c_in_closed = false;
         let mut quiet_finish = false;
@@ -450,6 +454,27 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         "voice session quiet finish deadline reached (in_flight_tools={})",
                         in_flight_tools.len()
                     );
+                    let u = turn.user_buf.trim().to_string();
+                    let a = turn.assistant_buf.trim().to_string();
+                    let has_tools = !turn.tools.is_empty();
+                    if (!u.is_empty() || !a.is_empty() || has_tools) && !is_noise_turn(&u, &a, has_tools) {
+                        if !u.is_empty() {
+                            let _ = state.store.append_message("general", "user", &u);
+                        }
+                        if !a.is_empty() {
+                            let _ = state.store.append_message("general", "assistant", &a);
+                        }
+                        let st_sync = state.clone();
+                        tokio::spawn(async move {
+                            broadcast_and_sync(st_sync, SyncKind::Messages).await;
+                        });
+                        let control_only = is_control_only_turn(&turn.tools);
+                        session_turns.write().await.push(SessionTurn {
+                            user: u,
+                            assistant: a,
+                            control_only,
+                        });
+                    }
                     break SessionLoopExit::CleanClose;
                 }
                 cin = c_in_rx.recv(), if !c_in_closed => {
@@ -518,6 +543,16 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             });
                         }
                         Some(ClientInput::FinishQuietly) => {
+                            if session_had_completed_turn
+                                && !turn.has_activity
+                                && in_flight_tools.is_empty()
+                                && turn.pending_user_turn.is_none()
+                            {
+                                tracing::info!(
+                                    "voice session quiet finish: previous turn already complete; closing immediately"
+                                );
+                                break SessionLoopExit::CleanClose;
+                            }
                             if !quiet_finish {
                                 quiet_finish = true;
                                 let wait_secs = if in_flight_tools.is_empty() { 6 } else { 15 };
@@ -748,6 +783,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         .pointer("/toolCall/functionCalls")
                         .and_then(|v| v.as_array())
                     {
+                        if !calls.is_empty() {
+                            turn.has_activity = true;
+                        }
                         if quiet_finish {
                             quiet_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_secs(15));
@@ -846,6 +884,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         state.display.bump_generation();
                         turn.on_interrupted();
+                        turn.has_activity = true;
                         let _ = c_tx
                             .send(Message::Text(
                                 json!({ "type": "tts_end", "interrupted": true })
@@ -862,6 +901,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
                         turn.user_buf.push_str(txt);
                         if !txt.trim().is_empty() {
+                            turn.has_activity = true;
                             let _ = c_tx
                                 .send(Message::Text(
                                     json!({ "type": "transcript_interim", "text": txt })
@@ -956,6 +996,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             turn.pending_user_turn = None;
                         }
 
+                        if !defer_record {
+                            session_had_completed_turn = true;
+                        }
                         if !defer_record && !is_noise_turn(&u, &a, has_tools) {
                             if !u.is_empty() {
                                 let _ = state.store.append_message("general", "user", &u);

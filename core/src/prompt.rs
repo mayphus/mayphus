@@ -116,7 +116,7 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
             media_bits.push("`media_control` (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for playback, volume, HDMI CEC display power, and library browsing");
         }
         parts.push(format!(
-            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked to play something, pick a local item or pleasant video/music and call media_play directly.",
+            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked what cartoons/shows/videos are in the local library, call `media_control(action=\"library\")` immediately instead of asking back. When TV media is active and the user asks for the next episode (e.g. 'next', '下一集', or close speech homophones like '下一级'), call `media_control(action=\"next\")` directly. When asked to play something, pick a local item or pleasant video/music and call media_play directly.",
             media_bits.join(" and ")
         ));
     }
@@ -166,10 +166,12 @@ pub fn build_voice_instructions_with_context(
         let now_ms = crate::types::now_unix_ms();
         let mut lines = Vec::new();
         let mut total_chars = 0usize;
-        for msg in recent_messages.iter().rev().take(4).rev() {
-            if msg.text.trim().chars().count() < 2 {
-                continue;
-            }
+        let filtered: Vec<&crate::types::ThreadMessage> = recent_messages
+            .iter()
+            .filter(|m| m.text.trim().chars().count() >= 2)
+            .collect();
+        let start = filtered.len().saturating_sub(10);
+        for msg in &filtered[start..] {
             let age_mins = ((now_ms - msg.created_at_ms).max(0)) / 60_000;
             let age_label = if age_mins < 1 {
                 "just now".to_string()
@@ -181,7 +183,7 @@ pub fn build_voice_instructions_with_context(
             let speaker = if msg.role == "user" { "User" } else { "Assistant" };
             let snippet: String = msg.text.trim().chars().take(220).collect();
             let line = format!("- [{age_label}] {speaker}: {snippet}\n");
-            if total_chars + line.len() > 700 && !lines.is_empty() {
+            if total_chars + line.len() > 1600 && !lines.is_empty() {
                 break;
             }
             total_chars += line.len();

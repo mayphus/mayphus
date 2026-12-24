@@ -109,12 +109,60 @@ pub async fn hdmi_cec_power(on: bool) -> Result<Value, String> {
     Err("CEC device /dev/cec0 not available".into())
 }
 
+async fn try_switch_running_mpv(
+    url: &str,
+    title: Option<&str>,
+    collection_key: Option<String>,
+    start_sec: f64,
+) -> bool {
+    if ACTIVE_MEDIA_PID.lock().await.is_none() {
+        return false;
+    }
+    if mpv_ipc(json!(["loadfile", url, "replace"])).await.is_err() {
+        return false;
+    }
+    let _ = mpv_ipc(json!(["set_property", "pause", false])).await;
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = mpv_ipc(json!(["set_property", "force-media-title", t])).await;
+    }
+    let eff_start = if start_sec.is_finite() && start_sec >= 2.0 {
+        let _ = mpv_ipc(json!(["seek", start_sec, "absolute"])).await;
+        start_sec
+    } else {
+        0.0
+    };
+    let media_kind: &'static str = if is_audio_file(url) { "audio" } else { "video" };
+    let display_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(url)
+        .to_string();
+    *ACTIVE_MEDIA_TITLE.lock().await = Some(display_title.clone());
+    *ACTIVE_MEDIA_KIND.lock().await = Some(media_kind);
+    *ACTIVE_MEDIA_PATH.lock().await = Some(url.to_string());
+    *ACTIVE_MEDIA_COLLECTION.lock().await = collection_key.clone();
+    *ACTIVE_MEDIA_POS.lock().await = (eff_start, 0.0);
+    record_media_progress(
+        url,
+        &display_title,
+        collection_key.as_deref(),
+        media_kind,
+        eff_start,
+        0.0,
+        false,
+    );
+    true
+}
+
 pub async fn play_media_url_full(
     url: &str,
     title: Option<&str>,
     collection_key: Option<String>,
     start_sec: f64,
 ) -> Result<(), String> {
+    if try_switch_running_mpv(url, title, collection_key.clone(), start_sec).await {
+        return Ok(());
+    }
     stop_local_media().await;
 
     #[cfg(target_os = "linux")]
@@ -193,7 +241,7 @@ pub async fn play_media_url_full(
     *ACTIVE_MEDIA_COLLECTION.lock().await = collection_key.clone();
     *ACTIVE_MEDIA_POS.lock().await = (eff_start, 0.0);
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     if let Ok(Some(status)) = child.try_wait() {
         let mut guard = ACTIVE_MEDIA_PID.lock().await;
         if *guard == pid {
@@ -250,15 +298,22 @@ pub async fn play_media_url_full(
                             let prev_dur = ACTIVE_MEDIA_POS.lock().await.1;
                             let eff_dur = if dur > 0.0 { dur } else { prev_dur };
                             *ACTIVE_MEDIA_POS.lock().await = (pos, eff_dur);
-                            record_media_progress(
-                                &bg_path,
-                                &bg_title,
-                                bg_col.as_deref(),
-                                media_kind,
-                                pos,
-                                eff_dur,
-                                false,
-                            );
+                            let cur_path = ACTIVE_MEDIA_PATH.lock().await.clone();
+                            let cur_title = ACTIVE_MEDIA_TITLE.lock().await.clone();
+                            let cur_col = ACTIVE_MEDIA_COLLECTION.lock().await.clone();
+                            let cur_kind = ACTIVE_MEDIA_KIND.lock().await.unwrap_or("video");
+                            if let Some(p) = cur_path {
+                                let t = cur_title.unwrap_or_else(|| p.clone());
+                                record_media_progress(
+                                    &p,
+                                    &t,
+                                    cur_col.as_deref(),
+                                    cur_kind,
+                                    pos,
+                                    eff_dur,
+                                    false,
+                                );
+                            }
                         }
                     }
                 }
@@ -269,17 +324,17 @@ pub async fn play_media_url_full(
             *guard = None;
             drop(guard);
             let (last_pos, last_dur) = *ACTIVE_MEDIA_POS.lock().await;
-            *ACTIVE_MEDIA_TITLE.lock().await = None;
-            *ACTIVE_MEDIA_KIND.lock().await = None;
-            *ACTIVE_MEDIA_PATH.lock().await = None;
-            *ACTIVE_MEDIA_COLLECTION.lock().await = None;
+            let last_path = ACTIVE_MEDIA_PATH.lock().await.take().unwrap_or_else(|| bg_path.clone());
+            let last_title = ACTIVE_MEDIA_TITLE.lock().await.take().unwrap_or_else(|| bg_title.clone());
+            let last_col = ACTIVE_MEDIA_COLLECTION.lock().await.take().or_else(|| bg_col.clone());
+            let last_kind = ACTIVE_MEDIA_KIND.lock().await.take().unwrap_or(media_kind);
             *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
             if matches!(exit_status, Ok(s) if s.success()) && (last_dur > 0.0 || last_pos > 0.0) {
                 record_media_progress(
-                    &bg_path,
-                    &bg_title,
-                    bg_col.as_deref(),
-                    media_kind,
+                    &last_path,
+                    &last_title,
+                    last_col.as_deref(),
+                    last_kind,
                     if last_dur > 0.0 { last_dur } else { last_pos },
                     last_dur,
                     true,

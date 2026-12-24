@@ -275,3 +275,25 @@ fn voice_helpers_filter_noise_and_gate_synthesis() {
     let end_frame: Value = serde_json::from_str(&encode_realtime_audio_end_frame()).unwrap();
     assert_eq!(end_frame.pointer("/realtimeInput/audioStreamEnd"), Some(&json!(true)));
 }
+
+#[test]
+fn native_media_peer_filters_out_relayed_and_non_media_nodes() {
+    let pi4 = json!({
+        "nodeId": "pi4",
+        "features": ["display", "media", "speaker"],
+        "tools": [{ "name": "media_control" }, { "name": "media_play" }]
+    });
+    let echo_leaked = json!({
+        "nodeId": "echo-dot",
+        "features": ["voice", "mic", "speaker", "led"],
+        "tools": [{ "name": "media_control" }]
+    });
+    let echo_relayed = json!({
+        "nodeId": "echo-dot",
+        "features": ["voice", "media"],
+        "tools": [{ "name": "media_control", "relayed": true }]
+    });
+    assert!(duck::is_native_media_peer(&pi4));
+    assert!(!duck::is_native_media_peer(&echo_leaked));
+    assert!(!duck::is_native_media_peer(&echo_relayed));
+}

@@ -61,7 +61,7 @@ pub(crate) fn find_tool_owner_in_map(
                     .unwrap_or(false),
                 _ => false,
             };
-            let is_direct = meta.get("via").is_none();
+            let is_direct = meta.get("via").is_none() || meta.get("hubFor").is_some();
             Some((id.as_str(), is_relayed, lacks_feature, is_direct))
         })
         .collect();

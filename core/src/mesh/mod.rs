@@ -323,6 +323,46 @@ async fn exec_local_tool(st: &AppState, call_id: &str, tool: String, args: Value
     }
 }
 
+fn sanitize_registered_peer_tools(local_tools: &[Value], peer_meta: &mut Value) {
+    let local_mcp: HashSet<&str> = local_tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .filter(|n| n.starts_with("mcp_"))
+        .collect();
+    let features: HashSet<String> = peer_meta
+        .get("features")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(tools) = peer_meta.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    tools.retain(|t| {
+        if t.get("relayed").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let Some(name) = t.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        if name.starts_with("mcp_") && local_mcp.contains(name) {
+            return false;
+        }
+        if !features.is_empty() {
+            if let Some(cap) = tool_capability(name) {
+                if cap != "mcp" && !features.contains(cap) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+}
+
 async fn refresh_peer_seen(state: &AppState, peer_id: Option<&str>) {
     let Some(id) = peer_id else { return };
     let mut peers = state.peers.write().await;
@@ -374,6 +414,10 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
                                         obj.insert("lastSeenMs".into(), json!(now_unix_ms()));
                                         obj.remove("via");
                                     }
+                                    sanitize_registered_peer_tools(
+                                        &state.local_tools_snapshot(),
+                                        &mut meta,
+                                    );
                                     state.peers.write().await.insert(id.to_string(), meta);
                                     state.peer_senders.write().await.insert(id.to_string(), tx.clone());
                                     let _ = tx.send(
@@ -826,5 +870,30 @@ mod tests {
                 .as_deref(),
             Some("pb62")
         );
+    }
+
+    #[test]
+    fn sanitizes_relayed_and_mismatched_peer_tools_on_register() {
+        let local_tools = vec![json!({ "name": "mcp_homeassistant_intent__hassturnon" })];
+        let mut meta = json!({
+            "nodeId": "echo-dot",
+            "features": ["voice", "mic", "speaker", "led"],
+            "tools": [
+                { "name": "speaker_speak" },
+                { "name": "led_set" },
+                { "name": "media_control" },
+                { "name": "display_show_card", "relayed": true },
+                { "name": "mcp_homeassistant_intent__hassturnon" },
+                { "name": "mcp_other_server__ping" }
+            ]
+        });
+        sanitize_registered_peer_tools(&local_tools, &mut meta);
+        let kept: Vec<&str> = meta["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(kept, vec!["speaker_speak", "led_set", "mcp_other_server__ping"]);
     }
 }
