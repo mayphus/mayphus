@@ -166,18 +166,12 @@ async fn main() {
     let display = DisplayHandle::new();
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
-    #[cfg(feature = "media")]
-    let extra_routes = if config.features.iter().any(|f| f == "media") {
-        Some(media::media_routes())
-    } else {
-        None
-    };
-    #[cfg(not(feature = "media"))]
-    let extra_routes = None;
 
-    if let Err(err) = run_node_with_display(config, tools, exec, extra_routes, Some(display)).await {
+    if let Err(err) = run_node_with_display(config, tools, exec, Some(display)).await {
         eprintln!("mayphus fatal error: {err}");
         std::process::exit(1);
     }
+    // Exit immediately after graceful WAL checkpoint so blocking evdev threads cannot hang shutdown.
+    std::process::exit(0);
 }
 

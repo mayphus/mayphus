@@ -248,7 +248,7 @@ if [ -d "$LED_DIR" ]; then
   printf '%s' "000000000000000000000000000000000000000000000000000000000000000000000000" > "$LED_DIR/frame" 2>/dev/null || true
 fi
 
-# Stop any prior supervisor, mayphus-node, and audio helper instances cleanly.
+# Stop any prior supervisor, mayphus-node, and audio helper instances cleanly (force-kill survivors).
 if [ -f "$SUPERVISOR_PID_FILE" ]; then
   old_sup=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)
   if [ -n "$old_sup" ]; then
@@ -264,7 +264,20 @@ if [ -f "$PID_FILE" ]; then
 fi
 killall mayphus-node >/dev/null 2>&1 || true
 killall mayphus-echo-audio >/dev/null 2>&1 || true
-sleep 0.4
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if ! pidof mayphus-node >/dev/null 2>&1 && ! pidof mayphus-echo-audio >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+if pidof mayphus-node >/dev/null 2>&1; then
+  echo "[mayphus] force-killing lingering mayphus-node: $(pidof mayphus-node)"
+  killall -9 mayphus-node >/dev/null 2>&1 || true
+fi
+if pidof mayphus-echo-audio >/dev/null 2>&1; then
+  killall -9 mayphus-echo-audio >/dev/null 2>&1 || true
+fi
+sleep 0.2
 
 # Cap log size on startup (keep last 500 lines if > 512 KB).
 if [ -f "$LOG_FILE" ]; then

@@ -533,7 +533,17 @@ pub fn select_local_media_in(
     }
     files.sort_by(|a, b| natural_cmp(&a.1, &b.1));
 
-    let norm = query.trim().to_lowercase();
+    let mut norm = query.trim().to_lowercase();
+    for suffix in [" on the television", " on television", " on the tv", " on tv", " on screen"] {
+        if let Some(stripped) = norm.strip_suffix(suffix) {
+            norm = stripped.trim().to_string();
+        }
+    }
+    for prefix in ["play ", "watch ", "put on "] {
+        if let Some(stripped) = norm.strip_prefix(prefix) {
+            norm = stripped.trim().to_string();
+        }
+    }
 
     if matches!(
         norm.as_str(),
@@ -574,7 +584,26 @@ pub fn select_local_media_in(
 
     let is_generic = matches!(
         norm.as_str(),
-        "" | "something" | "anything" | "video" | "show" | "tv" | "cartoon"
+        ""
+            | "something"
+            | "anything"
+            | "video"
+            | "videos"
+            | "show"
+            | "shows"
+            | "tv"
+            | "tv show"
+            | "tv shows"
+            | "television"
+            | "media"
+            | "movie"
+            | "movies"
+            | "cartoon"
+            | "电视"
+            | "视频"
+            | "动画"
+            | "动画片"
+            | "看电视"
     );
     if is_generic {
         if let Some(ref last) = progress.last_played {

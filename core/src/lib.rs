@@ -53,23 +53,13 @@ pub async fn run_node_with_tools(
     local_tools: Vec<Value>,
     tool_executor: Option<ToolExecutor>,
 ) -> Result<(), String> {
-    run_node_with_routes(config, local_tools, tool_executor, None).await
-}
-
-pub async fn run_node_with_routes(
-    config: NodeConfig,
-    local_tools: Vec<Value>,
-    tool_executor: Option<ToolExecutor>,
-    extra_routes: Option<axum::Router<AppState>>,
-) -> Result<(), String> {
-    run_node_with_display(config, local_tools, tool_executor, extra_routes, None).await
+    run_node_with_display(config, local_tools, tool_executor, None).await
 }
 
 pub async fn run_node_with_display(
     config: NodeConfig,
     mut local_tools: Vec<Value>,
     tool_executor: Option<ToolExecutor>,
-    extra_routes: Option<axum::Router<AppState>>,
     display: Option<crate::node::DisplayHandle>,
 ) -> Result<(), String> {
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
@@ -184,11 +174,7 @@ pub async fn run_node_with_display(
     timers::spawn_timer_scheduler(state.clone());
     agent::spawn_memory_maintenance_loop(state.clone());
 
-    let app = if let Some(extra) = extra_routes {
-        build_router(state.clone()).merge(extra.with_state(state))
-    } else {
-        build_router(state)
-    };
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&config.listen_addr)
         .await
         .map_err(|e| format!("bind {}: {e}", config.listen_addr))?;

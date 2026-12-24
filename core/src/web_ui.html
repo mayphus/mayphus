@@ -212,7 +212,7 @@
     var frame = document.createElement('iframe');
     frame.id = 'live-display-frame';
     frame.title = 'Mayphus Live Display';
-    frame.src = displayUrl('web');
+    frame.src = displayUrl('web') + '&embed=1';
     stage.appendChild(frame);
 
     async function doAsk() {

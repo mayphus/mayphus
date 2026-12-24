@@ -2,8 +2,8 @@ use crate::audio::cached_tts_wav;
 use crate::config::tz_offset_secs;
 use crate::mesh::{broadcast_and_sync, broadcast_state_updated, handle_mesh_ws, SyncKind};
 use crate::node::{
-    check_node_gate, constant_time_eq, extract_bearer, is_authorized, now_unix_ms,
-    spawn_display_forward, unauthorized_response, AppState,
+    constant_time_eq, extract_bearer, is_authorized, now_unix_ms, spawn_display_forward,
+    unauthorized_response, AppState,
 };
 use crate::store::{MemoryRecord, MessageSyncRecord};
 use crate::voice::handle_voice_ws;
@@ -136,14 +136,6 @@ pub struct EnrollRequest {
 }
 
 #[derive(Deserialize)]
-pub struct SpeakRequest {
-    pub text: String,
-    pub voice: Option<String>,
-    #[serde(default)]
-    pub urgency: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRequest {
     pub tool: String,
@@ -201,8 +193,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/timers/snooze", post(handle_timers_snooze))
         .route("/api/sync/{kind}", post(handle_sync))
         .route("/api/voice/tts", post(handle_tts))
-        .route("/speak", post(handle_local_speak))
-        .route("/audio/stop", post(handle_audio_stop))
         .route("/api/a2ui/action", post(handle_a2ui_action))
         .route("/api/tools/call", post(handle_tool_call))
         .route("/mesh/ws", get(handle_mesh_ws))
@@ -722,55 +712,6 @@ async fn handle_a2ui_action(
         StatusCode::BAD_REQUEST
     };
     (status, Json(res)).into_response()
-}
-
-async fn handle_local_speak(
-    State(state): State<AppState>,
-    Json(req): Json<SpeakRequest>,
-) -> impl IntoResponse {
-    let urgency = req.urgency.as_deref().unwrap_or("normal");
-    let gate = check_node_gate(&state, "speaker", urgency).await;
-    if !gate.allowed {
-        if gate.redirect.as_deref() == Some("ui_mosaic") {
-            spawn_display_forward(
-                &state,
-                "display_show_card",
-                crate::a2ui::build_notice_surface("notice", "", &req.text, "", "#4E8FD9", 15),
-            );
-        }
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "gated": true,
-                "reason": gate.reason,
-                "redirect": gate.redirect,
-            })),
-        )
-            .into_response();
-    }
-    let res = state
-        .invoke_tool(
-            Some(&state.config.node_id),
-            "speaker_speak",
-            &json!({ "text": req.text, "voice": req.voice }),
-            None,
-        )
-        .await;
-    if res.get("ok").and_then(Value::as_bool) == Some(true) {
-        (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-    } else {
-        (StatusCode::BAD_GATEWAY, Json(res)).into_response()
-    }
-}
-
-async fn handle_audio_stop(State(state): State<AppState>) -> impl IntoResponse {
-    if state.has_local_tool("speaker_calm") {
-        let _ = state
-            .invoke_tool(Some(&state.config.node_id), "speaker_calm", &json!({}), None)
-            .await;
-    }
-    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
 async fn handle_tool_call(

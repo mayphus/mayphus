@@ -159,7 +159,7 @@ function createFakeDom(initialIds = []) {
   const iframe = registry.get('live-display-frame');
   assert.ok(iframe, 'expected #live-display-frame iframe in web_ui.html Live tab');
   assert.equal(iframe.tagName, 'IFRAME');
-  assert.equal(iframe.src, '/display?mode=web');
+  assert.equal(iframe.src, '/display?mode=web&embed=1');
 }
 
 // --- Part 2: Verify canonical display_ui.html renderer ---

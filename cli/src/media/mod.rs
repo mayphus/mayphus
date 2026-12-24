@@ -3,7 +3,6 @@ mod library;
 pub use library::*;
 
 use mayphus_core::node::now_unix_ms;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -26,122 +25,6 @@ pub fn mpv_socket_path() -> PathBuf {
         }
     }
     PathBuf::from("/tmp/mayphus-mpv.sock")
-}
-
-
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-};
-use mayphus_core::node::{is_authorized, unauthorized_response, AppState};
-
-#[derive(Deserialize)]
-pub struct MediaPlayRequest {
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub query: String,
-}
-
-#[derive(Deserialize)]
-pub struct MediaControlRequest {
-    pub action: String,
-}
-
-pub fn media_routes() -> Router<AppState> {
-    Router::new()
-        .route("/media/play", post(handle_media_play))
-        .route("/media/stop", post(handle_media_stop))
-        .route("/media/control", post(handle_media_control))
-        .route("/media/status", get(handle_media_status))
-        .route("/media/library", get(handle_media_library))
-        .route("/media/next", post(handle_media_next))
-        .route("/media/progress", get(handle_media_progress))
-}
-
-async fn handle_media_play(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<MediaPlayRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match play_media_target(&req.url, &req.query).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_media_library(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    (StatusCode::OK, Json(list_media_library())).into_response()
-}
-
-async fn handle_media_next(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match play_next_media().await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_media_progress(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    (StatusCode::OK, Json(load_media_progress())).into_response()
-}
-
-async fn handle_media_stop(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    stop_local_media().await;
-    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-}
-
-async fn handle_media_control(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<MediaControlRequest>,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    match mpv_control(&req.action).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-async fn handle_media_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
-    (StatusCode::OK, Json(mpv_status().await)).into_response()
 }
 
 
@@ -869,6 +752,12 @@ mod tests {
 
         let (_, _, any_kind) = search_local_media_in(&dirs, "something").expect("something");
         assert_eq!(any_kind, "video");
+        for q in ["media", "television", "media on television", "play media on tv"] {
+            let (_, _, k) = search_local_media_in(&dirs, q).expect(q);
+            assert_eq!(k, "video", "query={q}");
+        }
+        let (bluey_tv_path, _, _) = search_local_media_in(&dirs, "Bluey on television").expect("Bluey on television");
+        assert!(bluey_tv_path.contains("Bluey"));
 
         assert!(search_local_media_in(&dirs, "nonexistent show xyz").is_none());
 

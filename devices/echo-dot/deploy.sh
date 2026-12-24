@@ -114,4 +114,9 @@ dot_adb shell '
 '
 
 bash "$ROOT_DIR/scripts/status.sh"
+NODE_COUNT="$(dot_adb shell 'pidof mayphus-node' 2>/dev/null | tr -d '\r' | wc -w | tr -d ' ')"
+if [ "${NODE_COUNT:-0}" != "1" ]; then
+  echo "[echo-dot] ERROR: expected exactly 1 mayphus-node process, found '${NODE_COUNT}'" >&2
+  exit 1
+fi
 echo "[echo-dot] deploy complete."

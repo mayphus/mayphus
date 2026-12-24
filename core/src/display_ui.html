@@ -178,6 +178,7 @@
   var params = new URLSearchParams(window.location.search || '');
   var mode = (params.get('mode') || 'web').toLowerCase();
   if (mode !== 'tv' && mode !== 'touch') mode = 'web';
+  var isEmbed = params.get('embed') === '1';
   document.body.classList.add('mode-' + mode);
 
   var stage = document.getElementById('stage');
@@ -233,12 +234,21 @@
     shiftTimer = setInterval(apply, 15000);
   }
 
+  function showIdle() {
+    stage.textContent = '';
+    if (isEmbed) {
+      var idle = el('div', 'caption', 'Quiet — waiting for live cards');
+      idle.style.textAlign = 'center';
+      stage.appendChild(idle);
+    }
+  }
+
   function clearCard(notifyHost) {
     stopTimers();
     var wasVisible = hadCard || stage.childNodes.length > 0;
     hadCard = false;
     activeCardId = null;
-    stage.textContent = '';
+    showIdle();
     if (notifyHost !== false && wasVisible) {
       try {
         if (window.MayphusDisplay && window.MayphusDisplay.onStageEmpty) {
@@ -621,7 +631,8 @@
     if (reconnectTimer) return;
     reconnectTimer = setTimeout(function () {
       reconnectTimer = null;
-      connectDisplayStream();
+      showIdle();
+  connectDisplayStream();
     }, 1500);
   }
 
@@ -643,6 +654,7 @@
     };
   }
 
+  showIdle();
   connectDisplayStream();
 })();
 </script>

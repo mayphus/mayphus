@@ -137,7 +137,7 @@ pub fn media_tool_decls() -> Vec<Value> {
             "description": "Play video, shows, or music fullscreen on this HDMI/media node via mpv. Automatically remembers playback progress and resumes where you left off (or advances to the next episode if finished). Pass either a direct media url OR a search query (searches local media library first, then YouTube).",
             "parameters": {
                 "url": { "type": "string", "description": "Optional direct media URL (http/https/file)" },
-                "query": { "type": "string", "description": "Show, video, or music search query (searches local library first, then YouTube)" }
+                "query": { "type": "string", "description": "Show, video, or music search query, or 'tv'/'media'/'music' to play/resume from the local library on the TV" }
             }
         }),
         json!({
