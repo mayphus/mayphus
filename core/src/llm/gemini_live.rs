@@ -81,7 +81,7 @@ pub fn build_gemini_live_setup(
     json!({ "setup": setup })
 }
 
-pub use crate::pipeline::encode_pcm16_wav;
+pub use crate::audio::encode_pcm16_wav;
 
 pub async fn synthesize_gemini_tts_wav(
     client: &reqwest::Client,

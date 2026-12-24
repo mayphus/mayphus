@@ -7,16 +7,6 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
-import android.media.AudioAttributes;
-import android.media.AudioDeviceInfo;
-import android.media.AudioFormat;
-import android.media.AudioManager;
-import android.media.AudioRecord;
-import android.media.AudioTrack;
-import android.media.MediaRecorder;
-import android.media.PlaybackParams;
-import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.NoiseSuppressor;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.IBinder;
@@ -58,11 +48,8 @@ public final class MayphusVoiceService extends Service {
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
-    private final Object micPrebufLock = new Object();
-    private final java.util.ArrayDeque<byte[]> micPrebuf = new java.util.ArrayDeque<>();
-    private int micPrebufBytes = 0;
-    private static final int MIC_PREBUF_MAX_BYTES = 80_000;
     private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
+    private AudioEngine audio;
 
     private volatile boolean running = false;
     private volatile boolean localCoreStarted = false;
@@ -72,8 +59,6 @@ public final class MayphusVoiceService extends Service {
     private volatile String geminiApiKey = "";
     private volatile String amapKey = "";
     private volatile String currentLedState = "idle";
-    private volatile int targetVolumePct = 70;
-    private volatile float playbackSpeed = DEFAULT_PLAYBACK_SPEED;
 
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock screenWakeLock;
@@ -83,15 +68,9 @@ public final class MayphusVoiceService extends Service {
     private volatile long meshBackoffMs = 3_000L;
 
     private volatile SimpleWebSocket voiceWs;
-    private volatile boolean voiceReady = false;
     private volatile boolean voiceSpeaking = false;
     private volatile boolean voiceEndSessionPending = false;
     private volatile long voiceLastActivityMs = 0L;
-    private volatile AudioRecord audioRecord;
-    private volatile AudioTrack audioTrack;
-    private volatile int ttsSampleRate = 24000;
-    private AcousticEchoCanceler aec;
-    private NoiseSuppressor ns;
 
     private final android.content.BroadcastReceiver stageEmptyReceiver =
             new android.content.BroadcastReceiver() {
@@ -143,8 +122,9 @@ public final class MayphusVoiceService extends Service {
                 cue -> executor.execute(() -> speakTts(cue)),
                 () -> localCoreStarted);
         locationHelper.start();
+        audio = new AudioEngine(this, executor, 70, DEFAULT_PLAYBACK_SPEED);
         registerStageEmptyReceiver();
-        applySpeakerVolume(targetVolumePct, true);
+        audio.applySpeakerVolume(audio.getTargetVolumePct(), true);
         connectMesh();
         sendLed("idle");
         Log.i(TAG, "Headless service started (nodeId=" + nodeId + " baseUrl=" + baseUrl + ")");
@@ -562,15 +542,15 @@ public final class MayphusVoiceService extends Service {
                     st.put("batteryPct", level);
                     st.put("voiceActive", voiceWs != null);
                     st.put("ledState", currentLedState);
-                    st.put("volumePct", getSpeakerVolumePct());
+                    st.put("volumePct", audio.getSpeakerVolumePct());
                     st.put("wakeWord", false);
                     output = st.toString();
                 } else if ("speaker_volume".equals(toolName)) {
-                    int pct = args.optInt("percent", targetVolumePct);
+                    int pct = args.optInt("percent", audio.getTargetVolumePct());
                     if (pct < 0) pct = 0;
                     if (pct > 100) pct = 100;
-                    targetVolumePct = pct;
-                    int appliedPct = applySpeakerVolume(pct, true);
+                    audio.setTargetVolumePct(pct);
+                    int appliedPct = audio.applySpeakerVolume(pct, true);
                     output = "Speaker volume set to " + appliedPct + "%";
                 } else if ("display_show_card".equals(toolName)) {
                     dispatchShowCard(args, !localCoreStarted);
@@ -632,121 +612,13 @@ public final class MayphusVoiceService extends Service {
                     int n;
                     while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
                 }
-                playWavBytes(bos.toByteArray());
+                audio.playWavBytes(bos.toByteArray());
             }
         } catch (Throwable err) {
             Log.w(TAG, "speakTts failed: " + err.getMessage());
         } finally {
             if (voiceWs == null) sendLed("idle");
         }
-    }
-
-    private void playWavBytes(byte[] wav) {
-        if (wav.length <= 44) return;
-        int sampleRate = 24000;
-        if (wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F') {
-            sampleRate = (wav[24] & 0xFF)
-                    | ((wav[25] & 0xFF) << 8)
-                    | ((wav[26] & 0xFF) << 16)
-                    | ((wav[27] & 0xFF) << 24);
-            if (sampleRate < 8000 || sampleRate > 48000) sampleRate = 24000;
-        }
-        ensureSpeakerVolume();
-        int minBuf = AudioTrack.getMinBufferSize(
-                sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        AudioTrack track = new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build())
-                .setAudioFormat(new AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .build())
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(Math.max(minBuf, 8192))
-                .build();
-        preferBuiltInSpeaker(track);
-        applyPlaybackSpeed(track);
-        try {
-            track.play();
-            track.write(wav, 44, wav.length - 44);
-            long baseDurationMs = ((long) (wav.length - 44) * 1000L) / (sampleRate * 2L);
-            long scaledDurationMs = Math.round(baseDurationMs / Math.max(0.5f, playbackSpeed));
-            Thread.sleep(Math.max(150L, scaledDurationMs + 150L));
-        } catch (Throwable ignored) {
-        } finally {
-            try {
-                track.stop();
-                track.release();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private void applyPlaybackSpeed(AudioTrack track) {
-        try {
-            float speed = Math.max(0.5f, Math.min(2.0f, playbackSpeed));
-            track.setPlaybackParams(new PlaybackParams()
-                    .setSpeed(speed)
-                    .setPitch(1.0f));
-        } catch (Throwable err) {
-            Log.w(TAG, "setPlaybackParams failed: " + err.getMessage());
-        }
-    }
-
-    private void preferBuiltInSpeaker(AudioTrack track) {
-        try {
-            AudioManager am = getSystemService(AudioManager.class);
-            if (am != null) {
-                for (AudioDeviceInfo dev : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-                    if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                        track.setPreferredDevice(dev);
-                        break;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private int getSpeakerVolumePct() {
-        try {
-            AudioManager am = getSystemService(AudioManager.class);
-            if (am != null) {
-                int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                if (max > 0) return Math.round((cur * 100.0f) / max);
-            }
-        } catch (Throwable ignored) {
-        }
-        return targetVolumePct;
-    }
-
-    private int applySpeakerVolume(int pct, boolean force) {
-        try {
-            AudioManager am = getSystemService(AudioManager.class);
-            if (am != null) {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
-                int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                if (max > 0) {
-                    int desired = Math.max(0, Math.min(max, Math.round((max * pct) / 100.0f)));
-                    if (force || cur < desired) {
-                        am.setStreamVolume(AudioManager.STREAM_MUSIC, desired, 0);
-                        cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    }
-                    return Math.round((cur * 100.0f) / max);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return pct;
-    }
-
-    private void ensureSpeakerVolume() {
-        applySpeakerVolume(targetVolumePct, false);
     }
 
     private void toggleVoiceSession() {
@@ -763,15 +635,11 @@ public final class MayphusVoiceService extends Service {
     private void startVoiceSession() {
         startAsForeground(true);
         sendLed("connecting");
-        voiceReady = false;
         voiceSpeaking = false;
         voiceEndSessionPending = false;
         voiceLastActivityMs = System.currentTimeMillis();
-        ttsSampleRate = 24000;
-        synchronized (micPrebufLock) {
-            micPrebuf.clear();
-            micPrebufBytes = 0;
-        }
+        audio.setTtsSampleRate(24000);
+        audio.clearPrebufAndNotReady();
         if (locationHelper != null) locationHelper.refreshSingleLocation();
 
         try {
@@ -809,7 +677,7 @@ public final class MayphusVoiceService extends Service {
 
                 @Override
                 public void onBinary(byte[] data) {
-                    writePcmPlayback(data);
+                    audio.writePcmPlayback(data, voiceWs != null);
                 }
 
                 @Override
@@ -827,7 +695,7 @@ public final class MayphusVoiceService extends Service {
             voiceWs = ws;
             ws.connectAsync();
             // Start mic capture immediately so first spoken words are buffered during connect.
-            startMicCapture();
+            audio.startMicCapture(() -> running, () -> voiceWs, this::sendLed, this::stopVoiceSession);
         } catch (Throwable err) {
             Log.w(TAG, "startVoiceSession failed: " + err.getMessage());
             sendLed("error");
@@ -841,49 +709,30 @@ public final class MayphusVoiceService extends Service {
             String type = frame.optString("type", "");
             voiceLastActivityMs = System.currentTimeMillis();
             if ("ready".equals(type)) {
-                double srvSpeed = frame.optDouble("playbackSpeed", playbackSpeed);
-                if (srvSpeed >= 0.5 && srvSpeed <= 2.0) {
-                    playbackSpeed = (float) srvSpeed;
-                }
+                double srvSpeed = frame.optDouble("playbackSpeed", audio.getPlaybackSpeed());
+                audio.setPlaybackSpeed((float) srvSpeed);
                 if (frame.has("volume")) {
-                    int srvVol = Math.max(0, Math.min(100, frame.optInt("volume", targetVolumePct)));
-                    if (srvVol != targetVolumePct) {
-                        targetVolumePct = srvVol;
-                        applySpeakerVolume(targetVolumePct, true);
+                    int srvVol = Math.max(0, Math.min(100, frame.optInt("volume", audio.getTargetVolumePct())));
+                    if (srvVol != audio.getTargetVolumePct()) {
+                        audio.setTargetVolumePct(srvVol);
+                        audio.applySpeakerVolume(srvVol, true);
                     }
                 }
-                synchronized (micPrebufLock) {
-                    voiceReady = true;
-                    SimpleWebSocket cur = voiceWs;
-                    while (!micPrebuf.isEmpty()) {
-                        byte[] chunk = micPrebuf.pollFirst();
-                        if (chunk != null) {
-                            micPrebufBytes = Math.max(0, micPrebufBytes - chunk.length);
-                            if (cur != null && cur.isOpen()) {
-                                cur.sendBinary(chunk, 0, chunk.length);
-                            }
-                        }
-                    }
-                    micPrebufBytes = 0;
-                }
+                audio.markReadyAndFlushPrebuf(voiceWs);
                 sendLed("listening");
             } else if ("speech_started".equals(type) || "transcript_interim".equals(type)) {
                 sendLed("listening");
             } else if ("transcript_final".equals(type)) {
                 if (!voiceSpeaking) sendLed("thinking");
             } else if ("tts_start".equals(type)) {
-                int sr = frame.optInt("sampleRate", 24000);
-                if (sr >= 8000 && sr <= 48000 && sr != ttsSampleRate) {
-                    ttsSampleRate = sr;
-                    resetAudioTrack();
-                }
+                audio.setTtsSampleRate(frame.optInt("sampleRate", 24000));
                 voiceSpeaking = true;
                 sendLed("speaking");
             } else if ("tts_end".equals(type)) {
                 voiceSpeaking = false;
                 if (frame.optBoolean("interrupted", false)) {
                     voiceEndSessionPending = false;
-                    resetAudioTrack();
+                    audio.resetAudioTrack();
                 }
                 if (voiceWs != null) sendLed("listening");
             } else if ("end_session".equals(type)) {
@@ -908,11 +757,9 @@ public final class MayphusVoiceService extends Service {
                 syncLocationModeWithTrip();
             } else if ("voice_config".equals(type)) {
                 if (!frame.isNull("playbackSpeed")) {
-                    double srvSpeed = frame.optDouble("playbackSpeed", playbackSpeed);
-                    if (srvSpeed >= 0.5 && srvSpeed <= 2.0) {
-                        playbackSpeed = (float) srvSpeed;
-                        Log.i(TAG, "Updated playbackSpeed=" + playbackSpeed);
-                    }
+                    double srvSpeed = frame.optDouble("playbackSpeed", audio.getPlaybackSpeed());
+                    audio.setPlaybackSpeed((float) srvSpeed);
+                    Log.i(TAG, "Updated playbackSpeed=" + audio.getPlaybackSpeed());
                 }
             } else if ("capture_image".equals(type)) {
                 final String reqId = frame.optString("id", "");
@@ -1018,141 +865,10 @@ public final class MayphusVoiceService extends Service {
         }
     }
 
-    private void startMicCapture() {
-        executor.execute(() -> {
-            int sampleRate = 16000;
-            int minBuf = AudioRecord.getMinBufferSize(
-                    sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            AudioRecord rec = null;
-            try {
-                rec = new AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        Math.max(minBuf, 6400));
-                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                    rec.release();
-                    rec = new AudioRecord(
-                            MediaRecorder.AudioSource.MIC,
-                            sampleRate,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            Math.max(minBuf, 6400));
-                }
-                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                    Log.e(TAG, "AudioRecord init failed");
-                    sendLed("error");
-                    stopVoiceSession();
-                    return;
-                }
-                int sessionId = rec.getAudioSessionId();
-                if (AcousticEchoCanceler.isAvailable()) {
-                    aec = AcousticEchoCanceler.create(sessionId);
-                    if (aec != null) aec.setEnabled(true);
-                }
-                if (NoiseSuppressor.isAvailable()) {
-                    ns = NoiseSuppressor.create(sessionId);
-                    if (ns != null) ns.setEnabled(true);
-                }
-                audioRecord = rec;
-                rec.startRecording();
-                byte[] buf = new byte[1280]; // 40ms @ 16kHz mono PCM16
-                while (running && voiceWs != null) {
-                    int n = rec.read(buf, 0, buf.length);
-                    if (n > 0) {
-                        synchronized (micPrebufLock) {
-                            if (!voiceReady) {
-                                byte[] copy = new byte[n];
-                                System.arraycopy(buf, 0, copy, 0, n);
-                                while (!micPrebuf.isEmpty() && micPrebufBytes + n > MIC_PREBUF_MAX_BYTES) {
-                                    byte[] dropped = micPrebuf.pollFirst();
-                                    if (dropped != null) {
-                                        micPrebufBytes = Math.max(0, micPrebufBytes - dropped.length);
-                                    }
-                                }
-                                micPrebuf.addLast(copy);
-                                micPrebufBytes += n;
-                            } else {
-                                SimpleWebSocket ws = voiceWs;
-                                if (ws != null && ws.isOpen()) {
-                                    ws.sendBinary(buf, 0, n);
-                                }
-                            }
-                        }
-                    } else if (n < 0) {
-                        break;
-                    }
-                }
-            } catch (Throwable err) {
-                Log.w(TAG, "Mic capture error: " + err.getMessage());
-                sendLed("error");
-            } finally {
-                if (rec != null) {
-                    try {
-                        rec.stop();
-                    } catch (Throwable ignored) {
-                    }
-                    try {
-                        rec.release();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        });
-    }
-
-    private synchronized void writePcmPlayback(byte[] pcm) {
-        if (pcm.length == 0 || voiceWs == null) return;
-        try {
-            if (audioTrack == null) {
-                ensureSpeakerVolume();
-                int minBuf = AudioTrack.getMinBufferSize(
-                        ttsSampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                audioTrack = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build())
-                        .setAudioFormat(new AudioFormat.Builder()
-                                .setSampleRate(ttsSampleRate)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .build())
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setBufferSizeInBytes(Math.max(minBuf, 16384))
-                        .build();
-                preferBuiltInSpeaker(audioTrack);
-                applyPlaybackSpeed(audioTrack);
-                audioTrack.play();
-            }
-            audioTrack.write(pcm, 0, pcm.length);
-        } catch (Throwable err) {
-            Log.w(TAG, "AudioTrack write error: " + err.getMessage());
-        }
-    }
-
-    private synchronized void resetAudioTrack() {
-        if (audioTrack != null) {
-            try {
-                audioTrack.pause();
-                audioTrack.flush();
-                audioTrack.release();
-            } catch (Throwable ignored) {
-            }
-            audioTrack = null;
-        }
-    }
-
     private void stopVoiceSession() {
         synchronized (voiceLock) {
-            voiceReady = false;
             voiceSpeaking = false;
             voiceEndSessionPending = false;
-            synchronized (micPrebufLock) {
-                micPrebuf.clear();
-                micPrebufBytes = 0;
-            }
             SimpleWebSocket ws = voiceWs;
             voiceWs = null;
             if (ws != null) {
@@ -1162,28 +878,7 @@ public final class MayphusVoiceService extends Service {
                 }
                 ws.close();
             }
-            if (audioRecord != null) {
-                try {
-                    audioRecord.stop();
-                } catch (Throwable ignored) {
-                }
-                audioRecord = null;
-            }
-            if (aec != null) {
-                try {
-                    aec.release();
-                } catch (Throwable ignored) {
-                }
-                aec = null;
-            }
-            if (ns != null) {
-                try {
-                    ns.release();
-                } catch (Throwable ignored) {
-                }
-                ns = null;
-            }
-            resetAudioTrack();
+            if (audio != null) audio.stopAll();
             if (!"error".equals(currentLedState)) sendLed("idle");
         }
     }

@@ -1,13 +1,62 @@
+#[cfg(feature = "copilot")]
 mod copilot;
+
+#[cfg(not(feature = "copilot"))]
+mod copilot {
+    use mayphus_core::node::ToolExecutor;
+    use serde_json::{json, Value};
+
+    pub fn set_amap_key(_key: &str) {}
+    pub fn set_origin_lonlat(_val: &str) {}
+    pub fn has_active_trip() -> bool {
+        false
+    }
+    pub fn check_active_trip_status(_origin: &str) -> Result<Value, String> {
+        Err("copilot feature disabled".into())
+    }
+    pub fn build_nav_card(_status: &Value) -> Value {
+        json!({})
+    }
+    pub fn copilot_tool_decls() -> Vec<Value> {
+        vec![]
+    }
+    pub fn copilot_tool_executor() -> ToolExecutor {
+        std::sync::Arc::new(|name, _| {
+            Box::pin(async move { Err(format!("Unknown local tool: {name}")) })
+        })
+    }
+}
 
 use jni::objects::{JClass, JString};
 use jni::sys::jboolean;
 use jni::JNIEnv;
 use mayphus_core::{config::NodeConfig, run_node_with_tools};
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 static STARTED: OnceLock<()> = OnceLock::new();
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+fn init_android_logging(data_dir: &Path) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let log_path = data_dir.join("core.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = std::fs::write(&log_path, "");
+        }
+    }
+    let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) else {
+        return;
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(Mutex::new(file))
+        .try_init();
+}
 
 fn is_self_loop_url(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
@@ -33,6 +82,8 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .get_string(&data_dir)
         .map(|s| s.into())
         .unwrap_or_else(|_| "/data/local/tmp/mayphus".into());
+    init_android_logging(Path::new(&data_dir));
+    tracing::info!("mayphus-android core starting (copilot={})", cfg!(feature = "copilot"));
     let api_key: String = env
         .get_string(&api_key)
         .map(|s| s.into())

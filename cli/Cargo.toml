@@ -9,7 +9,7 @@ name = "mayphus"
 path = "src/main.rs"
 
 [features]
-default = ["eval-memory"]
+default = []
 media = []
 edge = []
 eval-memory = []

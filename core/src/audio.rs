@@ -1,19 +1,55 @@
+#[cfg(feature = "server")]
 use crate::config::NodeConfig;
+#[cfg(feature = "server")]
 use crate::llm::synthesize_gemini_tts_wav;
+#[cfg(feature = "server")]
 use serde_json::json;
+#[cfg(feature = "server")]
 use std::path::PathBuf;
 
+/// Append a standard 44-byte RIFF/WAVE PCM16 header to `buf`.
+pub fn write_pcm16_wav_header(buf: &mut Vec<u8>, data_bytes: u32, sample_rate: u32, channels: u16) {
+    let byte_rate = sample_rate * (channels as u32) * 2;
+    let block_align = channels * 2;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+}
+
+/// Encode raw little-endian PCM16 bytes into a standard 44-byte RIFF/WAVE payload.
+pub fn encode_pcm16_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    write_pcm16_wav_header(&mut wav, pcm.len() as u32, sample_rate, channels);
+    wav.extend_from_slice(pcm);
+    wav
+}
+
+#[cfg(feature = "server")]
 const TTS_CACHE_MAX_TEXT_LEN: usize = 200;
+#[cfg(feature = "server")]
 const TTS_CACHE_MAX_FILES: usize = 64;
 
+#[cfg(feature = "server")]
 fn tts_cache_dir(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("tts-cache")
 }
 
+#[cfg(feature = "server")]
 fn tts_cache_key(model: &str, voice: &str, text: &str) -> String {
     crate::prompt::fnv1a_hex(&format!("{}:{}:{}", model.trim(), voice.trim(), text.trim()))
 }
 
+#[cfg(feature = "server")]
 async fn write_tts_cache_entry(dir: &std::path::Path, key: &str, wav: &[u8]) {
     if wav.len() <= 44 {
         return;
@@ -29,6 +65,7 @@ async fn write_tts_cache_entry(dir: &std::path::Path, key: &str, wav: &[u8]) {
     prune_tts_cache(dir, TTS_CACHE_MAX_FILES).await;
 }
 
+#[cfg(feature = "server")]
 async fn prune_tts_cache(dir: &std::path::Path, max_files: usize) {
     let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
         return;
@@ -56,6 +93,7 @@ async fn prune_tts_cache(dir: &std::path::Path, max_files: usize) {
     }
 }
 
+#[cfg(feature = "server")]
 pub async fn cached_tts_wav(
     client: &reqwest::Client,
     config: &NodeConfig,
@@ -110,7 +148,7 @@ pub async fn cached_tts_wav(
     Ok((wav, false))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
 

@@ -1,10 +1,16 @@
 use serde_json::{json, Value};
+#[cfg(feature = "server")]
 use std::collections::HashMap;
+#[cfg(feature = "server")]
 use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "server")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "server")]
 const WEATHER_TTL: Duration = Duration::from_secs(600);
+#[cfg(feature = "server")]
 const WEATHER_CACHE_MAX: usize = 64;
+#[cfg(feature = "server")]
 const GEOCODE_CACHE_MAX: usize = 128;
 
 #[derive(Clone)]
@@ -15,13 +21,17 @@ pub struct CachedGeo {
     pub country: String,
 }
 
+#[cfg(feature = "server")]
 static GEOCODE_CACHE: OnceLock<Mutex<HashMap<String, CachedGeo>>> = OnceLock::new();
+#[cfg(feature = "server")]
 static WEATHER_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
 
+#[cfg(feature = "server")]
 fn geocode_cache() -> &'static Mutex<HashMap<String, CachedGeo>> {
     GEOCODE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(feature = "server")]
 fn weather_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
     WEATHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -45,6 +55,7 @@ pub fn weather_code_label(code: i64) -> &'static str {
     }
 }
 
+#[cfg(feature = "server")]
 fn weather_cache_get(city_key: &str, ttl: Duration) -> Option<Value> {
     let map = weather_cache().lock().ok()?;
     let (ts, val) = map.get(city_key)?;
@@ -55,6 +66,7 @@ fn weather_cache_get(city_key: &str, ttl: Duration) -> Option<Value> {
     }
 }
 
+#[cfg(feature = "server")]
 fn weather_cache_put(city_key: &str, val: Value) {
     if let Ok(mut map) = weather_cache().lock() {
         if map.len() >= WEATHER_CACHE_MAX && !map.contains_key(city_key) {
@@ -70,10 +82,12 @@ fn weather_cache_put(city_key: &str, val: Value) {
     }
 }
 
+#[cfg(feature = "server")]
 fn geocode_cache_get(city_key: &str) -> Option<CachedGeo> {
     geocode_cache().lock().ok()?.get(city_key).cloned()
 }
 
+#[cfg(feature = "server")]
 fn geocode_cache_put(city_key: &str, geo: CachedGeo) {
     if let Ok(mut map) = geocode_cache().lock() {
         if map.len() >= GEOCODE_CACHE_MAX && !map.contains_key(city_key) {
@@ -192,6 +206,7 @@ pub fn parse_forecast_response(body: &str, location_label: &str) -> Result<Value
     }))
 }
 
+#[cfg(feature = "server")]
 fn geo_label(geo: &CachedGeo) -> String {
     if geo.country.is_empty() {
         geo.name.clone()
@@ -225,37 +240,6 @@ pub fn known_city_coords(city: &str) -> Option<CachedGeo> {
         name: name.into(),
         country: country.into(),
     })
-}
-
-/// Portable synchronous weather fetch using any `HttpTransport` (used on ESP32-S3 and embedded targets).
-pub fn fetch_weather_with<T: crate::pipeline::HttpTransport>(
-    http: &mut T,
-    city: &str,
-) -> Result<Value, String> {
-    let q = city.trim();
-    if q.is_empty() {
-        return Err("city is required".into());
-    }
-    let city_key = q.to_lowercase();
-    if let Some(cached) = weather_cache_get(&city_key, WEATHER_TTL) {
-        return Ok(cached);
-    }
-    let geo = if let Some(cached_geo) = geocode_cache_get(&city_key) {
-        cached_geo
-    } else if let Some(known) = known_city_coords(&city_key) {
-        geocode_cache_put(&city_key, known.clone());
-        known
-    } else {
-        let body = http.get_text(&geocode_url(q))?;
-        let parsed = parse_geocode_response(&body, q)?;
-        geocode_cache_put(&city_key, parsed.clone());
-        parsed
-    };
-    let label = geo_label(&geo);
-    let body = http.get_text(&forecast_url(geo.lat, geo.lon))?;
-    let result = parse_forecast_response(&body, &label)?;
-    weather_cache_put(&city_key, result.clone());
-    Ok(result)
 }
 
 #[cfg(feature = "server")]
@@ -336,7 +320,7 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
     fetch_forecast_for_coords(client, geo.lat, geo.lon, &label, &city_key).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
 

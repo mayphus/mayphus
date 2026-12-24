@@ -1,11 +1,14 @@
 pub mod a2ui;
 #[cfg(feature = "server")]
 pub mod agent;
-#[cfg(feature = "server")]
 pub mod audio;
 pub mod config;
 #[cfg(feature = "server")]
-pub mod display_director;
+pub mod display;
+#[cfg(feature = "server")]
+pub use display::director as display_director;
+#[cfg(feature = "server")]
+pub use display::visuals;
 #[cfg(feature = "server")]
 pub mod llm;
 #[cfg(feature = "server")]
@@ -16,7 +19,6 @@ pub mod mcp;
 pub mod mesh;
 #[cfg(feature = "server")]
 pub mod node;
-pub mod pipeline;
 pub mod prompt;
 #[cfg(feature = "server")]
 pub mod store;
@@ -24,8 +26,6 @@ pub mod timers;
 pub mod types;
 #[cfg(feature = "server")]
 pub mod voice;
-#[cfg(feature = "server")]
-pub mod visuals;
 pub mod weather;
 #[cfg(feature = "server")]
 pub mod web_ui;
@@ -43,6 +43,17 @@ use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 use tracing::info;
+
+pub fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 pub async fn run_node(config: NodeConfig) -> Result<(), String> {
     run_node_with_tools(config, vec![], None).await
@@ -104,13 +115,7 @@ pub async fn run_node_with_display(
     } else {
         tool_executor
     };
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let http = build_http_client();
     let display = display.unwrap_or_default();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_store = state_store_handle(&store);

@@ -1,5 +1,4 @@
 mod duck;
-mod pipeline;
 mod session;
 mod tools;
 
@@ -119,6 +118,46 @@ enum ClientInput {
     Stop,
 }
 
+struct TurnState {
+    tts_started: bool,
+    tools: Vec<Value>,
+    emitted_card: bool,
+    early_director_fired: bool,
+    early_director_emitted: Arc<std::sync::atomic::AtomicBool>,
+    user_buf: String,
+    assistant_buf: String,
+    pending_user_turn: Option<(String, tokio::time::Instant)>,
+}
+
+impl TurnState {
+    fn new() -> Self {
+        Self {
+            tts_started: false,
+            tools: Vec::new(),
+            emitted_card: false,
+            early_director_fired: false,
+            early_director_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            user_buf: String::new(),
+            assistant_buf: String::new(),
+            pending_user_turn: None,
+        }
+    }
+
+    fn reset_turn(&mut self) {
+        self.tools.clear();
+        self.emitted_card = false;
+        self.early_director_fired = false;
+        self.early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+
+    fn on_interrupted(&mut self) {
+        self.early_director_fired = false;
+        self.early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.assistant_buf.clear();
+        self.tts_started = false;
+    }
+}
+
 enum SessionLoopExit {
     ClientClosed,
     Resume { reason: String, is_go_away: bool },
@@ -181,11 +220,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
     }
     if !started {
-        return;
-    }
-
-    if state.config.use_pipeline_voice() {
-        pipeline::run_pipeline_ws_loop(client_ws, state, has_camera).await;
         return;
     }
 
@@ -386,19 +420,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             }
         });
 
-        let mut tts_started = false;
+        let mut turn = TurnState::new();
         let mut pending_go_away_resume = false;
-        let mut turn_tools: Vec<Value> = Vec::new();
-        let mut turn_tool_errors: u32 = 0;
-        let mut turn_interrupted = false;
-        let mut turn_emitted_card = false;
-        let mut early_director_fired = false;
-        let mut early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut turn_started_at: Option<tokio::time::Instant> = None;
-        let mut first_response_at: Option<tokio::time::Instant> = None;
-        let mut pending_user_turn: Option<(String, tokio::time::Instant)> = None;
-        let mut user_buf = String::new();
-        let mut assistant_buf = String::new();
         let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let mut cancelled_ids: HashSet<String> = HashSet::new();
         let (tool_done_tx, mut tool_done_rx) =
@@ -507,14 +530,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             media_duck.suppress_media_restore();
                         }
                     }
-                    turn_tools.push(entry);
-                    if !ok {
-                        turn_tool_errors = turn_tool_errors.saturating_add(1);
-                    }
+                    turn.tools.push(entry);
                     if ok {
                         tracing::info!("voice tool call: {name} -> ok");
                         if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
-                            turn_emitted_card = true;
+                            turn.emitted_card = true;
                             let _ = c_tx
                                 .send(Message::Text(
                                     json!({ "type": "clear_card" }).to_string().into(),
@@ -523,7 +543,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             spawn_display_forward(&state, "display_clear_card", json!({}));
                         }
                         if let Some(card) = build_tool_card(&name, &res) {
-                            turn_emitted_card = true;
+                            turn.emitted_card = true;
                             let _ = c_tx
                                 .send(Message::Text(card.to_string().into()))
                                 .await;
@@ -631,11 +651,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
                     if ev.get("goAway").is_some() {
                         tracing::warn!(
-                            "gemini live goAway received (has_handle={}, tts_started={tts_started})",
-                            last_resumption_handle.is_some()
+                            "gemini live goAway received (has_handle={}, tts_started={})",
+                            last_resumption_handle.is_some(),
+                            turn.tts_started
                         );
                         if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
-                            if !tts_started {
+                            if !turn.tts_started {
                                 break SessionLoopExit::Resume {
                                     reason: "goAway".into(),
                                     is_go_away: true,
@@ -676,9 +697,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         .and_then(|v| v.as_array())
                     {
                         for call in calls {
-                            if first_response_at.is_none() {
-                                first_response_at = Some(tokio::time::Instant::now());
-                            }
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -771,11 +789,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     };
                     if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                         state.display.bump_generation();
-                        early_director_fired = false;
-                        early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        assistant_buf.clear();
-                        tts_started = false;
-                        turn_interrupted = true;
+                        turn.on_interrupted();
                         let _ = c_tx
                             .send(Message::Text(
                                 json!({ "type": "tts_end", "interrupted": true })
@@ -790,13 +804,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             .await;
                     }
                     if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
-                        if !txt.trim().is_empty() {
-                            let now = tokio::time::Instant::now();
-                            if turn_started_at.is_none() {
-                                turn_started_at = Some(now);
-                            }
-                        }
-                        user_buf.push_str(txt);
+                        turn.user_buf.push_str(txt);
                         if !txt.trim().is_empty() {
                             let _ = c_tx
                                 .send(Message::Text(
@@ -811,17 +819,14 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         .pointer("/outputTranscription/text")
                         .and_then(|v| v.as_str())
                     {
-                        assistant_buf.push_str(txt);
+                        turn.assistant_buf.push_str(txt);
                     }
                     if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
                         for p in parts {
                             if let Some(data) = p.pointer("/inlineData/data").and_then(|v| v.as_str()) {
                                 if let Ok(pcm) = B64.decode(data) {
-                                    if !tts_started {
-                                        tts_started = true;
-                                        if first_response_at.is_none() {
-                                            first_response_at = Some(tokio::time::Instant::now());
-                                        }
+                                    if !turn.tts_started {
+                                        turn.tts_started = true;
                                         let _ = c_tx
                                             .send(Message::Text(
                                                 json!({ "type": "tts_start", "sampleRate": 24000 })
@@ -829,15 +834,15 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                                     .into(),
                                             ))
                                             .await;
-                                        if !turn_emitted_card
-                                            && !early_director_fired
-                                            && !is_control_only_turn(&turn_tools)
+                                        if !turn.emitted_card
+                                            && !turn.early_director_fired
+                                            && !is_control_only_turn(&turn.tools)
                                         {
                                             let early_u = {
-                                                let cur = user_buf.trim();
+                                                let cur = turn.user_buf.trim();
                                                 if !cur.is_empty() {
                                                     cur.to_string()
-                                                } else if let Some((prev_u, ts)) = &pending_user_turn {
+                                                } else if let Some((prev_u, ts)) = &turn.pending_user_turn {
                                                     if tokio::time::Instant::now().saturating_duration_since(*ts)
                                                         < Duration::from_secs(15)
                                                     {
@@ -850,13 +855,13 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                                 }
                                             };
                                             if !early_u.is_empty() {
-                                                early_director_fired = true;
+                                                turn.early_director_fired = true;
                                                 crate::display_director::spawn_visual_director_with_flag(
                                                     state.clone(),
                                                     early_u,
                                                     String::new(),
                                                     state.display.generation(),
-                                                    early_director_emitted.clone(),
+                                                    turn.early_director_emitted.clone(),
                                                 );
                                             }
                                         }
@@ -869,27 +874,27 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         }
                     }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
-                        let mut u = user_buf.trim().to_string();
-                        let a = assistant_buf.trim().to_string();
-                        user_buf.clear();
-                        assistant_buf.clear();
+                        let mut u = turn.user_buf.trim().to_string();
+                        let a = turn.assistant_buf.trim().to_string();
+                        turn.user_buf.clear();
+                        turn.assistant_buf.clear();
                         let now_inst = tokio::time::Instant::now();
-                        let has_tools = !turn_tools.is_empty();
+                        let has_tools = !turn.tools.is_empty();
 
                         // Stitch split tool turns where Gemini emits turnComplete after user speech
                         // and then runs the tool / reply on the following turnComplete with empty user text.
                         let mut defer_record = false;
                         if !u.is_empty() && a.is_empty() && !has_tools {
-                            pending_user_turn = Some((u.clone(), now_inst));
+                            turn.pending_user_turn = Some((u.clone(), now_inst));
                             defer_record = true;
                         } else if u.is_empty() && (has_tools || !a.is_empty()) {
-                            if let Some((prev_u, ts)) = pending_user_turn.take() {
+                            if let Some((prev_u, ts)) = turn.pending_user_turn.take() {
                                 if now_inst.saturating_duration_since(ts) < Duration::from_secs(15) {
                                     u = prev_u;
                                 }
                             }
                         } else {
-                            pending_user_turn = None;
+                            turn.pending_user_turn = None;
                         }
 
                         if !defer_record && !is_noise_turn(&u, &a, has_tools) {
@@ -904,15 +909,16 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             tokio::spawn(async move {
                                 broadcast_and_sync(st_sync, SyncKind::Messages).await;
                             });
-                            let control_only = is_control_only_turn(&turn_tools);
-                            let early_emitted = early_director_emitted
+                            let control_only = is_control_only_turn(&turn.tools);
+                            let early_emitted = turn
+                                .early_director_emitted
                                 .load(std::sync::atomic::Ordering::Relaxed);
                             let is_weather = crate::display_director::looks_like_weather_query(&u);
                             let allow_director = !control_only || is_weather;
-                            let should_run_post_director = !early_director_fired
+                            let should_run_post_director = !turn.early_director_fired
                                 || is_weather
                                 || a.chars().count() >= 60;
-                            if !turn_emitted_card && allow_director && !early_emitted && should_run_post_director {
+                            if !turn.emitted_card && allow_director && !early_emitted && should_run_post_director {
                                 let expected_gen = state.display.generation();
                                 crate::display_director::spawn_visual_director(
                                     state.clone(),
@@ -927,17 +933,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 control_only,
                             });
                         }
-                        turn_tools.clear();
-                        let _ = (&turn_tool_errors, &turn_interrupted);
-                        turn_tool_errors = 0;
-                        turn_interrupted = false;
-                        turn_emitted_card = false;
-                        early_director_fired = false;
-                        early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        turn_started_at = None;
-                        first_response_at = None;
-                        if tts_started {
-                            tts_started = false;
+                        turn.reset_turn();
+                        if turn.tts_started {
+                            turn.tts_started = false;
                             let _ = c_tx
                                 .send(Message::Text(
                                     json!({ "type": "tts_end" }).to_string().into(),

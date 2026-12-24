@@ -33,7 +33,20 @@ load_device_env() {
       devs="$(adb devices 2>/dev/null || true)"
       if ! printf '%s\n' "$devs" | grep -q "^${DEVICE_SERIAL}[[:space:]]"; then
         adb connect "$DEVICE_WIFI_ADDR" >/dev/null 2>&1 || true
-        DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
+        devs="$(adb devices 2>/dev/null || true)"
+        if printf '%s\n' "$devs" | grep -q "^${DEVICE_WIFI_ADDR}[[:space:]]*device"; then
+          DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
+        else
+          # macOS Local Network privacy can block local adb; fall back automatically via pb62.
+          pb_devs="$(ssh pb62 "adb connect $(printf '%q' "$DEVICE_WIFI_ADDR") >/dev/null 2>&1 || true; adb devices 2>/dev/null" 2>/dev/null || true)"
+          if printf '%s\n' "$pb_devs" | grep -q "^${DEVICE_WIFI_ADDR}[[:space:]]*device"; then
+            echo "[android] local Wi-Fi ADB unreachable; falling back to ADB_HOST=pb62" >&2
+            ADB_HOST="pb62"
+            DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
+          else
+            DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
+          fi
+        fi
       fi
     else
       devs="$(ssh "$ADB_HOST" 'adb devices 2>/dev/null' || true)"

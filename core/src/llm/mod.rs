@@ -43,6 +43,36 @@ fn extract_gemini_text(body: &Value) -> String {
         .unwrap_or_default()
 }
 
+async fn post_json_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    auth_header: (&str, &str),
+    payload: &Value,
+    timeout_secs: u64,
+) -> Result<reqwest::Response, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let mut req = client
+            .post(url)
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .json(payload);
+        if !auth_header.1.is_empty() {
+            req = req.header(auth_header.0, auth_header.1);
+        }
+        match req.send().await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                last_err = err.to_string();
+                if attempt == 0 {
+                    tracing::debug!("HTTP POST transport error to {url} ({last_err}); retrying once");
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 pub async fn call_fast_json_llm(
     client: &reqwest::Client,
     llm: TextLlmConfig<'_>,
@@ -58,22 +88,23 @@ pub async fn call_fast_json_llm(
         let model = model.trim_start_matches("models/");
         let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
         let fast_res: Result<String, String> = async {
-            let res = client
-                .post(&url)
-                .timeout(std::time::Duration::from_secs(timeout_secs))
-                .header("x-goog-api-key", llm.gemini_api_key.trim())
-                .json(&json!({
-                    "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                    "generationConfig": {
-                        "thinkingConfig": { "thinkingBudget": 0 },
-                        "responseMimeType": "application/json",
-                        "temperature": 0.1,
-                        "maxOutputTokens": 400
-                    }
-                }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let payload = json!({
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                "generationConfig": {
+                    "thinkingConfig": { "thinkingBudget": 0 },
+                    "responseMimeType": "application/json",
+                    "temperature": 0.1,
+                    "maxOutputTokens": 400
+                }
+            });
+            let res = post_json_with_retry(
+                client,
+                &url,
+                ("x-goog-api-key", llm.gemini_api_key.trim()),
+                &payload,
+                timeout_secs,
+            )
+            .await?;
             if !res.status().is_success() {
                 let status = res.status();
                 let body = res.text().await.unwrap_or_default();
@@ -107,18 +138,20 @@ pub async fn call_text_llm(
         let base = llm.llm_base_url.trim().trim_end_matches('/');
         let url = format!("{base}/chat/completions");
         let llm_res: Result<String, String> = async {
-            let res = client
-                .post(&url)
-                .timeout(std::time::Duration::from_secs(timeout_secs))
-                .bearer_auth(llm.llm_api_key.trim())
-                .json(&json!({
-                    "model": llm.llm_model.trim(),
-                    "messages": [{ "role": "user", "content": prompt }],
-                    "temperature": 0.2
-                }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let bearer = format!("Bearer {}", llm.llm_api_key.trim());
+            let payload = json!({
+                "model": llm.llm_model.trim(),
+                "messages": [{ "role": "user", "content": prompt }],
+                "temperature": 0.2
+            });
+            let res = post_json_with_retry(
+                client,
+                &url,
+                ("authorization", &bearer),
+                &payload,
+                timeout_secs,
+            )
+            .await?;
             if !res.status().is_success() {
                 let status = res.status();
                 let body = res.text().await.unwrap_or_default();
@@ -147,16 +180,17 @@ pub async fn call_text_llm(
     }
     let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
-    let res = client
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .header("x-goog-api-key", llm.gemini_api_key.trim())
-        .json(&json!({
-            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
-        }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let payload = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
+    });
+    let res = post_json_with_retry(
+        client,
+        &url,
+        ("x-goog-api-key", llm.gemini_api_key.trim()),
+        &payload,
+        timeout_secs,
+    )
+    .await?;
     if !res.status().is_success() {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
@@ -413,14 +447,15 @@ pub async fn call_text_llm_tool_step(
             payload["tool_choice"] = json!("auto");
         }
         let llm_res: Result<LlmToolStep, String> = async {
-            let res = client
-                .post(&url)
-                .timeout(std::time::Duration::from_secs(timeout_secs))
-                .bearer_auth(llm.llm_api_key.trim())
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let bearer = format!("Bearer {}", llm.llm_api_key.trim());
+            let res = post_json_with_retry(
+                client,
+                &url,
+                ("authorization", &bearer),
+                &payload,
+                timeout_secs,
+            )
+            .await?;
             if !res.status().is_success() {
                 let status = res.status();
                 let body = res.text().await.unwrap_or_default();
@@ -453,14 +488,14 @@ pub async fn call_text_llm_tool_step(
     if !tools.is_empty() {
         payload["tools"] = json!([{ "functionDeclarations": tools }]);
     }
-    let res = client
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .header("x-goog-api-key", llm.gemini_api_key.trim())
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = post_json_with_retry(
+        client,
+        &url,
+        ("x-goog-api-key", llm.gemini_api_key.trim()),
+        &payload,
+        timeout_secs,
+    )
+    .await?;
     if !res.status().is_success() {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
