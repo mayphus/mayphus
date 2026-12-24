@@ -28,9 +28,17 @@ start_tailscaled() {
   [ -x "$TS_BIN" ] || return 0
   mkdir -p "$TS_STATE" "$TS_DIR/tmp"
   rm -f "$TS_SOCK"
+  TS_TUN="userspace-networking"
+  if [ -c /dev/tun ] || [ -c /dev/net/tun ]; then
+    mkdir -p /dev/net 2>/dev/null || true
+    [ -e /dev/net/tun ] || ln -sf /dev/tun /dev/net/tun 2>/dev/null || true
+    if [ -c /dev/net/tun ]; then
+      TS_TUN="tailscale0"
+    fi
+  fi
   HOME="$TS_DIR" TMPDIR="$TS_DIR/tmp" GOMEMLIMIT=32MiB GOGC=20 \
     nohup "$TS_BIN" \
-      --tun=userspace-networking \
+      --tun="$TS_TUN" \
       --statedir="$TS_STATE" \
       --socket="$TS_SOCK" \
       --no-logs-no-support \
@@ -169,7 +177,7 @@ if [ "${1:-}" = "--watchdog" ]; then
         ts_state=$("$TS_DIR/tailscale" --socket="$TS_SOCK" status --json 2>/dev/null | sed -n 's/.*"BackendState":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
         if [ "$ts_state" = "Stopped" ]; then
           echo "[mayphus/watchdog] tailscale BackendState=Stopped; running up..." >> "$TS_LOG"
-          "$TS_DIR/tailscale" --socket="$TS_SOCK" up --accept-dns=false --accept-routes=false --timeout=10s >/dev/null 2>&1 || true
+          "$TS_DIR/tailscale" --socket="$TS_SOCK" up --accept-dns=false --accept-routes=false --netfilter-mode=off --timeout=10s >/dev/null 2>&1 || true
         fi
       fi
     fi
@@ -273,11 +281,12 @@ sleep 1
 echo "[mayphus] stopping Amazon OOBE hotspot (p2p0)..."
 ifconfig p2p0 down >/dev/null 2>&1 || true
 
-echo "[mayphus] applying iptables firewall (root-only WAN + LAN 9123/5555)..."
+echo "[mayphus] applying iptables firewall (root-only WAN + 9123/5555)..."
 if [ -x /system/bin/iptables ]; then
   /system/bin/iptables -N MAYPHUS_OUT >/dev/null 2>&1 || true
   /system/bin/iptables -F MAYPHUS_OUT >/dev/null 2>&1 || true
   /system/bin/iptables -A MAYPHUS_OUT -o lo -j RETURN
+  /system/bin/iptables -A MAYPHUS_OUT -o tailscale0 -j RETURN
   /system/bin/iptables -A MAYPHUS_OUT -d 127.0.0.0/8 -j RETURN
   /system/bin/iptables -A MAYPHUS_OUT -d 192.168.0.0/16 -j RETURN
   /system/bin/iptables -A MAYPHUS_OUT -d 10.0.0.0/8 -j RETURN
@@ -290,12 +299,30 @@ if [ -x /system/bin/iptables ]; then
   /system/bin/iptables -A MAYPHUS_OUT -j DROP
   /system/bin/iptables -C OUTPUT -j MAYPHUS_OUT >/dev/null 2>&1 || \
     /system/bin/iptables -I OUTPUT 1 -j MAYPHUS_OUT >/dev/null 2>&1 || true
+  /system/bin/iptables -C OUTPUT -o tailscale0 -j ACCEPT >/dev/null 2>&1 || \
+    /system/bin/iptables -I OUTPUT 3 -o tailscale0 -j ACCEPT >/dev/null 2>&1 || true
+  /system/bin/iptables -C INPUT -i tailscale0 -j ACCEPT >/dev/null 2>&1 || \
+    /system/bin/iptables -I INPUT 1 -i tailscale0 -j ACCEPT >/dev/null 2>&1 || true
+  LOCK_ADB_TS=0
+  if [ "${MAYPHUS_ADB_TAILSCALE_ONLY:-0}" = "1" ] && [ -x "$TS_BIN" ] && { [ -c /dev/tun ] || [ -c /dev/net/tun ]; }; then
+    LOCK_ADB_TS=1
+  fi
   for cidr in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do
-    for port in 9123 5555; do
-      /system/bin/iptables -C INPUT -s "$cidr" -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || \
-        /system/bin/iptables -I INPUT 1 -s "$cidr" -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || true
-    done
+    /system/bin/iptables -C INPUT -s "$cidr" -p tcp --dport 9123 -j ACCEPT >/dev/null 2>&1 || \
+      /system/bin/iptables -I INPUT 1 -s "$cidr" -p tcp --dport 9123 -j ACCEPT >/dev/null 2>&1 || true
+    if [ "$LOCK_ADB_TS" -eq 1 ]; then
+      while /system/bin/iptables -D INPUT -s "$cidr" -p tcp --dport 5555 -j ACCEPT >/dev/null 2>&1; do :; done
+    else
+      /system/bin/iptables -C INPUT -s "$cidr" -p tcp --dport 5555 -j ACCEPT >/dev/null 2>&1 || \
+        /system/bin/iptables -I INPUT 1 -s "$cidr" -p tcp --dport 5555 -j ACCEPT >/dev/null 2>&1 || true
+    fi
   done
+  if [ "$LOCK_ADB_TS" -eq 1 ]; then
+    while /system/bin/iptables -D INPUT -p tcp --dport 5555 -j ACCEPT >/dev/null 2>&1; do :; done
+    /system/bin/iptables -C INPUT -i tailscale0 -j ACCEPT >/dev/null 2>&1 || \
+      /system/bin/iptables -I INPUT 1 -i tailscale0 -j ACCEPT >/dev/null 2>&1 || true
+    echo "[mayphus] ADB TCP 5555 restricted to tailscale0 only"
+  fi
 fi
 if [ -w /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
   echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
@@ -523,9 +550,9 @@ if [ -x "$TS_BIN" ]; then
       tail -n 300 "$TS_LOG" > "${TS_LOG}.tmp" && mv "${TS_LOG}.tmp" "$TS_LOG"
     fi
   fi
-  echo "[mayphus] starting tailscaled (userspace-networking, GOMEMLIMIT=32MiB)..."
+  echo "[mayphus] starting tailscaled (GOMEMLIMIT=32MiB)..."
   start_tailscaled
-  echo "[mayphus] tailscaled pid=$(cat "$TS_PID_FILE")"
+  echo "[mayphus] tailscaled pid=$(cat "$TS_PID_FILE") tun=${TS_TUN:-unknown}"
 fi
 
 # Lightweight watchdog: cap log size, recover Wi-Fi/clock, and restart mayphus-node if it exits.
