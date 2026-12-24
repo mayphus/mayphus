@@ -314,17 +314,17 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
     if has("timer") {
         parts.push("Use `timer` (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders.".into());
     }
+    if has("weather") {
+        parts.push("ALWAYS call the `weather` tool (never Google Search) for any weather, temperature, rain, humidity, forecast, or 'show weather' request—calling `weather` also renders the live weather card on the connected display. If the user does not name a city, pass the city from Context directly without asking.".into());
+    }
     if enable_google_search {
-        parts.push("Built-in Google Search grounding is available directly for current news, prices, sports, or live facts.".into());
+        parts.push("Built-in Google Search grounding is available for current news, prices, sports, or general web facts—do NOT use Google Search for weather (always use `weather`) or smart-home controls.".into());
     }
     if has("voice_mode") {
         parts.push("Use `voice_mode` to switch speaking mood/style or speed.".into());
     }
     if has("camera_look") {
         parts.push("Use `camera_look` to inspect what the device camera sees.".into());
-    }
-    if has("weather") {
-        parts.push("Use `weather` for forecasts and sunrise/sunset times; if the user does not name a city, use the city in Context directly without asking.".into());
     }
     if has("memory_write") || has("memory_forget") || has("memory_search") {
         let mut mem_bits = Vec::new();
@@ -340,7 +340,7 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
         parts.push(format!("Use {}.", mem_bits.join(", ")));
     }
     if has("delegate") {
-        parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests.".into());
+        parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests. When asked to control lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call the matching Home Assistant tool or `delegate`—never guess or claim you lack access without calling it.".into());
     }
     if has("media_play") || has("media_control") {
         let mut media_bits = Vec::new();

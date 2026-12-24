@@ -221,7 +221,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     let diag = state.diagnostics.read().await.clone();
     let memories_count = state.store.count_memories().unwrap_or(0);
     let mcp_tools_count = state
-        .local_tools
+        .local_tools_snapshot()
         .iter()
         .filter(|t| {
             t.get("name")
@@ -959,9 +959,10 @@ mod tests {
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(crate::node::NodeDiagnostics::default())),
-            local_tools: Arc::new(vec![]),
+            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display_tx: broadcast::channel(8).0,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

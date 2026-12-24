@@ -81,16 +81,52 @@ pub struct AppState {
     pub peer_senders: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<String>>>>,
     pub pending_calls: Arc<RwLock<HashMap<String, oneshot::Sender<Value>>>>,
     pub diagnostics: Arc<RwLock<NodeDiagnostics>>,
-    pub local_tools: Arc<Vec<Value>>,
+    pub local_tools: Arc<std::sync::RwLock<Vec<Value>>>,
     pub tool_executor: Option<ToolExecutor>,
     pub display_tx: broadcast::Sender<Value>,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl AppState {
+    pub fn local_tools_snapshot(&self) -> Vec<Value> {
+        self.local_tools
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn add_local_tools(&self, new_tools: Vec<Value>) -> usize {
+        if new_tools.is_empty() {
+            return 0;
+        }
+        let Ok(mut guard) = self.local_tools.write() else {
+            return 0;
+        };
+        let mut added = 0usize;
+        for t in new_tools {
+            let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if guard
+                .iter()
+                .any(|existing| existing.get("name").and_then(|v| v.as_str()) == Some(name))
+            {
+                continue;
+            }
+            guard.push(t);
+            added += 1;
+        }
+        added
+    }
+
     pub fn has_local_tool(&self, tool: &str) -> bool {
         self.local_tools
-            .iter()
-            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool))
+            .read()
+            .map(|v| {
+                v.iter()
+                    .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool))
+            })
+            .unwrap_or(false)
     }
 
     pub async fn known_context(&self) -> Vec<String> {
@@ -115,7 +151,7 @@ impl AppState {
                 }
             }
         };
-        collect_mcp(&self.local_tools, &mut mcp_servers);
+        collect_mcp(&self.local_tools_snapshot(), &mut mcp_servers);
         {
             let peers = self.peers.read().await;
             for meta in peers.values() {
@@ -343,9 +379,10 @@ mod tests {
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(vec![]),
+            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display_tx: broadcast::channel(16).0,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let empty = HeaderMap::new();
         assert!(is_authorized(&state, &empty));

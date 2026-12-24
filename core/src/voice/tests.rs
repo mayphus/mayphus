@@ -140,9 +140,10 @@ async fn execute_live_tool_rejects_disallowed_policy_tools() {
         diagnostics: Arc::new(tokio::sync::RwLock::new(
             crate::node::NodeDiagnostics::default(),
         )),
-        local_tools: Arc::new(vec![]),
+        local_tools: Arc::new(std::sync::RwLock::new(vec![])),
         tool_executor: None,
         display_tx: tokio::sync::broadcast::channel(16).0,
+        shutdown_rx: tokio::sync::watch::channel(false).1,
     };
     let res = execute_live_tool(&state, &HashMap::new(), "weather", &json!({})).await;
     assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(false));
@@ -184,9 +185,10 @@ async fn default_voice_toolset_stays_lean() {
         diagnostics: Arc::new(tokio::sync::RwLock::new(
             crate::node::NodeDiagnostics::default(),
         )),
-        local_tools: Arc::new(local_mcp),
+        local_tools: Arc::new(std::sync::RwLock::new(local_mcp)),
         tool_executor: None,
         display_tx: tokio::sync::broadcast::channel(16).0,
+        shutdown_rx: tokio::sync::watch::channel(false).1,
     };
     let mut pi_tools = vec![
         json!({ "name": "media_play", "description": "Play", "parameters": {} }),
@@ -281,9 +283,10 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
         diagnostics: Arc::new(tokio::sync::RwLock::new(
             crate::node::NodeDiagnostics::default(),
         )),
-        local_tools: Arc::new(local_mcp),
+        local_tools: Arc::new(std::sync::RwLock::new(local_mcp)),
         tool_executor: None,
         display_tx: tokio::sync::broadcast::channel(16).0,
+        shutdown_rx: tokio::sync::watch::channel(false).1,
     };
     let (decls, _) = build_live_tools(&state, false).await;
     let mcp_names: Vec<&str> = decls

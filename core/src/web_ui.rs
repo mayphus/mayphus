@@ -54,14 +54,24 @@ pub async fn handle_display_events(
         return unauthorized_response();
     }
     let rx = state.display_tx.subscribe();
-    let s = stream::unfold(rx, |mut rx| async move {
+    let shutdown_rx = state.shutdown_rx.clone();
+    let s = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
         loop {
-            match rx.recv().await {
-                Ok(val) => {
-                    return Some((Ok::<Event, Infallible>(Event::default().data(val.to_string())), rx));
-                }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
+            tokio::select! {
+                _ = shutdown_rx.changed() => return None,
+                res = rx.recv() => match res {
+                    Ok(val) => {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().data(val.to_string())),
+                            (rx, shutdown_rx),
+                        ));
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return None,
+                },
             }
         }
     });
@@ -292,7 +302,7 @@ pub async fn handle_mcp_config_get(State(state): State<AppState>) -> Response {
     let content = fs::read_to_string(&path)
         .unwrap_or_else(|_| "{\n  \"mcpServers\": {}\n}\n".to_string());
     let loaded_tools = state
-        .local_tools
+        .local_tools_snapshot()
         .iter()
         .filter(|t| {
             t.get("name")
@@ -420,9 +430,10 @@ mod tests {
             diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::node::NodeDiagnostics::default(),
             )),
-            local_tools: std::sync::Arc::new(vec![]),
+            local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display_tx,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let card = crate::a2ui::build_notice_surface("notice", "INFO", "Hi", "Ready", "#3B82F6", 10);
         spawn_display_forward(&state, "display_show_card", card.clone());
@@ -462,9 +473,10 @@ mod tests {
             diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::node::NodeDiagnostics::default(),
             )),
-            local_tools: std::sync::Arc::new(vec![]),
+            local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display_tx,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let bad_resp = handle_display_push(

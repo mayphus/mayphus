@@ -72,7 +72,8 @@ pub async fn run_node_with_display(
     let store = Arc::new(NodeStore::open(&config.data_dir)?);
     let profile = Arc::new(RwLock::new(load_profile(&config.data_dir)));
     let mcp = crate::mcp::McpManager::load_from_dir(&config.data_dir).await;
-    let tool_executor = if !mcp.is_empty() {
+    let has_pending_mcp = mcp.has_pending().await;
+    let tool_executor = if !mcp.is_empty() || has_pending_mcp {
         let existing: std::collections::HashSet<String> = local_tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
@@ -86,10 +87,12 @@ pub async fn run_node_with_display(
                 }
             }
         }
-        info!(
-            "loaded {added} MCP tools from {} servers",
-            mcp.server_count()
-        );
+        if added > 0 {
+            info!(
+                "loaded {added} MCP tools from {} servers",
+                mcp.server_count()
+            );
+        }
         let base_exec = tool_executor;
         let mcp_exec = mcp.clone();
         let wrapped: ToolExecutor = Arc::new(move |name: String, args: Value| {
@@ -117,6 +120,7 @@ pub async fn run_node_with_display(
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     let display_tx = display.unwrap_or_default().sender();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_store = state_store_handle(&store);
     let state = AppState {
         config: config.clone(),
@@ -127,10 +131,35 @@ pub async fn run_node_with_display(
         peer_senders: Arc::new(RwLock::new(HashMap::new())),
         pending_calls: Arc::new(RwLock::new(HashMap::new())),
         diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-        local_tools: Arc::new(local_tools),
+        local_tools: Arc::new(std::sync::RwLock::new(local_tools)),
         tool_executor,
         display_tx,
+        shutdown_rx,
     };
+
+    if has_pending_mcp {
+        let mcp_retry = mcp.clone();
+        let state_retry = state.clone();
+        tokio::spawn(async move {
+            let delays = [5u64, 10, 15, 30];
+            let mut attempt = 0usize;
+            loop {
+                let secs = delays[attempt.min(delays.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                let added = mcp_retry.retry_pending().await;
+                if !added.is_empty() {
+                    let count = state_retry.add_local_tools(added);
+                    info!("background MCP retry registered {count} new tools");
+                    crate::mesh::broadcast_peers_snapshot(&state_retry).await;
+                    crate::mesh::refresh_outbound_registrations(&state_retry).await;
+                }
+                if !mcp_retry.has_pending().await {
+                    break;
+                }
+            }
+        });
+    }
 
     let keep_msgs = 1000usize;
     if let Err(err) = state.store.maintenance(keep_msgs) {
@@ -169,7 +198,10 @@ pub async fn run_node_with_display(
     );
 
     let res = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await
         .map_err(|e| format!("server error: {e}"));
     match shutdown_store.checkpoint_wal() {

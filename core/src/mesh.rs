@@ -204,11 +204,12 @@ fn collect_advertised_tools_from_maps(
 }
 
 async fn collect_advertised_tools(state: &AppState) -> Vec<Value> {
+    let local = state.local_tools_snapshot();
     let peers = state.peers.read().await;
-    collect_advertised_tools_from_maps(&state.local_tools, &peers)
+    collect_advertised_tools_from_maps(&local, &peers)
 }
 
-async fn refresh_outbound_registrations(state: &AppState) {
+pub(crate) async fn refresh_outbound_registrations(state: &AppState) {
     let outbound_senders: Vec<mpsc::UnboundedSender<String>> = {
         let peers = state.peers.read().await;
         let senders = state.peer_senders.read().await;
@@ -383,7 +384,7 @@ pub async fn broadcast_peers_snapshot(state: &AppState) {
     let mut snapshot: Vec<Value> = vec![json!({
         "nodeId": state.config.node_id,
         "features": state.config.features,
-        "tools": *state.local_tools,
+        "tools": state.local_tools_snapshot(),
         "profileRev": profile_rev,
         "lastSeenMs": now_unix_ms(),
     })];

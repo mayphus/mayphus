@@ -1,10 +1,10 @@
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -567,9 +567,10 @@ pub fn normalize_tool_schema(raw: Value) -> Value {
 
 #[derive(Default, Clone)]
 pub struct McpManager {
-    tools: Arc<HashMap<String, RegisteredMcpTool>>,
-    decls: Arc<Vec<Value>>,
-    server_count: usize,
+    tools: Arc<StdRwLock<HashMap<String, RegisteredMcpTool>>>,
+    decls: Arc<StdRwLock<Vec<Value>>>,
+    server_count: Arc<AtomicUsize>,
+    pending: Arc<Mutex<Vec<(String, McpServerConfig)>>>,
 }
 
 impl McpManager {
@@ -578,27 +579,117 @@ impl McpManager {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.decls.is_empty()
+        self.decls.read().map(|d| d.is_empty()).unwrap_or(true)
+    }
+
+    pub async fn has_pending(&self) -> bool {
+        !self.pending.lock().await.is_empty()
     }
 
     pub fn server_count(&self) -> usize {
-        self.server_count
+        self.server_count.load(Ordering::Relaxed)
     }
 
-    pub fn tool_decls(&self) -> &[Value] {
-        &self.decls
+    pub fn tool_decls(&self) -> Vec<Value> {
+        self.decls.read().map(|d| d.clone()).unwrap_or_default()
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tools
+            .read()
+            .map(|t| t.contains_key(name))
+            .unwrap_or(false)
     }
 
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let entry = self
-            .tools
-            .get(name)
-            .ok_or_else(|| format!("unknown mcp tool: {name}"))?;
+        let entry = {
+            let map = self
+                .tools
+                .read()
+                .map_err(|_| "mcp tools lock poisoned".to_string())?;
+            map.get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown mcp tool: {name}"))?
+        };
         entry.client.call_tool(&entry.remote_name, args).await
+    }
+
+    async fn connect_and_register_server(
+        &self,
+        server_name: &str,
+        scfg: &McpServerConfig,
+    ) -> Result<Vec<Value>, String> {
+        let client_res = if scfg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            McpClient::connect_http(server_name.to_string(), scfg).await
+        } else {
+            McpClient::connect_stdio(server_name.to_string(), scfg).await
+        };
+        let client = Arc::new(client_res?);
+        let remote_tools = client.list_tools().await?;
+
+        let mut new_decls = Vec::new();
+        let mut filtered = 0usize;
+        {
+            let mut tools_map = self
+                .tools
+                .write()
+                .map_err(|_| "mcp tools lock poisoned".to_string())?;
+            let mut decls = self
+                .decls
+                .write()
+                .map_err(|_| "mcp decls lock poisoned".to_string())?;
+            for rt in remote_tools {
+                let Some(remote_name) = rt.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let full_name = namespaced_mcp_tool_name(server_name, remote_name);
+                if !mcp_tool_allowed(scfg, remote_name, &full_name) {
+                    filtered += 1;
+                    continue;
+                }
+                if tools_map.contains_key(&full_name) {
+                    continue;
+                }
+                let description = rt
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(remote_name);
+                let parameters = normalize_mcp_input_schema(rt.get("inputSchema"));
+                let mut decl = json!({
+                    "name": full_name,
+                    "description": description,
+                    "parameters": parameters
+                });
+                if mcp_tool_is_direct(scfg, remote_name, &full_name) {
+                    decl["directVoice"] = json!(true);
+                }
+                decls.push(decl.clone());
+                new_decls.push(decl);
+                tools_map.insert(
+                    full_name,
+                    RegisteredMcpTool {
+                        client: client.clone(),
+                        remote_name: remote_name.to_string(),
+                    },
+                );
+            }
+        }
+        self.server_count.fetch_add(1, Ordering::Relaxed);
+        let added = new_decls.len();
+        if filtered > 0 {
+            info!(
+                "mcp server '{}' ready ({added} tools, filtered {filtered})",
+                client.name
+            );
+        } else {
+            info!("mcp server '{}' ready ({added} tools)", client.name);
+        }
+        Ok(new_decls)
     }
 
     pub async fn load_from_dir(data_dir: &Path) -> Self {
@@ -614,87 +705,50 @@ impl McpManager {
             }
         };
 
-        let mut tools_map: HashMap<String, RegisteredMcpTool> = HashMap::new();
-        let mut decls: Vec<Value> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut server_count = 0usize;
-
+        let mgr = Self::empty();
         let mut servers: Vec<(String, McpServerConfig)> = cfg.mcp_servers.into_iter().collect();
         servers.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut failed = Vec::new();
         for (server_name, scfg) in servers {
             if scfg.disabled {
                 continue;
             }
-            let client_res = if scfg.url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
-                McpClient::connect_http(server_name.clone(), &scfg).await
-            } else {
-                McpClient::connect_stdio(server_name.clone(), &scfg).await
-            };
-            let client = match client_res {
-                Ok(c) => Arc::new(c),
-                Err(err) => {
-                    warn!("mcp server '{server_name}' connect failed: {err}");
-                    continue;
-                }
-            };
-            let remote_tools = match client.list_tools().await {
-                Ok(t) => t,
-                Err(err) => {
-                    warn!("mcp server '{server_name}' tools/list failed: {err}");
-                    continue;
-                }
-            };
-            server_count += 1;
-            let mut added = 0usize;
-            let mut filtered = 0usize;
-            for rt in remote_tools {
-                let Some(remote_name) = rt.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let full_name = namespaced_mcp_tool_name(&server_name, remote_name);
-                if !mcp_tool_allowed(&scfg, remote_name, &full_name) {
-                    filtered += 1;
-                    continue;
-                }
-                if !seen.insert(full_name.clone()) {
-                    continue;
-                }
-                let description = rt
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(remote_name);
-                let parameters = normalize_mcp_input_schema(rt.get("inputSchema"));
-                let mut decl = json!({
-                    "name": full_name,
-                    "description": description,
-                    "parameters": parameters
-                });
-                if mcp_tool_is_direct(&scfg, remote_name, &full_name) {
-                    decl["directVoice"] = json!(true);
-                }
-                decls.push(decl.clone());
-                tools_map.insert(
-                    full_name,
-                    RegisteredMcpTool {
-                        client: client.clone(),
-                        remote_name: remote_name.to_string(),
-                    },
-                );
-                added += 1;
-            }
-            if filtered > 0 {
-                info!("mcp server '{}' ready ({added} tools, filtered {filtered})", client.name);
-            } else {
-                info!("mcp server '{}' ready ({added} tools)", client.name);
+            if let Err(err) = mgr.connect_and_register_server(&server_name, &scfg).await {
+                warn!("mcp server '{server_name}' connect failed (will retry): {err}");
+                failed.push((server_name, scfg));
             }
         }
+        if !failed.is_empty() {
+            *mgr.pending.lock().await = failed;
+        }
+        mgr
+    }
 
-        Self {
-            tools: Arc::new(tools_map),
-            decls: Arc::new(decls),
-            server_count,
+    pub async fn retry_pending(&self) -> Vec<Value> {
+        let batch = {
+            let mut guard = self.pending.lock().await;
+            if guard.is_empty() {
+                return Vec::new();
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut newly_added = Vec::new();
+        let mut still_pending = Vec::new();
+        for (server_name, scfg) in batch {
+            match self.connect_and_register_server(&server_name, &scfg).await {
+                Ok(decls) => newly_added.extend(decls),
+                Err(err) => {
+                    warn!("mcp server '{server_name}' retry failed: {err}");
+                    still_pending.push((server_name, scfg));
+                }
+            }
         }
+        if !still_pending.is_empty() {
+            let mut guard = self.pending.lock().await;
+            guard.extend(still_pending);
+        }
+        newly_added
     }
 }
 
@@ -900,5 +954,70 @@ mod tests {
         assert!(mcp_tool_is_direct(&cfg, "intent__HassTurnOn", "mcp_ha_intent__hassturnon"));
         assert!(mcp_tool_is_direct(&cfg, "intent__HassTurnOff", "mcp_ha_intent__hassturnoff"));
         assert!(!mcp_tool_is_direct(&cfg, "intent__HassGetState", "mcp_ha_intent__hassgetstate"));
+    }
+
+    #[tokio::test]
+    async fn retries_pending_http_server_and_registers_tools() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scfg = McpServerConfig {
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: HashMap::new(),
+            disabled: false,
+            allow_tools: vec![],
+            deny_tools: vec![],
+            direct_tools: vec![],
+        };
+        let mgr = McpManager::empty();
+        mgr.pending.lock().await.push(("late".into(), scfg));
+        assert!(mgr.has_pending().await);
+        assert!(mgr.is_empty());
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let body = req_text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let msg: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let resp = match msg["method"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        let b = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": { "tools": {} } }
+                        })
+                        .to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                    "tools/list" => {
+                        let b = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "tools": [{ "name": "ping", "description": "Ping", "inputSchema": { "type": "object" } }] }
+                        })
+                        .to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let added = mgr.retry_pending().await;
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0]["name"], "mcp_late_ping");
+        assert!(mgr.has_tool("mcp_late_ping"));
+        assert!(!mgr.has_pending().await);
+        assert_eq!(mgr.server_count(), 1);
+        let _ = server_task.await;
     }
 }

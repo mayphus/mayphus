@@ -64,8 +64,9 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
         !matches!(n, "delegate" | "end_session" | "voice_mode" | "camera_look")
             && profile.tool_allowed(n)
     };
+    let local_tools = state.local_tools_snapshot();
     let mut tool_node_counts: HashMap<String, usize> = HashMap::new();
-    for t in state.local_tools.iter() {
+    for t in local_tools.iter() {
         if let Some(name) = t.get("name").and_then(Value::as_str) {
             *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
         }
@@ -106,7 +107,7 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut decls = Vec::new();
 
-    for t in state.local_tools.iter() {
+    for t in local_tools.iter() {
         let Some(name) = t.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -909,9 +910,10 @@ mod tests {
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(vec![]),
+            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display_tx: broadcast::channel(16).0,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let res = run_agent_turn(&state, "What tea do I drink and how is the weather?").await;
@@ -1002,9 +1004,10 @@ mod tests {
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(vec![]),
+            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display_tx: broadcast::channel(16).0,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let res = run_agent_turn(&state, "Show living room status").await;
@@ -1068,13 +1071,14 @@ mod tests {
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(vec![json!({
+            local_tools: Arc::new(std::sync::RwLock::new(vec![json!({
                 "name": "speaker_speak",
                 "description": "Speak text",
                 "parameters": { "text": { "type": "string" } }
-            })]),
+            })])),
             tool_executor: Some(local_exec),
             display_tx: broadcast::channel(16).0,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let owners = HashMap::new();
 
@@ -1198,13 +1202,14 @@ mod tests {
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(vec![json!({
+            local_tools: Arc::new(std::sync::RwLock::new(vec![json!({
                 "name": "speaker_speak",
                 "description": "Speak text",
                 "parameters": { "text": { "type": "string" } }
-            })]),
+            })])),
             tool_executor: Some(local_exec),
             display_tx: broadcast::channel(16).0,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let res = run_agent_turn(&state, "Say hello").await;

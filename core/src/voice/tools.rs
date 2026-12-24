@@ -149,7 +149,7 @@ pub(super) async fn build_live_tools(
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    for t in state.local_tools.iter() {
+    for t in state.local_tools_snapshot().iter() {
         let Some(name) = t.get("name").and_then(Value::as_str) else {
             continue;
         };

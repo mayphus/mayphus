@@ -123,7 +123,7 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
         }),
         json!({
             "name": "weather",
-            "description": "Get current weather, temperature, humidity, and today/tomorrow forecast for a city.",
+            "description": "Get live weather (Celsius), humidity, wind, and today/tomorrow forecast for a city, and display the live weather card on screen. Always call this tool for weather queries.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
