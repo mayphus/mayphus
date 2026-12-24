@@ -119,7 +119,7 @@ pub async fn run_node_with_display(
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
-    let display_tx = display.unwrap_or_default().sender();
+    let display = display.unwrap_or_default();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_store = state_store_handle(&store);
     let state = AppState {
@@ -133,7 +133,7 @@ pub async fn run_node_with_display(
         diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
         local_tools: Arc::new(std::sync::RwLock::new(local_tools)),
         tool_executor,
-        display_tx,
+        display,
         shutdown_rx,
     };
 

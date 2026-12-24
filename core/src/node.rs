@@ -28,21 +28,36 @@ pub type ToolExecutor = Arc<
         + Sync,
 >;
 
+type CachedDisplayCard = Option<(Value, Option<std::time::Instant>)>;
+
 #[derive(Clone)]
-pub struct DisplayHandle(broadcast::Sender<Value>);
+pub struct DisplayHandle {
+    tx: broadcast::Sender<Value>,
+    latest: Arc<std::sync::RwLock<CachedDisplayCard>>,
+}
 
 impl DisplayHandle {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(32);
-        Self(tx)
+        Self {
+            tx,
+            latest: Arc::new(std::sync::RwLock::new(None)),
+        }
     }
 
     pub fn from_sender(tx: broadcast::Sender<Value>) -> Self {
-        Self(tx)
+        Self {
+            tx,
+            latest: Arc::new(std::sync::RwLock::new(None)),
+        }
     }
 
     pub fn sender(&self) -> broadcast::Sender<Value> {
-        self.0.clone()
+        self.tx.clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.tx.subscribe()
     }
 
     pub fn show_card(&self, mut card: Value) {
@@ -50,11 +65,40 @@ impl DisplayHandle {
             obj.entry("type".to_string())
                 .or_insert_with(|| json!("show_card"));
         }
-        let _ = self.0.send(card);
+        let sticky = card.get("sticky").and_then(Value::as_bool) == Some(true);
+        let expiry = if sticky {
+            None
+        } else {
+            let ttl_secs = card
+                .get("ttlSecs")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                .unwrap_or(30)
+                .clamp(3, 3600);
+            Some(std::time::Instant::now() + Duration::from_secs(ttl_secs))
+        };
+        if let Ok(mut guard) = self.latest.write() {
+            *guard = Some((card.clone(), expiry));
+        }
+        let _ = self.tx.send(card);
     }
 
     pub fn clear_card(&self) {
-        let _ = self.0.send(json!({ "type": "clear_card" }));
+        if let Ok(mut guard) = self.latest.write() {
+            *guard = None;
+        }
+        let _ = self.tx.send(json!({ "type": "clear_card" }));
+    }
+
+    pub fn active_card(&self) -> Option<Value> {
+        let mut guard = self.latest.write().ok()?;
+        let (card, expiry) = guard.as_ref()?;
+        if let Some(exp) = expiry {
+            if std::time::Instant::now() >= *exp {
+                *guard = None;
+                return None;
+            }
+        }
+        Some(card.clone())
     }
 }
 
@@ -83,7 +127,7 @@ pub struct AppState {
     pub diagnostics: Arc<RwLock<NodeDiagnostics>>,
     pub local_tools: Arc<std::sync::RwLock<Vec<Value>>>,
     pub tool_executor: Option<ToolExecutor>,
-    pub display_tx: broadcast::Sender<Value>,
+    pub display: DisplayHandle,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -255,12 +299,11 @@ fn pick_display_peer_from_map(
 }
 
 pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
-    let event = if tool == "display_clear_card" {
-        json!({ "type": "clear_card" })
+    if tool == "display_clear_card" {
+        state.display.clear_card();
     } else {
-        args.clone()
-    };
-    let _ = state.display_tx.send(event);
+        state.display.show_card(args.clone());
+    }
     let state = state.clone();
     tokio::spawn(async move {
         let profile_pref = state.profile.read().await.preferred_peers.get("display").cloned();
@@ -270,7 +313,10 @@ pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) 
             pick_display_peer_from_map(&peers, preferred.as_deref())
         };
         if let Some(owner) = owner {
-            let _ = crate::mesh::call_peer_tool(&state, &owner, tool, &args).await;
+            let res = crate::mesh::call_peer_tool(&state, &owner, tool, &args).await;
+            if res.get("ok").and_then(Value::as_bool) != Some(true) {
+                warn!("display forward {tool} -> {owner} failed: {res}");
+            }
         }
     });
 }
@@ -381,7 +427,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
-            display_tx: broadcast::channel(16).0,
+            display: DisplayHandle::new(),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let empty = HeaderMap::new();

@@ -860,6 +860,7 @@ async fn handle_tool_call(
             })
         };
         if let Some(card) = res.a2ui_card {
+            spawn_display_forward(&state, "display_show_card", card.clone());
             out["a2uiCard"] = card;
         }
         return (StatusCode::OK, Json(out)).into_response();
@@ -908,6 +909,11 @@ async fn handle_tool_call(
     let res = state
         .invoke_tool(req.node_id.as_deref(), tool, &args, None)
         .await;
+    if tool == "weather" && res.get("ok").and_then(Value::as_bool) == Some(true) {
+        if let Some(card) = crate::voice::build_tool_card(tool, &res) {
+            spawn_display_forward(&state, "display_show_card", card);
+        }
+    }
     (StatusCode::OK, Json(res)).into_response()
 }
 
@@ -939,7 +945,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use tokio::sync::{broadcast, RwLock};
+    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn router_auth_middleware_separates_public_protected_and_sse_routes() {
@@ -961,7 +967,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(crate::node::NodeDiagnostics::default())),
             local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
-            display_tx: broadcast::channel(8).0,
+            display: crate::node::DisplayHandle::new(),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 

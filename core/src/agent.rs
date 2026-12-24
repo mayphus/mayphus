@@ -547,12 +547,22 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
          City: {}\n\
          Language: {}\n\
          Complete requests accurately using available tools, chaining calls as needed. \
+         ALWAYS call `weather` for weather, temperature, rain, or forecast queries so the live weather card is displayed. \
          Use `memory_search` when past context may help. \
          When the answer involves multiple metrics, device states, schedules, lists, comparisons, or useful quick-action buttons, call ui_show to display a clean visual card alongside your brief spoken summary. Keep displays quiet for simple conversational replies. \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler).",
         profile.owner, profile.city, profile.language
     );
+    if tools.iter().any(|t| {
+        t.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.starts_with("mcp_"))
+    }) {
+        system.push_str(
+            "\nSmart-home: For lights (e.g. desk lamp), switches, or fans, if an entity's exact name/language is unknown or a direct turn-on/off fails, call `getlivecontext` first (e.g. with domain=\"light\") to inspect actual device names, then call the matching control tool with the exact name.",
+        );
+    }
     {
         let peers = state.peers.read().await;
         if !peers.is_empty() {
@@ -803,7 +813,7 @@ mod tests {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use tokio::sync::{broadcast, RwLock};
+    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn agent_turn_runs_parallel_tools_enforces_policy_and_recovers() {
@@ -912,7 +922,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
-            display_tx: broadcast::channel(16).0,
+            display: crate::node::DisplayHandle::new(),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
@@ -1006,7 +1016,7 @@ mod tests {
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
-            display_tx: broadcast::channel(16).0,
+            display: crate::node::DisplayHandle::new(),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
@@ -1077,7 +1087,7 @@ mod tests {
                 "parameters": { "text": { "type": "string" } }
             })])),
             tool_executor: Some(local_exec),
-            display_tx: broadcast::channel(16).0,
+            display: crate::node::DisplayHandle::new(),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let owners = HashMap::new();
@@ -1208,7 +1218,7 @@ mod tests {
                 "parameters": { "text": { "type": "string" } }
             })])),
             tool_executor: Some(local_exec),
-            display_tx: broadcast::channel(16).0,
+            display: crate::node::DisplayHandle::new(),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 

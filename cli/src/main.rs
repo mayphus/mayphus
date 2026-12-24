@@ -5,6 +5,8 @@ mod edge_audio;
 mod echo_dsp;
 mod init;
 mod inspect;
+#[cfg(feature = "eval-memory")]
+mod interaction_eval;
 #[cfg(feature = "edge")]
 mod led;
 #[cfg(feature = "media")]
@@ -34,8 +36,9 @@ Commands:
   memory [list|search|add|forget]    Inspect, add, or forget synced living memories
   timers [list|set|cancel|snooze]    Manage synced timers, alarms, and reminders
   nodes [--json] [URL]       List all nodes (self + connected peers)
-  doctor [URL]               Check local config, profile, and daemon health
+  doctor [--e2e] [URL]       Check local config, profile, daemon health (and live E2E)
   eval-memory [--json]       Run 20-case golden memory synthesis eval against LLM
+  eval-interactions [--json] Run golden weather/UI/smart-home interaction eval against LLM
   help, -h, --help           Show this help message
   version, -V, --version     Show version
 ";
@@ -98,6 +101,14 @@ async fn main() {
         Some("eval-memory") => {
             if let Err(err) = inspect::run_eval_memory_cli(&args[1..]).await {
                 eprintln!("mayphus eval-memory error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(feature = "eval-memory")]
+        Some("eval-interactions") => {
+            if let Err(err) = inspect::run_eval_interactions_cli(&args[1..]).await {
+                eprintln!("mayphus eval-interactions error: {err}");
                 std::process::exit(1);
             }
             return;

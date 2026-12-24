@@ -105,24 +105,36 @@ pub(crate) fn find_tool_owner_in_map(
     preferred_peers: &std::collections::BTreeMap<String, String>,
     display_peer_env: Option<&str>,
 ) -> Option<String> {
-    let mut matches: Vec<(&str, bool)> = peers
+    let cap = tool_capability(tool_name);
+    let mut matches: Vec<(&str, bool, bool, bool)> = peers
         .iter()
-        .filter(|(_, meta)| {
-            meta.get("tools")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(tool_name))
-                })
-                .unwrap_or(false)
+        .filter_map(|(id, meta)| {
+            let tool = meta
+                .get("tools")
+                .and_then(|v| v.as_array())?
+                .iter()
+                .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(tool_name))?;
+            let is_relayed = tool
+                .get("relayed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let lacks_feature = match cap {
+                Some(c) if c != "mcp" => meta
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .map(|arr| !arr.iter().any(|f| f.as_str() == Some(c)))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let is_direct = meta.get("via").is_none();
+            Some((id.as_str(), is_relayed, lacks_feature, is_direct))
         })
-        .map(|(id, meta)| (id.as_str(), meta.get("via").is_none()))
         .collect();
     if matches.is_empty() {
         return None;
     }
 
-    let cap = tool_capability(tool_name);
     let preferred_candidates = [
         preferred_peers.get(tool_name).map(String::as_str),
         cap.and_then(|c| preferred_peers.get(c).map(String::as_str)),
@@ -134,13 +146,17 @@ pub(crate) fn find_tool_owner_in_map(
     ];
     for pref in preferred_candidates.into_iter().flatten() {
         let pref = pref.trim();
-        if !pref.is_empty() && matches.iter().any(|(id, _)| *id == pref) {
+        if !pref.is_empty() && matches.iter().any(|(id, _, _, _)| *id == pref) {
             return Some(pref.to_string());
         }
     }
 
-    matches.sort_by_key(|(id, is_direct)| (!*is_direct, *id));
-    matches.first().map(|(id, _)| (*id).to_string())
+    // Native owners always beat relayed copies; matching features beat non-matching;
+    // then direct peers beat proxied peers, breaking remaining ties alphabetically.
+    matches.sort_by_key(|(id, is_relayed, lacks_feature, is_direct)| {
+        (*is_relayed, *lacks_feature, !*is_direct, *id)
+    });
+    matches.first().map(|(id, _, _, _)| (*id).to_string())
 }
 
 fn find_direct_tool_owner_in_map(
@@ -169,6 +185,7 @@ fn find_direct_tool_owner_in_map(
 fn collect_advertised_tools_from_maps(
     local_tools: &[Value],
     peers: &HashMap<String, Value>,
+    exclude_peer_id: Option<&str>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -181,7 +198,7 @@ fn collect_advertised_tools_from_maps(
     }
     let mut ids: Vec<&str> = peers
         .iter()
-        .filter(|(_, meta)| meta.get("via").is_none())
+        .filter(|(id, meta)| meta.get("via").is_none() && exclude_peer_id != Some(id.as_str()))
         .map(|(id, _)| id.as_str())
         .collect();
     ids.sort();
@@ -192,10 +209,23 @@ fn collect_advertised_tools_from_maps(
             .and_then(|v| v.as_array())
         {
             for t in tools {
-                if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
-                    if seen.insert(name.to_string()) {
-                        out.push(t.clone());
+                let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                // MCP tools belong strictly to the node hosting that MCP server.
+                if name.starts_with("mcp_") {
+                    continue;
+                }
+                // Never re-relay already-relayed tools to prevent bidirectional reflection.
+                if t.get("relayed").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if seen.insert(name.to_string()) {
+                    let mut relayed = t.clone();
+                    if let Some(obj) = relayed.as_object_mut() {
+                        obj.insert("relayed".into(), json!(true));
                     }
+                    out.push(relayed);
                 }
             }
         }
@@ -203,44 +233,48 @@ fn collect_advertised_tools_from_maps(
     out
 }
 
-async fn collect_advertised_tools(state: &AppState) -> Vec<Value> {
+async fn collect_advertised_tools(state: &AppState, exclude_peer_id: Option<&str>) -> Vec<Value> {
     let local = state.local_tools_snapshot();
     let peers = state.peers.read().await;
-    collect_advertised_tools_from_maps(&local, &peers)
+    collect_advertised_tools_from_maps(&local, &peers, exclude_peer_id)
 }
 
 pub(crate) async fn refresh_outbound_registrations(state: &AppState) {
-    let outbound_senders: Vec<mpsc::UnboundedSender<String>> = {
+    let outbound_targets: Vec<(Option<String>, mpsc::UnboundedSender<String>)> = {
         let peers = state.peers.read().await;
         let senders = state.peer_senders.read().await;
-        let mut unique: Vec<mpsc::UnboundedSender<String>> = Vec::new();
+        let mut unique: Vec<(Option<String>, mpsc::UnboundedSender<String>)> = Vec::new();
         for (id, meta) in peers.iter() {
-            if meta.get("via").is_none() {
+            let Some(via) = meta.get("via").and_then(Value::as_str) else {
                 continue;
-            }
+            };
+            let hub_id = peers
+                .iter()
+                .find(|(_, m)| m.get("hubFor").and_then(Value::as_str) == Some(via))
+                .map(|(hid, _)| hid.clone());
             if let Some(tx) = senders.get(id) {
-                if !unique.iter().any(|existing| existing.same_channel(tx)) {
-                    unique.push(tx.clone());
+                if !unique.iter().any(|(_, existing)| existing.same_channel(tx)) {
+                    unique.push((hub_id, tx.clone()));
                 }
             }
         }
         unique
     };
-    if outbound_senders.is_empty() {
+    if outbound_targets.is_empty() {
         return;
     }
-    let tools = collect_advertised_tools(state).await;
     let profile_rev = state.profile.read().await.rev();
-    let reg = json!({
-        "type": "node.register",
-        "nodeId": state.config.node_id,
-        "features": state.config.features,
-        "tools": tools,
-        "profileRev": profile_rev,
-    })
-    .to_string();
-    for tx in outbound_senders {
-        let _ = tx.send(reg.clone());
+    for (hub_id, tx) in outbound_targets {
+        let tools = collect_advertised_tools(state, hub_id.as_deref()).await;
+        let reg = json!({
+            "type": "node.register",
+            "nodeId": state.config.node_id,
+            "features": state.config.features,
+            "tools": tools,
+            "profileRev": profile_rev,
+        })
+        .to_string();
+        let _ = tx.send(reg);
     }
 }
 
@@ -803,7 +837,7 @@ pub async fn run_peer_connectors(state: AppState) {
                         );
 
                         let profile_rev = state.profile.read().await.rev();
-                        let advertised_tools = collect_advertised_tools(&state).await;
+                        let advertised_tools = collect_advertised_tools(&state, None).await;
                         let reg = json!({
                             "type": "node.register",
                             "nodeId": state.config.node_id,
@@ -856,6 +890,14 @@ pub async fn run_peer_connectors(state: AppState) {
                                     };
                                     let msg_type = frame.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                     match msg_type {
+                                        "node.ack" => {
+                                            if let Some(hub_id) = frame.get("nodeId").and_then(Value::as_str) {
+                                                let mut peers = state.peers.write().await;
+                                                if let Some(meta) = peers.get_mut(hub_id).and_then(Value::as_object_mut) {
+                                                    meta.insert("hubFor".into(), json!(peer_url));
+                                                }
+                                            }
+                                        }
                                         "profile.updated" => {
                                             let remote_rev = frame.get("rev").and_then(|v| v.as_str()).unwrap_or("");
                                             let local_rev = state.profile.read().await.rev();
@@ -884,6 +926,7 @@ pub async fn run_peer_connectors(state: AppState) {
                                             }
                                         }
                                         "mesh.peers" => {
+                                            let hub_id = frame.get("hubId").and_then(Value::as_str);
                                             if let Some(arr) = frame.get("peers").and_then(|v| v.as_array()) {
                                                 let mut seen_via = HashSet::new();
                                                 let mut peers = state.peers.write().await;
@@ -905,6 +948,11 @@ pub async fn run_peer_connectors(state: AppState) {
                                                     let mut tagged = entry.clone();
                                                     if let Some(obj) = tagged.as_object_mut() {
                                                         obj.insert("via".into(), json!(peer_url));
+                                                        if hub_id == Some(id) {
+                                                            obj.insert("hubFor".into(), json!(peer_url));
+                                                        } else {
+                                                            obj.remove("hubFor");
+                                                        }
                                                     }
                                                     seen_via.insert(id.to_string());
                                                     peers.insert(id.to_string(), tagged);
@@ -1099,7 +1147,12 @@ mod tests {
             "mi8-hw".to_string(),
             json!({
                 "nodeId": "mi8-hw",
-                "tools": [{ "name": "led_set" }, { "name": "shared" }]
+                "tools": [
+                    { "name": "led_set" },
+                    { "name": "shared" },
+                    { "name": "mcp_homeassistant_intent__hassturnon" },
+                    { "name": "already_relayed", "relayed": true }
+                ]
             }),
         );
         peers.insert(
@@ -1110,13 +1163,69 @@ mod tests {
                 "tools": [{ "name": "speaker_speak" }]
             }),
         );
-        let merged = collect_advertised_tools_from_maps(&local, &peers);
+        let merged = collect_advertised_tools_from_maps(&local, &peers, None);
         let names: Vec<&str> = merged
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
             .collect();
         assert_eq!(names, vec!["local_a", "shared", "led_set"]);
+        assert!(merged[0].get("relayed").is_none());
+        assert_eq!(merged[2]["relayed"], true);
+
+        // Excluding the target hub prevents reflecting its own tools back to it.
+        let excluded = collect_advertised_tools_from_maps(&local, &peers, Some("mi8-hw"));
+        let exc_names: Vec<&str> = excluded
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(exc_names, vec!["local_a", "shared"]);
+
         assert_eq!(find_direct_tool_owner_in_map(&peers, "led_set").as_deref(), Some("mi8-hw"));
         assert_eq!(find_direct_tool_owner_in_map(&peers, "speaker_speak"), None);
+    }
+
+    #[test]
+    fn native_and_feature_matching_owner_beats_relayed_echo_dot() {
+        let mut peers = HashMap::new();
+        peers.insert(
+            "echo-dot".to_string(),
+            json!({
+                "nodeId": "echo-dot",
+                "via": "http://pb62:9123",
+                "features": ["voice", "speaker", "led"],
+                "tools": [
+                    { "name": "display_show_card", "relayed": true },
+                    { "name": "mcp_homeassistant_intent__hassturnoff", "relayed": true }
+                ]
+            }),
+        );
+        peers.insert(
+            "pi4".to_string(),
+            json!({
+                "nodeId": "pi4",
+                "via": "http://pb62:9123",
+                "features": ["display", "media", "speaker"],
+                "tools": [{ "name": "display_show_card" }]
+            }),
+        );
+        peers.insert(
+            "pb62".to_string(),
+            json!({
+                "nodeId": "pb62",
+                "via": "http://pb62:9123",
+                "features": ["voice", "memory", "mesh"],
+                "tools": [{ "name": "mcp_homeassistant_intent__hassturnoff" }]
+            }),
+        );
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "display_show_card", &empty, None).as_deref(),
+            Some("pi4")
+        );
+        assert_eq!(
+            find_tool_owner_in_map(&peers, "mcp_homeassistant_intent__hassturnoff", &empty, None)
+                .as_deref(),
+            Some("pb62")
+        );
     }
 }

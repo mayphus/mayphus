@@ -485,17 +485,87 @@ fn normalize_schema_type(ty: &Value) -> &'static str {
     }
 }
 
+fn schema_branch_priority(branch: &Value) -> u8 {
+    let ty = branch
+        .get("type")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).find(|s| *s != "null"),
+            _ => None,
+        })
+        .map(|s| s.to_ascii_lowercase());
+    match ty.as_deref() {
+        Some("string") => 0,
+        Some("integer") => 1,
+        Some("number") => 2,
+        Some("boolean") => 3,
+        Some("array") => 4,
+        Some("object") => 5,
+        None if branch.get("enum").is_some() => 0,
+        None if branch.get("items").is_some() => 4,
+        None if branch.get("properties").is_some() => 5,
+        _ => 6,
+    }
+}
+
+fn is_null_schema_branch(branch: &Value) -> bool {
+    branch
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("null"))
+}
+
 fn normalize_schema_node(node: &Value) -> Value {
     let Some(obj) = node.as_object() else {
         return json!({ "type": "STRING" });
     };
-    let mut out = Map::new();
-    let ty = obj.get("type").map(normalize_schema_type).unwrap_or("OBJECT");
-    out.insert("type".into(), json!(ty));
-    if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
-        if !desc.trim().is_empty() {
-            out.insert("description".into(), json!(desc));
+    let parent_desc = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    // Unwrap JSON Schema union nodes (e.g. Home Assistant Pydantic v2 `anyOf` / `oneOf`).
+    if obj.get("type").is_none() {
+        for union_key in ["anyOf", "oneOf"] {
+            if let Some(branches) = obj.get(union_key).and_then(Value::as_array) {
+                if let Some(chosen) = branches
+                    .iter()
+                    .filter(|b| !is_null_schema_branch(b))
+                    .min_by_key(|b| schema_branch_priority(b))
+                {
+                    let mut normalized = normalize_schema_node(chosen);
+                    if let Some(desc) = parent_desc {
+                        if let Some(norm_obj) = normalized.as_object_mut() {
+                            let has_desc = norm_obj
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty());
+                            if !has_desc {
+                                norm_obj.insert("description".into(), json!(desc));
+                            }
+                        }
+                    }
+                    return normalized;
+                }
+            }
         }
+    }
+
+    let mut out = Map::new();
+    let ty = if let Some(raw_ty) = obj.get("type") {
+        normalize_schema_type(raw_ty)
+    } else if obj.get("enum").is_some() {
+        "STRING"
+    } else if obj.get("items").is_some() {
+        "ARRAY"
+    } else if obj.get("properties").is_some() {
+        "OBJECT"
+    } else {
+        "STRING"
+    };
+    out.insert("type".into(), json!(ty));
+    if let Some(desc) = parent_desc {
+        out.insert("description".into(), json!(desc));
     }
     if ty == "OBJECT" {
         if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
@@ -796,6 +866,51 @@ mod tests {
         assert_eq!(schema["properties"]["tags"]["type"], "ARRAY");
         assert_eq!(schema["properties"]["tags"]["items"]["type"], "STRING");
         assert_eq!(schema["required"], json!(["url"]));
+    }
+
+    #[test]
+    fn normalizes_home_assistant_anyof_oneof_and_typeless_schemas() {
+        let ha_live_ctx = normalize_mcp_input_schema(Some(&json!({
+            "type": "object",
+            "properties": {
+                "domain": {
+                    "description": "Filter entities by domain",
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } },
+                        { "type": "null" }
+                    ]
+                },
+                "area": {
+                    "anyOf": [{ "type": "string" }, { "type": "null" }]
+                },
+                "percentage": {
+                    "description": "Fan speed percentage",
+                    "anyOf": [{ "type": "integer" }, { "type": "number" }, { "type": "null" }]
+                },
+                "mode": {
+                    "description": "Preset mode",
+                    "oneOf": [{ "type": "null" }, { "enum": ["eco", "boost"] }]
+                },
+                "state": {
+                    "enum": ["on", "off"]
+                },
+                "unknown_param": {}
+            }
+        })));
+        let props = &ha_live_ctx["properties"];
+        assert_eq!(props["domain"]["type"], "STRING");
+        assert_eq!(props["domain"]["description"], "Filter entities by domain");
+        assert_eq!(props["area"]["type"], "STRING");
+        assert_eq!(props["percentage"]["type"], "INTEGER");
+        assert_eq!(props["percentage"]["description"], "Fan speed percentage");
+        assert_eq!(props["mode"]["type"], "STRING");
+        assert_eq!(props["mode"]["description"], "Preset mode");
+        assert_eq!(props["mode"]["enum"], json!(["eco", "boost"]));
+        assert_eq!(props["state"]["type"], "STRING");
+        assert_eq!(props["state"]["enum"], json!(["on", "off"]));
+        assert_eq!(props["unknown_param"]["type"], "STRING");
+        assert!(props["unknown_param"].get("properties").is_none());
     }
 
     #[tokio::test]

@@ -340,7 +340,7 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
         parts.push(format!("Use {}.", mem_bits.join(", ")));
     }
     if has("delegate") {
-        parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests. When asked to control lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call the matching Home Assistant tool or `delegate`—never guess or claim you lack access without calling it.".into());
+        parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, displaying visual cards/dashboards on screen (e.g. 'show me ...'), or multi-step cross-tool requests. When asked to control lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call the matching Home Assistant tool or `delegate`—never guess or claim you lack access without calling it.".into());
     }
     if has("media_play") || has("media_control") {
         let mut media_bits = Vec::new();

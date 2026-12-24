@@ -142,7 +142,7 @@ async fn execute_live_tool_rejects_disallowed_policy_tools() {
         )),
         local_tools: Arc::new(std::sync::RwLock::new(vec![])),
         tool_executor: None,
-        display_tx: tokio::sync::broadcast::channel(16).0,
+        display: crate::node::DisplayHandle::new(),
         shutdown_rx: tokio::sync::watch::channel(false).1,
     };
     let res = execute_live_tool(&state, &HashMap::new(), "weather", &json!({})).await;
@@ -187,7 +187,7 @@ async fn default_voice_toolset_stays_lean() {
         )),
         local_tools: Arc::new(std::sync::RwLock::new(local_mcp)),
         tool_executor: None,
-        display_tx: tokio::sync::broadcast::channel(16).0,
+        display: crate::node::DisplayHandle::new(),
         shutdown_rx: tokio::sync::watch::channel(false).1,
     };
     let mut pi_tools = vec![
@@ -285,7 +285,7 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
         )),
         local_tools: Arc::new(std::sync::RwLock::new(local_mcp)),
         tool_executor: None,
-        display_tx: tokio::sync::broadcast::channel(16).0,
+        display: crate::node::DisplayHandle::new(),
         shutdown_rx: tokio::sync::watch::channel(false).1,
     };
     let (decls, _) = build_live_tools(&state, false).await;

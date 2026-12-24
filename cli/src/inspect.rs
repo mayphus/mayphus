@@ -769,6 +769,61 @@ pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "eval-memory")]
+pub async fn run_eval_interactions_cli(args: &[String]) -> Result<(), String> {
+    let mut json_mode = false;
+    for arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else {
+            return Err(format!(
+                "unknown flag: {arg} (usage: mayphus eval-interactions [--json])"
+            ));
+        }
+    }
+    let data_dir = default_data_dir();
+    let file_env = load_node_env_fallbacks(&data_dir);
+    let mut cfg = mayphus_core::config::NodeConfig::from_env();
+    if cfg.llm_api_key.trim().is_empty() {
+        if let Some(k) = env_or_fallback("MAYPHUS_LLM_API_KEY", &file_env)
+            .or_else(|| env_or_fallback("DEEPINFRA_API_KEY", &file_env))
+        {
+            cfg.llm_api_key = k;
+        }
+    }
+    if cfg.gemini_api_key.trim().is_empty() {
+        if let Some(k) = env_or_fallback("GEMINI_API_KEY", &file_env)
+            .or_else(|| env_or_fallback("GOOGLE_API_KEY", &file_env))
+        {
+            cfg.gemini_api_key = k;
+        }
+    }
+    if let Some(u) = env_or_fallback("MAYPHUS_LLM_BASE_URL", &file_env)
+        .or_else(|| env_or_fallback("MAYPHUS_DEEPINFRA_BASE_URL", &file_env))
+    {
+        cfg.llm_base_url = u;
+    }
+    if let Some(m) = env_or_fallback("MAYPHUS_LLM_MODEL", &file_env)
+        .or_else(|| env_or_fallback("MAYPHUS_DEEPINFRA_MODEL", &file_env))
+    {
+        cfg.llm_model = m;
+    }
+    let report = crate::interaction_eval::run_interaction_eval(cfg).await?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!("Interaction Eval: {}/{} passed", report.passed, report.total);
+        for c in &report.cases {
+            let tag = if c.passed { "ok" } else { "FAIL" };
+            println!(
+                "  [{tag}] {}: {} (tools={:?}, card={:?})",
+                c.id, c.reason, c.tools_called, c.card_kind
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

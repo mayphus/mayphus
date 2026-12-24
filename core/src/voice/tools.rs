@@ -216,9 +216,9 @@ pub(super) async fn build_live_tools(
 
     if delegate_enabled && seen.insert("delegate".to_string()) {
         let desc = if mcp_count > 0 {
-            "Delegate smart-home / Home Assistant / camera-NVR / MCP actions or multi-step cross-tool requests to the backend personal agent. Pass the user's request in plain language; it will inspect state, run the needed tools, and return a concise factual result to speak."
+            "Delegate smart-home / Home Assistant / camera-NVR / MCP actions, displaying visual cards/dashboards on screen ('show me ...'), or multi-step cross-tool requests to the backend personal agent. Pass the user's request in plain language; it will inspect state, run the needed tools, and return a concise factual result to speak."
         } else {
-            "Delegate multi-step or cross-tool tasks (e.g. checking weather before setting an alarm, searching older memories, combining lookups/actions) to the backend personal agent. Pass the request in plain language."
+            "Delegate displaying visual cards/dashboards on screen ('show me ...') or multi-step cross-tool tasks (e.g. checking weather before setting an alarm, searching older memories, combining lookups/actions) to the backend personal agent. Pass the request in plain language."
         };
         decls.push(json!({
             "name": "delegate",

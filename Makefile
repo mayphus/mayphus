@@ -16,6 +16,7 @@ check:
 test:
 	@cargo test -p mayphus-core --all-features
 	@cargo test -p mayphus-cli --features media,edge
+	@node core/tests/web_ui_render.mjs
 	@cd devices/android && python3 -m unittest discover -s test -p "test_*.py"
 	@cd devices/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
 

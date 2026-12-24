@@ -158,6 +158,7 @@
   var isOnboarding = false;
   var nodeTitle = 'Mayphus';
   var liveEventSource = null;
+  var liveReconnectTimer = null;
   var liveSourceToken = null;
   var liveCountdownTimer = null;
   var lastCard = null;
@@ -370,11 +371,13 @@
   function ensureLiveStream() {
     var tok = getToken();
     if (liveEventSource && liveSourceToken === tok) return;
+    if (liveReconnectTimer) { clearTimeout(liveReconnectTimer); liveReconnectTimer = null; }
     if (liveEventSource) { liveEventSource.close(); liveEventSource = null; }
     liveSourceToken = tok;
     var url = '/api/display/events' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
-    liveEventSource = new EventSource(url);
-    liveEventSource.onmessage = function (ev) {
+    var es = new EventSource(url);
+    liveEventSource = es;
+    es.onmessage = function (ev) {
       try {
         var msg = JSON.parse(ev.data);
         if (msg.type === 'clear_card') {
@@ -390,9 +393,19 @@
         }
       } catch (e) {}
     };
-    liveEventSource.onerror = function () {
-      if (liveEventSource) { liveEventSource.close(); liveEventSource = null; }
-      liveSourceToken = null;
+    es.onerror = function () {
+      if (liveEventSource !== es) return;
+      if (es.readyState === 2) {
+        es.close();
+        liveEventSource = null;
+        liveSourceToken = null;
+        if (!liveReconnectTimer) {
+          liveReconnectTimer = setTimeout(function () {
+            liveReconnectTimer = null;
+            ensureLiveStream();
+          }, 2000);
+        }
+      }
     };
   }
 

@@ -53,28 +53,38 @@ pub async fn handle_display_events(
     if !is_authorized_with_query(&state, &headers, q.token.as_deref()) {
         return unauthorized_response();
     }
-    let rx = state.display_tx.subscribe();
+    let rx = state.display.subscribe();
+    let initial = state.display.active_card();
     let shutdown_rx = state.shutdown_rx.clone();
-    let s = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
-        if *shutdown_rx.borrow() {
-            return None;
-        }
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => return None,
-                res = rx.recv() => match res {
-                    Ok(val) => {
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().data(val.to_string())),
-                            (rx, shutdown_rx),
-                        ));
-                    }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => return None,
-                },
+    let s = stream::unfold(
+        (initial, rx, shutdown_rx),
+        |(mut initial, mut rx, mut shutdown_rx)| async move {
+            if let Some(card) = initial.take() {
+                return Some((
+                    Ok::<Event, Infallible>(Event::default().data(card.to_string())),
+                    (initial, rx, shutdown_rx),
+                ));
             }
-        }
-    });
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return None,
+                    res = rx.recv() => match res {
+                        Ok(val) => {
+                            return Some((
+                                Ok::<Event, Infallible>(Event::default().data(val.to_string())),
+                                (initial, rx, shutdown_rx),
+                            ));
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return None,
+                    },
+                }
+            }
+        },
+    );
     Sse::new(s)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
         .into_response()
@@ -102,7 +112,7 @@ pub async fn handle_display_push(
         obj.entry("type".to_string()).or_insert_with(|| json!("show_card"));
     }
     if q.local == Some(1) {
-        let _ = state.display_tx.send(card);
+        state.display.show_card(card);
     } else {
         spawn_display_forward(&state, "display_show_card", card);
     }
@@ -114,7 +124,7 @@ pub async fn handle_display_clear(
     Query(q): Query<DisplayPushQuery>,
 ) -> Response {
     if q.local == Some(1) {
-        let _ = state.display_tx.send(json!({ "type": "clear_card" }));
+        state.display.clear_card();
     } else {
         spawn_display_forward(&state, "display_clear_card", json!({}));
     }
@@ -412,7 +422,8 @@ mod tests {
         let store = std::sync::Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
         let mut cfg = crate::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
-        let (display_tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let display = crate::node::DisplayHandle::new();
+        let mut rx = display.subscribe();
         let state = AppState {
             config: cfg,
             store,
@@ -432,7 +443,7 @@ mod tests {
             )),
             local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
-            display_tx,
+            display,
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let card = crate::a2ui::build_notice_surface("notice", "INFO", "Hi", "Ready", "#3B82F6", 10);
@@ -440,10 +451,15 @@ mod tests {
         let ev1 = rx.recv().await.expect("show_card event");
         assert_eq!(ev1["type"], "show_card");
         assert_eq!(ev1["a2ui"]["version"], "0.8");
+        assert_eq!(
+            state.display.active_card().expect("retained active card")["type"],
+            "show_card"
+        );
 
         spawn_display_forward(&state, "display_clear_card", json!({}));
         let ev2 = rx.recv().await.expect("clear_card event");
         assert_eq!(ev2["type"], "clear_card");
+        assert!(state.display.active_card().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -455,7 +471,8 @@ mod tests {
         let mut cfg = crate::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
         cfg.admin_token.clear();
-        let (display_tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let display = crate::node::DisplayHandle::new();
+        let mut rx = display.subscribe();
         let state = AppState {
             config: cfg,
             store,
@@ -475,7 +492,7 @@ mod tests {
             )),
             local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
-            display_tx,
+            display,
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
@@ -498,15 +515,78 @@ mod tests {
         let ev1 = rx.recv().await.expect("local show_card event");
         assert_eq!(ev1["type"], "show_card");
         assert_eq!(ev1["a2ui"]["version"], "0.8");
+        assert!(state.display.active_card().is_some());
 
         let clr_resp = handle_display_clear(
-            State(state),
+            State(state.clone()),
             Query(DisplayPushQuery { local: Some(1) }),
         )
         .await;
         assert_eq!(clr_resp.status(), StatusCode::OK);
         let ev2 = rx.recv().await.expect("local clear_card event");
         assert_eq!(ev2["type"], "clear_card");
+        assert!(state.display.active_card().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_events_replays_active_card_to_late_subscriber() {
+        let dir = std::env::temp_dir().join(format!("mayphus-webui-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = crate::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.admin_token.clear();
+        let display = crate::node::DisplayHandle::new();
+        let state = AppState {
+            config: cfg,
+            store,
+            profile: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::profile::load_profile(&dir),
+            )),
+            http: reqwest::Client::new(),
+            peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            pending_calls: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::node::NodeDiagnostics::default(),
+            )),
+            local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
+            tool_executor: None,
+            display,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
+        };
+
+        let card = crate::a2ui::build_notice_surface("weather", "20°", "Hangzhou", "Sunny", "#3B82F6", 15);
+        state.display.show_card(card);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::http::build_router(state)).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/display/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp;
+        let chunk = tokio::time::timeout(Duration::from_secs(2), stream.chunk())
+            .await
+            .expect("replay timeout")
+            .expect("chunk ok")
+            .expect("chunk bytes");
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("show_card"), "expected replayed show_card: {text}");
+        assert!(text.contains("Hangzhou"), "expected card payload: {text}");
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

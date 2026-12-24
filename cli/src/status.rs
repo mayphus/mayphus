@@ -200,14 +200,131 @@ pub async fn run_status_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
-    if args.len() > 1 || args.first().map(|s| s.starts_with('-')).unwrap_or(false) {
-        return Err("usage: mayphus doctor [URL]".into());
+fn parse_doctor_args(args: &[String]) -> Result<(bool, Option<String>), String> {
+    let mut e2e = false;
+    let mut url: Option<String> = None;
+    for arg in args {
+        if arg == "--e2e" {
+            e2e = true;
+        } else if arg.starts_with('-') {
+            return Err("usage: mayphus doctor [--e2e] [URL]".into());
+        } else if url.is_none() {
+            url = Some(arg.clone());
+        } else {
+            return Err("usage: mayphus doctor [--e2e] [URL]".into());
+        }
     }
-    let arg_url = args.first().map(String::as_str);
+    Ok((e2e, url))
+}
+
+fn check_schema_empty_object_props(
+    node_id: &str,
+    tool_name: &str,
+    props: &serde_json::Map<String, Value>,
+    anomalies: &mut Vec<String>,
+) {
+    for (param, schema) in props {
+        let Some(obj) = schema.as_object() else {
+            continue;
+        };
+        let is_empty_object = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("OBJECT"))
+            && obj
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.is_empty());
+        if is_empty_object {
+            anomalies.push(format!(
+                "mangled schema on {node_id}/{tool_name}.{param}: empty OBJECT {{}}"
+            ));
+        }
+        if let Some(sub) = obj.get("properties").and_then(Value::as_object) {
+            if !sub.is_empty() {
+                check_schema_empty_object_props(node_id, tool_name, sub, anomalies);
+            }
+        }
+    }
+}
+
+pub fn inspect_nodes_for_anomalies(nodes: &Value) -> Vec<String> {
+    let mut anomalies = Vec::new();
+    let mut mcp_owners: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+
+    let mut entries: Vec<&Value> = Vec::new();
+    if let Some(s) = nodes.get("self").filter(|v| v.is_object()) {
+        entries.push(s);
+    }
+    if let Some(peers) = nodes.get("peers").and_then(Value::as_array) {
+        entries.extend(peers.iter());
+    }
+
+    for entry in entries {
+        let node_id = entry
+            .get("nodeId")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let features: Vec<&str> = entry
+            .get("features")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let Some(tools) = entry.get("tools").and_then(Value::as_array) else {
+            continue;
+        };
+        for t in tools {
+            let Some(name) = t.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let relayed = t.get("relayed").and_then(Value::as_bool).unwrap_or(false);
+            if name.starts_with("mcp_") {
+                if relayed {
+                    anomalies.push(format!(
+                        "relayed MCP tool '{name}' advertised by '{node_id}'"
+                    ));
+                } else {
+                    mcp_owners
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(node_id.to_string());
+                }
+                if let Some(props) = t
+                    .get("parameters")
+                    .and_then(|p| p.get("properties"))
+                    .and_then(Value::as_object)
+                {
+                    check_schema_empty_object_props(node_id, name, props, &mut anomalies);
+                }
+            } else if name == "display_show_card"
+                && !relayed
+                && !features.is_empty()
+                && !features.contains(&"display")
+            {
+                anomalies.push(format!(
+                    "non-display node '{node_id}' advertises non-relayed display_show_card"
+                ));
+            }
+        }
+    }
+
+    for (tool, owners) in mcp_owners {
+        if owners.len() > 1 {
+            anomalies.push(format!(
+                "duplicate non-relayed MCP tool '{tool}' advertised by: {}",
+                owners.join(", ")
+            ));
+        }
+    }
+    anomalies
+}
+
+pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
+    let (e2e_mode, arg_url) = parse_doctor_args(args)?;
     let data_dir = default_data_dir();
     let file_env = load_node_env_fallbacks(&data_dir);
-    let base = resolve_status_url(arg_url, &file_env);
+    let base = resolve_status_url(arg_url.as_deref(), &file_env);
     let mut failed = false;
 
     println!("Mayphus Doctor");
@@ -309,6 +426,150 @@ pub async fn run_doctor_cli(args: &[String]) -> Result<(), String> {
         Err(e) => println!("  [warn] daemon: unreachable at {base} ({e})"),
     }
 
+    if e2e_mode {
+        let token = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env);
+        let e2e_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
+
+        let nodes_val = match e2e_client.get(format!("{base}/api/nodes")).send().await {
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or(Value::Null),
+            Ok(r) => {
+                failed = true;
+                println!("  [fail] e2e nodes: HTTP {}", r.status());
+                Value::Null
+            }
+            Err(e) => {
+                failed = true;
+                println!("  [fail] e2e nodes: {e}");
+                Value::Null
+            }
+        };
+
+        if !nodes_val.is_null() {
+            let anomalies = inspect_nodes_for_anomalies(&nodes_val);
+            if anomalies.is_empty() {
+                println!("  [ok] e2e mesh & MCP schemas: clean");
+            } else {
+                failed = true;
+                for a in &anomalies {
+                    println!("  [fail] e2e mesh/schema: {a}");
+                }
+            }
+
+            let has_ha_ctx = nodes_val.to_string().contains("mcp_homeassistant_homeassistant__getlivecontext");
+            if has_ha_ctx {
+                let mut req = e2e_client
+                    .post(format!("{base}/api/tools/call"))
+                    .json(&json!({
+                        "tool": "mcp_homeassistant_homeassistant__getlivecontext",
+                        "args": { "domain": "light" }
+                    }));
+                if let Some(ref tok) = token {
+                    req = req.bearer_auth(tok);
+                }
+                match req.send().await {
+                    Ok(r) if r.status().is_success() => {
+                        let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                        if body.get("ok").and_then(Value::as_bool) == Some(true) {
+                            println!("  [ok] e2e homeassistant getlivecontext: ok");
+                        } else {
+                            failed = true;
+                            println!("  [fail] e2e homeassistant getlivecontext: {body}");
+                        }
+                    }
+                    Ok(r) => {
+                        failed = true;
+                        println!("  [fail] e2e homeassistant getlivecontext: HTTP {}", r.status());
+                    }
+                    Err(e) => {
+                        failed = true;
+                        println!("  [fail] e2e homeassistant getlivecontext: {e}");
+                    }
+                }
+            } else {
+                println!("  [skip] e2e homeassistant: getlivecontext not advertised");
+            }
+        }
+
+        // Probe weather UI generation + SSE delivery.
+        let mut sse_req = e2e_client.get(format!("{base}/api/display/events"));
+        if let Some(ref tok) = token {
+            sse_req = sse_req.bearer_auth(tok);
+        }
+        let sse_conn = sse_req.send().await;
+        let mut agent_req = e2e_client
+            .post(format!("{base}/api/agent"))
+            .json(&json!({ "task": "What is the weather?" }));
+        if let Some(ref tok) = token {
+            agent_req = agent_req.bearer_auth(tok);
+        }
+        match agent_req.send().await {
+            Ok(r) if r.status().is_success() => {
+                let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                let ok = body.get("ok").and_then(Value::as_bool) == Some(true);
+                let kind = body
+                    .get("a2uiCard")
+                    .and_then(|c| c.get("kind"))
+                    .and_then(Value::as_str);
+                if ok && kind == Some("weather") {
+                    println!("  [ok] e2e weather agent: emitted weather A2UI card");
+                    match sse_conn {
+                        Ok(mut resp) if resp.status().is_success() => {
+                            let mut buf = String::new();
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                            let mut got_wx = false;
+                            while tokio::time::Instant::now() < deadline {
+                                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                match tokio::time::timeout(rem, resp.chunk()).await {
+                                    Ok(Ok(Some(chunk))) => {
+                                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                                        if buf.contains("\"weather\"") {
+                                            got_wx = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if got_wx {
+                                println!("  [ok] e2e weather SSE: delivered to /api/display/events");
+                            } else {
+                                failed = true;
+                                println!("  [fail] e2e weather SSE: timed out waiting for weather card");
+                            }
+                        }
+                        Ok(r) => {
+                            failed = true;
+                            println!("  [fail] e2e weather SSE: HTTP {}", r.status());
+                        }
+                        Err(e) => {
+                            failed = true;
+                            println!("  [fail] e2e weather SSE: {e}");
+                        }
+                    }
+                    let mut clr_req = e2e_client.post(format!("{base}/api/display/clear"));
+                    if let Some(ref tok) = token {
+                        clr_req = clr_req.bearer_auth(tok);
+                    }
+                    let _ = clr_req.send().await;
+                } else {
+                    failed = true;
+                    println!("  [fail] e2e weather agent: ok={ok} card_kind={kind:?} body={body}");
+                }
+            }
+            Ok(r) => {
+                failed = true;
+                println!("  [fail] e2e weather agent: HTTP {}", r.status());
+            }
+            Err(e) => {
+                failed = true;
+                println!("  [fail] e2e weather agent: {e}");
+            }
+        }
+    }
+
     if failed {
         return Err("one or more checks failed".into());
     }
@@ -408,5 +669,63 @@ mod tests {
         assert!(rendered.contains("pb62"));
         assert!(rendered.contains("abcdef12"));
         assert!(rendered.find("echo-dot").unwrap() < rendered.find("pi4").unwrap());
+    }
+
+    #[test]
+    fn doctor_parses_e2e_flag_and_detects_mesh_and_schema_anomalies() {
+        assert_eq!(parse_doctor_args(&[]).unwrap(), (false, None));
+        assert_eq!(
+            parse_doctor_args(&["--e2e".into(), "http://pb62:9123".into()]).unwrap(),
+            (true, Some("http://pb62:9123".into()))
+        );
+        assert!(parse_doctor_args(&["--unknown".into()]).is_err());
+
+        let clean = json!({
+            "self": {
+                "nodeId": "pb62",
+                "features": ["voice", "memory", "mesh"],
+                "tools": [{
+                    "name": "mcp_homeassistant_homeassistant__getlivecontext",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": { "domain": { "type": "STRING" } }
+                    }
+                }]
+            },
+            "peers": [{
+                "nodeId": "pi4",
+                "features": ["display", "media"],
+                "tools": [{ "name": "display_show_card" }]
+            }]
+        });
+        assert!(inspect_nodes_for_anomalies(&clean).is_empty());
+
+        let broken = json!({
+            "self": {
+                "nodeId": "pb62",
+                "features": ["voice", "mesh"],
+                "tools": [{
+                    "name": "mcp_homeassistant_homeassistant__getlivecontext",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": { "domain": { "type": "OBJECT", "properties": {} } }
+                    }
+                }]
+            },
+            "peers": [
+                {
+                    "nodeId": "echo-dot",
+                    "features": ["voice", "speaker", "led"],
+                    "tools": [
+                        { "name": "mcp_homeassistant_homeassistant__getlivecontext", "relayed": true },
+                        { "name": "display_show_card" }
+                    ]
+                }
+            ]
+        });
+        let issues = inspect_nodes_for_anomalies(&broken);
+        assert!(issues.iter().any(|s| s.contains("mangled schema")), "{issues:?}");
+        assert!(issues.iter().any(|s| s.contains("relayed MCP tool")), "{issues:?}");
+        assert!(issues.iter().any(|s| s.contains("non-display node")), "{issues:?}");
     }
 }
