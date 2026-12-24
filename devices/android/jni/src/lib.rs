@@ -187,3 +187,15 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_hasActiveTrip(
         0
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_org_mayphus_node_NativeCore_isCopilotEnabled(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if cfg!(feature = "copilot") {
+        1
+    } else {
+        0
+    }
+}

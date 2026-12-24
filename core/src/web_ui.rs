@@ -1,7 +1,5 @@
 use crate::config::{merge_env_lines, set_mode_600};
-use crate::node::{
-    constant_time_eq, extract_bearer, spawn_display_forward, unauthorized_response, AppState,
-};
+use crate::node::{constant_time_eq, extract_bearer, unauthorized_response, AppState};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -114,10 +112,20 @@ pub async fn handle_display_push(
     }
     if q.local == Some(1) {
         state.display.show_card(card);
-    } else {
-        spawn_display_forward(&state, "display_show_card", card);
+        let subs = state.display.subscriber_count();
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "localSubscribers": subs, "visible": subs > 0 })),
+        )
+            .into_response();
     }
-    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+    let report = crate::node::forward_display_sync(&state, "display_show_card", card).await;
+    let status = if report.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(report)).into_response()
 }
 
 pub async fn handle_display_clear(
@@ -126,10 +134,19 @@ pub async fn handle_display_clear(
 ) -> Response {
     if q.local == Some(1) {
         state.display.clear_card();
-    } else {
-        spawn_display_forward(&state, "display_clear_card", json!({}));
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "localSubscribers": state.display.subscriber_count() })),
+        )
+            .into_response();
     }
-    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+    let report = crate::node::forward_display_sync(&state, "display_clear_card", json!({})).await;
+    let status = if report.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(report)).into_response()
 }
 
 pub async fn handle_config_get(State(state): State<AppState>) -> Response {
@@ -366,6 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn display_tx_receives_spawn_display_forward_events() {
+        use crate::node::spawn_display_forward;
         let dir = std::env::temp_dir().join(format!("mayphus-webui-tx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = std::sync::Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
@@ -527,6 +545,72 @@ mod tests {
         assert!(text.contains("Hangzhou"), "expected card payload: {text}");
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_push_reports_honest_delivery_status() {
+        let dir = std::env::temp_dir().join(format!("mayphus-webui-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = crate::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.admin_token.clear();
+        let display = crate::node::DisplayHandle::new();
+        let state = AppState {
+            config: cfg,
+            store,
+            http: reqwest::Client::new(),
+            peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            pending_calls: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::node::NodeDiagnostics::default(),
+            )),
+            local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
+            tool_executor: None,
+            display: display.clone(),
+            shutdown_rx: tokio::sync::watch::channel(false).1,
+        };
+
+        let card = crate::a2ui::build_notice_surface("notice", "INFO", "Hi", "Sync", "#3B82F6", 10);
+        // No local subscribers and no display peers -> 502 with ok: false
+        let fail_resp = handle_display_push(
+            State(state.clone()),
+            Query(DisplayPushQuery { local: None }),
+            Json(card.clone()),
+        )
+        .await;
+        assert_eq!(fail_resp.status(), StatusCode::BAD_GATEWAY);
+        let fail_bytes = axum::body::to_bytes(fail_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let fail_json: Value = serde_json::from_slice(&fail_bytes).unwrap();
+        assert_eq!(fail_json["ok"], false);
+        assert_eq!(fail_json["visible"], false);
+        assert_eq!(fail_json["localSubscribers"], 0);
+
+        // With an active local subscriber -> 200 with ok: true, localSubscribers: 1, visible: true
+        let _rx = display.subscribe();
+        let ok_resp = handle_display_push(
+            State(state),
+            Query(DisplayPushQuery { local: None }),
+            Json(card),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["visible"], true);
+        assert_eq!(ok_json["localSubscribers"], 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

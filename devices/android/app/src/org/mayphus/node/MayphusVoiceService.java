@@ -116,12 +116,17 @@ public final class MayphusVoiceService extends Service {
             localCoreStarted = false;
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
-        locationHelper = new LocationCopilotHelper(
-                this,
-                card -> dispatchShowCard(card, true),
-                cue -> executor.execute(() -> speakTts(cue)),
-                () -> localCoreStarted);
-        locationHelper.start();
+        if (localCoreStarted && NativeCore.isCopilotEnabled()) {
+            locationHelper = new LocationCopilotHelper(
+                    this,
+                    card -> dispatchShowCard(card, true),
+                    cue -> executor.execute(() -> speakTts(cue)),
+                    () -> localCoreStarted);
+            locationHelper.start();
+        } else {
+            locationHelper = null;
+            Log.i(TAG, "LocationCopilotHelper disabled (copilot feature off)");
+        }
         audio = new AudioEngine(this, executor, 70, DEFAULT_PLAYBACK_SPEED);
         registerStageEmptyReceiver();
         audio.applySpeakerVolume(audio.getTargetVolumePct(), true);

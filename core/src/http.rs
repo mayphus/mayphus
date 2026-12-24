@@ -228,6 +228,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "phoneCallActive": diag.phone_call_active,
         "memoriesCount": memories_count,
         "mcpTools": mcp_tools_count,
+        "displaySubscribers": state.display.subscriber_count(),
     }))
 }
 

@@ -13,107 +13,8 @@ use mayphus_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "edge")]
 use tokio::process::Command;
-
-pub fn shell_tool_decls() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "shell_exec",
-            "description": "Execute a shell command on this node.",
-            "voice": false,
-            "dev": true,
-            "parameters": {
-                "command": { "type": "string" },
-                "cwd": { "type": "string" },
-                "timeoutSecs": { "type": "integer" }
-            }
-        }),
-        json!({
-            "name": "file_read",
-            "description": "Read a UTF-8 file on this node.",
-            "voice": false,
-            "dev": true,
-            "parameters": { "path": { "type": "string" } }
-        }),
-        json!({
-            "name": "file_write",
-            "description": "Write a UTF-8 file on this node.",
-            "voice": false,
-            "dev": true,
-            "parameters": {
-                "path": { "type": "string" },
-                "content": { "type": "string" }
-            }
-        }),
-    ]
-}
-
-const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
-
-fn truncate_utf8(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
-        return text.into_owned();
-    }
-    format!(
-        "{}...[truncated]",
-        mayphus_core::types::truncate_utf8(&text, MAX_TOOL_OUTPUT_BYTES)
-    )
-}
-
-async fn run_command_with_timeout(
-    mut cmd: Command,
-    timeout_secs: u64,
-) -> Result<std::process::Output, String> {
-    cmd.kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
-        Ok(res) => res.map_err(|e| e.to_string()),
-        Err(_) => Err(format!("command timed out after {timeout_secs}s")),
-    }
-}
-
-pub fn shell_tool_executor() -> ToolExecutor {
-    Arc::new(|name, args| {
-        Box::pin(async move {
-            match name.as_str() {
-                "shell_exec" => {
-                    let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    let cwd_raw = args
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(".");
-                    let cwd = expand_tilde(cwd_raw);
-                    let timeout_secs = args
-                        .get("timeoutSecs")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(60)
-                        .clamp(1, 300);
-                    let mut cmd = Command::new("bash");
-                    cmd.args(["-lc", cmd_str]).current_dir(cwd);
-                    let out = run_command_with_timeout(cmd, timeout_secs).await?;
-                    Ok(json!({
-                        "code": out.status.code(),
-                        "stdout": truncate_utf8(&out.stdout),
-                        "stderr": truncate_utf8(&out.stderr),
-                    }))
-                }
-                "file_read" => {
-                    let p = expand_tilde(args.get("path").and_then(|v| v.as_str()).unwrap_or(""));
-                    let content = tokio::fs::read_to_string(&p).await.map_err(|e| e.to_string())?;
-                    Ok(json!({ "path": p, "content": truncate_utf8(content.as_bytes()) }))
-                }
-                "file_write" => {
-                    let p = expand_tilde(args.get("path").and_then(|v| v.as_str()).unwrap_or(""));
-                    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    tokio::fs::write(&p, content).await.map_err(|e| e.to_string())?;
-                    Ok(json!({ "path": p, "bytes": content.len() }))
-                }
-                other => Err(format!("Unknown shell tool: {other}")),
-            }
-        })
-    })
-}
 
 pub fn speaker_tool_decls() -> Vec<Value> {
     vec![
@@ -181,16 +82,12 @@ pub fn tools_for_features(
 ) -> (Vec<Value>, Option<ToolExecutor>) {
     let has = |name: &str| features.iter().any(|f| f == name);
     let mut decls = Vec::new();
-    let has_shell = has("shell");
     let has_speaker = has("speaker") || has("audio");
     let has_media = cfg!(feature = "media") && has("media");
     let has_display = has("display");
     #[cfg(feature = "edge")]
     let has_led = has("led") || has("edge");
 
-    if has_shell {
-        decls.extend(shell_tool_decls());
-    }
     if has_speaker {
         decls.extend(speaker_tool_decls());
     }
@@ -209,7 +106,6 @@ pub fn tools_for_features(
         return (decls, None);
     }
 
-    let shell_exec = if has_shell { Some(shell_tool_executor()) } else { None };
     let io_exec = if has_speaker || has_media || has_display {
         Some(node_io_tool_executor(cfg, display))
     } else {
@@ -219,16 +115,10 @@ pub fn tools_for_features(
     let led_exec = if has_led { Some(edge_tool_executor()) } else { None };
 
     let exec: ToolExecutor = Arc::new(move |name, args| {
-        let shell_exec = shell_exec.clone();
         let io_exec = io_exec.clone();
         #[cfg(feature = "edge")]
         let led_exec = led_exec.clone();
         Box::pin(async move {
-            if matches!(name.as_str(), "shell_exec" | "file_read" | "file_write") {
-                if let Some(e) = shell_exec {
-                    return e(name, args).await;
-                }
-            }
             #[cfg(feature = "edge")]
             if matches!(name.as_str(), "led_set" | "speaker_tone") {
                 if let Some(e) = led_exec {
@@ -318,25 +208,29 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                         return Err("a2ui surface with components array required".into());
                     }
                     display.show_card(args);
-                    Ok(json!({ "shown": true }))
+                    let subscribers = display.subscriber_count();
+                    #[cfg(feature = "media")]
+                    let media_playing = crate::media::is_media_playing().await;
+                    #[cfg(not(feature = "media"))]
+                    let media_playing = false;
+                    Ok(json!({
+                        "shown": true,
+                        "subscribers": subscribers,
+                        "mediaPlaying": media_playing,
+                        "visible": subscribers > 0 && !media_playing
+                    }))
                 }
                 "display_clear_card" => {
                     display.clear_card();
-                    Ok(json!({ "cleared": true }))
+                    Ok(json!({
+                        "cleared": true,
+                        "subscribers": display.subscriber_count()
+                    }))
                 }
                 other => Err(format!("Unknown node I/O tool: {other}")),
             }
         })
     })
-}
-
-fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/{rest}");
-        }
-    }
-    path.to_string()
 }
 
 #[cfg(feature = "edge")]
@@ -413,90 +307,43 @@ mod tests {
     }
 
     #[test]
-    fn shell_feature_registers_cross_platform_tools() {
+    fn shell_feature_registers_no_tools() {
         let (decls, exec) = tools_for_features(&["shell".into()], test_config(), DisplayHandle::new());
-        let names: Vec<&str> = decls
-            .iter()
-            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
-            .collect();
-        assert_eq!(names, vec!["shell_exec", "file_read", "file_write"]);
-        assert!(exec.is_some());
-    }
-
-    #[test]
-    fn default_features_register_no_shell_tools() {
-        let (decls, exec) = tools_for_features(&["voice".into(), "mesh".into()], test_config(), DisplayHandle::new());
         assert!(decls.is_empty());
         assert!(exec.is_none());
     }
 
-    #[cfg(feature = "edge")]
     #[tokio::test]
-    async fn led_feature_registers_and_routes_capability_verbs_without_conflict() {
-        let (decls, exec) = tools_for_features(&["led".into()], test_config(), DisplayHandle::new());
-        let names: Vec<&str> = decls
-            .iter()
-            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
-            .collect();
-        assert_eq!(names, vec!["led_set", "speaker_tone"]);
-        assert!(exec.is_some());
+    async fn display_tools_report_subscribers_and_visibility() {
+        let display = DisplayHandle::new();
+        let (_, exec) = tools_for_features(&["display".into()], test_config(), display.clone());
+        let exec = exec.expect("display executor must exist");
+        let card = json!({
+            "kind": "notice",
+            "a2ui": { "version": "0.8", "components": [{ "id": "root" }] }
+        });
 
-        let (both_decls, both_exec) = tools_for_features(
-            &["speaker".into(), "led".into()],
-            test_config(),
-            DisplayHandle::new(),
-        );
-        let both_names: Vec<&str> = both_decls
-            .iter()
-            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
-            .collect();
-        assert!(both_names.contains(&"speaker_speak"));
-        assert!(both_names.contains(&"speaker_tone"));
-        assert!(both_names.contains(&"led_set"));
-
-        let exec = both_exec.expect("combined executor must exist");
-        let err = exec("speaker_tone".into(), json!({ "freq": 440, "ms": 50 }))
+        // No subscriber attached
+        let r0 = exec("display_show_card".into(), card.clone())
             .await
-            .expect_err("routes to edge_tool_executor, not node_io_tool_executor");
-        assert!(
-            !err.contains("Unknown node I/O tool"),
-            "speaker_tone should route to edge_tool_executor, got: {err}"
-        );
-    }
+            .expect("show card ok");
+        assert_eq!(r0["shown"], true);
+        assert_eq!(r0["subscribers"], 0);
+        assert_eq!(r0["mediaPlaying"], false);
+        assert_eq!(r0["visible"], false);
 
-    #[tokio::test]
-    async fn shell_tools_roundtrip() {
-        let (_, exec) = tools_for_features(&["shell".into()], test_config(), DisplayHandle::new());
-        let exec = exec.expect("shell executor must exist");
-        let path = std::env::temp_dir().join(format!(
-            "mayphus-shell-test-{}-{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let path_str = path.to_string_lossy().to_string();
-
-        let written = exec("file_write".into(), json!({ "path": path_str, "content": "hello mesh" }))
+        // One subscriber attached
+        let _rx = display.subscribe();
+        let r1 = exec("display_show_card".into(), card)
             .await
-            .expect("file_write ok");
-        assert_eq!(written["bytes"], 10);
+            .expect("show card ok");
+        assert_eq!(r1["subscribers"], 1);
+        assert_eq!(r1["visible"], true);
 
-        let read = exec("file_read".into(), json!({ "path": path_str }))
+        let clr = exec("display_clear_card".into(), json!({}))
             .await
-            .expect("file_read ok");
-        assert_eq!(read["content"], "hello mesh");
-
-        let ran = exec(
-            "shell_exec".into(),
-            json!({ "command": format!("cat '{}'", path_str) }),
-        )
-        .await
-        .expect("shell_exec ok");
-        assert_eq!(ran["code"], 0);
-        assert_eq!(ran["stdout"], "hello mesh");
-
-        let _ = tokio::fs::remove_file(&path).await;
+            .expect("clear card ok");
+        assert_eq!(clr["cleared"], true);
+        assert_eq!(clr["subscribers"], 1);
     }
 }

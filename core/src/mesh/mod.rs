@@ -659,11 +659,9 @@ mod tests {
 
     #[test]
     fn assigns_realistic_timeouts_per_tool() {
-        assert_eq!(peer_tool_timeout("shell_exec"), Duration::from_secs(185));
-        assert_eq!(peer_tool_timeout("file_read"), Duration::from_secs(30));
-        assert_eq!(peer_tool_timeout("file_write"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("media_play"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("speaker_speak"), Duration::from_secs(15));
+        assert_eq!(peer_tool_timeout("display_show_card"), Duration::from_secs(15));
     }
 
     #[test]
@@ -678,14 +676,14 @@ mod tests {
             }),
         );
         peers.insert(
-            "macbook".to_string(),
+            "mi8".to_string(),
             json!({
-                "nodeId": "macbook",
-                "tools": [{ "name": "shell_exec" }]
+                "nodeId": "mi8",
+                "tools": [{ "name": "camera_look" }]
             }),
         );
         assert_eq!(find_tool_owner_in_map(&peers, "speaker_speak", None).as_deref(), Some("pi4"));
-        assert_eq!(find_tool_owner_in_map(&peers, "shell_exec", None).as_deref(), Some("macbook"));
+        assert_eq!(find_tool_owner_in_map(&peers, "camera_look", None).as_deref(), Some("mi8"));
         assert_eq!(find_tool_owner_in_map(&peers, "missing_tool", None), None);
     }
 
@@ -695,7 +693,6 @@ mod tests {
         assert_eq!(tool_capability("media_play"), Some("media"));
         assert_eq!(tool_capability("speaker_tone"), Some("speaker"));
         assert_eq!(tool_capability("led_set"), Some("led"));
-        assert_eq!(tool_capability("shell_exec"), Some("shell"));
         assert_eq!(tool_capability("camera_look"), Some("camera"));
         assert_eq!(tool_capability("mcp_ha_call"), Some("mcp"));
         assert_eq!(tool_capability("weather"), None);

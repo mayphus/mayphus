@@ -16,4 +16,6 @@ public final class NativeCore {
     public static native String setLocation(String lonLat);
 
     public static native boolean hasActiveTrip();
+
+    public static native boolean isCopilotEnabled();
 }

@@ -17,6 +17,10 @@ static ACTIVE_MEDIA_PATH: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_COLLECTION: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_POS: Mutex<(f64, f64)> = Mutex::const_new((0.0, 0.0));
 
+pub async fn is_media_playing() -> bool {
+    ACTIVE_MEDIA_PID.lock().await.is_some()
+}
+
 pub fn mpv_socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("MAYPHUS_MPV_SOCKET") {
         let p = p.trim();

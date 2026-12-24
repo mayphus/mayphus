@@ -74,6 +74,10 @@ impl DisplayHandle {
         self.tx.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
     pub fn show_card(&self, mut card: Value) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(obj) = card.as_object_mut() {
@@ -329,6 +333,102 @@ pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) 
         });
         futures_util::future::join_all(futs).await;
     });
+}
+
+pub async fn forward_display_sync(state: &AppState, tool: &'static str, args: Value) -> Value {
+    if tool == "display_clear_card" {
+        state.display.clear_card();
+    } else {
+        state.display.show_card(args.clone());
+    }
+    let local_subscribers = state.display.subscriber_count();
+    let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
+    let owners = {
+        let peers = state.peers.read().await;
+        pick_display_peers_from_map(&peers, preferred.as_deref())
+    };
+
+    let futs = owners.into_iter().map(|owner| {
+        let st = state.clone();
+        let args_c = args.clone();
+        async move {
+            let res = crate::mesh::call_peer_tool(&st, &owner, tool, &args_c).await;
+            let peer_ok = res.get("ok").and_then(Value::as_bool) == Some(true);
+            let inner = res.get("result");
+            let subscribers = inner.and_then(|r| r.get("subscribers")).and_then(Value::as_u64);
+            let media_playing = inner
+                .and_then(|r| r.get("mediaPlaying"))
+                .and_then(Value::as_bool);
+            let visible = inner
+                .and_then(|r| r.get("visible"))
+                .and_then(Value::as_bool)
+                .unwrap_or(peer_ok);
+            let err_msg = res
+                .get("error")
+                .and_then(Value::as_str)
+                .map(String::from);
+
+            let mut target_warnings = Vec::new();
+            if !peer_ok {
+                let reason = err_msg.clone().unwrap_or_else(|| "unknown error".into());
+                warn!("display forward {tool} -> {owner} failed: {reason}");
+                target_warnings.push(format!("{owner}: {reason}"));
+            } else {
+                if subscribers == Some(0) {
+                    target_warnings.push(format!(
+                        "{owner}: no active display canvas subscribed to /api/display/events"
+                    ));
+                }
+                if media_playing == Some(true) {
+                    target_warnings.push(format!(
+                        "{owner}: media is currently playing fullscreen and may cover the card"
+                    ));
+                }
+            }
+
+            let mut entry = json!({
+                "nodeId": owner,
+                "ok": peer_ok,
+                "visible": visible,
+            });
+            if let Some(s) = subscribers {
+                entry["subscribers"] = json!(s);
+            }
+            if let Some(mp) = media_playing {
+                entry["mediaPlaying"] = json!(mp);
+            }
+            if let Some(e) = err_msg {
+                entry["error"] = json!(e);
+            }
+            (entry, peer_ok, visible, target_warnings)
+        }
+    });
+
+    let results = futures_util::future::join_all(futs).await;
+    let mut targets = Vec::with_capacity(results.len());
+    let mut warnings = Vec::new();
+    let mut any_peer_ok = false;
+    let mut any_peer_visible = false;
+    for (entry, peer_ok, peer_visible, mut tw) in results {
+        any_peer_ok |= peer_ok;
+        any_peer_visible |= peer_visible;
+        targets.push(entry);
+        warnings.append(&mut tw);
+    }
+
+    let delivered = local_subscribers > 0 || any_peer_ok;
+    let visible = local_subscribers > 0 || any_peer_visible;
+    let mut report = json!({
+        "ok": delivered,
+        "visible": visible,
+        "localSubscribers": local_subscribers,
+        "targets": targets,
+        "warnings": warnings,
+    });
+    if !delivered {
+        report["error"] = json!("no active display subscribers or reachable display peers");
+    }
+    report
 }
 
 pub use crate::types::now_unix_ms;
