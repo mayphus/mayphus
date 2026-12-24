@@ -239,8 +239,8 @@ pub(super) async fn build_live_tools(
         let Some(name) = t.get("name").and_then(Value::as_str) else {
             continue;
         };
-        // Keep the live voice toolset lean: memory_search lives behind `delegate` unless dev tools are enabled.
-        if name == "memory_search" && delegate_enabled && !dev_tools {
+        // Keep the live voice toolset lean: `ui_show` and `memory_search` route through `delegate`.
+        if name == "ui_show" || (name == "memory_search" && delegate_enabled && !dev_tools) {
             continue;
         }
         if seen.insert(name.to_string()) {

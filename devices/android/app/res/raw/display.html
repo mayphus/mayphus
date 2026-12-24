@@ -63,6 +63,27 @@
   .btn-primary:hover { background: #1d4ed8; }
   .btn-danger { background: rgba(220, 38, 38, 0.22); border-color: rgba(248, 113, 113, 0.35); color: #fca5a5; }
   .btn-danger:hover { background: rgba(220, 38, 38, 0.34); }
+  .metric-tile {
+    flex: 1 1 130px; min-width: 120px;
+    padding: 12px 14px; border-radius: 14px;
+    background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.09);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .metric-val { font-size: clamp(24px, 4.5vw, 36px); font-weight: 700; line-height: 1.08; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .metric-lbl { font-size: 13px; color: var(--muted); font-weight: 500; }
+  .list-item {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 10px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .list-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .list-title { font-size: clamp(16px, 2.2vw, 20px); font-weight: 500; color: #f5f5f7; }
+  .list-sub { font-size: 13px; color: var(--muted); }
+  .list-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .list-trailing { font-size: 15px; font-weight: 500; color: #d1d1d6; font-variant-numeric: tabular-nums; }
+  .prog { width: 100%; display: flex; flex-direction: column; gap: 6px; }
+  .prog-head { display: flex; justify-content: space-between; font-size: 14px; color: #d1d1d6; font-variant-numeric: tabular-nums; }
+  .prog-track { width: 100%; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
+  .prog-fill { height: 100%; border-radius: 999px; background: #3b82f6; }
 </style>
 </head>
 <body>
@@ -136,11 +157,52 @@
       } else if (def.Row) {
         node = el('div', 'row gap-' + (def.Row.gap || 'md') + (def.Row.wrap ? ' wrap' : ''));
         var rkids = def.Row.children || [];
+        var hasMetric = false;
+        for (var mchk = 0; mchk < rkids.length; mchk++) {
+          if (map[rkids[mchk]] && map[rkids[mchk]].Metric) hasMetric = true;
+        }
+        if (hasMetric) node.style.alignItems = 'stretch';
         for (var r = 0; r < rkids.length; r++) { var rch = mk(rkids[r]); if (rch) node.appendChild(rch); }
       } else if (def.Card) {
         node = el('div', 'card');
         var cch = mk(def.Card.child);
         if (cch) node.appendChild(cch);
+      } else if (def.Metric) {
+        node = el('div', 'metric-tile');
+        var mv = el('div', 'metric-val', def.Metric.value || '');
+        if (def.Metric.color) mv.style.color = def.Metric.color;
+        var ml = el('div', 'metric-lbl', def.Metric.label || '');
+        node.appendChild(mv);
+        if (def.Metric.label) node.appendChild(ml);
+      } else if (def.ListItem) {
+        node = el('div', 'list-item');
+        var lm = el('div', 'list-main');
+        lm.appendChild(el('div', 'list-title', def.ListItem.title || ''));
+        if (def.ListItem.subtitle) lm.appendChild(el('div', 'list-sub', def.ListItem.subtitle));
+        node.appendChild(lm);
+        if (def.ListItem.trailing || def.ListItem.badge) {
+          var lr = el('div', 'list-right');
+          if (def.ListItem.trailing) lr.appendChild(el('div', 'list-trailing', def.ListItem.trailing));
+          if (def.ListItem.badge) {
+            var lb = el('span', 'badge', def.ListItem.badge);
+            if (def.ListItem.color) lb.style.color = def.ListItem.color;
+            lr.appendChild(lb);
+          }
+          node.appendChild(lr);
+        }
+      } else if (def.Progress) {
+        var pv = Math.max(0, Math.min(100, Number(def.Progress.value || 0)));
+        node = el('div', 'prog');
+        var ph = el('div', 'prog-head');
+        ph.appendChild(el('span', '', def.Progress.label || ''));
+        ph.appendChild(el('span', '', Math.round(pv) + '%'));
+        var pt = el('div', 'prog-track');
+        var pf = el('div', 'prog-fill');
+        pf.style.width = pv + '%';
+        if (def.Progress.color) pf.style.background = def.Progress.color;
+        pt.appendChild(pf);
+        node.appendChild(ph);
+        node.appendChild(pt);
       } else if (def.Text) {
         node = el('div', def.Text.usageHint || 'body', def.Text.text || '');
         if (def.Text.color) node.style.color = def.Text.color;

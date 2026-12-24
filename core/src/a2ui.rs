@@ -61,6 +61,7 @@ pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
     let mut subtitle = None;
     let mut body = None;
     let mut badges = Vec::new();
+    let mut list_summaries = Vec::new();
 
     if let Some(comps) = a2ui.get("components").and_then(Value::as_array) {
         for c in comps {
@@ -76,6 +77,41 @@ pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
                     _ if body.is_none() => body = Some(text.to_string()),
                     _ => {}
                 }
+            } else if let Some(m_obj) = c.pointer("/component/Metric") {
+                let val = m_obj.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                let lbl = m_obj.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                if !val.is_empty() {
+                    if hero.is_none() {
+                        hero = Some(val.to_string());
+                        if subtitle.is_none() && !lbl.is_empty() {
+                            subtitle = Some(lbl.to_string());
+                        }
+                    }
+                    if !lbl.is_empty() {
+                        badges.push(format!("{lbl} {val}"));
+                    } else {
+                        badges.push(val.to_string());
+                    }
+                }
+            } else if let Some(li_obj) = c.pointer("/component/ListItem") {
+                let title = li_obj.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                if !title.is_empty() && list_summaries.len() < 3 {
+                    let trailing = li_obj.get("trailing").and_then(Value::as_str).unwrap_or("").trim();
+                    let badge = li_obj.get("badge").and_then(Value::as_str).unwrap_or("").trim();
+                    if !trailing.is_empty() {
+                        list_summaries.push(format!("{title}: {trailing}"));
+                    } else if !badge.is_empty() {
+                        list_summaries.push(format!("{title} [{badge}]"));
+                    } else {
+                        list_summaries.push(title.to_string());
+                    }
+                }
+            } else if let Some(p_obj) = c.pointer("/component/Progress") {
+                let lbl = p_obj.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                let val = p_obj.get("value").and_then(Value::as_u64).unwrap_or(0).min(100);
+                if !lbl.is_empty() {
+                    badges.push(format!("{lbl} {val}%"));
+                }
             } else if let Some(b_obj) = c.pointer("/component/Badge") {
                 let text = b_obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
                 if !text.is_empty() {
@@ -83,6 +119,10 @@ pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
                 }
             }
         }
+    }
+
+    if body.is_none() && !list_summaries.is_empty() {
+        body = Some(list_summaries.join(" · "));
     }
 
     Some(A2uiCardSummary {
@@ -178,6 +218,270 @@ fn comp_button(id: &str, label: &str, variant: &str, action_name: &str, context:
             }
         }
     })
+}
+
+fn comp_divider(id: &str) -> Value {
+    json!({
+        "id": id,
+        "component": { "Divider": {} }
+    })
+}
+
+fn comp_metric(id: &str, value: &str, label: &str, color: Option<&str>) -> Value {
+    let mut obj = json!({
+        "value": value,
+        "label": label
+    });
+    if let Some(c) = color {
+        obj["color"] = json!(c);
+    }
+    json!({
+        "id": id,
+        "component": { "Metric": obj }
+    })
+}
+
+fn comp_list_item(
+    id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: Option<&str>,
+    badge: Option<&str>,
+    color: Option<&str>,
+) -> Value {
+    let mut obj = json!({ "title": title });
+    if let Some(s) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        obj["subtitle"] = json!(s);
+    }
+    if let Some(t) = trailing.map(str::trim).filter(|s| !s.is_empty()) {
+        obj["trailing"] = json!(t);
+    }
+    if let Some(b) = badge.map(str::trim).filter(|s| !s.is_empty()) {
+        obj["badge"] = json!(b);
+    }
+    if let Some(c) = color {
+        obj["color"] = json!(c);
+    }
+    json!({
+        "id": id,
+        "component": { "ListItem": obj }
+    })
+}
+
+fn comp_progress(id: &str, label: &str, value: u8, color: Option<&str>) -> Value {
+    let mut obj = json!({
+        "label": label,
+        "value": value.min(100)
+    });
+    if let Some(c) = color {
+        obj["color"] = json!(c);
+    }
+    json!({
+        "id": id,
+        "component": { "Progress": obj }
+    })
+}
+
+pub fn is_safe_ui_action(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && !matches!(n, "shell_exec" | "file_read" | "file_write" | "ui_show")
+}
+
+fn sanitize_hex_color(raw: Option<&str>, fallback: &str) -> String {
+    if let Some(s) = raw.map(str::trim) {
+        if parse_hex_rgb(s).is_some() {
+            return s.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+fn sanitize_card_kind(raw: Option<&str>) -> String {
+    let s: String = raw
+        .unwrap_or("card")
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    if s.is_empty() {
+        "card".to_string()
+    } else {
+        s
+    }
+}
+
+/// Compile high-level semantic card blocks from LLM `ui_show` args into validated A2UI v0.8 JSON.
+pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
+    let kind = sanitize_card_kind(args.get("kind").and_then(Value::as_str));
+    let accent = sanitize_hex_color(args.get("accent").and_then(Value::as_str), "#3B82F6");
+    let eyebrow = args.get("eyebrow").and_then(Value::as_str).unwrap_or("").trim();
+    let hero = args.get("hero").and_then(Value::as_str).unwrap_or("").trim();
+    let title = args.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    let subtitle = args.get("subtitle").and_then(Value::as_str).unwrap_or("").trim();
+    let body = args.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    let ttl_secs = args
+        .get("ttlSecs")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64)))
+        .unwrap_or(30)
+        .clamp(10, 90);
+
+    let mut components = Vec::new();
+    let mut root_children: Vec<String> = Vec::new();
+
+    if !eyebrow.is_empty() {
+        components.push(comp_text("eyebrow", eyebrow, "caption", Some("#9CA3AF")));
+        root_children.push("eyebrow".into());
+    }
+    if !hero.is_empty() {
+        components.push(comp_text("hero", hero, "hero", Some("#FFFFFF")));
+        root_children.push("hero".into());
+    }
+    if !title.is_empty() {
+        components.push(comp_text("title", title, "h1", Some("#FFFFFF")));
+        root_children.push("title".into());
+    }
+    if !subtitle.is_empty() {
+        components.push(comp_text("subtitle", subtitle, "h2", Some("#D1D5DB")));
+        root_children.push("subtitle".into());
+    }
+    if !body.is_empty() {
+        components.push(comp_text("body", body, "body", Some("#E5E5EA")));
+        root_children.push("body".into());
+    }
+
+    let mut metric_ids = Vec::new();
+    if let Some(metrics) = args.get("metrics").and_then(Value::as_array) {
+        for (i, m) in metrics.iter().take(4).enumerate() {
+            let val = m.get("value").and_then(Value::as_str).unwrap_or("").trim();
+            if val.is_empty() {
+                continue;
+            }
+            let lbl = m.get("label").and_then(Value::as_str).unwrap_or("").trim();
+            let col = sanitize_hex_color(m.get("color").and_then(Value::as_str), &accent);
+            let id = format!("metric{i}");
+            components.push(comp_metric(&id, val, lbl, Some(&col)));
+            metric_ids.push(id);
+        }
+        if !metric_ids.is_empty() {
+            let refs: Vec<&str> = metric_ids.iter().map(String::as_str).collect();
+            components.push(comp_row("metrics_row", refs, "sm", true));
+            root_children.push("metrics_row".into());
+        }
+    }
+
+    let mut progress_count = 0usize;
+    if let Some(bars) = args.get("progress").and_then(Value::as_array) {
+        for (i, p) in bars.iter().take(4).enumerate() {
+            let lbl = p.get("label").and_then(Value::as_str).unwrap_or("").trim();
+            if lbl.is_empty() {
+                continue;
+            }
+            let raw_val = p
+                .get("value")
+                .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|n| n as f64)))
+                .unwrap_or(0.0);
+            let pct = raw_val.round().clamp(0.0, 100.0) as u8;
+            let col = sanitize_hex_color(p.get("color").and_then(Value::as_str), &accent);
+            let id = format!("prog{i}");
+            components.push(comp_progress(&id, lbl, pct, Some(&col)));
+            root_children.push(id);
+            progress_count += 1;
+        }
+    }
+
+    let mut item_ids = Vec::new();
+    if let Some(items) = args.get("items").and_then(Value::as_array) {
+        let had_header = !root_children.is_empty();
+        for (i, it) in items.iter().take(8).enumerate() {
+            let it_title = it.get("title").and_then(Value::as_str).unwrap_or("").trim();
+            if it_title.is_empty() {
+                continue;
+            }
+            let sub = it.get("subtitle").and_then(Value::as_str);
+            let trailing = it.get("trailing").and_then(Value::as_str);
+            let badge = it.get("badge").and_then(Value::as_str);
+            let col = sanitize_hex_color(it.get("color").and_then(Value::as_str), &accent);
+            let id = format!("item{i}");
+            components.push(comp_list_item(&id, it_title, sub, trailing, badge, Some(&col)));
+            item_ids.push(id);
+        }
+        if !item_ids.is_empty() {
+            if had_header {
+                components.push(comp_divider("div_items"));
+                root_children.push("div_items".into());
+            }
+            root_children.extend(item_ids.clone());
+        }
+    }
+
+    if hero.is_empty()
+        && title.is_empty()
+        && body.is_empty()
+        && metric_ids.is_empty()
+        && item_ids.is_empty()
+        && progress_count == 0
+    {
+        return Err(
+            "ui_show requires at least one of title, hero, body, metrics, items, or progress"
+                .into(),
+        );
+    }
+
+    if let Some(badges) = args.get("badges").and_then(Value::as_array) {
+        let mut badge_ids = Vec::new();
+        for (i, b) in badges.iter().take(6).enumerate() {
+            let txt = b.as_str().unwrap_or("").trim();
+            if txt.is_empty() {
+                continue;
+            }
+            let id = format!("badge{i}");
+            components.push(comp_badge(&id, txt, &accent));
+            badge_ids.push(id);
+        }
+        if !badge_ids.is_empty() {
+            let refs: Vec<&str> = badge_ids.iter().map(String::as_str).collect();
+            components.push(comp_row("badges_row", refs, "sm", true));
+            root_children.push("badges_row".into());
+        }
+    }
+
+    if let Some(actions) = args.get("actions").and_then(Value::as_array) {
+        let mut action_ids = Vec::new();
+        for (i, a) in actions.iter().take(3).enumerate() {
+            let lbl = a.get("label").and_then(Value::as_str).unwrap_or("").trim();
+            let act_name = a.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if lbl.is_empty() || !is_safe_ui_action(act_name) {
+                continue;
+            }
+            let variant = match a.get("variant").and_then(Value::as_str).unwrap_or("secondary") {
+                "primary" => "primary",
+                "danger" => "danger",
+                _ => "secondary",
+            };
+            let ctx = a.get("context").cloned().unwrap_or_else(|| json!({}));
+            let id = format!("btn{i}");
+            components.push(comp_button(&id, lbl, variant, act_name, ctx));
+            action_ids.push(id);
+        }
+        if !action_ids.is_empty() {
+            let refs: Vec<&str> = action_ids.iter().map(String::as_str).collect();
+            components.push(comp_row("actions_row", refs, "sm", true));
+            root_children.push("actions_row".into());
+        }
+    }
+
+    let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
+    components.push(comp_column("root", root_refs, "md"));
+
+    Ok(json!({
+        "type": "show_card",
+        "kind": kind,
+        "sticky": false,
+        "ttlSecs": ttl_secs,
+        "a2ui": a2ui_surface(&accent, "root", components)
+    }))
 }
 
 pub fn weather_accent_color(cond: &str, temp_c: Option<f64>) -> &'static str {
@@ -567,8 +871,33 @@ pub fn build_notice_surface(
 
 #[cfg(feature = "server")]
 pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) -> Value {
-    match name.trim() {
+    let action_name = name.trim();
+    if !is_safe_ui_action(action_name) {
+        return json!({ "ok": false, "error": "action not allowed from UI" });
+    }
+    match action_name {
         "dismiss" => json!({ "ok": true, "clearCard": true }),
+        "agent" => {
+            if !state.profile.read().await.tool_allowed("delegate") {
+                return json!({ "ok": false, "error": "tool 'delegate' is disabled by active policy" });
+            }
+            let task = context.get("task").and_then(Value::as_str).unwrap_or("").trim();
+            if task.is_empty() {
+                return json!({ "ok": false, "error": "task is required" });
+            }
+            let res = crate::agent::run_agent_turn(state, task).await;
+            let mut out = json!({
+                "ok": res.ok,
+                "reply": res.reply,
+            });
+            if let Some(card) = res.a2ui_card {
+                out["card"] = card;
+            }
+            if let Some(err) = res.error {
+                out["error"] = json!(err);
+            }
+            out
+        }
         "timer" => {
             if !state.profile.read().await.tool_allowed("timer") {
                 return json!({ "ok": false, "error": "tool 'timer' is disabled by active policy" });
@@ -615,16 +944,22 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             }
         }
         other => {
-            if state.has_local_tool(other) {
-                let mut res = state.invoke_tool(Some(&state.config.node_id), other, context, None).await;
-                if res.get("ok").and_then(|v| v.as_bool()) == Some(true) && other == "copilot_stop" {
+            if !state.profile.read().await.tool_allowed(other) {
+                return json!({ "ok": false, "error": format!("tool '{other}' is disabled by active policy") });
+            }
+            let mut res = state.invoke_tool(None, other, context, None).await;
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                if other == "copilot_stop" {
                     if let Some(obj) = res.as_object_mut() {
                         obj.entry("clearCard").or_insert_with(|| json!(true));
                     }
+                } else if let Some(card) = crate::voice::build_tool_card(other, &res) {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.entry("card").or_insert(card);
+                    }
                 }
-                return res;
             }
-            json!({ "ok": false, "error": format!("unsupported a2ui action: {other}") })
+            res
         }
     }
 }
@@ -783,5 +1118,58 @@ mod tests {
             .unwrap()
             .iter()
             .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
+    }
+
+    #[test]
+    fn builds_dynamic_surface_and_degrades_summary_for_small_screens() {
+        assert!(build_dynamic_surface(&json!({ "eyebrow": "ONLY EYEBROW" })).is_err());
+
+        let card = build_dynamic_surface(&json!({
+            "kind": "Home Status!",
+            "accent": "#30D158",
+            "title": "Living Room",
+            "subtitle": "Evening scene",
+            "metrics": [
+                { "value": "23°C", "label": "Temp" },
+                { "value": "54%", "label": "Humidity" }
+            ],
+            "progress": [
+                { "label": "Battery", "value": 82 }
+            ],
+            "items": [
+                { "title": "Desk Lamp", "subtitle": "Warm white", "trailing": "On", "badge": "80%" },
+                { "title": "Air Purifier", "trailing": "Auto" }
+            ],
+            "badges": ["Quiet Mode"],
+            "actions": [
+                { "label": "All Off", "variant": "danger", "name": "agent", "context": { "task": "turn off lights" } },
+                { "label": "Bad", "name": "shell_exec", "context": { "command": "rm -rf /" } }
+            ],
+            "ttlSecs": 40
+        }))
+        .expect("dynamic card");
+
+        assert_eq!(card["type"], "show_card");
+        assert_eq!(card["kind"], "homestatus");
+        assert_eq!(card["ttlSecs"], 40);
+        let comps = card["a2ui"]["components"].as_array().unwrap();
+        assert!(comps.iter().any(|c| c["component"].get("Metric").is_some()));
+        assert!(comps.iter().any(|c| c["component"].get("ListItem").is_some()));
+        assert!(comps.iter().any(|c| c["component"].get("Progress").is_some()));
+        assert!(comps.iter().any(|c| c["component"].get("Divider").is_some()));
+        assert!(comps
+            .iter()
+            .any(|c| c["component"]["Button"]["action"]["name"] == "agent"));
+        assert!(!comps
+            .iter()
+            .any(|c| c["component"]["Button"]["action"]["name"] == "shell_exec"));
+
+        let sum = extract_card_summary(&card).expect("summary");
+        assert_eq!(sum.hero.as_deref(), Some("23°C"));
+        assert_eq!(sum.heading.as_deref(), Some("Living Room"));
+        assert_eq!(sum.body.as_deref(), Some("Desk Lamp: On · Air Purifier: Auto"));
+        assert!(sum.badges.iter().any(|b| b == "Temp 23°C"));
+        assert!(sum.badges.iter().any(|b| b == "Battery 82%"));
+        assert!(sum.badges.iter().any(|b| b == "Quiet Mode"));
     }
 }

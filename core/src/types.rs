@@ -165,5 +165,82 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
                 "required": ["query"]
             }
         }),
+        json!({
+            "name": "ui_show",
+            "description": "Render a rich visual card on connected displays (HDMI screen, Android, Web UI, ESP32) when structured visual output helps (metrics, smart-home device states, schedules, lists, progress, comparisons, or quick-action buttons). Do NOT call for trivial one-line answers.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "kind": { "type": "STRING", "description": "Short category label, e.g. home, status, schedule, list, summary" },
+                    "eyebrow": { "type": "STRING", "description": "Optional small label above title" },
+                    "hero": { "type": "STRING", "description": "Optional large primary readout" },
+                    "title": { "type": "STRING", "description": "Card title" },
+                    "subtitle": { "type": "STRING", "description": "Optional short subtitle" },
+                    "body": { "type": "STRING", "description": "Optional short plain-text summary" },
+                    "accent": { "type": "STRING", "description": "Optional #RRGGBB accent color" },
+                    "metrics": {
+                        "type": "ARRAY",
+                        "description": "Up to 4 KPI tiles",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "value": { "type": "STRING" },
+                                "label": { "type": "STRING" },
+                                "color": { "type": "STRING" }
+                            },
+                            "required": ["value", "label"]
+                        }
+                    },
+                    "items": {
+                        "type": "ARRAY",
+                        "description": "Up to 8 list rows",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "title": { "type": "STRING" },
+                                "subtitle": { "type": "STRING" },
+                                "trailing": { "type": "STRING" },
+                                "badge": { "type": "STRING" },
+                                "color": { "type": "STRING" }
+                            },
+                            "required": ["title"]
+                        }
+                    },
+                    "progress": {
+                        "type": "ARRAY",
+                        "description": "Up to 4 progress bars (0-100)",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "label": { "type": "STRING" },
+                                "value": { "type": "NUMBER" },
+                                "color": { "type": "STRING" }
+                            },
+                            "required": ["label", "value"]
+                        }
+                    },
+                    "badges": {
+                        "type": "ARRAY",
+                        "description": "Up to 6 short pill chips",
+                        "items": { "type": "STRING" }
+                    },
+                    "actions": {
+                        "type": "ARRAY",
+                        "description": "Up to 3 safe quick-action buttons (name: 'agent', 'timer', 'dismiss', or a safe tool)",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "label": { "type": "STRING" },
+                                "variant": { "type": "STRING" },
+                                "name": { "type": "STRING" },
+                                "context": { "type": "OBJECT" }
+                            },
+                            "required": ["label", "name"]
+                        }
+                    },
+                    "ttlSecs": { "type": "INTEGER", "description": "Display duration in seconds (10-90, default 30)" }
+                }
+            }
+        }),
     ]
 }

@@ -311,6 +311,9 @@ async fn handle_agent(
     }
     let res = crate::agent::run_agent_turn(&state, task).await;
     if res.ok {
+        if let Some(ref card) = res.a2ui_card {
+            spawn_display_forward(&state, "display_show_card", card.clone());
+        }
         let _ = state.store.append_message("general", "user", task);
         let _ = state.store.append_message("general", "assistant", &res.reply);
         let st_bg = state.clone();
