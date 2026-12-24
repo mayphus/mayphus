@@ -140,121 +140,70 @@ pub fn parse_asr_response(body: &str) -> Result<String, String> {
 }
 
 pub fn standalone_tool_decls(profile: &AgentProfile, has_peer: bool) -> (Value, Vec<&'static str>) {
-    let mut tools = Vec::new();
+    let builtins = crate::types::builtin_agent_tool_decls();
+    let mut selected = Vec::new();
     let mut names = Vec::new();
-    if profile.tool_allowed("timer") {
-        names.push("timer");
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "timer",
-                "description": "Manage countdown timers, alarms, and reminders on this device. Actions: set, list, cancel.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["set", "list", "cancel"] },
-                        "kind": { "type": "string", "enum": ["timer", "alarm", "reminder"] },
-                        "label": { "type": "string", "description": "Short label, e.g. 喝水 or Tea" },
-                        "in_seconds": { "type": "integer", "description": "Duration in seconds for set" },
-                        "query": { "type": "string", "description": "Label or 'all' for cancel" }
-                    },
-                    "required": ["action"]
-                }
+    for tool_name in ["timer", "weather", "memory_write"] {
+        if profile.tool_allowed(tool_name) {
+            if let Some(decl) = builtins
+                .iter()
+                .find(|d| d.get("name").and_then(Value::as_str) == Some(tool_name))
+            {
+                names.push(tool_name);
+                selected.push(decl.clone());
             }
-        }));
-    }
-    if profile.tool_allowed("weather") {
-        names.push("weather");
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "weather",
-                "description": "Get current weather and today/tomorrow high/low temperature for a city.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "city": { "type": "string", "description": "City name, e.g. Hangzhou" }
-                    }
-                }
-            }
-        }));
-    }
-    if profile.tool_allowed("memory_write") {
-        names.push("memory_write");
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "memory_write",
-                "description": "Save a concise durable fact or preference about the user to device memory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "note": { "type": "string", "description": "Concise fact to remember" }
-                    },
-                    "required": ["note"]
-                }
-            }
-        }));
+        }
     }
     if has_peer && profile.tool_allowed("media_control") {
         names.push("media_control");
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "media_control",
-                "description": "Control playback, volume, HDMI CEC display power, or query status/library on the connected media/HDMI player.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": [
-                                "pause", "resume", "play_pause", "stop", "next",
-                                "mute", "volume_up", "volume_down",
-                                "power_on", "power_off", "status", "library"
-                            ]
-                        }
-                    },
-                    "required": ["action"]
-                }
+        selected.push(json!({
+            "name": "media_control",
+            "description": "Control playback, volume, HDMI CEC display power, or query status/library on the connected media/HDMI player.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {
+                        "type": "STRING",
+                        "enum": [
+                            "pause", "resume", "play_pause", "stop", "next",
+                            "mute", "volume_up", "volume_down",
+                            "power_on", "power_off", "status", "library"
+                        ]
+                    }
+                },
+                "required": ["action"]
             }
         }));
     }
     if has_peer && profile.tool_allowed("media_play") {
         names.push("media_play");
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "media_play",
-                "description": "Play video, shows, or music fullscreen on the connected media/HDMI player. Searches local library first, then YouTube.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Show, video, or music search query" },
-                        "url": { "type": "string", "description": "Optional direct media URL" }
-                    }
+        selected.push(json!({
+            "name": "media_play",
+            "description": "Play video, shows, or music fullscreen on the connected media/HDMI player. Searches local library first, then YouTube.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Show, video, or music search query" },
+                    "url": { "type": "STRING", "description": "Optional direct media URL" }
                 }
             }
         }));
     }
     if has_peer && profile.tool_allowed("delegate") {
         names.push("delegate");
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "delegate",
-                "description": "Delegate smart-home control (Home Assistant/MCP), cross-device actions, or multi-step queries to the hub reasoning backend. Returns a concise spoken summary.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "task": { "type": "string", "description": "Clear natural-language task description" }
-                    },
-                    "required": ["task"]
-                }
+        selected.push(json!({
+            "name": "delegate",
+            "description": "Delegate smart-home control (Home Assistant/MCP), cross-device actions, or multi-step queries to the hub reasoning backend. Returns a concise spoken summary.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "task": { "type": "STRING", "description": "Clear natural-language task description" }
+                },
+                "required": ["task"]
             }
         }));
     }
-    (Value::Array(tools), names)
+    (openai_tools_from_decls(&selected), names)
 }
 
 /// Invoke a tool on a Mayphus hub peer via `POST {peer_url}/api/tools/call`.
@@ -356,47 +305,7 @@ pub fn pull_peer_memories<T: HttpTransport>(
 
 /// Convert Mayphus/Gemini-style uppercase JSON schema tool declarations into OpenAI `tools` format.
 pub fn openai_tools_from_decls(decls: &[Value]) -> Value {
-    fn lower_types(v: &Value) -> Value {
-        match v {
-            Value::Object(map) => {
-                let mut out = serde_json::Map::new();
-                for (k, val) in map {
-                    if k == "type" {
-                        if let Some(s) = val.as_str() {
-                            out.insert(k.clone(), Value::String(s.to_ascii_lowercase()));
-                            continue;
-                        }
-                    }
-                    out.insert(k.clone(), lower_types(val));
-                }
-                Value::Object(out)
-            }
-            Value::Array(arr) => Value::Array(arr.iter().map(lower_types).collect()),
-            other => other.clone(),
-        }
-    }
-
-    Value::Array(
-        decls
-            .iter()
-            .filter_map(|d| {
-                let name = d.get("name")?.as_str()?;
-                let desc = d.get("description").and_then(Value::as_str).unwrap_or("");
-                let params = d
-                    .get("parameters")
-                    .map(lower_types)
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                Some(json!({
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": desc,
-                        "parameters": params
-                    }
-                }))
-            })
-            .collect(),
-    )
+    Value::Array(crate::types::to_openai_tool_decls(decls))
 }
 
 pub fn build_llm_request(

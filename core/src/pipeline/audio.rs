@@ -3,25 +3,38 @@ pub const SPK_SAMPLE_RATE: u32 = 24_000;
 pub const FRAME_SAMPLES_20MS: usize = 320;
 pub const MAX_UTTERANCE_SAMPLES: usize = (MIC_SAMPLE_RATE as usize) * 10; // 10 s = 320 KB PCM16
 
+/// Append a standard 44-byte RIFF/WAVE PCM16 header to `buf`.
+pub fn write_pcm16_wav_header(buf: &mut Vec<u8>, data_bytes: u32, sample_rate: u32, channels: u16) {
+    let byte_rate = sample_rate * (channels as u32) * 2;
+    let block_align = channels * 2;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+}
+
+/// Encode raw little-endian PCM16 bytes into a standard 44-byte RIFF/WAVE payload.
+pub fn encode_pcm16_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    write_pcm16_wav_header(&mut wav, pcm.len() as u32, sample_rate, channels);
+    wav.extend_from_slice(pcm);
+    wav
+}
+
 /// Encode mono 16-bit PCM @ 16 kHz into a standard 44-byte RIFF/WAVE payload.
 pub fn encode_wav_16k_mono(pcm: &[i16]) -> Vec<u8> {
     let data_bytes = (pcm.len() * 2) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
-    let byte_rate = MIC_SAMPLE_RATE * 2;
     let mut out = Vec::with_capacity(44 + pcm.len() * 2);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&MIC_SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
+    write_pcm16_wav_header(&mut out, data_bytes, MIC_SAMPLE_RATE, 1);
     for &s in pcm {
         out.extend_from_slice(&s.to_le_bytes());
     }

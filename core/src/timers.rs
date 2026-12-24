@@ -6,9 +6,7 @@ use crate::mesh::{broadcast_and_sync, SyncKind};
 #[cfg(feature = "server")]
 use crate::node::{now_unix_ms, AppState};
 pub use crate::types::TimerRecord;
-use serde_json::Value;
-#[cfg(feature = "server")]
-use serde_json::json;
+use serde_json::{json, Value};
 #[cfg(feature = "server")]
 use std::time::Duration;
 #[cfg(feature = "server")]
@@ -193,11 +191,12 @@ impl LocalTimerStore {
         }
     }
 
-    pub fn set(
+    pub fn set_scheduled(
         &mut self,
         kind: &str,
         label: &str,
-        in_seconds: u64,
+        fire_at_ms: i64,
+        duration_ms: i64,
         now_ms: i64,
     ) -> TimerRecord {
         self.next_id += 1;
@@ -215,13 +214,12 @@ impl LocalTimerStore {
         } else {
             label.trim().to_string()
         };
-        let dur_ms = (in_seconds.max(1) as i64).saturating_mul(1000);
         let rec = TimerRecord {
             id: format!("{}-{}", self.node_id, self.next_id),
             kind: clean_kind.into(),
             label: clean_label,
-            fire_at_ms: now_ms.saturating_add(dur_ms),
-            duration_ms: dur_ms,
+            fire_at_ms,
+            duration_ms,
             status: "active".into(),
             node_id: self.node_id.clone(),
             created_at_ms: now_ms,
@@ -229,6 +227,70 @@ impl LocalTimerStore {
         };
         self.timers.push(rec.clone());
         rec
+    }
+
+    pub fn set(
+        &mut self,
+        kind: &str,
+        label: &str,
+        in_seconds: u64,
+        now_ms: i64,
+    ) -> TimerRecord {
+        let dur_ms = (in_seconds.max(1) as i64).saturating_mul(1000);
+        self.set_scheduled(kind, label, now_ms.saturating_add(dur_ms), dur_ms, now_ms)
+    }
+
+    pub fn exec_tool_json(&mut self, args: &Value, now_ms: i64, tz_offset_secs: i64) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        match action {
+            "set" => {
+                let kind = args.get("kind").and_then(Value::as_str).unwrap_or("timer");
+                let label = args.get("label").and_then(Value::as_str).unwrap_or("");
+                let at = args.get("at").and_then(Value::as_str);
+                let in_seconds = args
+                    .get("inSeconds")
+                    .or_else(|| args.get("in_seconds"))
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                let in_minutes = args
+                    .get("inMinutes")
+                    .or_else(|| args.get("in_minutes"))
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                match parse_timer_schedule(kind, at, in_seconds, in_minutes, now_ms, tz_offset_secs) {
+                    Ok((fire_at_ms, duration_ms)) => {
+                        let rec = self.set_scheduled(kind, label, fire_at_ms, duration_ms, now_ms);
+                        json!({
+                            "ok": true,
+                            "timer": rec,
+                            "fireAtLocal": format_local_hhmm(fire_at_ms, tz_offset_secs),
+                            "remaining": format_remaining(duration_ms),
+                        })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            "cancel" => {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("all");
+                let removed = self.cancel(q);
+                json!({ "ok": true, "removed": removed })
+            }
+            _ => {
+                let list: Vec<Value> = self
+                    .list()
+                    .iter()
+                    .map(|t| {
+                        let rem = ((t.fire_at_ms - now_ms) / 1000).max(0);
+                        json!({
+                            "id": t.id,
+                            "kind": t.kind,
+                            "label": t.label,
+                            "fireAtLocal": format_local_hhmm(t.fire_at_ms, tz_offset_secs),
+                            "remaining_seconds": rem,
+                        })
+                    })
+                    .collect();
+                json!({ "ok": true, "timers": list })
+            }
+        }
     }
 
     pub fn list(&self) -> &[TimerRecord] {
@@ -410,5 +472,44 @@ mod tests {
         let comps = card["a2ui"]["components"].as_array().unwrap();
         assert!(comps.iter().any(|c| c["id"] == "headline" && c["component"]["Text"]["text"] == "10:00"));
         assert!(comps.iter().any(|c| c["id"] == "label" && c["component"]["Text"]["text"] == "Tea & Toast"));
+    }
+
+    #[test]
+    fn local_timer_store_exec_tool_json_handles_schedule_formats_list_and_cancel() {
+        let tz = 28_800i64;
+        let now_local_secs = days_from_civil(2026, 12, 22) * 86_400 + 20 * 3600;
+        let now_ms = (now_local_secs - tz) * 1000;
+        let mut store = LocalTimerStore::new("esp32-cube");
+
+        let r1 = store.exec_tool_json(&json!({ "action": "set", "label": "Tea", "inMinutes": 5 }), now_ms, tz);
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["timer"]["durationMs"], 300_000);
+        assert_eq!(r1["remaining"], "05:00");
+
+        let r2 = store.exec_tool_json(&json!({ "action": "set", "label": "Egg", "inSeconds": 90 }), now_ms, tz);
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["timer"]["durationMs"], 90_000);
+
+        let r3 = store.exec_tool_json(&json!({ "action": "set", "label": "Stretch", "in_seconds": 30 }), now_ms, tz);
+        assert_eq!(r3["ok"], true);
+        assert_eq!(r3["timer"]["durationMs"], 30_000);
+
+        let r4 = store.exec_tool_json(&json!({ "action": "set", "kind": "alarm", "label": "Walk", "at": "21:30" }), now_ms, tz);
+        assert_eq!(r4["ok"], true);
+        assert_eq!(r4["fireAtLocal"], "21:30");
+
+        let list = store.exec_tool_json(&json!({ "action": "list" }), now_ms, tz);
+        assert_eq!(list["timers"].as_array().unwrap().len(), 4);
+
+        let bad = store.exec_tool_json(&json!({ "action": "set" }), now_ms, tz);
+        assert_eq!(bad["ok"], false);
+
+        let cancel_one = store.exec_tool_json(&json!({ "action": "cancel", "query": "Egg" }), now_ms, tz);
+        assert_eq!(cancel_one["removed"], 1);
+        assert_eq!(store.list().len(), 3);
+
+        let cancel_all = store.exec_tool_json(&json!({ "action": "cancel", "query": "all" }), now_ms, tz);
+        assert_eq!(cancel_all["removed"], 3);
+        assert!(store.list().is_empty());
     }
 }

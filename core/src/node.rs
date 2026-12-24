@@ -254,12 +254,7 @@ pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) 
     });
 }
 
-pub fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+pub use crate::types::now_unix_ms;
 
 pub fn local_hhmm_mins(tz_offset_secs: i64) -> u16 {
     let secs = SystemTime::now()

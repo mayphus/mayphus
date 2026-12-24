@@ -380,10 +380,7 @@ pub fn build_voice_instructions_with_context(
     }
 
     if !recent_messages.is_empty() {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let now_ms = crate::types::now_unix_ms();
         let mut lines = Vec::new();
         let mut total_chars = 0usize;
         for msg in recent_messages.iter().rev().take(4).rev() {

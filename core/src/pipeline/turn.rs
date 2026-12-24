@@ -302,13 +302,4 @@ fn trim_history(history: &mut Vec<ChatMsg>, max: usize) {
     }
 }
 
-pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) && end > 0 {
-        end -= 1;
-    }
-    &s[..end]
-}
+pub use crate::types::truncate_utf8;

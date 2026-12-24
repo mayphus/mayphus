@@ -4,6 +4,7 @@ use anyhow::Result;
 use esp_idf_sys as sys;
 use mayphus_core::a2ui::{extract_card_summary, A2uiCardSummary};
 use mayphus_core::timers::format_remaining;
+use mayphus_core::types::truncate_chars_slice as truncate_chars;
 use serde_json::Value;
 use std::ptr;
 
@@ -464,13 +465,6 @@ fn draw_text(fb: &mut [u16], mut x: i32, y: i32, text: &str, scale: i32, color: 
             }
         }
         x += 6 * scale;
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
     }
 }
 

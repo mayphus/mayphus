@@ -113,38 +113,11 @@ impl<'a> PipelineHost for EspHost<'a> {
     fn exec_tool(&mut self, name: &str, args: &Value) -> Value {
         match name {
             "timer" => {
-                let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-                match action {
-                    "set" => {
-                        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("timer");
-                        let label = args.get("label").and_then(Value::as_str).unwrap_or("Timer");
-                        let secs = args
-                            .get("in_seconds")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(60)
-                            .max(1);
-                        let rec = self.timers.set(kind, label, secs, self.now_ms);
-                        json!({ "ok": true, "timer": rec })
-                    }
-                    "cancel" => {
-                        let q = args.get("query").and_then(Value::as_str).unwrap_or("all");
-                        let removed = self.timers.cancel(q);
-                        self.display.clear_card(IndicatorState::Idle);
-                        json!({ "ok": true, "removed": removed })
-                    }
-                    _ => {
-                        let list: Vec<Value> = self
-                            .timers
-                            .list()
-                            .iter()
-                            .map(|t| {
-                                let rem = ((t.fire_at_ms - self.now_ms) / 1000).max(0);
-                                json!({ "id": t.id, "label": t.label, "remaining_seconds": rem })
-                            })
-                            .collect();
-                        json!({ "ok": true, "timers": list })
-                    }
+                let res = self.timers.exec_tool_json(args, self.now_ms, TZ_OFFSET_SECS);
+                if args.get("action").and_then(Value::as_str) == Some("cancel") {
+                    self.display.clear_card(IndicatorState::Idle);
                 }
+                res
             }
             "weather" => {
                 let city = args
@@ -345,7 +318,7 @@ fn main() -> Result<()> {
     let mut last_unmute = false;
 
     loop {
-        let now_ms = net::now_unix_ms();
+        let now_ms = mayphus_core::types::now_unix_ms();
 
         // 1. Poll USB-Serial/JTAG non-blockingly for provisioning/test commands.
         let n = unsafe {
@@ -465,7 +438,7 @@ fn main() -> Result<()> {
 }
 
 fn current_local_time_label() -> String {
-    let secs = net::now_unix_ms() / 1000;
+    let secs = mayphus_core::types::now_unix_ms() / 1000;
     if secs < 1_700_000_000 {
         String::new()
     } else {
@@ -491,7 +464,7 @@ fn handle_serial_cmd(
         write_usb_line("ERR;unknown_cmd");
         return;
     };
-    let now_ms = net::now_unix_ms();
+    let now_ms = mayphus_core::types::now_unix_ms();
     match cmd {
         SerialCmd::Status => print_status(cfg, ip, muted, timers, display),
         SerialCmd::Set { key, value } => match store.set_field(cfg, &key, &value) {
@@ -648,7 +621,7 @@ fn run_voice_turn(
         return;
     }
 
-    let now_ms = net::now_unix_ms();
+    let now_ms = mayphus_core::types::now_unix_ms();
     let memories = cfg.memories.clone();
     let local_time = current_local_time_label();
     let mut host = EspHost {

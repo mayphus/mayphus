@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -21,4 +23,147 @@ pub struct ThreadMessage {
     pub role: String,
     pub text: String,
     pub created_at_ms: i64,
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub fn truncate_chars_slice(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+pub fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+    let slice = truncate_chars_slice(s, max_chars);
+    if slice.len() < s.len() {
+        format!("{slice}...")
+    } else {
+        slice.to_string()
+    }
+}
+
+pub fn lowercase_json_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "type" {
+                    if let Some(s) = v.as_str() {
+                        out.insert(k.clone(), Value::String(s.to_ascii_lowercase()));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), lowercase_json_schema(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(lowercase_json_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn to_openai_tool_decls(decls: &[Value]) -> Vec<Value> {
+    decls
+        .iter()
+        .filter_map(|d| {
+            let name = d.get("name")?.as_str()?;
+            let desc = d.get("description").and_then(Value::as_str).unwrap_or(name);
+            let params = d
+                .get("parameters")
+                .map(lowercase_json_schema)
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            Some(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": params
+                }
+            }))
+        })
+        .collect()
+}
+
+pub fn builtin_agent_tool_decls() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "timer",
+            "description": "Manage one-shot timers, alarms, and reminders synced across devices. Actions: set (inMinutes/inSeconds or at='HH:MM'), list, cancel (query), snooze (query, minutes).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": { "type": "STRING", "description": "One of: set, list, cancel, snooze" },
+                    "kind": { "type": "STRING", "description": "For set: timer, alarm, or reminder" },
+                    "label": { "type": "STRING", "description": "Short label" },
+                    "inMinutes": { "type": "NUMBER", "description": "Relative duration in minutes" },
+                    "inSeconds": { "type": "INTEGER", "description": "Relative duration in seconds" },
+                    "at": { "type": "STRING", "description": "Local wall-clock 'HH:MM' or 'YYYY-MM-DD HH:MM'" },
+                    "query": { "type": "STRING", "description": "For cancel/snooze: label, kind, id, or 'all'" },
+                    "minutes": { "type": "INTEGER", "description": "For snooze: minutes (default 5)" }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "weather",
+            "description": "Get current weather, temperature, humidity, and today/tomorrow forecast for a city.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "city": { "type": "STRING", "description": "City name (defaults to user's profile city)" }
+                }
+            }
+        }),
+        json!({
+            "name": "memory_search",
+            "description": "Search saved personal memories and earlier conversations using FTS/keywords.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Keyword or topic to recall" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "memory_write",
+            "description": "Save a concise durable personal fact or preference about the user.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "note": { "type": "STRING", "description": "Concise durable fact" },
+                    "tier": { "type": "STRING", "description": "Optional: preference, profile, or working" }
+                },
+                "required": ["note"]
+            }
+        }),
+        json!({
+            "name": "memory_forget",
+            "description": "Forget outdated or incorrect personal memories matching query.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING", "description": "Exact text or keywords of memory to delete" }
+                },
+                "required": ["query"]
+            }
+        }),
+    ]
 }

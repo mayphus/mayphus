@@ -12,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{info, warn};
 
+pub use crate::types::builtin_agent_tool_decls;
+use crate::types::truncate_chars_ellipsis;
+
 const MAX_AGENT_STEPS: usize = 6;
 const AGENT_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const AGENT_STEP_MAX_TIMEOUT_SECS: u64 = 12;
@@ -30,16 +33,6 @@ pub struct AgentResult {
     pub error: Option<String>,
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{out}...")
-    } else {
-        out
-    }
-}
-
 pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, String> {
     let mut owners = HashMap::new();
     let peers = state.peers.read().await;
@@ -56,73 +49,6 @@ pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, Strin
         }
     }
     owners
-}
-
-pub fn builtin_agent_tool_decls() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "timer",
-            "description": "Manage one-shot timers, alarms, and reminders synced across devices. Actions: set (inMinutes/inSeconds or at='HH:MM'), list, cancel (query), snooze (query, minutes).",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "action": { "type": "STRING", "description": "One of: set, list, cancel, snooze" },
-                    "kind": { "type": "STRING", "description": "For set: timer, alarm, or reminder" },
-                    "label": { "type": "STRING", "description": "Short label" },
-                    "inMinutes": { "type": "NUMBER", "description": "Relative duration in minutes" },
-                    "inSeconds": { "type": "INTEGER", "description": "Relative duration in seconds" },
-                    "at": { "type": "STRING", "description": "Local wall-clock 'HH:MM' or 'YYYY-MM-DD HH:MM'" },
-                    "query": { "type": "STRING", "description": "For cancel/snooze: label, kind, id, or 'all'" },
-                    "minutes": { "type": "INTEGER", "description": "For snooze: minutes (default 5)" }
-                },
-                "required": ["action"]
-            }
-        }),
-        json!({
-            "name": "weather",
-            "description": "Get current weather, temperature, humidity, and today/tomorrow forecast for a city.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "city": { "type": "STRING", "description": "City name (defaults to user's profile city)" }
-                }
-            }
-        }),
-        json!({
-            "name": "memory_search",
-            "description": "Search saved personal memories and earlier conversations using FTS/keywords.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "query": { "type": "STRING", "description": "Keyword or topic to recall" }
-                },
-                "required": ["query"]
-            }
-        }),
-        json!({
-            "name": "memory_write",
-            "description": "Save a concise durable personal fact or preference about the user.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "note": { "type": "STRING", "description": "Concise durable fact" },
-                    "tier": { "type": "STRING", "description": "Optional: preference, profile, or working" }
-                },
-                "required": ["note"]
-            }
-        }),
-        json!({
-            "name": "memory_forget",
-            "description": "Forget outdated or incorrect personal memories matching query.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "query": { "type": "STRING", "description": "Exact text or keywords of memory to delete" }
-                },
-                "required": ["query"]
-            }
-        }),
-    ]
 }
 
 pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
@@ -144,7 +70,7 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
         if !seen.insert(name.to_string()) {
             continue;
         }
-        let desc = truncate_chars(
+        let desc = truncate_chars_ellipsis(
             t.get("description").and_then(Value::as_str).unwrap_or(name),
             MAX_DESC_CHARS,
         );
@@ -167,7 +93,7 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
             if !seen.insert(name.to_string()) {
                 continue;
             }
-            let desc = truncate_chars(
+            let desc = truncate_chars_ellipsis(
                 t.get("description").and_then(Value::as_str).unwrap_or(name),
                 MAX_DESC_CHARS,
             );
@@ -465,7 +391,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         let mut total_chars = 0usize;
         for msg in &recent_msgs {
             let speaker = if msg.role == "user" { "User" } else { "Assistant" };
-            let text = truncate_chars(msg.text.trim(), 140);
+            let text = truncate_chars_ellipsis(msg.text.trim(), 140);
             if text.is_empty() {
                 continue;
             }

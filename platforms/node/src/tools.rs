@@ -54,11 +54,10 @@ fn truncate_utf8(bytes: &[u8]) -> String {
     if text.len() <= MAX_TOOL_OUTPUT_BYTES {
         return text.into_owned();
     }
-    let mut end = MAX_TOOL_OUTPUT_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...[truncated]", &text[..end])
+    format!(
+        "{}...[truncated]",
+        mayphus_core::types::truncate_utf8(&text, MAX_TOOL_OUTPUT_BYTES)
+    )
 }
 
 async fn run_command_with_timeout(

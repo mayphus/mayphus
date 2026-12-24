@@ -114,47 +114,7 @@ pub enum LlmToolStep {
     },
 }
 
-pub fn lowercase_json_schema(schema: &Value) -> Value {
-    match schema {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if k == "type" {
-                    if let Some(s) = v.as_str() {
-                        out.insert(k.clone(), Value::String(s.to_ascii_lowercase()));
-                        continue;
-                    }
-                }
-                out.insert(k.clone(), lowercase_json_schema(v));
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(lowercase_json_schema).collect()),
-        other => other.clone(),
-    }
-}
-
-pub fn to_openai_tool_decls(decls: &[Value]) -> Vec<Value> {
-    decls
-        .iter()
-        .filter_map(|d| {
-            let name = d.get("name")?.as_str()?;
-            let desc = d.get("description").and_then(|v| v.as_str()).unwrap_or(name);
-            let params = d
-                .get("parameters")
-                .map(lowercase_json_schema)
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            Some(json!({
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": desc,
-                    "parameters": params
-                }
-            }))
-        })
-        .collect()
-}
+pub use crate::types::{lowercase_json_schema, to_openai_tool_decls};
 
 pub fn parse_openai_tool_step(body: &Value) -> Result<LlmToolStep, String> {
     let msg = body
