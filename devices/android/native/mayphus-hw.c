@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -343,7 +344,8 @@ static bool test_bit(const unsigned long *arr, int bit) {
 }
 
 static bool is_physical_button_device(int fd, const char *name) {
-  if (strstr(name, "uinput") || strstr(name, "fts") || strstr(name, "touch")) {
+  if (strstr(name, "uinput") || strstr(name, "mayphus") || strstr(name, "fts") ||
+      strstr(name, "touch")) {
     return false;
   }
   unsigned long ev_bits[(EV_MAX / (sizeof(unsigned long) * 8)) + 1] = {0};
@@ -358,9 +360,64 @@ static bool is_physical_button_device(int fd, const char *name) {
   }
 
   if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0) return false;
-  return test_bit(key_bits, KEY_POWER) ||
-         test_bit(key_bits, KEY_VOLUMEUP) ||
-         test_bit(key_bits, KEY_VOLUMEDOWN);
+  // Only grab devices carrying KEY_POWER so standalone volume-key devices (e.g. gpio-keys) stay native.
+  return test_bit(key_bits, KEY_POWER);
+}
+
+static int open_uinput_passthrough(void) {
+  int ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  if (ufd < 0) {
+    fprintf(stderr, "[mayphus-hw] open /dev/uinput failed: %s\n", strerror(errno));
+    return -1;
+  }
+  if (ioctl(ufd, UI_SET_EVBIT, EV_KEY) < 0 ||
+      ioctl(ufd, UI_SET_EVBIT, EV_SYN) < 0 ||
+      ioctl(ufd, UI_SET_KEYBIT, KEY_VOLUMEDOWN) < 0 ||
+      ioctl(ufd, UI_SET_KEYBIT, KEY_VOLUMEUP) < 0) {
+    fprintf(stderr, "[mayphus-hw] /dev/uinput ioctl setup failed: %s\n", strerror(errno));
+    close(ufd);
+    return -1;
+  }
+
+  struct uinput_user_dev uidev;
+  memset(&uidev, 0, sizeof(uidev));
+  snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "mayphus-vol-passthrough");
+  uidev.id.bustype = BUS_VIRTUAL;
+  uidev.id.vendor = 0x1d6b;
+  uidev.id.product = 0x0104;
+  uidev.id.version = 1;
+
+  if (write(ufd, &uidev, sizeof(uidev)) != (ssize_t)sizeof(uidev)) {
+    fprintf(stderr, "[mayphus-hw] write uinput_user_dev failed: %s\n", strerror(errno));
+    close(ufd);
+    return -1;
+  }
+  if (ioctl(ufd, UI_DEV_CREATE) < 0) {
+    fprintf(stderr, "[mayphus-hw] UI_DEV_CREATE failed: %s\n", strerror(errno));
+    close(ufd);
+    return -1;
+  }
+  fprintf(stderr, "[mayphus-hw] created uinput volume passthrough device\n");
+  return ufd;
+}
+
+static void forward_uinput_key(int ufd, uint16_t code, int32_t value) {
+  if (ufd < 0) return;
+  struct input_event ev[2];
+  memset(ev, 0, sizeof(ev));
+  ev[0].type = EV_KEY;
+  ev[0].code = code;
+  ev[0].value = value;
+  ev[1].type = EV_SYN;
+  ev[1].code = SYN_REPORT;
+  ev[1].value = 0;
+  (void)write(ufd, ev, sizeof(ev));
+}
+
+static void close_uinput_passthrough(int ufd) {
+  if (ufd < 0) return;
+  (void)ioctl(ufd, UI_DEV_DESTROY);
+  close(ufd);
 }
 
 struct input_dev {
@@ -436,6 +493,8 @@ int main(void) {
   pthread_create(&led_tid, NULL, led_thread_fn, NULL);
   pthread_create(&udp_tid, NULL, udp_thread_fn, NULL);
 
+  int uinput_fd = open_uinput_passthrough();
+
   struct input_dev devs[MAX_INPUT_DEVS];
   int dev_count = open_button_devices(devs, MAX_INPUT_DEVS);
   if (dev_count == 0) {
@@ -449,9 +508,8 @@ int main(void) {
     pfds[i].revents = 0;
   }
 
-  bool vol_up_down = false;
-  bool vol_down_down = false;
-  uint64_t both_held_since = 0;
+  bool power_down = false;
+  uint64_t power_held_since = 0;
   uint64_t escape_until_ms = 0;
   uint64_t last_trigger_ms = 0;
 
@@ -462,16 +520,16 @@ int main(void) {
       escape_until_ms = 0;
     }
 
-    int timeout_ms = (vol_up_down && vol_down_down) || escape_until_ms > 0 ? 250 : 2000;
+    int timeout_ms = power_down || escape_until_ms > 0 ? 250 : 2000;
     int rc = dev_count > 0 ? poll(pfds, (nfds_t)dev_count, timeout_ms) : (usleep(250000), 0);
 
     uint64_t t = now_ms();
-    if (vol_up_down && vol_down_down && both_held_since > 0 &&
-        t - both_held_since >= ESCAPE_HOLD_MS && escape_until_ms == 0) {
+    if (power_down && power_held_since > 0 &&
+        t - power_held_since >= ESCAPE_HOLD_MS && escape_until_ms == 0) {
       fprintf(stderr, "[mayphus-hw] debug escape: releasing EVIOCGRAB for %ds\n", ESCAPE_RELEASE_SEC);
       set_grab_all(devs, dev_count, false);
       escape_until_ms = t + (uint64_t)ESCAPE_RELEASE_SEC * 1000ULL;
-      both_held_since = 0;
+      power_held_since = 0;
       trigger_led_pulse(400);
       trigger_escape_wake_screen();
     }
@@ -483,28 +541,26 @@ int main(void) {
       struct input_event ev;
       while (read(devs[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY) continue;
-        bool is_target_key =
-          ev.code == KEY_POWER || ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN;
-        if (!is_target_key) continue;
 
-        if (ev.code == KEY_VOLUMEUP) {
-          vol_up_down = (ev.value != 0);
-        } else if (ev.code == KEY_VOLUMEDOWN) {
-          vol_down_down = (ev.value != 0);
+        if (ev.code == KEY_VOLUMEDOWN || ev.code == KEY_VOLUMEUP) {
+          forward_uinput_key(uinput_fd, ev.code, ev.value);
+          continue;
         }
+        if (ev.code != KEY_POWER) continue;
 
-        if (vol_up_down && vol_down_down) {
-          if (both_held_since == 0) both_held_since = now_ms();
-        } else {
-          both_held_since = 0;
-        }
-
-        if (ev.value == 1 && escape_until_ms == 0) {
-          uint64_t cur = now_ms();
-          if (cur - last_trigger_ms >= DEBOUNCE_MS) {
-            last_trigger_ms = cur;
-            wake_voice_service();
+        if (ev.value == 1) {
+          power_down = true;
+          if (power_held_since == 0) power_held_since = now_ms();
+          if (escape_until_ms == 0) {
+            uint64_t cur = now_ms();
+            if (cur - last_trigger_ms >= DEBOUNCE_MS) {
+              last_trigger_ms = cur;
+              wake_voice_service();
+            }
           }
+        } else if (ev.value == 0) {
+          power_down = false;
+          power_held_since = 0;
         }
       }
     }
@@ -514,6 +570,7 @@ int main(void) {
   for (int i = 0; i < dev_count; i++) {
     close(devs[i].fd);
   }
+  close_uinput_passthrough(uinput_fd);
 
   pthread_mutex_lock(&g_led_mu);
   pthread_cond_broadcast(&g_led_cv);

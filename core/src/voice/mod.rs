@@ -115,6 +115,7 @@ enum ClientInput {
         name: String,
         context: Value,
     },
+    FinishQuietly,
     Stop,
 }
 
@@ -190,6 +191,10 @@ fn push_bounded_pcm(
     }
     *total_bytes += chunk.len();
     buf.push_back(chunk);
+}
+
+fn encode_realtime_audio_end_frame() -> String {
+    r#"{"realtimeInput":{"audioStreamEnd":true}}"#.to_string()
 }
 
 fn encode_realtime_pcm_frame(pcm: &[u8]) -> String {
@@ -344,6 +349,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 Message::Text(txt) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                         match v.get("type").and_then(|t| t.as_str()) {
+                            Some("finish_quietly") => {
+                                let _ = c_in_tx.send(ClientInput::FinishQuietly);
+                            }
                             Some("stop") => {
                                 let _ = c_in_tx.send(ClientInput::Stop);
                                 break;
@@ -422,6 +430,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
         let mut turn = TurnState::new();
         let mut pending_go_away_resume = false;
+        let mut c_in_closed = false;
+        let mut quiet_finish = false;
+        let mut quiet_deadline: Option<tokio::time::Instant> = None;
         let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let mut cancelled_ids: HashSet<String> = HashSet::new();
         let (tool_done_tx, mut tool_done_rx) =
@@ -430,9 +441,23 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
         let exit = 'session: loop {
             tokio::select! {
-                cin = c_in_rx.recv() => {
+                _ = async {
+                    if let Some(dl) = quiet_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    }
+                }, if quiet_deadline.is_some() => {
+                    tracing::info!(
+                        "voice session quiet finish deadline reached (in_flight_tools={})",
+                        in_flight_tools.len()
+                    );
+                    break SessionLoopExit::CleanClose;
+                }
+                cin = c_in_rx.recv(), if !c_in_closed => {
                     match cin {
                         Some(ClientInput::Pcm(pcm)) => {
+                            if quiet_finish {
+                                continue;
+                            }
                             let payload = encode_realtime_pcm_frame(&pcm);
                             if g_out_tx.send(payload).is_err() {
                                 push_bounded_pcm(
@@ -492,8 +517,31 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 let _ = out_tx.send(res);
                             });
                         }
-                        Some(ClientInput::Stop) | None => {
-                            break SessionLoopExit::ClientClosed;
+                        Some(ClientInput::FinishQuietly) => {
+                            if !quiet_finish {
+                                quiet_finish = true;
+                                let wait_secs = if in_flight_tools.is_empty() { 6 } else { 15 };
+                                quiet_deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_secs(wait_secs),
+                                );
+                                tracing::info!(
+                                    "voice session entering quiet finish (in_flight_tools={}, wait_secs={})",
+                                    in_flight_tools.len(),
+                                    wait_secs
+                                );
+                                let _ = g_out_tx.send(encode_realtime_audio_end_frame());
+                            }
+                        }
+                        Some(ClientInput::Stop) => {
+                            if !quiet_finish {
+                                break SessionLoopExit::ClientClosed;
+                            }
+                        }
+                        None => {
+                            c_in_closed = true;
+                            if !quiet_finish {
+                                break SessionLoopExit::ClientClosed;
+                            }
                         }
                     }
                 }
@@ -588,6 +636,10 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         }
                     });
                     let _ = g_out_tx.send(resp.to_string());
+                    if quiet_finish && in_flight_tools.is_empty() {
+                        quiet_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
                 }
                 next = g_rx.next() => {
                     let Some(res) = next else {
@@ -696,6 +748,10 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         .pointer("/toolCall/functionCalls")
                         .and_then(|v| v.as_array())
                     {
+                        if quiet_finish {
+                            quiet_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                        }
                         for call in calls {
                             let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -824,6 +880,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
                         for p in parts {
                             if let Some(data) = p.pointer("/inlineData/data").and_then(|v| v.as_str()) {
+                                if quiet_finish {
+                                    continue;
+                                }
                                 if let Ok(pcm) = B64.decode(data) {
                                     if !turn.tts_started {
                                         turn.tts_started = true;
@@ -866,7 +925,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                             }
                                         }
                                     }
-                                    if c_tx.send(Message::Binary(pcm.into())).await.is_err() {
+                                    if c_tx.send(Message::Binary(pcm.into())).await.is_err() && !quiet_finish {
                                         break 'session SessionLoopExit::ClientClosed;
                                     }
                                 }
@@ -949,6 +1008,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     .into(),
                             ))
                             .await;
+                        if quiet_finish && !defer_record && in_flight_tools.is_empty() {
+                            break SessionLoopExit::CleanClose;
+                        }
                         if pending_go_away_resume
                             && last_resumption_handle.is_some()
                             && resume_attempts < MAX_RESUMES
@@ -1026,7 +1088,9 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 Some(ClientInput::A2uiAction { name, context }) => {
                                     let _ = crate::a2ui::execute_a2ui_action(&state, &name, &context).await;
                                 }
-                                Some(ClientInput::Stop) | None => {
+                                Some(ClientInput::FinishQuietly)
+                                | Some(ClientInput::Stop)
+                                | None => {
                                     client_stopped = true;
                                     break None;
                                 }

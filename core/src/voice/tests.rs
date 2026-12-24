@@ -271,4 +271,7 @@ fn voice_helpers_filter_noise_and_gate_synthesis() {
         assistant: "Noted.".into(),
         control_only: is_control_only_turn(&[json!({ "name": "delegate", "ok": true })]),
     }]));
+
+    let end_frame: Value = serde_json::from_str(&encode_realtime_audio_end_frame()).unwrap();
+    assert_eq!(end_frame.pointer("/realtimeInput/audioStreamEnd"), Some(&json!(true)));
 }

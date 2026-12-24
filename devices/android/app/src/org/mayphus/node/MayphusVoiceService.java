@@ -33,6 +33,7 @@ import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -629,8 +630,8 @@ public final class MayphusVoiceService extends Service {
     private void toggleVoiceSession() {
         synchronized (voiceLock) {
             if (voiceWs != null) {
-                Log.i(TAG, "Physical button pressed: stopping voice session");
-                stopVoiceSession();
+                Log.i(TAG, "Physical button pressed: finishing voice session quietly");
+                finishVoiceSessionQuietly();
                 return;
             }
             startVoiceSession();
@@ -652,6 +653,7 @@ public final class MayphusVoiceService extends Service {
                     ? URI.create("ws://127.0.0.1:9123/voice/stream")
                     : toWsUri("/voice/stream");
             Map<String, String> headers = authHeaders();
+            final AtomicReference<SimpleWebSocket> selfRef = new AtomicReference<>();
             SimpleWebSocket ws = new SimpleWebSocket(uri, headers, new SimpleWebSocket.Listener() {
                 @Override
                 public void onOpen() {
@@ -669,34 +671,40 @@ public final class MayphusVoiceService extends Service {
                             caps.put("camera");
                             start.put("capabilities", caps);
                         }
-                        SimpleWebSocket cur = voiceWs;
-                        if (cur != null) cur.sendText(start.toString());
+                        SimpleWebSocket cur = selfRef.get();
+                        if (cur != null && voiceWs == cur) cur.sendText(start.toString());
                     } catch (Throwable ignored) {
                     }
                 }
 
                 @Override
                 public void onText(String text) {
+                    if (voiceWs != selfRef.get()) return;
                     handleVoiceFrame(text);
                 }
 
                 @Override
                 public void onBinary(byte[] data) {
-                    audio.writePcmPlayback(data, voiceWs != null);
+                    SimpleWebSocket cur = selfRef.get();
+                    if (cur == null || voiceWs != cur) return;
+                    audio.writePcmPlayback(data, true);
                 }
 
                 @Override
                 public void onClosed(int code, String reason) {
+                    if (voiceWs != selfRef.get()) return;
                     stopVoiceSession();
                 }
 
                 @Override
                 public void onError(Throwable error) {
+                    if (voiceWs != selfRef.get()) return;
                     Log.w(TAG, "Voice WS error: " + error.getMessage());
                     sendLed("error");
                     stopVoiceSession();
                 }
             });
+            selfRef.set(ws);
             voiceWs = ws;
             ws.connectAsync();
             // Start mic capture immediately so first spoken words are buffered during connect.
@@ -867,6 +875,30 @@ public final class MayphusVoiceService extends Service {
         syncLocationModeWithTrip();
         if (pushToLocalDisplay) {
             postLocalDisplay("/api/display/clear?local=1", new JSONObject());
+        }
+    }
+
+    private void finishVoiceSessionQuietly() {
+        final SimpleWebSocket ws;
+        synchronized (voiceLock) {
+            voiceSpeaking = false;
+            voiceEndSessionPending = false;
+            ws = voiceWs;
+            voiceWs = null;
+            if (audio != null) audio.stopAll();
+            if (!"error".equals(currentLedState)) sendLed("idle");
+        }
+        if (ws != null) {
+            executor.submit(() -> {
+                try {
+                    if (ws.isOpen()) {
+                        ws.sendText("{\"type\":\"finish_quietly\"}");
+                        Thread.sleep(150);
+                    }
+                } catch (Throwable ignored) {
+                }
+                ws.close();
+            });
         }
     }
 
