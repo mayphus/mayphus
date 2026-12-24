@@ -1,5 +1,13 @@
 # Build & Deploy
 
+## Quickstart
+
+```sh
+cargo run -p mayphus-cli -- init   # creates ~/.mayphus/node.env
+set -a && . ~/.mayphus/node.env && set +a
+cargo run -p mayphus-cli           # run node daemon (or `mayphus mcp` for stdio MCP)
+```
+
 ## Make Targets
 
 ```sh
