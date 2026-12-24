@@ -13,7 +13,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
   - `audio.rs` — Portable PCM16/WAV encoder + server-side cached TTS.
   - `store/` — SQLite living memory (tiered Ebbinghaus decay + FTS5 + tombstone sync), messages, timers.
   - `http.rs` / `mcp.rs` / `web_ui.rs` — REST/WS routes, MCP client, and embedded `#000000` `/display` + onboarding UI.
-- `cli/` (`mayphus-cli`, `mayphus` CLI/daemon) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`) and local speaker playback (`speaker.rs`). Optional Cargo features: `media`, `edge`, `eval-memory`, `echo-dsp`.
+- `cli/` (`mayphus-cli`, `mayphus` CLI/daemon) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) and local speaker playback (`speaker.rs`). Optional Cargo features: `media`, `edge`, `eval-memory`, `echo-dsp`.
 - `devices/android/` — `jni/` (`mayphus-android` → `libmayphus_android.so`, `arm64-v8a` JNI with rolling `{data_dir}/core.log` and optional `copilot` feature) + `org.mayphus.node` headless Java APK (`AudioEngine.java` + `MayphusVoiceService.java` + `BlackHomeActivity.java`) + `native/mayphus-hw.c`.
 - `devices/echo-dot/` — ARMv7 cross-build (`--no-default-features --features echo-dsp`), `native/mayphus-echo-audio.c` (ALSA/AEC/beamforming/wake word), `native/ntp.c`, models, and Fire OS runtime scripts.
 - `devices/esp32/` — Shelved experimental ESP32-S3 firmware (planned migration from synchronous STT→LLM→TTS to Realtime voice API such as Qwen/Doubao).

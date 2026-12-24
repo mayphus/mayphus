@@ -7,6 +7,7 @@ mod init;
 mod inspect;
 #[cfg(feature = "edge")]
 mod led;
+mod mcp_server;
 #[cfg(feature = "media")]
 mod media;
 #[cfg(feature = "eval-memory")]
@@ -35,6 +36,7 @@ Commands:
   timers [list|set|cancel|snooze]    Manage synced timers, alarms, and reminders
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [--e2e] [URL]       Check local config and daemon health (and live E2E)
+  mcp [--url URL]            Run standard stdio MCP server for AI agents (Antigravity, CrewAI, etc.)
   eval-memory [--json]       Run 20-case golden memory synthesis eval against LLM
   help, -h, --help           Show this help message
   version, -V, --version     Show version
@@ -90,6 +92,13 @@ async fn main() {
         Some("doctor") => {
             if let Err(err) = status::run_doctor_cli(&args[1..]).await {
                 eprintln!("mayphus doctor error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("mcp") => {
+            if let Err(err) = mcp_server::run_mcp_server_cli(&args[1..]).await {
+                eprintln!("mayphus mcp error: {err}");
                 std::process::exit(1);
             }
             return;

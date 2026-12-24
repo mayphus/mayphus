@@ -208,14 +208,14 @@ fn parse_memory_args(args: &[String]) -> Result<MemoryCmd, String> {
     }
 }
 
-struct ScoredMemory<'a> {
-    rec: &'a MemoryRecord,
+pub(crate) struct ScoredMemory<'a> {
+    pub(crate) rec: &'a MemoryRecord,
     score: f64,
     seen_ms: i64,
-    fading: bool,
+    pub(crate) fading: bool,
 }
 
-fn score_and_sort_memories(records: &[MemoryRecord], now_ms: i64) -> Vec<ScoredMemory<'_>> {
+pub(crate) fn score_and_sort_memories(records: &[MemoryRecord], now_ms: i64) -> Vec<ScoredMemory<'_>> {
     let mut scored: Vec<ScoredMemory<'_>> = records
         .iter()
         .map(|rec| {
@@ -248,7 +248,7 @@ fn score_and_sort_memories(records: &[MemoryRecord], now_ms: i64) -> Vec<ScoredM
     scored
 }
 
-fn filter_memories_by_query<'a>(
+pub(crate) fn filter_memories_by_query<'a>(
     scored: Vec<ScoredMemory<'a>>,
     query: &str,
 ) -> Vec<ScoredMemory<'a>> {
@@ -269,7 +269,7 @@ fn filter_memories_by_query<'a>(
         .collect()
 }
 
-fn scored_to_json(items: &[ScoredMemory<'_>]) -> Vec<Value> {
+pub(crate) fn scored_to_json(items: &[ScoredMemory<'_>]) -> Vec<Value> {
     items
         .iter()
         .map(|m| {
