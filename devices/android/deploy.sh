@@ -104,19 +104,28 @@ echo "[android] installing org.mayphus.node APK..."
 adb_install_apk "$ROOT_DIR/build/mayphus-node.apk"
 
 echo "[android] configuring permissions, black HOME, and enrollment..."
+CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-${PEERS:-http://192.168.66.170:9123}}"
 EXISTING_TOKEN="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^TOKEN=//p' | tr -d '\r\n')"
 EXISTING_AMAP_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^AMAP_KEY=//p' | tr -d '\r\n')"
 AMAP_VAL="${MAYPHUS_AMAP_KEY:-${AMAP_KEY:-$EXISTING_AMAP_KEY}}"
 if [ -z "$EXISTING_TOKEN" ]; then
+  ENROLL_URL="${CORE_URL%/}/api/auth/enroll"
   if [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
-    ENROLL_JSON="$(ssh "$ADB_HOST" 'curl -fsS -X POST http://127.0.0.1:9123/api/auth/enroll -H "content-type: application/json" -d "{\"nodeId\":\"mi8\",\"name\":\"Mi 8\",\"deviceKind\":\"android\"}"')"
+    ENROLL_JSON="$(ssh "$ADB_HOST" "curl -fsS -X POST $(printf '%q' "$ENROLL_URL") -H \"content-type: application/json\" -d '{\"nodeId\":\"mi8\",\"name\":\"Mi 8\",\"deviceKind\":\"android\"}'")"
   else
-    ENROLL_JSON="$(curl -fsS -X POST http://127.0.0.1:9123/api/auth/enroll -H "content-type: application/json" -d '{"nodeId":"mi8","name":"Mi 8","deviceKind":"android"}')"
+    ENROLL_JSON="$(curl -fsS -X POST "$ENROLL_URL" -H "content-type: application/json" -d '{"nodeId":"mi8","name":"Mi 8","deviceKind":"android"}' 2>/dev/null || true)"
+    if [ -z "$ENROLL_JSON" ] && [[ "$CORE_URL" == *"127.0.0.1"* || "$CORE_URL" == *"localhost"* ]]; then
+      ENROLL_JSON="$(curl -fsS -X POST http://127.0.0.1:9123/api/auth/enroll -H "content-type: application/json" -d '{"nodeId":"mi8","name":"Mi 8","deviceKind":"android"}')"
+    fi
   fi
-  EXISTING_TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$ENROLL_JSON")"
+  if [ -n "$ENROLL_JSON" ]; then
+    EXISTING_TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$ENROLL_JSON")"
+  else
+    echo "[android] ERROR: failed to enroll mi8 against $ENROLL_URL" >&2
+    exit 1
+  fi
 fi
 
-CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-http://localhost:9123}"
 GEMINI_KEY="${GEMINI_API_KEY:-}"
 if [ -z "$GEMINI_KEY" ] && [ -f "$HOME/.mayphus/auth.json" ]; then
   GEMINI_KEY="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("google") or d.get("gemini") or {}).get("key",""))' "$HOME/.mayphus/auth.json" 2>/dev/null || true)"

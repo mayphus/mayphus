@@ -224,13 +224,15 @@ pub fn spawn_visual_director(
 
         // Guaranteed weather card safety net even if Gemini Live bypassed the weather tool via googleSearch.
         if looks_like_weather_query(&user_text) {
-            let city = extract_weather_city(&user_text).or_else(|| {
-                state
-                    .store
-                    .list_active_memories_for_voice(10)
-                    .ok()
-                    .and_then(|mems| mems.into_iter().find_map(|m| extract_weather_city(&m)))
-            });
+            let city = extract_weather_city(&user_text)
+                .or_else(|| extract_weather_city(&assistant_text))
+                .or_else(|| {
+                    state
+                        .store
+                        .list_active_memories_for_voice(10)
+                        .ok()
+                        .and_then(|mems| mems.into_iter().find_map(|m| extract_weather_city(&m)))
+                });
             if let Some(city) = city {
                 if let Ok(wx) = crate::weather::fetch_weather(&state.http, &city).await {
                     if state.display.generation() == expected_gen {
@@ -407,6 +409,14 @@ mod tests {
         assert_eq!(extract_weather_city("What's the weather?"), None);
         assert_eq!(extract_weather_city("Weather in Tokyo tomorrow?").as_deref(), Some("tokyo"));
         assert_eq!(extract_weather_city("上海今天几度").as_deref(), Some("上海"));
+        assert_eq!(
+            extract_weather_city("It's 18°C and cloudy in Hangzhou.").as_deref(),
+            Some("hangzhou")
+        );
+        assert_eq!(
+            extract_weather_city("杭州今天多云，18度。").as_deref(),
+            Some("杭州")
+        );
     }
 
     #[test]

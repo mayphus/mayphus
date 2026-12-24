@@ -573,10 +573,10 @@ public final class MayphusVoiceService extends Service {
                     int appliedPct = applySpeakerVolume(pct, true);
                     output = "Speaker volume set to " + appliedPct + "%";
                 } else if ("display_show_card".equals(toolName)) {
-                    dispatchShowCard(args, true);
+                    dispatchShowCard(args, !localCoreStarted);
                     output = "Shown card on " + nodeId;
                 } else if ("display_clear_card".equals(toolName)) {
-                    dispatchClearCard(true);
+                    dispatchClearCard(!localCoreStarted);
                     output = "Cleared card on " + nodeId;
                 } else {
                     ok = false;

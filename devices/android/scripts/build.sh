@@ -40,6 +40,7 @@ echo "[android/build] compiling Rust libmayphus_android.so (arm64-v8a)..."
 echo "[android/build] compiling resources with aapt2..."
 rm -rf "$RES_DIR" "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR"
 mkdir -p "$RES_DIR" "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR"
+cp "$RUST_DIR/core/src/display_ui.html" "$APP_DIR/res/raw/display.html"
 
 "$BUILD_TOOLS/aapt2" compile --dir "$APP_DIR/res" -o "$RES_DIR/res.zip"
 "$BUILD_TOOLS/aapt2" link \
