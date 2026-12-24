@@ -137,6 +137,10 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
         }
     }
 
+    if !state.config.dashscope_api_key.trim().is_empty() && seen.insert("web_search".to_string()) {
+        decls.push(crate::llm::web_search_tool_decl());
+    }
+
     decls
 }
 
@@ -170,6 +174,22 @@ pub async fn execute_core_tool(
                     "ok": false,
                     "error": format!("weather lookup failed for '{city}': {e}")
                 }),
+            }
+        }
+        "web_search" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+            if query.is_empty() {
+                return json!({ "ok": false, "error": "query is required" });
+            }
+            match crate::llm::search_web_dashscope(
+                &state.http,
+                &state.config.dashscope_api_key,
+                query,
+            )
+            .await
+            {
+                Ok(answer) => json!({ "ok": true, "query": query, "result": answer }),
+                Err(e) => json!({ "ok": false, "error": format!("web search failed: {e}") }),
             }
         }
         "memory_search" => {

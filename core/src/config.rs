@@ -1,10 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub const DEFAULT_VOICE_PROVIDER: &str = "gemini";
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-live-1";
 pub const DEFAULT_GEMINI_TTS_MODEL: &str = "gemini-3.8-flash-tts";
 pub const DEFAULT_GEMINI_MEMORY_MODEL: &str = "gemini-3.8-flash";
 pub const DEFAULT_GEMINI_VOICE: &str = "Charon";
+pub const DEFAULT_QWEN_REALTIME_MODEL: &str = "qwen3.8-omni-flash-realtime";
+pub const DEFAULT_QWEN_REALTIME_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
+pub const DEFAULT_QWEN_VOICE: &str = "Tina";
+pub const DEFAULT_DASHSCOPE_LLM_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+pub const DEFAULT_DASHSCOPE_LLM_MODEL: &str = "qwen-flash";
 pub const DEFAULT_LLM_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 pub const DEFAULT_LLM_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 pub const DEFAULT_PLAYBACK_SPEED: f32 = 0.80;
@@ -17,10 +23,14 @@ pub struct NodeConfig {
     pub data_dir: PathBuf,
     pub features: Vec<String>,
     pub peers: Vec<String>,
+    pub voice_provider: String,
     pub gemini_api_key: String,
     pub gemini_live_model: String,
     pub gemini_tts_model: String,
     pub gemini_memory_model: String,
+    pub dashscope_api_key: String,
+    pub qwen_realtime_model: String,
+    pub qwen_realtime_url: String,
     pub llm_api_key: String,
     pub llm_base_url: String,
     pub llm_model: String,
@@ -31,6 +41,13 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    pub fn uses_qwen_voice(&self) -> bool {
+        matches!(
+            self.voice_provider.trim().to_ascii_lowercase().as_str(),
+            "qwen" | "dashscope"
+        )
+    }
+
     pub fn from_env() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         let default_dir = PathBuf::from(&home).join(".mayphus");
@@ -40,28 +57,68 @@ impl NodeConfig {
 
         let auth_json = read_auth_json(&data_dir);
 
+        let voice_provider = std::env::var("MAYPHUS_VOICE_PROVIDER")
+            .unwrap_or_else(|_| DEFAULT_VOICE_PROVIDER.into())
+            .trim()
+            .to_ascii_lowercase();
+        let is_qwen = matches!(voice_provider.as_str(), "qwen" | "dashscope");
+
         let api_key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("GOOGLE_API_KEY"))
             .or_else(|_| std::env::var("MAYPHUS_GEMINI_API_KEY"))
             .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/google/key", "/gemini/key"]));
 
-        let llm_api_key = std::env::var("MAYPHUS_LLM_API_KEY")
+        let dashscope_api_key = std::env::var("DASHSCOPE_API_KEY")
+            .or_else(|_| std::env::var("MAYPHUS_DASHSCOPE_API_KEY"))
+            .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/dashscope/key", "/qwen/key"]));
+
+        let qwen_realtime_model = std::env::var("MAYPHUS_QWEN_REALTIME_MODEL")
+            .unwrap_or_else(|_| DEFAULT_QWEN_REALTIME_MODEL.into())
+            .trim()
+            .to_string();
+
+        let qwen_realtime_url = std::env::var("MAYPHUS_QWEN_REALTIME_URL")
+            .unwrap_or_else(|_| DEFAULT_QWEN_REALTIME_URL.into())
+            .trim()
+            .to_string();
+
+        let mut llm_api_key = std::env::var("MAYPHUS_LLM_API_KEY")
             .or_else(|_| std::env::var("DEEPINFRA_API_KEY"))
             .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_API_KEY"))
             .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/llm/key", "/deepinfra/key"]));
 
-        let llm_base_url = std::env::var("MAYPHUS_LLM_BASE_URL")
+        let env_llm_base = std::env::var("MAYPHUS_LLM_BASE_URL")
             .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_BASE_URL"))
-            .unwrap_or_else(|_| DEFAULT_LLM_BASE_URL.into())
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
 
-        let llm_model = std::env::var("MAYPHUS_LLM_MODEL")
+        let env_llm_model = std::env::var("MAYPHUS_LLM_MODEL")
             .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_MODEL"))
-            .unwrap_or_else(|_| DEFAULT_LLM_MODEL.into())
-            .trim()
-            .to_string();
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut llm_base_url = env_llm_base
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LLM_BASE_URL.into());
+
+        let mut llm_model = env_llm_model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LLM_MODEL.into());
+
+        if is_qwen && llm_api_key.trim().is_empty() && !dashscope_api_key.trim().is_empty() {
+            let allow_dashscope_llm = env_llm_base.is_none() || llm_base_url.contains("dashscope");
+            if allow_dashscope_llm {
+                llm_api_key = dashscope_api_key.clone();
+                if env_llm_base.is_none() {
+                    llm_base_url = DEFAULT_DASHSCOPE_LLM_BASE_URL.into();
+                }
+                if env_llm_model.is_none() {
+                    llm_model = DEFAULT_DASHSCOPE_LLM_MODEL.into();
+                }
+            }
+        }
 
         let node_id = std::env::var("MAYPHUS_NODE_ID")
             .unwrap_or_else(|_| default_hostname());
@@ -100,9 +157,15 @@ impl NodeConfig {
             .trim()
             .to_string();
 
-        let voice = std::env::var("MAYPHUS_GEMINI_LIVE_VOICE")
-            .or_else(|_| std::env::var("MAYPHUS_VOICE"))
-            .unwrap_or_else(|_| DEFAULT_GEMINI_VOICE.into());
+        let voice = if is_qwen {
+            std::env::var("MAYPHUS_QWEN_VOICE")
+                .or_else(|_| std::env::var("MAYPHUS_VOICE"))
+                .unwrap_or_else(|_| DEFAULT_QWEN_VOICE.into())
+        } else {
+            std::env::var("MAYPHUS_GEMINI_LIVE_VOICE")
+                .or_else(|_| std::env::var("MAYPHUS_VOICE"))
+                .unwrap_or_else(|_| DEFAULT_GEMINI_VOICE.into())
+        };
 
         Self {
             node_id,
@@ -110,6 +173,7 @@ impl NodeConfig {
             data_dir,
             features,
             peers,
+            voice_provider,
             gemini_api_key: api_key,
             gemini_live_model: std::env::var("MAYPHUS_GEMINI_LIVE_MODEL")
                 .unwrap_or_else(|_| DEFAULT_GEMINI_LIVE_MODEL.into()),
@@ -117,6 +181,9 @@ impl NodeConfig {
                 .unwrap_or_else(|_| DEFAULT_GEMINI_TTS_MODEL.into()),
             gemini_memory_model: std::env::var("MAYPHUS_GEMINI_MEMORY_MODEL")
                 .unwrap_or_else(|_| DEFAULT_GEMINI_MEMORY_MODEL.into()),
+            dashscope_api_key,
+            qwen_realtime_model,
+            qwen_realtime_url,
             llm_api_key,
             llm_base_url,
             llm_model,

@@ -1,17 +1,27 @@
 use super::tools::{build_live_tools, voice_mode_directive};
 use super::GeminiWs;
-use crate::llm::{build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate};
+use crate::llm::{
+    build_gemini_live_setup, build_qwen_session_update, synthesize_session_memory_updates,
+    MemoryUpdate,
+};
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
 use crate::prompt::{
-    build_voice_instructions_with_context, build_voice_tool_guidance, format_local_time,
+    build_voice_instructions_with_context, build_voice_tool_guidance_with_caps, format_local_time,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::Message as TgMessage};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderValue, AUTHORIZATION},
+        Message as TgMessage,
+    },
+};
 
 pub(super) async fn finish_gemini_setup(
     mut ws: GeminiWs,
@@ -107,6 +117,112 @@ pub(super) async fn connect_and_setup_gemini(
         enable_google_search,
     )
     .await
+}
+
+pub(super) async fn connect_qwen_ws(
+    url: &str,
+    api_key: &str,
+) -> Result<GeminiWs, (&'static str, String)> {
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| ("qwen_connect_failed", format!("Invalid Qwen WS URL: {e}")))?;
+    let auth = HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
+        .map_err(|e| ("qwen_connect_failed", format!("Invalid Qwen auth header: {e}")))?;
+    req.headers_mut().insert(AUTHORIZATION, auth);
+    match tokio::time::timeout(Duration::from_secs(15), connect_async(req)).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(err)) => Err((
+            "qwen_connect_failed",
+            format!("Failed to connect to Qwen Realtime: {err}"),
+        )),
+        Err(_) => Err((
+            "qwen_connect_timeout",
+            "Timed out connecting to Qwen Realtime".into(),
+        )),
+    }
+}
+
+pub(super) async fn finish_qwen_setup(
+    mut ws: GeminiWs,
+    voice: &str,
+    instructions: &str,
+    tool_decls: &[Value],
+) -> Result<GeminiWs, (&'static str, String)> {
+    // Wait for initial session.created before pushing session.update.
+    let created_res = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(TgMessage::Close(frame)) => {
+                    let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                    return Err((
+                        "qwen_closed",
+                        format!("Qwen closed before session.created: {reason}"),
+                    ));
+                }
+                Ok(other) => {
+                    if let Some(ev) = ws_msg_to_json(&other) {
+                        match ev.get("type").and_then(Value::as_str) {
+                            Some("session.created") => return Ok(()),
+                            Some("error") => return Err(("qwen_setup_error", ev.to_string())),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(err) => return Err(("qwen_ws_error", err.to_string())),
+            }
+        }
+        Err(("qwen_closed", "Qwen closed before session.created".into()))
+    })
+    .await;
+    match created_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err((
+                "qwen_setup_timeout",
+                "Timed out waiting for Qwen session.created".into(),
+            ));
+        }
+    }
+
+    let update = build_qwen_session_update(voice, instructions, tool_decls);
+    ws.send(TgMessage::Text(update.to_string().into()))
+        .await
+        .map_err(|e| ("qwen_ws_error", format!("Failed to send session.update: {e}")))?;
+
+    let updated_res = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(TgMessage::Close(frame)) => {
+                    let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                    return Err((
+                        "qwen_closed",
+                        format!("Qwen closed during setup: {reason}"),
+                    ));
+                }
+                Ok(other) => {
+                    if let Some(ev) = ws_msg_to_json(&other) {
+                        match ev.get("type").and_then(Value::as_str) {
+                            Some("session.updated") => return Ok(()),
+                            Some("error") => return Err(("qwen_setup_error", ev.to_string())),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(err) => return Err(("qwen_ws_error", err.to_string())),
+            }
+        }
+        Err(("qwen_closed", "Qwen closed before session.updated".into()))
+    })
+    .await;
+    match updated_res {
+        Ok(Ok(())) => Ok(ws),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err((
+            "qwen_setup_timeout",
+            "Timed out waiting for Qwen session.updated".into(),
+        )),
+    }
 }
 
 pub(super) async fn build_initial_voice_context(
@@ -240,10 +356,30 @@ pub(super) async fn build_initial_voice_context(
         .iter()
         .filter_map(|d| d.get("name").and_then(Value::as_str))
         .collect();
-    let enable_google_search = true;
-    instructions.push_str(&build_voice_tool_guidance(
+    let enable_google_search = !state.config.uses_qwen_voice();
+    let local_has_mcp = state
+        .local_tools_snapshot()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .any(|n| n.starts_with("mcp_"));
+    let peer_has_mcp = tool_owners_map.keys().any(|n| n.starts_with("mcp_"));
+    let has_smart_home = local_has_mcp || peer_has_mcp;
+    let local_has_display = state.config.features.iter().any(|f| f == "display");
+    let peer_has_display = {
+        let peers = state.peers.read().await;
+        peers.values().any(|meta| {
+            meta.get("features")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("display")))
+                .unwrap_or(false)
+        })
+    };
+    let has_display = local_has_display || peer_has_display;
+    instructions.push_str(&build_voice_tool_guidance_with_caps(
         &active_tool_names,
         enable_google_search,
+        has_smart_home,
+        has_display,
     ));
     (
         instructions,

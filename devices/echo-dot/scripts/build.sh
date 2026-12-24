@@ -30,6 +30,7 @@ echo "[echo-dot/build] compiling mayphus-echo-audio + microWakeWord (armv7a-linu
 "$NDK_CC" -O3 -mfpu=neon -Wall -Wextra -fPIE -pie \
   -I "$ROOT_DIR/native/mww" \
   "$ROOT_DIR/native/mayphus-echo-audio.c" \
+  "$ROOT_DIR/native/mixer_backend.c" \
   "$ROOT_DIR/native/ntp.c" \
   "$ROOT_DIR/native/mww/mww_features.c" \
   "$ROOT_DIR/native/mww/mww_model.c" \

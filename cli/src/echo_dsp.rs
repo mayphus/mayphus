@@ -199,8 +199,11 @@ impl EchoDsp {
                 ref_active_any = true;
             }
 
+            let erle_db = 20.0 * (self.mic_env.max(1.0) / self.clean_env.max(0.5)).log10();
+            let aec_converged = erle_db >= 12.0;
+
             let eff_gain = if in_playback {
-                let mut g = 45.0f32;
+                let mut g = if aec_converged { 45.0f32 } else { 6.0f32 };
                 if peak > 1.0 {
                     g = g.min(26000.0 / peak);
                 }
@@ -250,14 +253,20 @@ impl EchoDsp {
             let out_rms = (out_sq / FRAME_10MS_SAMPLES as f64).sqrt() as f32;
 
             if in_playback && self.playback_frames >= 30 && self.local_cooldown == 0 {
-                if clean_rms >= 25.0 && vad_prob >= 0.75 {
+                let (min_clean, min_vad, min_streak) = if aec_converged {
+                    (40.0f32, 0.80f32, 15u32)
+                } else {
+                    // During cold-start unconverged AEC3, only interrupt on strong near-field speech.
+                    (120.0f32, 0.90f32, 20u32)
+                };
+                if clean_rms >= min_clean && vad_prob >= min_vad {
                     self.barge_streak = self.barge_streak.saturating_add(1);
-                    if self.barge_streak >= 10 {
+                    if self.barge_streak >= min_streak {
                         local_barge = true;
                         self.local_cooldown = 60; // 600 ms
                         self.barge_streak = 0;
                         info!(
-                            "local_barge_stats ref={ref_rms:.0} mic={mic_rms:.0} clean={clean_rms:.1} vad={vad_prob:.2}"
+                            "local_barge_stats ref={ref_rms:.0} mic={mic_rms:.0} clean={clean_rms:.1} erle={erle_db:.1}dB vad={vad_prob:.2}"
                         );
                     }
                 } else {
@@ -394,5 +403,30 @@ mod tests {
             }
         }
         assert!(max_rms >= 800.0, "quiet speech rms crushed: {max_rms}");
+    }
+
+    #[test]
+    fn unconverged_cold_start_echo_does_not_trigger_local_barge() {
+        let mut dsp = EchoDsp::new(true);
+        // Simulate cold-start unconverged state with low ERLE (~6 dB) and moderate leaked echo (clean ~60).
+        dsp.mic_env = 120.0;
+        dsp.clean_env = 60.0;
+        let erle_db = 20.0 * (dsp.mic_env.max(1.0) / dsp.clean_env.max(0.5)).log10();
+        assert!(erle_db < 12.0, "expected unconverged ERLE, got {erle_db}");
+
+        let mut buf = Vec::with_capacity(STEREO_FRAME_BYTES);
+        for blk in 0..50usize {
+            buf.clear();
+            for i in 0..FRAME_10MS_SAMPLES {
+                let t = (blk * FRAME_10MS_SAMPLES + i) as f32 / SAMPLE_RATE_HZ as f32;
+                let r = (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 2000.0;
+                // Uncorrelated speech-like mic component around 60 RMS (scaled) — below near-field 120 RMS gate.
+                let m = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 85.0 * RAW_DUPLEX_MIC_SCALE;
+                buf.extend_from_slice(&(m as i16).to_le_bytes());
+                buf.extend_from_slice(&(r as i16).to_le_bytes());
+            }
+            let out = dsp.process_stereo_bytes(&buf);
+            assert!(!out.local_barge, "false cold-start barge-in on block {blk}");
+        }
     }
 }

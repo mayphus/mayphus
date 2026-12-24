@@ -74,16 +74,32 @@ pub fn format_local_time(unix_secs: i64, tz_offset_secs: i64) -> String {
 }
 
 pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool) -> String {
+    build_voice_tool_guidance_with_caps(tool_names, enable_google_search, true, true)
+}
+
+pub fn build_voice_tool_guidance_with_caps(
+    tool_names: &[&str],
+    enable_google_search: bool,
+    has_smart_home: bool,
+    has_display: bool,
+) -> String {
     let has = |name: &str| tool_names.contains(&name);
     let mut parts: Vec<String> = Vec::new();
     if has("timer") {
         parts.push("Use `timer` (action: set/list/cancel/snooze) for one-shot timers, alarms, and reminders.".into());
     }
     if has("weather") {
-        parts.push("ALWAYS call the `weather` tool (never Google Search) for any weather, temperature, rain, humidity, forecast, or 'show weather' request—calling `weather` also renders the live weather card on the connected display. If the user does not name a city, use their city from Memory if known; otherwise ask briefly and remember it with `memory_write`.".into());
+        if has_display {
+            parts.push("ALWAYS call the `weather` tool (never Google Search) for any weather, temperature, rain, humidity, forecast, or 'show weather' request—calling `weather` also renders the live weather card on the connected display. If the user does not name a city, use their city from Memory if known; otherwise ask briefly and remember it with `memory_write`.".into());
+        } else {
+            parts.push("ALWAYS call the `weather` tool for any weather, temperature, rain, humidity, or forecast request. If the user does not name a city, use their city from Memory if known; otherwise ask briefly and remember it with `memory_write`.".into());
+        }
     }
     if enable_google_search {
         parts.push("Built-in Google Search grounding is available for current news, prices, sports, or general web facts—do NOT use Google Search for weather (always use `weather`) or smart-home controls.".into());
+    }
+    if has("web_search") {
+        parts.push("Use `web_search` for current news, prices, sports, or live web facts—do NOT use `web_search` for weather (always use `weather`).".into());
     }
     if has("voice_mode") {
         parts.push("Use `voice_mode` to switch speaking mood/style or speed.".into());
@@ -105,7 +121,11 @@ pub fn build_voice_tool_guidance(tool_names: &[&str], enable_google_search: bool
         parts.push(format!("Use {}.", mem_bits.join(", ")));
     }
     if has("delegate") {
-        parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, displaying visual cards/dashboards on screen (e.g. 'show me ...'), or multi-step cross-tool requests. For lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call `delegate`—never guess entity names or claim you lack access without calling it.".into());
+        if has_smart_home {
+            parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, displaying visual cards/dashboards on screen (e.g. 'show me ...'), or multi-step cross-tool requests. For lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call `delegate`—never guess entity names or claim you lack access without calling it.".into());
+        } else {
+            parts.push("Use `delegate` (passing a clear natural-language task) for searching older memories or multi-step requests. Do NOT claim you can control smart-home devices or lights unless smart-home tools are actually connected.".into());
+        }
     }
     if has("media_play") || has("media_control") {
         let mut media_bits = Vec::new();

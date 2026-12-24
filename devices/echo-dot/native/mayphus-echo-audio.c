@@ -29,6 +29,7 @@
 #define HOLD_INFERENCES    33 /* ~1s warmup matching ESPHome microWakeWord */
 
 int cmd_sync_clock(int argc, char **argv);
+int cmd_mixer_dispatch(int argc, char **argv, volatile sig_atomic_t *running);
 
 #define PCM_OUT 0x00000000u
 #define PCM_IN  0x10000000u
@@ -2762,6 +2763,11 @@ int main(int argc, char **argv) {
         float cutoff = (argc >= 4) ? (float)atof(argv[3]) : 0.66f;
         int window = (argc >= 5) ? atoi(argv[4]) : 5;
         return cmd_wake_test(argv[2], cutoff, window);
+    }
+
+    const char *audio_backend = getenv("MAYPHUS_AUDIO_BACKEND");
+    if (audio_backend && strcmp(audio_backend, "mixer") == 0) {
+        return cmd_mixer_dispatch(argc, argv, &g_running);
     }
 
     struct tinyalsa_api api;

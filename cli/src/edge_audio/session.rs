@@ -43,6 +43,7 @@ async fn reset_playback_pipeline(
             let _ = c.kill().await;
             mute_speaker_amp().await;
         }
+        let _ = std::fs::remove_file("/data/local/mayphus/.playing");
     }
     let (np, ntx, ntask) = spawn_playback_pipeline(play_cmd);
     *play = np;
@@ -80,7 +81,8 @@ fn spawn_playback_pipeline(
     (play, play_tx, play_task)
 }
 
-pub(super) const PREBUF_MAX_BYTES: usize = 80_000;
+pub(super) const PREBUF_MAX_BYTES: usize = 128_000;
+const BARGE_PREROLL_MAX_BYTES: usize = 14_400; // ~450ms at 16 kHz mono PCM16
 pub(super) const PREBUF_LEAD_SILENCE_CHUNKS: usize = 20; // 20 * 40ms (1280 B) = 800ms at 16kHz S16_LE
 pub(super) const PREBUF_LEAD_SILENCE_CHUNK_BYTES: usize = 1280;
 
@@ -277,6 +279,8 @@ pub(super) async fn run_edge_voice_session(
     let mut ready = false;
     let mut prebuf: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
     let mut prebuf_bytes: usize = 0;
+    let mut barge_preroll: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut barge_preroll_bytes: usize = 0;
 
     let mut speaking = false;
     let mut had_turn = false;
@@ -301,6 +305,7 @@ pub(super) async fn run_edge_voice_session(
                 let now = tokio::time::Instant::now();
                 if speaking || now < playback_end_at {
                     info!("voice playback interrupted by local barge-in ({kind}); stopping speaker immediately");
+                    let _ = tx.send(Message::Text(r#"{"type":"barge_in"}"#.into())).await;
                     reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
                     speaking = false;
                     led_is_speaking = false;
@@ -310,6 +315,17 @@ pub(super) async fn run_edge_voice_session(
                     last_activity = now;
                     local_barge_until = Some(now + std::time::Duration::from_millis(2500));
                     update_led_state(&current_led, "listening");
+                    if kind == "voice" {
+                        while let Some(chunk) = barge_preroll.pop_front() {
+                            barge_preroll_bytes = barge_preroll_bytes.saturating_sub(chunk.len());
+                            if tx.send(Message::Binary(chunk.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        barge_preroll.clear();
+                        barge_preroll_bytes = 0;
+                    }
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -318,6 +334,7 @@ pub(super) async fn run_edge_voice_session(
                         let now = tokio::time::Instant::now();
                         if speaking || now < playback_end_at {
                             info!("voice playback interrupted by button; returning to listening");
+                            let _ = tx.send(Message::Text(r#"{"type":"barge_in"}"#.into())).await;
                             reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
                             speaking = false;
                             led_is_speaking = false;
@@ -325,6 +342,8 @@ pub(super) async fn run_edge_voice_session(
                             mute_mic_until = now + std::time::Duration::from_millis(200);
                             last_activity = now;
                             update_led_state(&current_led, "listening");
+                            barge_preroll.clear();
+                            barge_preroll_bytes = 0;
                         } else {
                             exit_reason = "button_stop";
                             break;
@@ -417,6 +436,10 @@ pub(super) async fn run_edge_voice_session(
                                 }
                             }
                         } else if !still_playing && now >= mute_mic_until {
+                            if !barge_preroll.is_empty() {
+                                barge_preroll.clear();
+                                barge_preroll_bytes = 0;
+                            }
                             let rms = pcm16_rms(&pcm);
                             let speech = is_speech_rms(rms, &mut noise_floor_rms);
                             if speech {
@@ -443,6 +466,17 @@ pub(super) async fn run_edge_voice_session(
                                 exit_reason = "ws_send_err";
                                 break;
                             }
+                        } else if still_playing {
+                            while barge_preroll_bytes + pcm.len() > BARGE_PREROLL_MAX_BYTES {
+                                if let Some(old) = barge_preroll.pop_front() {
+                                    barge_preroll_bytes =
+                                        barge_preroll_bytes.saturating_sub(old.len());
+                                } else {
+                                    break;
+                                }
+                            }
+                            barge_preroll_bytes += pcm.len();
+                            barge_preroll.push_back(pcm);
                         }
                     }
                 }
@@ -556,6 +590,8 @@ pub(super) async fn run_edge_voice_session(
                                     let interrupted = v.get("interrupted").and_then(|x| x.as_bool()) == Some(true);
                                     if interrupted {
                                         info!("voice playback interrupted by barge-in (gemini_interrupted); returning to listening");
+                                        barge_preroll.clear();
+                                        barge_preroll_bytes = 0;
                                         reset_playback_pipeline(&mut play, &mut play_tx, &mut play_task, play_cmd.as_deref()).await;
                                         speaking = false;
                                         led_is_speaking = false;
@@ -584,6 +620,8 @@ pub(super) async fn run_edge_voice_session(
                                 }
                                 "turn_done" => {
                                     local_barge_until = None;
+                                    barge_preroll.clear();
+                                    barge_preroll_bytes = 0;
                                     speaking = false;
                                     had_turn = true;
                                     if tts_ended_at.is_none() {

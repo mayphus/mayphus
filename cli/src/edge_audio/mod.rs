@@ -224,6 +224,44 @@ async fn spawn_wake_watcher(
     Some(child)
 }
 
+fn maybe_grab_evdev(file: &tokio::fs::File, path: &str) {
+    let enabled = matches!(
+        std::env::var("MAYPHUS_EVDEV_GRAB")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    if !enabled {
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        #[cfg(target_os = "android")]
+        extern "C" {
+            fn ioctl(fd: std::ffi::c_int, req: std::ffi::c_int, ...) -> std::ffi::c_int;
+        }
+        #[cfg(target_os = "linux")]
+        extern "C" {
+            fn ioctl(fd: std::ffi::c_int, req: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        }
+        let fd = file.as_raw_fd();
+        let rc = unsafe { ioctl(fd, 0x4004_4590, 1 as std::ffi::c_int) };
+        if rc == 0 {
+            info!("evdev EVIOCGRAB active on {path}");
+        } else {
+            let err = std::io::Error::last_os_error();
+            warn!("evdev EVIOCGRAB failed on {path}: {err}");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (file, path);
+    }
+}
+
 fn spawn_volume_watcher(
     current_led: Arc<Mutex<String>>,
     overlay_seq: Arc<AtomicU8>,
@@ -244,6 +282,7 @@ fn spawn_volume_watcher(
             warn!("failed to open volume evdev {vol_evdev}");
             return;
         };
+        maybe_grab_evdev(&file, vol_evdev.trim());
         let ev_size = if cfg!(target_pointer_width = "32") { 16 } else { 24 };
         let mut buf = vec![0u8; ev_size];
         info!("watching volume evdev {vol_evdev} -> {vol_file}");
@@ -342,6 +381,7 @@ pub(crate) async fn watch_edge_io(listen_addr: &str) {
                 warn!("failed to open evdev {ev_path}");
                 return;
             };
+            maybe_grab_evdev(&file, &ev_path);
             let ev_size = if cfg!(target_pointer_width = "32") { 16 } else { 24 };
             let mut buf = vec![0u8; ev_size];
             info!("watching evdev {ev_path} (key_filter={key_filter:?}) for voice/mute");
@@ -353,16 +393,22 @@ pub(crate) async fn watch_edge_io(listen_addr: &str) {
                 let ev_type = u16::from_le_bytes([buf[off], buf[off + 1]]);
                 let ev_code = u16::from_le_bytes([buf[off + 2], buf[off + 3]]);
                 let ev_val = i32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
-                if ev_type != 1 || ev_val != 1 {
+                if ev_type != 1 {
                     continue;
                 }
-                if ev_code == 113 {
-                    // KEY_MUTE: wait briefly for amz_privacy/state latch to update
+                if ev_code == 113 && (ev_val == 1 || ev_val == 0) {
+                    // KEY_MUTE: the hardware privacy latch flips asynchronously after the press,
+                    // so re-check after short settling delays and let the latch poller catch any lag.
                     let tx_m = tx_ev.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        let _ = tx_m.send(EdgeTrigger::MuteChanged(is_privacy_muted()));
+                        for delay_ms in [120u64, 230u64] {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            let _ = tx_m.send(EdgeTrigger::MuteChanged(is_privacy_muted()));
+                        }
                     });
+                    continue;
+                }
+                if ev_val != 1 {
                     continue;
                 }
                 if let Some(expected) = key_filter {
@@ -375,12 +421,35 @@ pub(crate) async fn watch_edge_io(listen_addr: &str) {
         });
     }
 
+    let has_privacy_path = std::env::var("MAYPHUS_PRIVACY_PATH")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_privacy_path {
+        let tx_poll = trig_tx.clone();
+        tokio::spawn(async move {
+            let mut polled = is_privacy_muted();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let now_muted = is_privacy_muted();
+                if now_muted != polled {
+                    polled = now_muted;
+                    if tx_poll.send(EdgeTrigger::MuteChanged(now_muted)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     let mut active = false;
     let mut stop_tx: Option<tokio::sync::mpsc::UnboundedSender<SessionCmd>> = None;
     let mut wake_child: Option<tokio::process::Child> = None;
     let mut wake_gen: u64 = 0;
+    let mut last_muted = is_privacy_muted();
 
-    if is_privacy_muted() {
+    if last_muted {
         update_led_state(&current_led, "muted");
     } else if let Some(cmd) = wake_cmd.as_deref() {
         info!("starting local wake word listener: {cmd}");
@@ -391,6 +460,11 @@ pub(crate) async fn watch_edge_io(listen_addr: &str) {
     while let Some(ev) = trig_rx.recv().await {
         match ev {
             EdgeTrigger::MuteChanged(is_muted) => {
+                if is_muted == last_muted {
+                    continue;
+                }
+                last_muted = is_muted;
+                info!("privacy mute state changed: muted={is_muted}");
                 if is_muted {
                     let was_active = active;
                     wake_gen = wake_gen.wrapping_add(1);

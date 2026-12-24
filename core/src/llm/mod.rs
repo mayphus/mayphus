@@ -1,8 +1,10 @@
 mod gemini_live;
 mod memory;
+mod qwen_realtime;
 
 pub use gemini_live::*;
 pub use memory::*;
+pub use qwen_realtime::*;
 
 use serde_json::{json, Value};
 

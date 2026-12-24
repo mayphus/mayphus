@@ -247,6 +247,15 @@ pub fn spawn_visual_director_with_flag(
         if mode == "off" || mode == "explicit" {
             return;
         }
+        let has_local_display = state.display.subscriber_count() > 0;
+        let has_peer_display = {
+            let peers = state.peers.read().await;
+            let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
+            !crate::node::pick_display_peers_from_map(&peers, preferred.as_deref()).is_empty()
+        };
+        if !has_local_display && !has_peer_display {
+            return;
+        }
 
         // Guaranteed weather card safety net even if Gemini Live bypassed the weather tool via googleSearch.
         if looks_like_weather_query(&user_text) {

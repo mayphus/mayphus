@@ -51,15 +51,19 @@ PY
 echo "[echo-dot/wifi] pushing wpa_supplicant.conf for SSID '${WIFI_SSID}'..."
 adb push "$TMP_CONF" /data/local/tmp/wpa_supplicant.conf >/dev/null
 adb shell '
+  wpa_wlan() {
+    wpa_cli -g@android:wpa_wlan0 IFNAME=wlan0 "$@" 2>/dev/null || \
+      wpa_cli -p /data/misc/wifi/sockets -i wlan0 "$@" 2>/dev/null || true
+  }
   ifconfig p2p0 down >/dev/null 2>&1 || true
   cp /data/local/tmp/wpa_supplicant.conf /data/misc/wifi/wpa_supplicant.conf
   rm -f /data/local/tmp/wpa_supplicant.conf
   chown wifi:wifi /data/misc/wifi/wpa_supplicant.conf
   chmod 660 /data/misc/wifi/wpa_supplicant.conf
   ifconfig wlan0 up >/dev/null 2>&1 || true
-  wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconfigure >/dev/null 2>&1 || true
-  wpa_cli -p /data/misc/wifi/sockets -i wlan0 enable_network 0 >/dev/null 2>&1 || true
-  wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconnect >/dev/null 2>&1 || true
+  wpa_wlan reconfigure >/dev/null 2>&1 || true
+  wpa_wlan enable_network all >/dev/null 2>&1 || true
+  wpa_wlan reassociate >/dev/null 2>&1 || true
 '
 
 echo "[echo-dot/wifi] waiting for wlan0 IPv4 address..."
@@ -77,10 +81,10 @@ for i in $(seq 1 20); do
     exit 0
   fi
   if [ "$i" -eq 5 ] && [ "$DHCP_TRIED" -eq 0 ]; then
-    STATE="$(adb shell 'wpa_cli -p /data/misc/wifi/sockets -i wlan0 status 2>/dev/null' | tr -d '\r' | sed -n 's/^wpa_state=//p' | head -n 1 || true)"
+    STATE="$(adb shell 'wpa_cli -g@android:wpa_wlan0 IFNAME=wlan0 status 2>/dev/null || wpa_cli -p /data/misc/wifi/sockets -i wlan0 status 2>/dev/null' | tr -d '\r' | sed -n 's/^wpa_state=//p' | head -n 1 || true)"
     if [ "$STATE" = "COMPLETED" ]; then
       echo "[echo-dot/wifi] associated (COMPLETED); requesting DHCP on wlan0..."
-      adb shell 'dhcpcd -n wlan0 >/dev/null 2>&1 || dhcpcd wlan0 >/dev/null 2>&1 &' || true
+      adb shell 'start dhcpcd-wlan0 >/dev/null 2>&1 || dhcpcd -n wlan0 >/dev/null 2>&1 || dhcpcd wlan0 >/dev/null 2>&1 &' || true
       DHCP_TRIED=1
     fi
   fi
@@ -88,4 +92,4 @@ for i in $(seq 1 20); do
 done
 
 echo "[echo-dot/wifi] WARNING: no IPv4 yet on wlan0 (check SSID/PSK or DHCP)"
-adb shell "wpa_cli -p /data/misc/wifi/sockets -i wlan0 status 2>/dev/null || true"
+adb shell "wpa_cli -g@android:wpa_wlan0 IFNAME=wlan0 status 2>/dev/null || wpa_cli -p /data/misc/wifi/sockets -i wlan0 status 2>/dev/null || true"

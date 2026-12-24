@@ -61,6 +61,8 @@ static int sntp_query(const char *host, uint32_t *out_unix_sec) {
 
 int cmd_sync_clock(int argc, char **argv) {
     static const char *defaults[] = {
+        "ntp.aliyun.com",
+        "ntp.tencent.com",
         "time.cloudflare.com",
         "time.google.com",
         "pool.ntp.org",

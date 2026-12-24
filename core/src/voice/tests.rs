@@ -297,3 +297,59 @@ fn native_media_peer_filters_out_relayed_and_non_media_nodes() {
     assert!(!duck::is_native_media_peer(&echo_leaked));
     assert!(!duck::is_native_media_peer(&echo_relayed));
 }
+
+#[test]
+fn qwen_provider_helpers_map_voice_frames_and_tools() {
+    let mut cfg = crate::config::NodeConfig::from_env();
+    cfg.voice_provider = "qwen".into();
+    assert!(cfg.uses_qwen_voice());
+    cfg.voice_provider = "dashscope".into();
+    assert!(cfg.uses_qwen_voice());
+    cfg.voice_provider = "gemini".into();
+    assert!(!cfg.uses_qwen_voice());
+
+    let pcm: Value = serde_json::from_str(&encode_pcm_for_provider(VoiceProvider::Qwen, &[9, 8])).unwrap();
+    assert_eq!(pcm["type"], "input_audio_buffer.append");
+    let end: Value = serde_json::from_str(&encode_audio_end_for_provider(VoiceProvider::Qwen)).unwrap();
+    assert_eq!(end["type"], "input_audio_buffer.commit");
+    let img: Value = serde_json::from_str(&encode_image_for_provider(VoiceProvider::Qwen, "abcd", "image/jpeg").unwrap()).unwrap();
+    assert_eq!(img["type"], "input_image_buffer.append");
+    assert_eq!(img["image"], "abcd");
+}
+
+#[tokio::test]
+async fn qwen_voice_toolset_includes_web_search_and_stays_lean() {
+    let dir = std::env::temp_dir().join(format!("mayphus-qwen-tools-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+    let mut cfg = crate::config::NodeConfig::from_env();
+    cfg.data_dir = dir.clone();
+    cfg.voice_provider = "qwen".into();
+    cfg.dashscope_api_key = "test-dashscope-key".into();
+    cfg.llm_api_key = "test-dashscope-key".into();
+    let state = AppState {
+        config: cfg,
+        store,
+        http: reqwest::Client::new(),
+        peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        diagnostics: Arc::new(tokio::sync::RwLock::new(
+            crate::node::NodeDiagnostics::default(),
+        )),
+        local_tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+        tool_executor: None,
+        display: crate::node::DisplayHandle::new(),
+        shutdown_rx: tokio::sync::watch::channel(false).1,
+    };
+    let (decls, _) = build_live_tools(&state, false).await;
+    let names: Vec<&str> = decls
+        .iter()
+        .filter_map(|d| d.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(names.contains(&"web_search"), "expected web_search in Qwen toolset: {names:?}");
+    assert!(names.len() <= 10, "Qwen toolset bloated ({}): {names:?}", names.len());
+    let guidance = crate::prompt::build_voice_tool_guidance_with_caps(&names, false, false, false);
+    assert!(guidance.contains("web_search"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

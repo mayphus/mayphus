@@ -245,6 +245,13 @@ pub(super) async fn build_live_tools(
         }
     }
 
+    if state.config.uses_qwen_voice()
+        && !state.config.dashscope_api_key.trim().is_empty()
+        && seen.insert("web_search".to_string())
+    {
+        decls.push(crate::llm::web_search_tool_decl());
+    }
+
     (decls, tool_owners)
 }
 
