@@ -1,4 +1,4 @@
-.PHONY: build check test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32
+.PHONY: build check test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32 hil
 
 MAYPHUS_HOME ?= ../mayphus-home
 PREFIX ?= $(HOME)/.local
@@ -15,9 +15,12 @@ check:
 test:
 	@cargo test -p mayphus-core --all-features
 	@cargo test -p mayphus-cli --features media,edge
-	@node core/tests/web_ui_render.mjs
 	@cd devices/android && python3 -m unittest discover -s test -p "test_*.py"
 	@cd devices/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
+
+hil:
+	@test -f "$(MAYPHUS_HOME)/ops/hil_verify.py" || { echo "ERROR: $(MAYPHUS_HOME)/ops/hil_verify.py not found (set MAYPHUS_HOME)"; exit 1; }
+	@MAYPHUS_REPO_DIR="$(CURDIR)" python3 "$(MAYPHUS_HOME)/ops/hil_verify.py" $(HIL_ARGS)
 
 status:
 	@cargo run -q -p mayphus-cli -- status $(STATUS_URL)

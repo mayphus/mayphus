@@ -260,13 +260,26 @@ pub fn spawn_visual_director_with_flag(
                         .and_then(|mems| mems.into_iter().find_map(|m| extract_weather_city(&m)))
                 });
             if let Some(city) = city {
-                if let Ok(wx) = crate::weather::fetch_weather(&state.http, &city).await {
-                    if state.display.generation() == expected_gen {
-                        if let Some(card) = build_weather_surface(&wx) {
-                            tracing::info!("visual director: weather fallback card for '{city}'");
-                            emitted.store(true, Ordering::Relaxed);
-                            spawn_display_forward(&state, "display_show_card", card);
+                let wx_res = match crate::weather::fetch_weather(&state.http, &city).await {
+                    Ok(wx) => Ok(wx),
+                    Err(first_err) => {
+                        tracing::debug!("visual director: weather fetch retry for '{city}': {first_err}");
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        crate::weather::fetch_weather(&state.http, &city).await
+                    }
+                };
+                match wx_res {
+                    Ok(wx) => {
+                        if state.display.generation() == expected_gen {
+                            if let Some(card) = build_weather_surface(&wx) {
+                                tracing::info!("visual director: weather fallback card for '{city}'");
+                                emitted.store(true, Ordering::Relaxed);
+                                spawn_display_forward(&state, "display_show_card", card);
+                            }
                         }
+                    }
+                    Err(err) => {
+                        tracing::warn!("visual director: weather fetch failed for '{city}': {err}");
                     }
                 }
             }

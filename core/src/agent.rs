@@ -270,6 +270,60 @@ pub async fn execute_core_tool(
                     }
                 }
             }
+            let img_url = effective_args
+                .get("imageUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let has_rich_content = ["metrics", "items", "progress", "actions"]
+                .iter()
+                .any(|k| {
+                    effective_args
+                        .get(*k)
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                })
+                || ["body", "svg"].iter().any(|k| {
+                    effective_args
+                        .get(*k)
+                        .and_then(Value::as_str)
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                });
+            if let (Some(url), false) = (img_url, has_rich_content) {
+                let title = effective_args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let subtitle = effective_args
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let accent = effective_args
+                    .get("accent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("#3B82F6");
+                let ttl_secs = effective_args
+                    .get("ttlSecs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(35);
+                let alt = effective_args
+                    .get("imageQuery")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(title);
+                let card = crate::a2ui::build_picture_surface(
+                    title,
+                    subtitle,
+                    Some(url),
+                    alt,
+                    accent,
+                    ttl_secs,
+                    None,
+                );
+                return json!({ "ok": true, "shown": true, "a2uiCard": card });
+            }
             match crate::a2ui::build_dynamic_surface(&effective_args) {
                 Ok(card) => json!({ "ok": true, "shown": true, "a2uiCard": card }),
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -1218,5 +1272,46 @@ mod tests {
         assert!(res.ok, "turn should finish cleanly: {:?}", res.error);
         assert_eq!(exec_count.load(Ordering::SeqCst), 1, "tool must only run once");
         assert!(*seen_guard_msg.lock().unwrap(), "second call must return guard error");
+    }
+
+    #[tokio::test]
+    async fn ui_show_image_only_uses_centered_picture_surface() {
+        let dir = std::env::temp_dir().join(format!("mayphus-agent-pic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).expect("store"));
+        let mut cfg = NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.peers.clear();
+        let state = AppState {
+            config: cfg,
+            store,
+            http: reqwest::Client::new(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
+            tool_executor: None,
+            display: crate::node::DisplayHandle::new(),
+            shutdown_rx: tokio::sync::watch::channel(false).1,
+        };
+        let res = execute_core_tool(
+            &state,
+            &HashMap::new(),
+            "ui_show",
+            &json!({
+                "title": "Cat",
+                "subtitle": "猫",
+                "imageUrl": "data:image/jpeg;base64,AA=="
+            }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["a2uiCard"]["kind"], "picture");
+        assert_eq!(
+            res["a2uiCard"]["picture"]["imageSrc"],
+            "data:image/jpeg;base64,AA=="
+        );
     }
 }

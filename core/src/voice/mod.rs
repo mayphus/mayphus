@@ -907,10 +907,12 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let control_only = is_control_only_turn(&turn_tools);
                             let early_emitted = early_director_emitted
                                 .load(std::sync::atomic::Ordering::Relaxed);
+                            let is_weather = crate::display_director::looks_like_weather_query(&u);
+                            let allow_director = !control_only || is_weather;
                             let should_run_post_director = !early_director_fired
-                                || crate::display_director::looks_like_weather_query(&u)
+                                || is_weather
                                 || a.chars().count() >= 60;
-                            if !turn_emitted_card && !control_only && !early_emitted && should_run_post_director {
+                            if !turn_emitted_card && allow_director && !early_emitted && should_run_post_director {
                                 let expected_gen = state.display.generation();
                                 crate::display_director::spawn_visual_director(
                                     state.clone(),
