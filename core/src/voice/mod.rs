@@ -9,10 +9,7 @@ pub use duck::{
 #[cfg(test)]
 use duck::should_restore_ducked_media_from_status;
 pub use tools::{build_tool_card, resolve_voice_speed, voice_mode_directive};
-use crate::node::{
-    is_authorized, now_unix_ms, spawn_display_forward, unauthorized_response, ws_msg_to_json,
-    AppState, NodeDiagnostics,
-};
+use crate::node::{now_unix_ms, spawn_display_forward, ws_msg_to_json, AppState, NodeDiagnostics};
 use crate::llm::DEFAULT_GEMINI_LIVE_WS;
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use duck::MediaDuckGuard;
@@ -28,7 +25,6 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::HeaderMap,
     response::IntoResponse,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -50,11 +46,7 @@ type PendingCameraMap =
 pub async fn handle_voice_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     ws.on_upgrade(|socket| voice_ws_loop(socket, state))
         .into_response()
 }

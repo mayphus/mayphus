@@ -11,9 +11,10 @@ use crate::profile::{save_profile_patch, ProfilePatch};
 use crate::store::{MemoryRecord, MessageSyncRecord};
 use crate::voice::handle_voice_ws;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -162,11 +163,27 @@ pub struct ToolCallRequest {
     pub node_id: Option<String>,
 }
 
+async fn require_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_authorized(&state, req.headers()) {
+        return unauthorized_response();
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let public = Router::new()
         .route("/", get(crate::web_ui::handle_index))
         .route("/health", get(handle_health))
-        .route("/api/display/events", get(crate::web_ui::handle_display_events))
+        .route("/api/nodes", get(handle_nodes))
+        .route("/api/auth/status", get(handle_auth_status))
+        // SSE authenticates via Bearer header or `?token=` query parameter for browser EventSource.
+        .route("/api/display/events", get(crate::web_ui::handle_display_events));
+
+    let protected = Router::new()
         .route("/api/display/card", post(crate::web_ui::handle_display_push))
         .route("/api/display/clear", post(crate::web_ui::handle_display_clear))
         .route(
@@ -178,7 +195,6 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::web_ui::handle_mcp_config_get).post(crate::web_ui::handle_mcp_config_save),
         )
         .route("/api/auth/enroll", post(handle_enroll))
-        .route("/api/auth/status", get(handle_auth_status))
         .route("/api/profile", get(handle_profile_get).post(handle_profile_save))
         .route("/api/agent", post(handle_agent))
         .route("/api/context/reset", post(handle_context_reset))
@@ -194,7 +210,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/timers/cancel", post(handle_timers_cancel))
         .route("/api/timers/snooze", post(handle_timers_snooze))
         .route("/api/sync/{kind}", post(handle_sync))
-        .route("/api/nodes", get(handle_nodes))
         .route("/api/bus/publish", post(handle_bus_publish))
         .route("/api/bus/tail", get(handle_bus_tail))
         .route("/api/voice/tts", post(handle_tts))
@@ -204,7 +219,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tools/call", post(handle_tool_call))
         .route("/mesh/ws", get(handle_mesh_ws))
         .route("/voice/stream", get(handle_voice_ws))
-        .with_state(state)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    public.merge(protected).with_state(state)
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<Value> {
@@ -239,13 +256,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn handle_profile_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
+async fn handle_profile_get(State(state): State<AppState>) -> impl IntoResponse {
     let profile = state.profile.read().await.clone();
     let patch: Value = std::fs::read_to_string(crate::profile::profile_path(&state.config.data_dir))
         .ok()
@@ -266,12 +277,8 @@ async fn handle_profile_get(
 
 async fn handle_profile_save(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(patch): Json<ProfilePatch>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     match save_profile_patch(&state.config.data_dir, &patch) {
         Ok(updated) => {
             let rev = reload_profile(&state).await;
@@ -294,13 +301,7 @@ async fn handle_profile_save(
     }
 }
 
-async fn handle_context_reset(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
+async fn handle_context_reset(State(state): State<AppState>) -> impl IntoResponse {
     match state.store.reset_conversation_context() {
         Ok(ts) => (
             StatusCode::OK,
@@ -317,12 +318,8 @@ async fn handle_context_reset(
 
 async fn handle_agent(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<AgentRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let task = req.task.trim();
     if task.is_empty() {
         return (
@@ -353,12 +350,8 @@ async fn handle_agent(
 
 async fn handle_memory_read(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<MemoryQuery>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let since_ms = query.since.unwrap_or(0);
     let records = state.store.list_memory_records(since_ms, 500).unwrap_or_default();
     (
@@ -374,12 +367,8 @@ async fn handle_memory_read(
 
 async fn handle_memory_write(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<MemoryWriteRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let add_res = state.store.append_message("memory", "system", &req.note).and_then(|_| {
         if let Some(ref tier) = req.tier {
             state.store.add_memory_tiered(&req.note, "api", tier)
@@ -407,12 +396,8 @@ async fn handle_memory_write(
 
 async fn handle_memory_consolidate(
     State(state): State<AppState>,
-    headers: HeaderMap,
     body: Option<Json<MemoryConsolidateRequest>>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let apply = body.map(|b| b.apply).unwrap_or(false);
     let records = match state.store.list_memory_records(0, 200) {
         Ok(r) => r,
@@ -484,12 +469,8 @@ async fn handle_memory_consolidate(
 
 async fn handle_memory_forget(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<MemoryForgetRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     match state.store.forget_memory(&req.query) {
         Ok(forgotten) => {
             if !forgotten.is_empty() {
@@ -518,13 +499,9 @@ async fn handle_memory_forget(
 
 async fn handle_sync(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(kind_str): Path<String>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let Ok(kind) = kind_str.parse::<SyncKind>() else {
         return (
             StatusCode::NOT_FOUND,
@@ -616,12 +593,8 @@ async fn handle_sync(
 
 async fn handle_timers_list(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<TimerListQuery>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let include_finished = query.all.unwrap_or(0) != 0;
     match state.store.list_timers(include_finished) {
         Ok(timers) => (StatusCode::OK, Json(json!({ "ok": true, "timers": timers }))).into_response(),
@@ -635,12 +608,8 @@ async fn handle_timers_list(
 
 async fn handle_timers_create(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TimerCreateRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let now = now_unix_ms();
     let (fire_at_ms, duration_ms) = match crate::timers::parse_timer_schedule(
         &req.kind,
@@ -680,12 +649,8 @@ async fn handle_timers_create(
 
 async fn handle_timers_cancel(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TimerCancelRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     match state.store.cancel_timers(&req.query) {
         Ok(cancelled) => {
             if !cancelled.is_empty() {
@@ -710,12 +675,8 @@ async fn handle_timers_cancel(
 
 async fn handle_timers_snooze(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TimerSnoozeRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     match state.store.snooze_timer(&req.query, req.minutes) {
         Ok(Some(timer)) => {
             let st_bg = state.clone();
@@ -757,12 +718,8 @@ async fn handle_nodes(State(state): State<AppState>) -> Json<Value> {
 
 async fn handle_enroll(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let name = req.name.as_deref().unwrap_or(&req.node_id);
     let kind = req.device_kind.as_deref().unwrap_or("device");
     match state.store.enroll_device(&req.node_id, name, kind) {
@@ -813,12 +770,8 @@ pub struct A2uiActionRequest {
 
 async fn handle_a2ui_action(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<A2uiActionRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let res = crate::a2ui::execute_a2ui_action(&state, &req.name, &req.context).await;
     if res.get("clearCard").and_then(|v| v.as_bool()) == Some(true) {
         spawn_display_forward(&state, "display_clear_card", json!({}));
@@ -835,12 +788,8 @@ async fn handle_a2ui_action(
 
 async fn handle_bus_publish(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<BusPublishRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let sender = req.sender.as_deref().unwrap_or(&state.config.node_id);
     let payload_str = req.payload.to_string();
     match state.store.publish_bus(&req.kind, sender, &payload_str) {
@@ -881,25 +830,15 @@ async fn handle_bus_publish(
     }
 }
 
-async fn handle_bus_tail(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
+async fn handle_bus_tail(State(state): State<AppState>) -> impl IntoResponse {
     let frames = state.store.tail_bus(40).unwrap_or_default();
     (StatusCode::OK, Json(json!({ "ok": true, "frames": frames }))).into_response()
 }
 
 async fn handle_local_speak(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SpeakRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let urgency = req.urgency.as_deref().unwrap_or("normal");
     let gate = check_node_gate(&state, "speaker", urgency).await;
     if !gate.allowed {
@@ -929,25 +868,15 @@ async fn handle_local_speak(
     }
 }
 
-async fn handle_audio_stop(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
+async fn handle_audio_stop() -> impl IntoResponse {
     stop_local_audio().await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
 async fn handle_tool_call(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<ToolCallRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let tool = req.tool.trim();
     if tool.is_empty() {
         return (
@@ -1031,12 +960,8 @@ async fn handle_tool_call(
 
 async fn handle_tts(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TtsRequest>,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     match cached_tts_wav(&state.http, &state.config, &req.text, req.voice.as_deref()).await {
         Ok((wav, hit)) => {
             let mut headers = HeaderMap::new();
@@ -1053,5 +978,102 @@ async fn handle_tts(
             Json(json!({ "ok": false, "error": err })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, RwLock};
+
+    #[tokio::test]
+    async fn router_auth_middleware_separates_public_protected_and_sse_routes() {
+        let dir = std::env::temp_dir().join(format!("mayphus-auth-mw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = crate::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.admin_token = "secret-tok".into();
+
+        let state = AppState {
+            config: cfg,
+            store,
+            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
+            http: reqwest::Client::new(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(crate::node::NodeDiagnostics::default())),
+            local_tools: Arc::new(vec![]),
+            tool_executor: None,
+            display_tx: broadcast::channel(8).0,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind router");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Public routes allow anonymous access.
+        for path in ["/health", "/api/nodes", "/api/auth/status"] {
+            let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "public {path}");
+        }
+
+        // Protected routes reject anonymous requests and accept valid Bearer tokens.
+        for path in ["/api/profile", "/api/config", "/mesh/ws"] {
+            let unauth = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "unauth {path}");
+        }
+        let unauth_reset = client
+            .post(format!("{base}/api/context/reset"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_reset.status(), StatusCode::UNAUTHORIZED);
+
+        for path in ["/api/profile", "/api/config"] {
+            let auth = client
+                .get(format!("{base}{path}"))
+                .bearer_auth("secret-tok")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(auth.status(), StatusCode::OK, "auth {path}");
+        }
+        let auth_reset = client
+            .post(format!("{base}/api/context/reset"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_reset.status(), StatusCode::OK);
+
+        // SSE route rejects unauthenticated access and accepts `?token=`.
+        let sse_unauth = client
+            .get(format!("{base}/api/display/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let sse_auth = client
+            .get(format!("{base}/api/display/events?token=secret-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_auth.status(), StatusCode::OK);
+        drop(sse_auth);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

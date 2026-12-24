@@ -1,8 +1,8 @@
 use crate::config::{merge_env_lines, set_mode_600};
 use crate::mesh::sync_profile_to_peers;
 use crate::node::{
-    constant_time_eq, extract_bearer, is_authorized, reload_profile, spawn_display_forward,
-    unauthorized_response, AppState,
+    constant_time_eq, extract_bearer, reload_profile, spawn_display_forward, unauthorized_response,
+    AppState,
 };
 use crate::profile::{save_profile_patch, ProfilePatch};
 use axum::{
@@ -72,13 +72,9 @@ pub async fn handle_display_events(
 
 pub async fn handle_display_push(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(q): Query<DisplayPushQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let valid = body
         .get("a2ui")
         .and_then(|v| v.get("components"))
@@ -105,12 +101,8 @@ pub async fn handle_display_push(
 
 pub async fn handle_display_clear(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(q): Query<DisplayPushQuery>,
 ) -> Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     if q.local == Some(1) {
         let _ = state.display_tx.send(json!({ "type": "clear_card" }));
     } else {
@@ -119,10 +111,7 @@ pub async fn handle_display_clear(
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
-pub async fn handle_config_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
+pub async fn handle_config_get(State(state): State<AppState>) -> Response {
     let (city, language, quiet_start, quiet_end) = {
         let p = state.profile.read().await;
         let (qs, qe) = p
@@ -175,12 +164,8 @@ fn is_valid_hhmm(s: &str) -> bool {
 
 pub async fn handle_config_save(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<ConfigSaveRequest>,
 ) -> Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let data_dir = &state.config.data_dir;
     if let Err(e) = fs::create_dir_all(data_dir) {
         return (
@@ -302,10 +287,7 @@ pub async fn handle_config_save(
         .into_response()
 }
 
-pub async fn handle_mcp_config_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
+pub async fn handle_mcp_config_get(State(state): State<AppState>) -> Response {
     let path = state.config.data_dir.join("mcp.json");
     let content = fs::read_to_string(&path)
         .unwrap_or_else(|_| "{\n  \"mcpServers\": {}\n}\n".to_string());
@@ -346,12 +328,8 @@ pub fn validate_mcp_config_json(raw: &str) -> Result<String, String> {
 
 pub async fn handle_mcp_config_save(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<McpConfigSaveRequest>,
 ) -> Response {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     let formatted = match validate_mcp_config_json(&req.content) {
         Ok(s) => s,
         Err(e) => {
@@ -491,7 +469,6 @@ mod tests {
 
         let bad_resp = handle_display_push(
             State(state.clone()),
-            HeaderMap::new(),
             Query(DisplayPushQuery { local: Some(1) }),
             Json(json!({ "title": "not a2ui" })),
         )
@@ -501,7 +478,6 @@ mod tests {
         let card = crate::a2ui::build_notice_surface("notice", "INFO", "Hi", "Local", "#3B82F6", 10);
         let ok_resp = handle_display_push(
             State(state.clone()),
-            HeaderMap::new(),
             Query(DisplayPushQuery { local: Some(1) }),
             Json(card),
         )
@@ -513,7 +489,6 @@ mod tests {
 
         let clr_resp = handle_display_clear(
             State(state),
-            HeaderMap::new(),
             Query(DisplayPushQuery { local: Some(1) }),
         )
         .await;

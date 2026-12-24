@@ -1,4 +1,4 @@
-use crate::node::{is_authorized, now_unix_ms, unauthorized_response, ws_msg_to_json, AppState};
+use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
 use crate::profile::{save_profile_patch, ProfilePatch};
 use crate::store::{MemoryRecord, MessageSyncRecord, TimerRecord};
 use axum::{
@@ -6,7 +6,6 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::HeaderMap,
     response::IntoResponse,
 };
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -467,11 +466,7 @@ pub async fn call_peer_tool_with_timeout(
 pub async fn handle_mesh_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !is_authorized(&state, &headers) {
-        return unauthorized_response();
-    }
     ws.on_upgrade(|socket| mesh_ws_loop(socket, state))
         .into_response()
 }

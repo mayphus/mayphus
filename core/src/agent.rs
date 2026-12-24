@@ -467,6 +467,10 @@ pub fn parse_context_reset_intent(task: &str) -> Option<&str> {
     None
 }
 
+fn canonical_call_key(name: &str, args: &Value) -> (String, String) {
+    (name.to_string(), args.to_string())
+}
+
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
@@ -615,6 +619,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let mut messages = vec![json!({ "role": "user", "content": effective_task })];
     let mut steps = Vec::new();
     let mut last_card: Option<Value> = None;
+    let mut failed_calls: HashSet<(String, String)> = HashSet::new();
 
     for _ in 0..MAX_AGENT_STEPS {
         let rem_secs = AGENT_TOTAL_BUDGET
@@ -686,20 +691,30 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 calls,
             } => {
                 messages.push(assistant_message);
+                let failed_ref = &failed_calls;
                 let futs = calls.into_iter().map(|call| {
                     let owners_ref = &tool_owners;
+                    let key = canonical_call_key(&call.name, &call.args);
                     async move {
                         let res = if call.name == "delegate" {
                             json!({ "ok": false, "error": "cannot recurse into delegate" })
+                        } else if failed_ref.contains(&key) {
+                            json!({
+                                "ok": false,
+                                "error": "identical tool call already failed earlier in this turn; try different arguments or report the failure to the user"
+                            })
                         } else {
                             execute_core_tool(state, owners_ref, &call.name, &call.args).await
                         };
-                        (call, res)
+                        (call, key, res)
                     }
                 });
                 let results = futures_util::future::join_all(futs).await;
-                for (call, res) in results {
+                for (call, key, res) in results {
                     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    if !ok {
+                        failed_calls.insert(key);
+                    }
                     if let Some(card) = crate::voice::build_tool_card(&call.name, &res) {
                         last_card = Some(card);
                     }
@@ -1091,5 +1106,113 @@ mod tests {
         assert!(missing["error"].as_str().unwrap().contains("ghost-node"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_turn_blocks_duplicate_failed_tool_call() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let llm_step = Arc::new(AtomicUsize::new(0));
+        let seen_guard_msg = Arc::new(std::sync::Mutex::new(false));
+        let llm_step_c = llm_step.clone();
+        let seen_guard_c = seen_guard_msg.clone();
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let llm_step_c = llm_step_c.clone();
+                let seen_guard_c = seen_guard_c.clone();
+                async move {
+                    let n = llm_step_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 2 {
+                        let raw = body.to_string();
+                        if raw.contains("already failed earlier in this turn") {
+                            *seen_guard_c.lock().unwrap() = true;
+                        }
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "That device is currently offline."
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": Value::Null,
+                                    "tool_calls": [{
+                                        "id": format!("call-{n}"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": "speaker_speak",
+                                            "arguments": "{\"text\":\"hello\"}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock llm");
+        let addr = listener.local_addr().expect("mock addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let exec_count_c = exec_count.clone();
+        let local_exec: crate::node::ToolExecutor = Arc::new(move |_name, _args| {
+            let exec_count_c = exec_count_c.clone();
+            Box::pin(async move {
+                exec_count_c.fetch_add(1, Ordering::SeqCst);
+                Err("device offline".into())
+            })
+        });
+
+        let dir = std::env::temp_dir().join(format!("mayphus-agent-dup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).expect("store"));
+        let mut cfg = NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.llm_base_url = format!("http://{addr}");
+        cfg.llm_api_key = "mock-key".into();
+        cfg.llm_model = "mock-model".into();
+        cfg.gemini_api_key.clear();
+        cfg.peers.clear();
+
+        let state = AppState {
+            config: cfg,
+            store,
+            profile: Arc::new(RwLock::new(crate::profile::AgentProfile::default())),
+            http: reqwest::Client::new(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+            local_tools: Arc::new(vec![json!({
+                "name": "speaker_speak",
+                "description": "Speak text",
+                "parameters": { "text": { "type": "string" } }
+            })]),
+            tool_executor: Some(local_exec),
+            display_tx: broadcast::channel(16).0,
+        };
+
+        let res = run_agent_turn(&state, "Say hello").await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.ok, "turn should finish cleanly: {:?}", res.error);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1, "tool must only run once");
+        assert!(*seen_guard_msg.lock().unwrap(), "second call must return guard error");
     }
 }
