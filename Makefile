@@ -24,6 +24,13 @@ status:
 
 install:
 	@MAYPHUS_PROFILE=$(PROFILE) cargo build -p mayphus-cli --release $(if $(FEATURES),--features $(FEATURES),)
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+	  SIGN_ID="$${MAYPHUS_CODESIGN_ID:-$$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n1)}"; \
+	  if [ -n "$$SIGN_ID" ]; then \
+	    codesign --force --sign "$$SIGN_ID" --identifier org.mayphus.node "$(CURDIR)/target/release/mayphus" && \
+	    echo "signed $(CURDIR)/target/release/mayphus with $$SIGN_ID (org.mayphus.node)"; \
+	  fi; \
+	fi
 	@mkdir -p "$(PREFIX)/bin"
 	@ln -sf "$(CURDIR)/target/release/mayphus" "$(PREFIX)/bin/mayphus"
 	@echo "installed $(PREFIX)/bin/mayphus -> $(CURDIR)/target/release/mayphus"

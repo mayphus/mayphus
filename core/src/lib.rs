@@ -141,7 +141,7 @@ pub async fn run_node_with_display(
         let mcp_retry = mcp.clone();
         let state_retry = state.clone();
         tokio::spawn(async move {
-            let delays = [5u64, 10, 15, 30];
+            let delays = [5u64, 10, 20, 30, 60, 120, 300];
             let mut attempt = 0usize;
             loop {
                 let secs = delays[attempt.min(delays.len() - 1)];

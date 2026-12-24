@@ -565,12 +565,14 @@ pub fn normalize_tool_schema(raw: Value) -> Value {
     }
 }
 
+const MAX_STDIO_MCP_RETRIES: u8 = 3;
+
 #[derive(Default, Clone)]
 pub struct McpManager {
     tools: Arc<StdRwLock<HashMap<String, RegisteredMcpTool>>>,
     decls: Arc<StdRwLock<Vec<Value>>>,
     server_count: Arc<AtomicUsize>,
-    pending: Arc<Mutex<Vec<(String, McpServerConfig)>>>,
+    pending: Arc<Mutex<Vec<(String, McpServerConfig, u8)>>>,
 }
 
 impl McpManager {
@@ -716,7 +718,7 @@ impl McpManager {
             }
             if let Err(err) = mgr.connect_and_register_server(&server_name, &scfg).await {
                 warn!("mcp server '{server_name}' connect failed (will retry): {err}");
-                failed.push((server_name, scfg));
+                failed.push((server_name, scfg, 0));
             }
         }
         if !failed.is_empty() {
@@ -735,12 +737,22 @@ impl McpManager {
         };
         let mut newly_added = Vec::new();
         let mut still_pending = Vec::new();
-        for (server_name, scfg) in batch {
+        for (server_name, scfg, attempts) in batch {
             match self.connect_and_register_server(&server_name, &scfg).await {
                 Ok(decls) => newly_added.extend(decls),
                 Err(err) => {
-                    warn!("mcp server '{server_name}' retry failed: {err}");
-                    still_pending.push((server_name, scfg));
+                    let next_attempts = attempts.saturating_add(1);
+                    let is_http = scfg
+                        .url
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    if !is_http && next_attempts >= MAX_STDIO_MCP_RETRIES {
+                        warn!("mcp server '{server_name}' (stdio) failed {next_attempts} retries; giving up: {err}");
+                    } else {
+                        warn!("mcp server '{server_name}' retry failed: {err}");
+                        still_pending.push((server_name, scfg, next_attempts));
+                    }
                 }
             }
         }
@@ -972,7 +984,7 @@ mod tests {
             direct_tools: vec![],
         };
         let mgr = McpManager::empty();
-        mgr.pending.lock().await.push(("late".into(), scfg));
+        mgr.pending.lock().await.push(("late".into(), scfg, 0));
         assert!(mgr.has_pending().await);
         assert!(mgr.is_empty());
 
