@@ -160,6 +160,7 @@ for dir in /data/user/0/org.mayphus.node/files /data/user_de/0/org.mayphus.node/
   fi
   chmod 600 "\$dir/config.properties"
 done
+setprop persist.adb.tcp.port 5555 2>/dev/null || true
 EOF
 
 echo "[android] deploying native mayphus-hw daemon..."
