@@ -182,17 +182,6 @@ pub(crate) fn format_age(ts_ms: Option<i64>, now_ms: i64) -> String {
     }
 }
 
-pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let clean = s.replace('\n', " ");
-    let mut chars = clean.chars();
-    let out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{out}...")
-    } else {
-        out
-    }
-}
-
 pub(crate) struct CliClient {
     pub(crate) http: reqwest::Client,
     pub(crate) base_url: String,

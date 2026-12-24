@@ -1,4 +1,4 @@
-.PHONY: build test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32
+.PHONY: build check test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32
 
 MAYPHUS_HOME ?= ../mayphus-home
 PREFIX ?= $(HOME)/.local
@@ -6,6 +6,11 @@ PROFILE ?= default
 
 build:
 	@MAYPHUS_PROFILE=$(PROFILE) cargo build --workspace --exclude mayphus-android
+
+check:
+	@cargo clippy --workspace --exclude mayphus-android --all-targets -- -D warnings
+	@cargo check -p mayphus-core --no-default-features
+	@cargo check -p mayphus-node --no-default-features --features echo-dsp
 
 test:
 	@cargo test --workspace --exclude mayphus-android

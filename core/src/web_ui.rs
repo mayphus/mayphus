@@ -191,11 +191,11 @@ pub async fn handle_config_save(
     }
 
     let mut env_updates: Vec<(&str, String)> = Vec::new();
-    if let Some(ref id) = req.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        env_updates.push(("MAYPHUS_NODE_ID", (*id).to_string()));
+    if let Some(id) = req.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env_updates.push(("MAYPHUS_NODE_ID", id.to_string()));
     }
-    if let Some(ref v) = req.voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        env_updates.push(("MAYPHUS_GEMINI_LIVE_VOICE", (*v).to_string()));
+    if let Some(v) = req.voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env_updates.push(("MAYPHUS_GEMINI_LIVE_VOICE", v.to_string()));
     }
     if let Some(spd) = req.playback_speed {
         env_updates.push(("MAYPHUS_VOICE_PLAYBACK_SPEED", format!("{:.2}", spd.clamp(0.5, 2.0))));

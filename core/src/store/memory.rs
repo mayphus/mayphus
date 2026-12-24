@@ -2,6 +2,9 @@ use super::{build_fts_query, escape_like, now_ms, NodeStore};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+type ExistingMemoryRow = (i64, i64, Option<i64>, i64, i64, f64, String);
+type DedupMemoryRow = (i64, String, String, i64, Option<i64>, i64, i64, f64, String);
+
 pub const MEMORY_VOICE_MIN_SCORE: f64 = 0.25;
 pub const MEMORY_PRUNE_MIN_SCORE: f64 = 0.05;
 
@@ -694,7 +697,7 @@ impl NodeStore {
             } else {
                 default_strength
             };
-            let existing: Option<(i64, i64, Option<i64>, i64, i64, f64, String)> = conn
+            let existing: Option<ExistingMemoryRow> = conn
                 .query_row(
                     "SELECT id, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier
                      FROM memories WHERE norm_key = ?1",
@@ -774,7 +777,7 @@ impl NodeStore {
 
 
 pub(super) fn dedup_memory_norm_keys_conn(conn: &Connection) -> Result<usize, String> {
-    let rows: Vec<(i64, String, String, i64, Option<i64>, i64, i64, f64, String)> = {
+    let rows: Vec<DedupMemoryRow> = {
         let mut stmt = conn
             .prepare(
                 "SELECT id, note, norm_key, created_at_ms, deleted_at_ms, last_seen_ms, hits, strength, tier

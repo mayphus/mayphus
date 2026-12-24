@@ -112,7 +112,7 @@ fn bench_04_alarm_wall_clock_rollover_and_snooze() {
     let cur_hhmm = format_local_hhmm(now, tz);
     // Same HH:MM must roll forward to tomorrow (~24h)
     let (fire_at, dur) = parse_timer_schedule("alarm", Some(&cur_hhmm), None, None, now, tz).unwrap();
-    assert!(dur >= 23 * 3_600_000 && dur <= 24 * 3_600_000 + 60_000);
+    assert!((23 * 3_600_000..=24 * 3_600_000 + 60_000).contains(&dur));
     assert_eq!(format_local_hhmm(fire_at, tz), cur_hhmm);
 
     let alarm = store.create_timer("alarm", "Wake up", now - 1000, 0, "mi8").unwrap();

@@ -200,6 +200,9 @@ struct HttpMcpTransport {
 impl HttpMcpTransport {
     fn new(url: String, headers: HashMap<String, String>) -> Self {
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
             .timeout(MCP_REQUEST_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

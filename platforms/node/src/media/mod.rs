@@ -935,13 +935,15 @@ mod tests {
         let e2_str = e2.to_string_lossy().to_string();
         record_media_progress_at(
             &store_path,
-            &e2_str,
-            "S01E02 Hospital",
-            Some("videos/bluey"),
-            "video",
-            123.5,
-            420.0,
-            false,
+            MediaProgressUpdate {
+                media_path: &e2_str,
+                title: "S01E02 Hospital",
+                collection_key: Some("videos/bluey"),
+                media_kind: "video",
+                position_sec: 123.5,
+                duration_sec: 420.0,
+                force_completed: false,
+            },
         );
         let loaded = load_media_progress_from(&store_path);
         assert_eq!(loaded.last_played.as_ref().unwrap().position_sec, 123.5);
@@ -964,13 +966,15 @@ mod tests {
         // Completed S01E02 advances "Bluey" to S01E10 automatically.
         record_media_progress_at(
             &store_path,
-            &e2_str,
-            "S01E02 Hospital",
-            Some("videos/bluey"),
-            "video",
-            415.0,
-            420.0,
-            false,
+            MediaProgressUpdate {
+                media_path: &e2_str,
+                title: "S01E02 Hospital",
+                collection_key: Some("videos/bluey"),
+                media_kind: "video",
+                position_sec: 415.0,
+                duration_sec: 420.0,
+                force_completed: false,
+            },
         );
         let done_e2 = load_media_progress_from(&store_path);
         assert!(done_e2.last_played.as_ref().unwrap().completed);
@@ -983,13 +987,15 @@ mod tests {
         let e10_str = e10.to_string_lossy().to_string();
         record_media_progress_at(
             &store_path,
-            &e10_str,
-            "S01E10 Hotel",
-            Some("videos/bluey"),
-            "video",
-            420.0,
-            420.0,
-            true,
+            MediaProgressUpdate {
+                media_path: &e10_str,
+                title: "S01E10 Hotel",
+                collection_key: Some("videos/bluey"),
+                media_kind: "video",
+                position_sec: 420.0,
+                duration_sec: 420.0,
+                force_completed: true,
+            },
         );
         let wrapped = select_local_media_in(&dirs, "next", &load_media_progress_from(&store_path))
             .expect("wrap");

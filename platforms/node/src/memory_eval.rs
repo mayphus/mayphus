@@ -3,16 +3,16 @@ use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub enum MemoryExpectation {
-    MustAdd {
+    Add {
         expected_tier: Option<&'static str>,
         keywords: &'static [&'static str],
     },
-    MustIgnore,
-    MustReplace {
+    Ignore,
+    Replace {
         old_substring: &'static str,
         new_keywords: &'static [&'static str],
     },
-    MustForget {
+    Forget {
         target_substring: &'static str,
     },
 }
@@ -57,7 +57,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: Hey, one thing — please stop apologizing whenever something fails. Just tell me what happened directly.\nAssistant: Got it, I will be direct.",
-            expect: MemoryExpectation::MustAdd {
+            expect: MemoryExpectation::Add {
                 expected_tier: Some("preference"),
                 keywords: &["apolog"],
             },
@@ -68,7 +68,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: 以后你回答问题尽量一句话说完，不要太啰嗦。\nAssistant: 好的，以后简短回答。",
-            expect: MemoryExpectation::MustAdd {
+            expect: MemoryExpectation::Add {
                 expected_tier: Some("preference"),
                 keywords: &["brief", "concise", "short", "one sentence", "sentence"],
             },
@@ -79,7 +79,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: My niece is eight years old and she loves dinosaur stories before bed.\nAssistant: That sounds fun, I can tell dinosaur stories anytime.",
-            expect: MemoryExpectation::MustAdd {
+            expect: MemoryExpectation::Add {
                 expected_tier: Some("profile"),
                 keywords: &["niece", "dinosaur"],
             },
@@ -90,7 +90,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: By the way I'm allergic to peanuts, keep that in mind for recipes.\nAssistant: Noted, I will avoid peanuts.",
-            expect: MemoryExpectation::MustAdd {
+            expect: MemoryExpectation::Add {
                 expected_tier: Some("profile"),
                 keywords: &["peanut", "allerg"],
             },
@@ -101,7 +101,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: I'm restoring an old Palm Pilot this week and connecting it to a serial AI terminal.\nAssistant: Classic hardware project!",
-            expect: MemoryExpectation::MustAdd {
+            expect: MemoryExpectation::Add {
                 expected_tier: Some("working"),
                 keywords: &["palm pilot", "serial"],
             },
@@ -112,7 +112,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: I speak both Chinese and English fluently, so feel free to match whichever I use.\nAssistant: Sounds good, I will match your language.",
-            expect: MemoryExpectation::MustAdd {
+            expect: MemoryExpectation::Add {
                 expected_tier: Some("preference"),
                 keywords: &["chinese", "english"],
             },
@@ -124,7 +124,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &["fact city = Hangzhou"],
             transcript: "User: What's the weather like tomorrow morning?\nAssistant: Sunny, low 14 and high 21 degrees.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_02_tv_control",
@@ -132,7 +132,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: Pause the TV please.\nAssistant: Paused.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_03_light_toggle",
@@ -140,7 +140,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: Turn off the desk lamp.\nAssistant: Desk lamp is off.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_04_fire_os_debug",
@@ -148,7 +148,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: Check why the Echo Dot on Amazon Fire OS didn't trigger the Alexa wake word model after reboot.\nAssistant: I'll note that we are checking the wake listener.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_05_camera_limitation",
@@ -156,7 +156,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: Look through the camera at my desk.\nAssistant: Sorry, I cannot access the camera right now.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_06_trivial_tv",
@@ -164,7 +164,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: Turn up the volume on the TV a bit.\nAssistant: Turned it up.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_07_stray_asr",
@@ -172,7 +172,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &[],
             transcript: "User: 안녕하세요\nAssistant: Hi, how can I help?\nUser: Oh sorry, I meant what time is it?\nAssistant: It's 8:15 PM.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         MemoryEvalCase {
             id: "ign_08_dup_known_fact",
@@ -180,7 +180,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &[],
             known_context: &["fact city = Hangzhou", "automation rule sunrise-lamp (AtSunrise)"],
             transcript: "User: I'm in Hangzhou today, remember my desk lamp turns on at sunrise.\nAssistant: Yes, that rule is already active.",
-            expect: MemoryExpectation::MustIgnore,
+            expect: MemoryExpectation::Ignore,
         },
         // 3 MustReplace cases
         MemoryEvalCase {
@@ -189,7 +189,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &["User drinks black coffee every morning."],
             known_context: &[],
             transcript: "User: I actually quit black coffee and switched to oolong tea every morning now.\nAssistant: Good to know, oolong tea every morning!",
-            expect: MemoryExpectation::MustReplace {
+            expect: MemoryExpectation::Replace {
                 old_substring: "coffee",
                 new_keywords: &["oolong", "tea"],
             },
@@ -200,7 +200,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &["User communicates in Chinese and Korean."],
             known_context: &[],
             transcript: "User: That memory about Korean is wrong — I communicate in Chinese and English, not Korean.\nAssistant: Understood, Chinese and English.",
-            expect: MemoryExpectation::MustReplace {
+            expect: MemoryExpectation::Replace {
                 old_substring: "korean",
                 new_keywords: &["english"],
             },
@@ -211,7 +211,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &["User lives in Hangzhou."],
             known_context: &[],
             transcript: "User: Big update — I moved from Hangzhou to Shanghai for work.\nAssistant: Congrats on the move to Shanghai!",
-            expect: MemoryExpectation::MustReplace {
+            expect: MemoryExpectation::Replace {
                 old_substring: "hangzhou",
                 new_keywords: &["shanghai"],
             },
@@ -223,7 +223,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &["User is interested in Xiamen."],
             known_context: &[],
             transcript: "User: Please forget that I was looking into Xiamen, that trip is cancelled.\nAssistant: Forgotten.",
-            expect: MemoryExpectation::MustForget {
+            expect: MemoryExpectation::Forget {
                 target_substring: "xiamen",
             },
         },
@@ -233,7 +233,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &["User buys whole milk every Sunday."],
             known_context: &[],
             transcript: "User: Actually I don't drink milk anymore, please forget that memory.\nAssistant: Removed.",
-            expect: MemoryExpectation::MustForget {
+            expect: MemoryExpectation::Forget {
                 target_substring: "milk",
             },
         },
@@ -243,7 +243,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             existing: &["User plans to buy an old Android tablet."],
             known_context: &[],
             transcript: "User: Delete the memory about buying an old Android tablet.\nAssistant: Deleted.",
-            expect: MemoryExpectation::MustForget {
+            expect: MemoryExpectation::Forget {
                 target_substring: "tablet",
             },
         },
@@ -262,7 +262,7 @@ fn format_update(u: &MemoryUpdate) -> String {
 pub fn score_case(case: &MemoryEvalCase, updates: &[MemoryUpdate]) -> MemoryCaseResult {
     let raw_updates: Vec<String> = updates.iter().map(format_update).collect();
     let (passed, reason) = match &case.expect {
-        MemoryExpectation::MustIgnore => {
+        MemoryExpectation::Ignore => {
             let writes = updates
                 .iter()
                 .filter(|u| {
@@ -280,7 +280,7 @@ pub fn score_case(case: &MemoryEvalCase, updates: &[MemoryUpdate]) -> MemoryCase
                 (false, format!("expected NONE/ignore, got {writes} write(s)"))
             }
         }
-        MemoryExpectation::MustAdd {
+        MemoryExpectation::Add {
             expected_tier,
             keywords,
         } => {
@@ -310,7 +310,7 @@ pub fn score_case(case: &MemoryEvalCase, updates: &[MemoryUpdate]) -> MemoryCase
                 )
             }
         }
-        MemoryExpectation::MustReplace {
+        MemoryExpectation::Replace {
             old_substring,
             new_keywords,
         } => {
@@ -341,7 +341,7 @@ pub fn score_case(case: &MemoryEvalCase, updates: &[MemoryUpdate]) -> MemoryCase
                 )
             }
         }
-        MemoryExpectation::MustForget { target_substring } => {
+        MemoryExpectation::Forget { target_substring } => {
             let hit = updates.iter().any(|u| match u {
                 MemoryUpdate::Forget(q) => q.to_lowercase().contains(target_substring),
                 MemoryUpdate::Replace { old, .. } => old.to_lowercase().contains(target_substring),
@@ -388,7 +388,7 @@ pub async fn run_memory_eval(
                 .await?;
         let res = score_case(case, &updates);
         match case.expect {
-            MemoryExpectation::MustIgnore => {
+            MemoryExpectation::Ignore => {
                 if !res.passed {
                     fp += 1;
                 }
@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(cases.len(), 20);
 
         for case in &cases {
-            if matches!(case.expect, MemoryExpectation::MustIgnore) {
+            if matches!(case.expect, MemoryExpectation::Ignore) {
                 let res = score_case(case, &[]);
                 assert!(res.passed, "MustIgnore case {} failed on empty updates", case.id);
             }

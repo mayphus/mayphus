@@ -500,7 +500,7 @@ async fn handle_sync(
     if !is_authorized(&state, &headers) {
         return unauthorized_response();
     }
-    let Some(kind) = SyncKind::from_str(&kind_str) else {
+    let Ok(kind) = kind_str.parse::<SyncKind>() else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": format!("unknown sync kind: {kind_str}") })),

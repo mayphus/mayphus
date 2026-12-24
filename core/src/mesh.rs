@@ -50,13 +50,17 @@ impl SyncKind {
             SyncKind::Messages => "messages",
         }
     }
+}
 
-    pub fn from_str(raw: &str) -> Option<Self> {
+impl std::str::FromStr for SyncKind {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "memories" | "memory" => Some(SyncKind::Memories),
-            "timers" | "timer" => Some(SyncKind::Timers),
-            "messages" | "message" => Some(SyncKind::Messages),
-            _ => None,
+            "memories" | "memory" => Ok(SyncKind::Memories),
+            "timers" | "timer" => Ok(SyncKind::Timers),
+            "messages" | "message" => Ok(SyncKind::Messages),
+            _ => Err(()),
         }
     }
 }
@@ -213,15 +217,18 @@ pub async fn sync_profile_to_peers(state: &AppState, rev: &str) {
     let Ok(body) = serde_json::from_str::<Value>(&raw) else {
         return;
     };
-    for peer in &state.config.peers {
+    let futs = state.config.peers.iter().map(|peer| {
         let url = format!("{}/api/profile", peer.trim().trim_end_matches('/'));
         let mut req = state.http.post(&url).timeout(Duration::from_secs(3)).json(&body);
         let tok = state.config.admin_token.trim();
         if !tok.is_empty() {
             req = req.bearer_auth(tok);
         }
-        let _ = req.send().await;
-    }
+        async move {
+            let _ = req.send().await;
+        }
+    });
+    futures_util::future::join_all(futs).await;
 }
 
 pub async fn broadcast_state_updated(state: &AppState, kind: SyncKind) {
@@ -313,11 +320,15 @@ pub async fn sync_kind_with_peer(
 
 pub async fn broadcast_and_sync(state: AppState, kind: SyncKind) {
     broadcast_state_updated(&state, kind).await;
-    for peer_url in state.config.peers.clone() {
-        if let Err(err) = sync_kind_with_peer(&state, &peer_url, kind).await {
-            warn!("{} sync with {peer_url} failed: {err}", kind.as_str());
+    let futs = state.config.peers.iter().map(|peer_url| {
+        let state = &state;
+        async move {
+            if let Err(err) = sync_kind_with_peer(state, peer_url, kind).await {
+                warn!("{} sync with {peer_url} failed: {err}", kind.as_str());
+            }
         }
-    }
+    });
+    futures_util::future::join_all(futs).await;
 }
 
 pub async fn broadcast_peers_snapshot(state: &AppState) {
@@ -391,13 +402,18 @@ pub async fn call_peer_tool_with_timeout(
         state.pending_calls.write().await.remove(&call_id);
         return json!({ "ok": false, "error": "Failed to send tool.call to peer" });
     }
-    match tokio::time::timeout(timeout, rx).await {
+    let started = tokio::time::Instant::now();
+    let res = match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(res)) => res,
         _ => {
             state.pending_calls.write().await.remove(&call_id);
             json!({ "ok": false, "error": format!("Peer tool call '{name}' timed out after {}s", timeout.as_secs()) })
         }
-    }
+    };
+    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ms = started.elapsed().as_millis();
+    info!("peer tool rpc owner={owner} tool={name} ok={ok} ms={ms}");
+    res
 }
 
 pub async fn handle_mesh_ws(
@@ -722,11 +738,16 @@ pub async fn run_peer_connectors(state: AppState) {
                     Ok((ws, _)) => {
                         info!("connected to peer {target}");
                         sync_profile_from_peer_if_needed(&state, &peer_url).await;
-                        for kind in SyncKind::ALL {
-                            if let Err(err) = sync_kind_with_peer(&state, &peer_url, kind).await {
-                                warn!("initial {} sync with {peer_url} failed: {err}", kind.as_str());
+                        let init_syncs = SyncKind::ALL.into_iter().map(|kind| {
+                            let st = &state;
+                            let url = &peer_url;
+                            async move {
+                                if let Err(err) = sync_kind_with_peer(st, url, kind).await {
+                                    warn!("initial {} sync with {url} failed: {err}", kind.as_str());
+                                }
                             }
-                        }
+                        });
+                        futures_util::future::join_all(init_syncs).await;
 
                         let (ws_tx, mut ws_rx) = ws.split();
                         let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
@@ -800,7 +821,7 @@ pub async fn run_peer_connectors(state: AppState) {
                                             }
                                         }
                                         "state.updated" => {
-                                            if let Some(kind) = frame.get("kind").and_then(|v| v.as_str()).and_then(SyncKind::from_str) {
+                                            if let Some(kind) = frame.get("kind").and_then(|v| v.as_str()).and_then(|s| s.parse::<SyncKind>().ok()) {
                                                 let st = state.clone();
                                                 let url = peer_url.clone();
                                                 tokio::spawn(async move {
@@ -810,7 +831,7 @@ pub async fn run_peer_connectors(state: AppState) {
                                         }
                                         "memory.updated" | "messages.updated" | "timers.updated" => {
                                             let kind_str = msg_type.split('.').next().unwrap_or("");
-                                            if let Some(kind) = SyncKind::from_str(kind_str) {
+                                            if let Ok(kind) = kind_str.parse::<SyncKind>() {
                                                 let st = state.clone();
                                                 let url = peer_url.clone();
                                                 tokio::spawn(async move {
@@ -909,10 +930,10 @@ mod tests {
     #[test]
     fn sync_kind_roundtrip_and_aliases() {
         for kind in SyncKind::ALL {
-            assert_eq!(SyncKind::from_str(kind.as_str()), Some(kind));
+            assert_eq!(kind.as_str().parse::<SyncKind>().ok(), Some(kind));
         }
-        assert_eq!(SyncKind::from_str("memory"), Some(SyncKind::Memories));
-        assert_eq!(SyncKind::from_str("unknown"), None);
+        assert_eq!("memory".parse::<SyncKind>().ok(), Some(SyncKind::Memories));
+        assert_eq!("unknown".parse::<SyncKind>().ok(), None);
     }
 
     #[test]

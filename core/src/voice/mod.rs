@@ -44,6 +44,9 @@ use tokio_tungstenite::{
     connect_async, tungstenite::Message as TgMessage, MaybeTlsStream, WebSocketStream,
 };
 
+type PendingCameraMap =
+    Arc<tokio::sync::Mutex<HashMap<String, oneshot::Sender<Result<(String, String), String>>>>>;
+
 pub async fn handle_voice_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -364,9 +367,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let _ = c_in_tx.send(ClientInput::Stop);
     });
 
-    let pending_camera: Arc<
-        tokio::sync::Mutex<HashMap<String, oneshot::Sender<Result<(String, String), String>>>>,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pending_camera: PendingCameraMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let session_turns = Arc::new(RwLock::new(Vec::<SessionTurn>::new()));
     let mut last_resumption_handle: Option<String> = None;

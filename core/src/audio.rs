@@ -3,23 +3,10 @@ use crate::gemini::synthesize_gemini_tts_wav;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::Duration;
 use tokio::sync::Mutex;
 
 static ACTIVE_AUDIO_PID: Mutex<Option<u32>> = Mutex::const_new(None);
 static TTS_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub async fn play_tts_locally(
-    config: &NodeConfig,
-    text: &str,
-    voice: Option<&str>,
-) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    play_tts_locally_with_client(&client, config, text, voice).await
-}
 
 const TTS_CACHE_MAX_TEXT_LEN: usize = 200;
 const TTS_CACHE_MAX_FILES: usize = 64;

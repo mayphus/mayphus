@@ -110,12 +110,14 @@ pub async fn run_node_with_display(
         tool_executor
     };
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
-    let display_tx = display
-        .unwrap_or_else(crate::node::DisplayHandle::new)
-        .sender();
+    let display_tx = display.unwrap_or_default().sender();
+    let shutdown_store = state_store_handle(&store);
     let state = AppState {
         config: config.clone(),
         store,
@@ -166,8 +168,39 @@ pub async fn run_node_with_display(
         config.node_id, config.listen_addr, config.features
     );
 
-    axum::serve(listener, app)
+    let res = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("server error: {e}"))
+        .map_err(|e| format!("server error: {e}"));
+    match shutdown_store.checkpoint_wal() {
+        Ok((log, ckpt)) => info!("shutdown WAL checkpoint complete (log={log}, checkpointed={ckpt})"),
+        Err(err) => tracing::warn!("shutdown WAL checkpoint failed: {err}"),
+    }
+    res
+}
+
+fn state_store_handle(store: &Arc<NodeStore>) -> Arc<NodeStore> {
+    store.clone()
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("received SIGINT; shutting down gracefully"),
+        _ = terminate => info!("received SIGTERM; shutting down gracefully"),
+    }
 }
 }

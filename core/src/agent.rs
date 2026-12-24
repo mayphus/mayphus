@@ -494,6 +494,11 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             .saturating_sub(started.elapsed())
             .as_secs();
         if rem_secs < 2 {
+            info!(
+                "agent turn ok=false steps={} ms={} err=timeout",
+                steps.len(),
+                started.elapsed().as_millis()
+            );
             return AgentResult {
                 ok: false,
                 reply: String::new(),
@@ -515,6 +520,11 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         {
             Ok(s) => s,
             Err(e) => {
+                info!(
+                    "agent turn ok=false steps={} ms={} err=llm_step",
+                    steps.len(),
+                    started.elapsed().as_millis()
+                );
                 return AgentResult {
                     ok: false,
                     reply: String::new(),
@@ -527,6 +537,11 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
 
         match step {
             LlmToolStep::FinalText(text) => {
+                info!(
+                    "agent turn ok=true steps={} ms={}",
+                    steps.len(),
+                    started.elapsed().as_millis()
+                );
                 return AgentResult {
                     ok: true,
                     reply: if text.trim().is_empty() {
@@ -578,6 +593,11 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         }
     }
 
+    info!(
+        "agent turn ok=false steps={} ms={} err=max_steps",
+        steps.len(),
+        started.elapsed().as_millis()
+    );
     AgentResult {
         ok: false,
         reply: String::new(),
@@ -628,4 +648,136 @@ pub fn spawn_memory_maintenance_loop(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::NodeConfig;
+    use crate::node::NodeDiagnostics;
+    use crate::profile::{save_profile_patch, ProfilePatch};
+    use crate::store::NodeStore;
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, RwLock};
+
+    #[tokio::test]
+    async fn agent_turn_runs_parallel_tools_enforces_policy_and_recovers() {
+        let round = Arc::new(AtomicUsize::new(0));
+        let round_srv = round.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let round = round_srv.clone();
+                async move {
+                    let r = round.fetch_add(1, Ordering::SeqCst);
+                    if r == 0 {
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": Value::Null,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-mem",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "memory_search",
+                                                "arguments": "{\"query\":\"oolong\"}"
+                                            }
+                                        },
+                                        {
+                                            "id": "call-weather",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "weather",
+                                                "arguments": "{\"city\":\"Hangzhou\"}"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }))
+                    } else {
+                        let msgs = body
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .expect("messages array");
+                        let joined = serde_json::to_string(msgs).unwrap_or_default();
+                        assert!(
+                            joined.contains("oolong tea"),
+                            "expected memory search output in tool messages: {joined}"
+                        );
+                        assert!(
+                            joined.contains("blocked by active profile policy"),
+                            "expected policy block in tool messages: {joined}"
+                        );
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "You drink oolong tea."
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock llm");
+        let addr = listener.local_addr().expect("mock addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mayphus-agent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).expect("store"));
+        store
+            .add_memory("User drinks oolong tea.", "profile")
+            .expect("seed memory");
+
+        let profile = save_profile_patch(
+            &dir,
+            &ProfilePatch {
+                tools_deny: Some(vec!["weather".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("save profile patch");
+
+        let mut cfg = NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.deepinfra_base_url = format!("http://{addr}");
+        cfg.deepinfra_api_key = "mock-key".into();
+        cfg.deepinfra_model = "mock-model".into();
+        cfg.gemini_api_key.clear();
+        cfg.peers.clear();
+
+        let state = AppState {
+            config: cfg,
+            store,
+            profile: Arc::new(RwLock::new(profile)),
+            http: reqwest::Client::new(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+            local_tools: Arc::new(vec![]),
+            tool_executor: None,
+            display_tx: broadcast::channel(16).0,
+        };
+
+        let res = run_agent_turn(&state, "What tea do I drink and how is the weather?").await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.ok, "agent turn failed: {:?}", res.error);
+        assert_eq!(res.steps.len(), 2);
+        assert_eq!(res.reply, "You drink oolong tea.");
+    }
 }

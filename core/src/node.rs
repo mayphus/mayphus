@@ -1,4 +1,4 @@
-pub use crate::audio::{play_tts_locally, stop_local_audio};
+pub use crate::audio::stop_local_audio;
 pub use crate::http::build_router;
 pub use crate::mesh::run_peer_connectors;
 

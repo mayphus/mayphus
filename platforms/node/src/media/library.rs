@@ -96,35 +96,36 @@ pub(super) fn is_media_completed(position_sec: f64, duration_sec: f64, force_com
     duration_sec > 10.0 && ((position_sec / duration_sec) >= 0.90 || (duration_sec - position_sec) <= 15.0)
 }
 
-pub(super) fn record_media_progress_at(
-    store_path: &Path,
-    media_path: &str,
-    title: &str,
-    collection_key: Option<&str>,
-    media_kind: &str,
-    position_sec: f64,
-    duration_sec: f64,
-    force_completed: bool,
-) {
+pub(super) struct MediaProgressUpdate<'a> {
+    pub media_path: &'a str,
+    pub title: &'a str,
+    pub collection_key: Option<&'a str>,
+    pub media_kind: &'a str,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub force_completed: bool,
+}
+
+pub(super) fn record_media_progress_at(store_path: &Path, update: MediaProgressUpdate<'_>) {
     let _guard = MEDIA_PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load_media_progress_from(store_path);
-    let existing = store.files.get(media_path);
-    let eff_dur = if duration_sec > 0.0 {
-        duration_sec
+    let existing = store.files.get(update.media_path);
+    let eff_dur = if update.duration_sec > 0.0 {
+        update.duration_sec
     } else {
         existing.map(|e| e.duration_sec).unwrap_or(0.0)
     };
-    let eff_pos = if position_sec.is_finite() && position_sec >= 0.0 {
-        position_sec
+    let eff_pos = if update.position_sec.is_finite() && update.position_sec >= 0.0 {
+        update.position_sec
     } else {
         0.0
     };
-    let completed = is_media_completed(eff_pos, eff_dur, force_completed);
+    let completed = is_media_completed(eff_pos, eff_dur, update.force_completed);
     let entry = MediaProgressEntry {
-        collection_key: collection_key.map(String::from),
-        path: media_path.to_string(),
-        title: title.to_string(),
-        media_kind: media_kind.to_string(),
+        collection_key: update.collection_key.map(String::from),
+        path: update.media_path.to_string(),
+        title: update.title.to_string(),
+        media_kind: update.media_kind.to_string(),
         position_sec: eff_pos,
         duration_sec: eff_dur,
         completed,
@@ -152,13 +153,15 @@ pub fn record_media_progress(
     let path = media_progress_path();
     record_media_progress_at(
         &path,
-        media_path,
-        title,
-        collection_key,
-        media_kind,
-        position_sec,
-        duration_sec,
-        force_completed,
+        MediaProgressUpdate {
+            media_path,
+            title,
+            collection_key,
+            media_kind,
+            position_sec,
+            duration_sec,
+            force_completed,
+        },
     );
 }
 
@@ -701,6 +704,7 @@ pub fn select_local_media_in(
     Some(build_selection(dirs, matches[0], 0.0, false))
 }
 
+#[cfg(test)]
 pub fn search_local_media_in(
     dirs: &[PathBuf],
     query: &str,

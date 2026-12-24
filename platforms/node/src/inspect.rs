@@ -558,7 +558,7 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                 } else {
                     let now = now_ms();
                     let tz = mayphus_core::config::tz_offset_secs();
-                    println!("{:<9} {:<9} {:<8} {:<10} {}", "KIND", "STATUS", "AT", "LEFT", "LABEL");
+                    println!("{:<9} {:<9} {:<8} {:<10} LABEL", "KIND", "STATUS", "AT", "LEFT");
                     for t in timers {
                         let kind = t.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
                         let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
