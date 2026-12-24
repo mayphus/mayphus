@@ -184,6 +184,14 @@ fn openai_messages_to_gemini_contents(messages: &[Value]) -> Vec<Value> {
                 contents.push(json!({ "role": "user", "parts": [{ "text": txt }] }));
             }
             "assistant" => {
+                if let Some(raw_parts) = msg
+                    .get("_gemini_parts")
+                    .and_then(|v| v.as_array())
+                    .filter(|arr| !arr.is_empty())
+                {
+                    contents.push(json!({ "role": "model", "parts": raw_parts.clone() }));
+                    continue;
+                }
                 let mut parts = Vec::new();
                 if let Some(txt) = msg
                     .get("content")
@@ -284,9 +292,11 @@ pub fn parse_gemini_tool_step(body: &Value) -> Result<LlmToolStep, String> {
                 name: name.to_string(),
                 args,
             });
-        } else if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-            if !t.is_empty() {
-                texts.push(t.to_string());
+        } else if p.get("thought").and_then(Value::as_bool) != Some(true) {
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    texts.push(t.to_string());
+                }
             }
         }
     }
@@ -296,7 +306,8 @@ pub fn parse_gemini_tool_step(body: &Value) -> Result<LlmToolStep, String> {
             assistant_message: json!({
                 "role": "assistant",
                 "content": if content.is_empty() { Value::Null } else { json!(content) },
-                "tool_calls": oai_calls
+                "tool_calls": oai_calls,
+                "_gemini_parts": Value::Array(parts.clone())
             }),
             calls,
         });
@@ -319,7 +330,12 @@ pub async fn call_text_llm_tool_step(
         if !system.trim().is_empty() {
             oai_msgs.push(json!({ "role": "system", "content": system }));
         }
-        oai_msgs.extend(messages.iter().cloned());
+        oai_msgs.extend(messages.iter().cloned().map(|mut m| {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("_gemini_parts");
+            }
+            m
+        }));
         let mut payload = json!({
             "model": llm.llm_model.trim(),
             "messages": oai_msgs,
@@ -628,5 +644,57 @@ Unprefixed note to ignore
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["functionResponse"]["name"], "light_get");
         assert_eq!(parts[1]["functionResponse"]["name"], "weather");
+    }
+
+    #[test]
+    fn preserves_gemini_thought_signature_and_hides_thought_text() {
+        let final_resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal reasoning" },
+                        { "text": "It's 8°C and drizzling." }
+                    ]
+                }
+            }]
+        });
+        match parse_gemini_tool_step(&final_resp).expect("final text step") {
+            LlmToolStep::FinalText(t) => assert_eq!(t, "It's 8°C and drizzling."),
+            _ => panic!("expected final text"),
+        }
+
+        let tool_resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "calling weather tool" },
+                        {
+                            "functionCall": { "name": "weather", "args": { "city": "Hangzhou" } },
+                            "thoughtSignature": "sig_abc"
+                        }
+                    ]
+                }
+            }]
+        });
+        let assistant_msg = match parse_gemini_tool_step(&tool_resp).expect("tool call step") {
+            LlmToolStep::ToolCalls { assistant_message, calls } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "weather");
+                assert!(assistant_message["content"].is_null());
+                assistant_message
+            }
+            _ => panic!("expected tool calls"),
+        };
+
+        let contents = openai_messages_to_gemini_contents(&[
+            json!({ "role": "user", "content": "Weather?" }),
+            assistant_msg,
+            json!({ "role": "tool", "tool_call_id": "gem_call_1", "name": "weather", "content": "{\"temp\":8}" }),
+        ]);
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["thought"], true);
+        assert_eq!(contents[1]["parts"][1]["thoughtSignature"], "sig_abc");
+        assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "weather");
     }
 }
