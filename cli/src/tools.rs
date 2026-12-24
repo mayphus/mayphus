@@ -2,7 +2,7 @@ use crate::led::{set_led, write_led_ring_frame};
 #[cfg(feature = "media")]
 use crate::media::{
     list_media_library, mpv_control, mpv_status, play_media_target, play_next_media,
-    stop_local_media, tv_cec_power,
+    stop_local_media, hdmi_cec_power,
 };
 use mayphus_core::{
     audio::play_tts_locally_with_client,
@@ -280,10 +280,10 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                             stop_local_media().await;
                             Ok(json!({ "stopped": true }))
                         }
-                        "power_on" | "on" => tv_cec_power(true).await,
+                        "power_on" | "on" => hdmi_cec_power(true).await,
                         "power_off" | "off" | "standby" => {
                             stop_local_media().await;
-                            tv_cec_power(false).await
+                            hdmi_cec_power(false).await
                         }
                         "status" => Ok(mpv_status().await),
                         "play_pause" | "pause" | "resume" | "mute" | "volume_up"

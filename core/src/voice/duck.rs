@@ -53,22 +53,22 @@ struct MediaDuckState {
 pub(super) struct MediaDuckGuard {
     task: Option<tokio::task::JoinHandle<MediaDuckState>>,
     state: Option<AppState>,
-    suppress_tv: Arc<std::sync::atomic::AtomicBool>,
+    suppress_media: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MediaDuckGuard {
-    pub(super) fn suppress_tv_restore(&self) {
-        self.suppress_tv
+    pub(super) fn suppress_media_restore(&self) {
+        self.suppress_media
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(super) fn start(state: AppState) -> Self {
-        let suppress_tv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let suppress_media = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if !media_duck_enabled() {
             return Self {
                 task: None,
                 state: None,
-                suppress_tv,
+                suppress_media,
             };
         }
         let s = state.clone();
@@ -76,7 +76,7 @@ impl MediaDuckGuard {
             let mut paused_peers = Vec::new();
             let duck_timeout = Duration::from_millis(1200);
 
-            let tv_peers: Vec<String> = {
+            let media_peers: Vec<String> = {
                 let peers = s.peers.read().await;
                 peers
                     .iter()
@@ -96,7 +96,7 @@ impl MediaDuckGuard {
                     .collect()
             };
 
-            for peer_id in tv_peers {
+            for peer_id in media_peers {
                 let status = call_peer_tool_with_timeout(
                     &s,
                     &peer_id,
@@ -134,7 +134,7 @@ impl MediaDuckGuard {
         Self {
             task: Some(task),
             state: Some(state),
-            suppress_tv,
+            suppress_media,
         }
     }
 }
@@ -143,18 +143,18 @@ impl Drop for MediaDuckGuard {
     fn drop(&mut self) {
         let Some(task) = self.task.take() else { return };
         let Some(s) = self.state.take() else { return };
-        let suppress_tv = self.suppress_tv.clone();
+        let suppress_media = self.suppress_media.clone();
         tokio::spawn(async move {
             let Ok(ducked) = task.await else { return };
             if ducked.paused_peers.is_empty() {
                 return;
             }
             let restore_timeout = Duration::from_millis(1500);
-            let tv_suppressed = suppress_tv.load(std::sync::atomic::Ordering::Relaxed);
+            let media_suppressed = suppress_media.load(std::sync::atomic::Ordering::Relaxed);
             let mut restored_peers = Vec::new();
             let mut skipped_peers = Vec::new();
             for peer_id in &ducked.paused_peers {
-                if tv_suppressed {
+                if media_suppressed {
                     skipped_peers.push((peer_id.clone(), "suppressed"));
                     continue;
                 }

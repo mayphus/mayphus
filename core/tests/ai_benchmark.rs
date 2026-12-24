@@ -1,6 +1,6 @@
 use mayphus_core::a2ui::build_search_surface_from_grounding;
 use mayphus_core::agent::builtin_agent_tool_decls;
-use mayphus_core::gemini::build_gemini_live_setup;
+use mayphus_core::llm::build_gemini_live_setup;
 use mayphus_core::profile::{check_output_gate, AgentProfile, ProfilePatch};
 use mayphus_core::store::{memory_recall_score, NodeStore, MEMORY_VOICE_MIN_SCORE};
 use mayphus_core::timers::{

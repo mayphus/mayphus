@@ -1,5 +1,5 @@
 [package]
-name = "mayphus-node"
+name = "mayphus-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ echo-dsp = ["dep:sonora", "dep:nnnoiseless"]
 [dependencies]
 axum = { workspace = true }
 futures-util = { workspace = true }
-mayphus-core = { path = "../../core" }
+mayphus-core = { path = "../core" }
 nnnoiseless = { version = "0.5.2", optional = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

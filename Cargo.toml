@@ -2,8 +2,8 @@
 resolver = "2"
 members = [
   "core",
-  "platforms/node",
-  "platforms/android/jni",
+  "cli",
+  "devices/android/jni",
 ]
 
 [workspace.package]

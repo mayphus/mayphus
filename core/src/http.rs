@@ -408,7 +408,7 @@ async fn handle_memory_consolidate(
         )
             .into_response();
     }
-    let actions = match crate::gemini::propose_memory_consolidation(
+    let actions = match crate::llm::propose_memory_consolidation(
         &state.http,
         llm,
         &records,
@@ -426,7 +426,7 @@ async fn handle_memory_consolidate(
         }
     };
     let report = if apply && !actions.is_empty() {
-        match crate::gemini::apply_consolidation_actions(&state.store, &actions) {
+        match crate::llm::apply_consolidation_actions(&state.store, &actions) {
             Ok(r) => {
                 let st_bg = state.clone();
                 tokio::spawn(async move {

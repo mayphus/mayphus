@@ -1,5 +1,5 @@
 use crate::config::tz_offset_secs;
-use crate::gemini::{
+use crate::llm::{
     apply_consolidation_actions, call_text_llm_tool_step, propose_memory_consolidation, LlmToolStep,
 };
 use crate::mcp::normalize_tool_schema;
@@ -678,9 +678,9 @@ mod tests {
 
         let mut cfg = NodeConfig::from_env();
         cfg.data_dir = dir.clone();
-        cfg.deepinfra_base_url = format!("http://{addr}");
-        cfg.deepinfra_api_key = "mock-key".into();
-        cfg.deepinfra_model = "mock-model".into();
+        cfg.llm_base_url = format!("http://{addr}");
+        cfg.llm_api_key = "mock-key".into();
+        cfg.llm_model = "mock-model".into();
         cfg.gemini_api_key.clear();
         cfg.peers.clear();
 

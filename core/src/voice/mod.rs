@@ -13,7 +13,7 @@ use crate::node::{
     is_authorized, now_unix_ms, spawn_display_forward, unauthorized_response, ws_msg_to_json,
     AppState, NodeDiagnostics,
 };
-use crate::gemini::DEFAULT_GEMINI_LIVE_WS;
+use crate::llm::DEFAULT_GEMINI_LIVE_WS;
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use duck::MediaDuckGuard;
 use session::{
@@ -289,7 +289,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 "type": "ready",
                 "provider": "gemini",
                 "engine": "mayphus",
-                "omniModel": state.config.gemini_live_model,
+                "model": state.config.gemini_live_model,
                 "voice": state.config.voice,
                 "ttsSampleRate": 24000,
                 "playbackSpeed": effective_speed,
@@ -509,7 +509,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             entry["steps"] = steps.clone();
                         }
                         if should_suppress_media_duck_restore_delegate_result(&res) {
-                            media_duck.suppress_tv_restore();
+                            media_duck.suppress_media_restore();
                         }
                     }
                     turn_tools.push(entry);
@@ -686,7 +686,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                             if should_suppress_media_duck_restore_tool(&name, &args) {
-                                media_duck.suppress_tv_restore();
+                                media_duck.suppress_media_restore();
                             }
                             let _ = c_tx
                                 .send(Message::Text(

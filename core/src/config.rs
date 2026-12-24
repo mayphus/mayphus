@@ -5,8 +5,8 @@ pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-live-1";
 pub const DEFAULT_GEMINI_TTS_MODEL: &str = "gemini-3.8-flash-tts";
 pub const DEFAULT_GEMINI_MEMORY_MODEL: &str = "gemini-3.8-flash";
 pub const DEFAULT_GEMINI_VOICE: &str = "Charon";
-pub const DEFAULT_DEEPINFRA_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
-pub const DEFAULT_DEEPINFRA_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+pub const DEFAULT_LLM_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
+pub const DEFAULT_LLM_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 pub const DEFAULT_DASHSCOPE_BASE_URL: &str = "https://dashscope.aliyuncs.com";
 pub const DEFAULT_PIPELINE_ASR_MODEL: &str = "qwen3-asr-flash";
 pub const DEFAULT_PIPELINE_LLM_MODEL: &str = "qwen-flash";
@@ -26,9 +26,9 @@ pub struct NodeConfig {
     pub gemini_live_model: String,
     pub gemini_tts_model: String,
     pub gemini_memory_model: String,
-    pub deepinfra_api_key: String,
-    pub deepinfra_base_url: String,
-    pub deepinfra_model: String,
+    pub llm_api_key: String,
+    pub llm_base_url: String,
+    pub llm_model: String,
     pub dashscope_api_key: String,
     pub dashscope_base_url: String,
     pub voice_provider: String,
@@ -57,18 +57,21 @@ impl NodeConfig {
             .or_else(|_| std::env::var("MAYPHUS_GEMINI_API_KEY"))
             .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/google/key", "/gemini/key"]));
 
-        let deepinfra_api_key = std::env::var("DEEPINFRA_API_KEY")
+        let llm_api_key = std::env::var("MAYPHUS_LLM_API_KEY")
+            .or_else(|_| std::env::var("DEEPINFRA_API_KEY"))
             .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_API_KEY"))
-            .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/deepinfra/key"]));
+            .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/llm/key", "/deepinfra/key"]));
 
-        let deepinfra_base_url = std::env::var("MAYPHUS_DEEPINFRA_BASE_URL")
-            .unwrap_or_else(|_| DEFAULT_DEEPINFRA_BASE_URL.into())
+        let llm_base_url = std::env::var("MAYPHUS_LLM_BASE_URL")
+            .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_BASE_URL"))
+            .unwrap_or_else(|_| DEFAULT_LLM_BASE_URL.into())
             .trim()
             .trim_end_matches('/')
             .to_string();
 
-        let deepinfra_model = std::env::var("MAYPHUS_DEEPINFRA_MODEL")
-            .unwrap_or_else(|_| DEFAULT_DEEPINFRA_MODEL.into())
+        let llm_model = std::env::var("MAYPHUS_LLM_MODEL")
+            .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_MODEL"))
+            .unwrap_or_else(|_| DEFAULT_LLM_MODEL.into())
             .trim()
             .to_string();
 
@@ -161,9 +164,9 @@ impl NodeConfig {
                 .unwrap_or_else(|_| DEFAULT_GEMINI_TTS_MODEL.into()),
             gemini_memory_model: std::env::var("MAYPHUS_GEMINI_MEMORY_MODEL")
                 .unwrap_or_else(|_| DEFAULT_GEMINI_MEMORY_MODEL.into()),
-            deepinfra_api_key,
-            deepinfra_base_url,
-            deepinfra_model,
+            llm_api_key,
+            llm_base_url,
+            llm_model,
             dashscope_api_key,
             dashscope_base_url,
             voice_provider,
@@ -186,11 +189,11 @@ impl NodeConfig {
     }
 
     #[cfg(feature = "server")]
-    pub fn text_llm_config(&self) -> crate::gemini::TextLlmConfig<'_> {
-        crate::gemini::TextLlmConfig {
-            deepinfra_api_key: &self.deepinfra_api_key,
-            deepinfra_base_url: &self.deepinfra_base_url,
-            deepinfra_model: &self.deepinfra_model,
+    pub fn text_llm_config(&self) -> crate::llm::TextLlmConfig<'_> {
+        crate::llm::TextLlmConfig {
+            llm_api_key: &self.llm_api_key,
+            llm_base_url: &self.llm_base_url,
+            llm_model: &self.llm_model,
             gemini_api_key: &self.gemini_api_key,
             gemini_model: &self.gemini_memory_model,
         }

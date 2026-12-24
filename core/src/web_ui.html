@@ -94,7 +94,6 @@
         <button class="tab" data-tab="setup" type="button">Config</button>
         <button class="tab" data-tab="mcp" type="button">MCP</button>
         <button class="tab" data-tab="memory" type="button">Memory &amp; Timers</button>
-        <button class="tab" data-tab="brain" type="button">Brain (.scm)</button>
         <button class="tab" data-tab="fleet" type="button">Fleet</button>
       </div>
       <div id="panel-body"></div>
@@ -343,26 +342,6 @@
     }
   }
 
-  async function renderBrainTab() {
-    panelBody.textContent = '';
-    setMsg('Loading mayphus.scm...');
-    var data = await api('/api/scm');
-    setMsg('Brain rev: ' + (data.rev || ''));
-    var ta = el('textarea', 'mono');
-    ta.value = data.custom || '';
-    panelBody.appendChild(makeField('Custom Brain (~/.mayphus/mayphus.scm)', ta));
-    var saveBtn = el('button', 'btn btn-primary', 'Validate & Reload');
-    saveBtn.type = 'button';
-    saveBtn.addEventListener('click', async function () {
-      try {
-        var r = await api('/api/scm', { method: 'POST', body: JSON.stringify({ content: ta.value }) });
-        setMsg('Reloaded brain rev: ' + (r.rev || 'ok'));
-      } catch (e) { setMsg(e.message, true); }
-    });
-    var actions = el('div', 'actions'); actions.appendChild(saveBtn);
-    panelBody.appendChild(actions);
-  }
-
   async function renderFleetTab() {
     panelBody.textContent = '';
     setMsg('Loading fleet...');
@@ -402,7 +381,6 @@
       setup: renderSetupTab,
       mcp: renderMcpTab,
       memory: renderMemoryTab,
-      brain: renderBrainTab,
       fleet: renderFleetTab
     }[currentTab] || renderSetupTab;
     fn().catch(function (e) { setMsg(e.message, true); });

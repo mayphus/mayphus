@@ -2,7 +2,7 @@ package org.mayphus.node;
 
 public final class NativeCore {
     static {
-        System.loadLibrary("mayphus_core");
+        System.loadLibrary("mayphus_android");
     }
 
     public static native void start(

@@ -8,7 +8,7 @@ PLATFORM_JAR="${ANDROID_PLATFORM_JAR:-$SDK_DIR/platforms/android-35/android.jar}
 NDK_CC="${ANDROID_NDK_CC:-$SDK_DIR/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android35-clang}"
 NDK_AR="${ANDROID_NDK_AR:-$SDK_DIR/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar}"
 RUST_DIR="$ROOT_DIR/../.."
-RUST_SO="$RUST_DIR/target/aarch64-linux-android/release/libmayphus_core.so"
+RUST_SO="$RUST_DIR/target/aarch64-linux-android/release/libmayphus_android.so"
 
 BUILD_DIR="$ROOT_DIR/build"
 APP_DIR="$ROOT_DIR/app"
@@ -31,7 +31,7 @@ echo "[android/build] compiling native mayphus-hw..."
 "$NDK_CC" -O2 -Wall -Wextra -pthread -lm "$ROOT_DIR/native/mayphus-hw.c" -o "$BUILD_DIR/mayphus-hw"
 
 MAYPHUS_PROFILE="${MAYPHUS_PROFILE:-default}"
-echo "[android/build] compiling Rust libmayphus_core.so (arm64-v8a, profile=$MAYPHUS_PROFILE)..."
+echo "[android/build] compiling Rust libmayphus_android.so (arm64-v8a, profile=$MAYPHUS_PROFILE)..."
 (cd "$RUST_DIR" && \
   MAYPHUS_PROFILE="$MAYPHUS_PROFILE" \
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_CC" \
@@ -79,7 +79,7 @@ src_apk, dex_path, so_path, out_apk = sys.argv[1], sys.argv[2], sys.argv[3], sys
 shutil.copyfile(src_apk, out_apk)
 with zipfile.ZipFile(out_apk, "a", compression=zipfile.ZIP_DEFLATED) as zf:
     zf.write(dex_path, "classes.dex")
-    zf.write(so_path, "lib/arm64-v8a/libmayphus_core.so")
+    zf.write(so_path, "lib/arm64-v8a/libmayphus_android.so")
 PY
 
 "$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/with-dex.apk" "$BUILD_DIR/aligned.apk"

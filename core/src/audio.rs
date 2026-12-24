@@ -1,5 +1,5 @@
 use crate::config::NodeConfig;
-use crate::gemini::synthesize_gemini_tts_wav;
+use crate::llm::synthesize_gemini_tts_wav;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};

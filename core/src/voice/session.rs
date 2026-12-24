@@ -1,6 +1,6 @@
 use super::tools::{build_live_tools, voice_mode_directive};
 use super::GeminiWs;
-use crate::gemini::{build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate};
+use crate::llm::{build_gemini_live_setup, synthesize_session_memory_updates, MemoryUpdate};
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use crate::node::{now_unix_ms, ws_msg_to_json, AppState};
 use crate::profile::{
@@ -273,7 +273,7 @@ pub(super) fn should_synthesize_session_memory(transcript: &str) -> bool {
 }
 
 pub(super) fn spawn_post_session_memory_synthesis(state: AppState, turns: Vec<SessionTurn>) {
-    let has_text_llm = !state.config.deepinfra_api_key.trim().is_empty()
+    let has_text_llm = !state.config.llm_api_key.trim().is_empty()
         || !state.config.gemini_api_key.trim().is_empty();
     if turns.is_empty() || !has_text_llm || !should_synthesize_session_memory_turns(&turns) {
         return;

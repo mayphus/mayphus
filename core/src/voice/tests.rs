@@ -161,7 +161,7 @@ async fn default_voice_toolset_stays_lean() {
     let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
     let mut cfg = crate::config::NodeConfig::from_env();
     cfg.data_dir = dir.clone();
-    cfg.deepinfra_api_key = "test-deepinfra-key".into();
+    cfg.llm_api_key = "test-llm-key".into();
     let local_mcp: Vec<Value> = (0..10)
         .map(|i| {
             json!({
@@ -252,7 +252,7 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
     let store = Arc::new(crate::store::NodeStore::open(&dir).expect("store"));
     let mut cfg = crate::config::NodeConfig::from_env();
     cfg.data_dir = dir.clone();
-    cfg.deepinfra_api_key = "test-deepinfra-key".into();
+    cfg.llm_api_key = "test-llm-key".into();
     let local_mcp: Vec<Value> = (0..5)
         .map(|i| {
             json!({

@@ -73,7 +73,7 @@ pub(super) async fn run_pipeline_ws_loop(
                 "type": "ready",
                 "provider": "pipeline",
                 "engine": "mayphus",
-                "omniModel": cfg.llm_model,
+                "model": cfg.llm_model,
                 "voice": cfg.voice,
                 "ttsSampleRate": 24000,
                 "playbackSpeed": effective_speed,

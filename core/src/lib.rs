@@ -5,7 +5,7 @@ pub mod agent;
 pub mod audio;
 pub mod config;
 #[cfg(feature = "server")]
-pub mod gemini;
+pub mod llm;
 #[cfg(feature = "server")]
 pub mod http;
 #[cfg(feature = "server")]

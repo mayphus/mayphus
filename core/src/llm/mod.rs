@@ -1,28 +1,27 @@
-mod live;
+mod gemini_live;
 mod memory;
 
-pub use live::*;
+pub use gemini_live::*;
 pub use memory::*;
 
 use serde_json::{json, Value};
 
 pub const DEFAULT_GEMINI_TTS_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
-pub const DEFAULT_GEMINI_MEMORY_MODEL: &str = "gemini-3.8-flash";
 pub const DEFAULT_GEMINI_LIVE_WS: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 #[derive(Debug, Clone, Copy)]
 pub struct TextLlmConfig<'a> {
-    pub deepinfra_api_key: &'a str,
-    pub deepinfra_base_url: &'a str,
-    pub deepinfra_model: &'a str,
+    pub llm_api_key: &'a str,
+    pub llm_base_url: &'a str,
+    pub llm_model: &'a str,
     pub gemini_api_key: &'a str,
     pub gemini_model: &'a str,
 }
 
 impl<'a> TextLlmConfig<'a> {
     pub fn is_configured(&self) -> bool {
-        !self.deepinfra_api_key.trim().is_empty() || !self.gemini_api_key.trim().is_empty()
+        !self.llm_api_key.trim().is_empty() || !self.gemini_api_key.trim().is_empty()
     }
 }
 
@@ -32,16 +31,16 @@ pub async fn call_text_llm(
     prompt: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    if !llm.deepinfra_api_key.trim().is_empty() {
-        let base = llm.deepinfra_base_url.trim().trim_end_matches('/');
+    if !llm.llm_api_key.trim().is_empty() {
+        let base = llm.llm_base_url.trim().trim_end_matches('/');
         let url = format!("{base}/chat/completions");
-        let deep_res: Result<String, String> = async {
+        let llm_res: Result<String, String> = async {
             let res = client
                 .post(&url)
                 .timeout(std::time::Duration::from_secs(timeout_secs))
-                .bearer_auth(llm.deepinfra_api_key.trim())
+                .bearer_auth(llm.llm_api_key.trim())
                 .json(&json!({
-                    "model": llm.deepinfra_model.trim(),
+                    "model": llm.llm_model.trim(),
                     "messages": [{ "role": "user", "content": prompt }],
                     "temperature": 0.2
                 }))
@@ -51,7 +50,7 @@ pub async fn call_text_llm(
             if !res.status().is_success() {
                 let status = res.status();
                 let body = res.text().await.unwrap_or_default();
-                return Err(format!("DeepInfra HTTP {status}: {body}"));
+                return Err(format!("OpenAI-compatible LLM HTTP {status}: {body}"));
             }
             let body: Value = res.json().await.map_err(|e| e.to_string())?;
             Ok(body
@@ -62,17 +61,17 @@ pub async fn call_text_llm(
                 .to_string())
         }
         .await;
-        match deep_res {
+        match llm_res {
             Ok(text) => return Ok(text),
             Err(err) if !llm.gemini_api_key.trim().is_empty() => {
-                tracing::warn!("DeepInfra text LLM failed ({err}); falling back to Gemini");
+                tracing::warn!("OpenAI-compatible text LLM failed ({err}); falling back to Gemini");
             }
             Err(err) => return Err(err),
         }
     }
 
     if llm.gemini_api_key.trim().is_empty() {
-        return Err("Neither DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
+        return Err("Neither MAYPHUS_LLM_API_KEY/DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
     }
     let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
@@ -120,7 +119,7 @@ pub fn parse_openai_tool_step(body: &Value) -> Result<LlmToolStep, String> {
     let msg = body
         .pointer("/choices/0/message")
         .cloned()
-        .ok_or_else(|| "DeepInfra response missing choices[0].message".to_string())?;
+        .ok_or_else(|| "OpenAI-compatible LLM response missing choices[0].message".to_string())?;
     if let Some(tc_arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
         if !tc_arr.is_empty() {
             let mut calls = Vec::new();
@@ -306,8 +305,8 @@ pub async fn call_text_llm_tool_step(
     tools: &[Value],
     timeout_secs: u64,
 ) -> Result<LlmToolStep, String> {
-    if !llm.deepinfra_api_key.trim().is_empty() {
-        let base = llm.deepinfra_base_url.trim().trim_end_matches('/');
+    if !llm.llm_api_key.trim().is_empty() {
+        let base = llm.llm_base_url.trim().trim_end_matches('/');
         let url = format!("{base}/chat/completions");
         let mut oai_msgs = Vec::with_capacity(messages.len() + 1);
         if !system.trim().is_empty() {
@@ -315,7 +314,7 @@ pub async fn call_text_llm_tool_step(
         }
         oai_msgs.extend(messages.iter().cloned());
         let mut payload = json!({
-            "model": llm.deepinfra_model.trim(),
+            "model": llm.llm_model.trim(),
             "messages": oai_msgs,
             "temperature": 0.1
         });
@@ -323,11 +322,11 @@ pub async fn call_text_llm_tool_step(
             payload["tools"] = Value::Array(to_openai_tool_decls(tools));
             payload["tool_choice"] = json!("auto");
         }
-        let deep_res: Result<LlmToolStep, String> = async {
+        let llm_res: Result<LlmToolStep, String> = async {
             let res = client
                 .post(&url)
                 .timeout(std::time::Duration::from_secs(timeout_secs))
-                .bearer_auth(llm.deepinfra_api_key.trim())
+                .bearer_auth(llm.llm_api_key.trim())
                 .json(&payload)
                 .send()
                 .await
@@ -335,23 +334,23 @@ pub async fn call_text_llm_tool_step(
             if !res.status().is_success() {
                 let status = res.status();
                 let body = res.text().await.unwrap_or_default();
-                return Err(format!("DeepInfra HTTP {status}: {body}"));
+                return Err(format!("OpenAI-compatible LLM HTTP {status}: {body}"));
             }
             let body: Value = res.json().await.map_err(|e| e.to_string())?;
             parse_openai_tool_step(&body)
         }
         .await;
-        match deep_res {
+        match llm_res {
             Ok(step) => return Ok(step),
             Err(err) if !llm.gemini_api_key.trim().is_empty() => {
-                tracing::warn!("DeepInfra tool-step LLM failed ({err}); falling back to Gemini");
+                tracing::warn!("OpenAI-compatible tool-step LLM failed ({err}); falling back to Gemini");
             }
             Err(err) => return Err(err),
         }
     }
 
     if llm.gemini_api_key.trim().is_empty() {
-        return Err("Neither DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
+        return Err("Neither MAYPHUS_LLM_API_KEY/DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
     }
     let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
@@ -377,14 +376,6 @@ pub async fn call_text_llm_tool_step(
     }
     let body: Value = res.json().await.map_err(|e| e.to_string())?;
     parse_gemini_tool_step(&body)
-}
-
-pub async fn ask_gemini_text(
-    client: &reqwest::Client,
-    llm: TextLlmConfig<'_>,
-    prompt: &str,
-) -> Result<String, String> {
-    call_text_llm(client, llm, prompt, 20).await
 }
 
 #[cfg(test)]

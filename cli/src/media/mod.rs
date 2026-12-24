@@ -201,7 +201,7 @@ async fn snapshot_active_media_progress(force_completed: bool) {
     }
 }
 
-pub async fn tv_cec_power(on: bool) -> Result<Value, String> {
+pub async fn hdmi_cec_power(on: bool) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/dev/cec0").exists() {
         let flag = if on { "--image-view-on" } else { "--standby" };

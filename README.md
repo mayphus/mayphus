@@ -7,14 +7,14 @@ A calm, local-first **Personal Agent Core** written in Rust — running across r
 ## What lives here
 - **Personal Agent Core (`core/src/agent.rs`):** Unified tool-calling loop behind voice `delegate`, `POST /api/agent`, and `mayphus ask`, with active memory recall (`memory_search`, `memory_write`, `memory_forget`), MCP + peer routing, and sleep-time memory consolidation.
 - **Simple JSON profiles (`core/src/profile.rs`, `profiles/*.json`):** Build-time family overlays (`brother`, `niece`, `old-man`) + runtime `~/.mayphus/profile.json`, with hard-coded speaker output safety gates (`phone_call_active`, `quiet_hours`).
-- **Thin hardware shells (`platforms/`):** plain C DSP/ALSA on Echo Dot 2, raw `javac` + `d8` headless APK on Android, ESP32-S3 voice cube, and a single `mayphus` binary everywhere else.
+- **Thin hardware shells (`devices/`):** plain C DSP/ALSA on Echo Dot 2, raw `javac` + `d8` headless APK on Android, ESP32-S3 voice cube, and a single `mayphus` binary everywhere else.
 
 ## Layout
 ```
-core/                 mayphus-core (agent, voice, pipeline, profile, memory, mesh, a2ui, mcp)
-platforms/
-  node/               mayphus binary (hub, macbook, pi4, echo-dot)
-  android/            Mi 8: jni/ (.so) + headless Java shell + OLED cards + GPS
+core/                 mayphus-core (agent, voice, llm, pipeline, profile, memory, mesh, a2ui, mcp)
+cli/                  mayphus-cli (`mayphus` binary for hub, macbook, pi4, echo-dot)
+devices/
+  android/            Mi 8: jni/ (libmayphus_android.so) + headless Java shell + OLED cards + GPS
   echo-dot/           Echo Dot 2: ARMv7 ALSA/AEC/wake C + Fire OS scripts
   esp32/              ESP32-S3: unified core ASR+LLM+TTS + A2UI OLED cube
 profiles/             build-time family JSON overlays (brother, niece, old-man)
@@ -33,14 +33,15 @@ examples/             generic env & systemd templates
 
 ## Quickstart
 ```sh
-cargo run -p mayphus-node -- init   # creates ~/.mayphus/{node.env,auth.json,profile.json}
+cargo run -p mayphus-cli -- init   # creates ~/.mayphus/{node.env,auth.json,profile.json}
 set -a && . ~/.mayphus/node.env && set +a
-cargo run -p mayphus-node
+cargo run -p mayphus-cli
 ```
 
 ## Commands
 ```sh
-make build            # build core + node
+make build            # build core + cli
+make check            # clippy (-D warnings) + ESP32/Echo Dot feature checks
 make test             # Rust, Android, and Echo Dot tests
 make deploy           # deploy hub node
 make deploy-android   # build & deploy Android
