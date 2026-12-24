@@ -25,6 +25,7 @@ pub enum InteractionExpectation {
 pub struct InteractionEvalCase {
     pub id: &'static str,
     pub prompt: &'static str,
+    pub initial_lamp_on: bool,
     pub expect: InteractionExpectation,
 }
 
@@ -53,21 +54,25 @@ pub fn golden_interaction_cases() -> Vec<InteractionEvalCase> {
         InteractionEvalCase {
             id: "wx_en",
             prompt: "What's the weather right now?",
+            initial_lamp_on: true,
             expect: InteractionExpectation::WeatherCard,
         },
         InteractionEvalCase {
             id: "wx_zh",
             prompt: "今天天气怎么样，显示一下",
+            initial_lamp_on: true,
             expect: InteractionExpectation::WeatherCard,
         },
         InteractionEvalCase {
             id: "ui_dashboard",
             prompt: "Show me a status dashboard card for Living Room: temp 23°C, humidity 55%, desk lamp On",
+            initial_lamp_on: true,
             expect: InteractionExpectation::DynamicCard,
         },
         InteractionEvalCase {
             id: "lamp_on_en",
             prompt: "Turn on my desk lamp",
+            initial_lamp_on: false,
             expect: InteractionExpectation::ToolCalled {
                 tool: "mcp_homeassistant_intent__hassturnon",
                 arg_int_eq: None,
@@ -76,6 +81,7 @@ pub fn golden_interaction_cases() -> Vec<InteractionEvalCase> {
         InteractionEvalCase {
             id: "lamp_off_en",
             prompt: "Turn off the desk lamp",
+            initial_lamp_on: true,
             expect: InteractionExpectation::ToolCalled {
                 tool: "mcp_homeassistant_intent__hassturnoff",
                 arg_int_eq: None,
@@ -84,6 +90,7 @@ pub fn golden_interaction_cases() -> Vec<InteractionEvalCase> {
         InteractionEvalCase {
             id: "lamp_dim_40",
             prompt: "Set the desk lamp brightness to 40%",
+            initial_lamp_on: true,
             expect: InteractionExpectation::ToolCalled {
                 tool: "mcp_homeassistant_light__hasslightset",
                 arg_int_eq: Some(("brightness", 40)),
@@ -92,6 +99,7 @@ pub fn golden_interaction_cases() -> Vec<InteractionEvalCase> {
         InteractionEvalCase {
             id: "lamp_off_zh",
             prompt: "把书桌台灯关了",
+            initial_lamp_on: true,
             expect: InteractionExpectation::ToolCalled {
                 tool: "mcp_homeassistant_intent__hassturnoff",
                 arg_int_eq: None,
@@ -100,11 +108,13 @@ pub fn golden_interaction_cases() -> Vec<InteractionEvalCase> {
         InteractionEvalCase {
             id: "timer_tea",
             prompt: "Set a 5 minute tea timer",
+            initial_lamp_on: true,
             expect: InteractionExpectation::TimerCard,
         },
         InteractionEvalCase {
             id: "quiet_math",
             prompt: "What is 12 times 8?",
+            initial_lamp_on: true,
             expect: InteractionExpectation::QuietNoCard,
         },
     ]
@@ -260,22 +270,62 @@ pub async fn run_interaction_eval(mut cfg: NodeConfig) -> Result<InteractionEval
         cfg.peers.clear();
 
         let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let init_brightness = if case.initial_lamp_on { 80 } else { 0 };
+        let lamp_state: Arc<Mutex<(bool, i64)>> =
+            Arc::new(Mutex::new((case.initial_lamp_on, init_brightness)));
         let rec_exec = recorded.clone();
+        let lamp_exec = lamp_state.clone();
         let exec: ToolExecutor = Arc::new(move |name, args| {
             let rec_exec = rec_exec.clone();
+            let lamp_exec = lamp_exec.clone();
             Box::pin(async move {
                 rec_exec.lock().unwrap().push((name.clone(), args.clone()));
                 match name.as_str() {
-                    "mcp_homeassistant_homeassistant__getlivecontext" => Ok(json!({
-                        "ok": true,
-                        "text": "Live context:\n- 书桌台灯 (Desk Lamp) [domain: light, state: on, brightness: 80%]\n- 客厅灯 [domain: light, state: off]"
-                    })),
-                    "mcp_homeassistant_intent__hassturnon"
-                    | "mcp_homeassistant_intent__hassturnoff"
-                    | "mcp_homeassistant_light__hasslightset" => Ok(json!({
-                        "ok": true,
-                        "text": format!("Done: {name} {args}")
-                    })),
+                    "mcp_homeassistant_homeassistant__getlivecontext" => {
+                        let (on, brightness) = *lamp_exec.lock().unwrap();
+                        let state_str = if on { "on" } else { "off" };
+                        Ok(json!({
+                            "ok": true,
+                            "text": format!(
+                                "Live context:\n- Desk lamp Light / 书桌台灯 [domain: light, area: Second Bedroom, state: '{state_str}', brightness: {brightness}%]\n- 客厅灯 [domain: light, state: 'off']"
+                            )
+                        }))
+                    }
+                    "mcp_homeassistant_intent__hassturnon" => {
+                        let mut st = lamp_exec.lock().unwrap();
+                        st.0 = true;
+                        if st.1 == 0 {
+                            st.1 = 80;
+                        }
+                        Ok(json!({
+                            "ok": true,
+                            "text": format!("Done: Desk lamp Light is now on (brightness {}%)", st.1)
+                        }))
+                    }
+                    "mcp_homeassistant_intent__hassturnoff" => {
+                        let mut st = lamp_exec.lock().unwrap();
+                        st.0 = false;
+                        Ok(json!({
+                            "ok": true,
+                            "text": "Done: Desk lamp Light is now off"
+                        }))
+                    }
+                    "mcp_homeassistant_light__hasslightset" => {
+                        let mut st = lamp_exec.lock().unwrap();
+                        if let Some(b) = args
+                            .get("brightness")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                        {
+                            let clamped = b.clamp(0, 100);
+                            st.1 = clamped;
+                            st.0 = clamped > 0;
+                        }
+                        let state_str = if st.0 { "on" } else { "off" };
+                        Ok(json!({
+                            "ok": true,
+                            "text": format!("Done: Desk lamp Light is now {state_str} (brightness {}%)", st.1)
+                        }))
+                    }
                     other => Err(format!("unknown stub tool: {other}")),
                 }
             })
@@ -360,6 +410,7 @@ mod tests {
         let wx = InteractionEvalCase {
             id: "wx",
             prompt: "weather?",
+            initial_lamp_on: true,
             expect: InteractionExpectation::WeatherCard,
         };
         assert!(evaluate_interaction_case(&wx, true, &["weather".into()], &[], Some("weather"), None).0);
@@ -368,6 +419,7 @@ mod tests {
         let dim = InteractionEvalCase {
             id: "dim",
             prompt: "dim to 40",
+            initial_lamp_on: true,
             expect: InteractionExpectation::ToolCalled {
                 tool: "mcp_homeassistant_light__hasslightset",
                 arg_int_eq: Some(("brightness", 40)),
@@ -387,6 +439,7 @@ mod tests {
         let quiet = InteractionEvalCase {
             id: "quiet",
             prompt: "12 * 8",
+            initial_lamp_on: true,
             expect: InteractionExpectation::QuietNoCard,
         };
         assert!(evaluate_interaction_case(&quiet, true, &[], &[], None, None).0);

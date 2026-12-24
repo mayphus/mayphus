@@ -217,6 +217,23 @@ fn parse_doctor_args(args: &[String]) -> Result<(bool, Option<String>), String> 
     Ok((e2e, url))
 }
 
+fn is_freeform_object_param(param: &str) -> bool {
+    matches!(
+        param.to_ascii_lowercase().as_str(),
+        "data"
+            | "target"
+            | "attributes"
+            | "variables"
+            | "headers"
+            | "options"
+            | "metadata"
+            | "context"
+            | "payload"
+            | "extra"
+            | "kwargs"
+    )
+}
+
 fn check_schema_empty_object_props(
     node_id: &str,
     tool_name: &str,
@@ -235,7 +252,7 @@ fn check_schema_empty_object_props(
                 .get("properties")
                 .and_then(Value::as_object)
                 .is_some_and(|p| p.is_empty());
-        if is_empty_object {
+        if is_empty_object && !is_freeform_object_param(param) {
             anomalies.push(format!(
                 "mangled schema on {node_id}/{tool_name}.{param}: empty OBJECT {{}}"
             ));
@@ -250,8 +267,6 @@ fn check_schema_empty_object_props(
 
 pub fn inspect_nodes_for_anomalies(nodes: &Value) -> Vec<String> {
     let mut anomalies = Vec::new();
-    let mut mcp_owners: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
 
     let mut entries: Vec<&Value> = Vec::new();
     if let Some(s) = nodes.get("self").filter(|v| v.is_object()) {
@@ -284,11 +299,6 @@ pub fn inspect_nodes_for_anomalies(nodes: &Value) -> Vec<String> {
                     anomalies.push(format!(
                         "relayed MCP tool '{name}' advertised by '{node_id}'"
                     ));
-                } else {
-                    mcp_owners
-                        .entry(name.to_string())
-                        .or_default()
-                        .push(node_id.to_string());
                 }
                 if let Some(props) = t
                     .get("parameters")
@@ -309,14 +319,6 @@ pub fn inspect_nodes_for_anomalies(nodes: &Value) -> Vec<String> {
         }
     }
 
-    for (tool, owners) in mcp_owners {
-        if owners.len() > 1 {
-            anomalies.push(format!(
-                "duplicate non-relayed MCP tool '{tool}' advertised by: {}",
-                owners.join(", ")
-            ));
-        }
-    }
     anomalies
 }
 
@@ -684,19 +686,45 @@ mod tests {
             "self": {
                 "nodeId": "pb62",
                 "features": ["voice", "memory", "mesh"],
-                "tools": [{
-                    "name": "mcp_homeassistant_homeassistant__getlivecontext",
-                    "parameters": {
-                        "type": "OBJECT",
-                        "properties": { "domain": { "type": "STRING" } }
+                "tools": [
+                    {
+                        "name": "mcp_homeassistant_homeassistant__getlivecontext",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": { "domain": { "type": "STRING" } }
+                        }
+                    },
+                    {
+                        "name": "mcp_homeassistant_homeassistant__call_action",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "action": { "type": "STRING" },
+                                "data": { "type": "OBJECT", "properties": {} },
+                                "target": { "type": "OBJECT", "properties": {} }
+                            }
+                        }
                     }
-                }]
+                ]
             },
-            "peers": [{
-                "nodeId": "pi4",
-                "features": ["display", "media"],
-                "tools": [{ "name": "display_show_card" }]
-            }]
+            "peers": [
+                {
+                    "nodeId": "echo-dot",
+                    "features": ["voice", "speaker", "led"],
+                    "tools": [{
+                        "name": "mcp_homeassistant_homeassistant__getlivecontext",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": { "domain": { "type": "STRING" } }
+                        }
+                    }]
+                },
+                {
+                    "nodeId": "pi4",
+                    "features": ["display", "media"],
+                    "tools": [{ "name": "display_show_card" }]
+                }
+            ]
         });
         assert!(inspect_nodes_for_anomalies(&clean).is_empty());
 
