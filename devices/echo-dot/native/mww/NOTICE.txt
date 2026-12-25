@@ -1,8 +1,0 @@
-microWakeWord pure-C runtime (mww.h, mww_features.c, mww_model.c):
-- Source: https://github.com/Gamer92000/echo-dot-assist (MIT License)
-- Implements the TFLite Micro audio frontend ("microfrontend") and int8
-  streaming interpreter compatible with https://github.com/kahrendt/microWakeWord.
-
-Computer wake word model (models/computer/computer.tflite, computer.json):
-- Author: Tater Totterson
-- Source: https://github.com/TaterTotterson/microWakeWords (microWakeWordsV2)

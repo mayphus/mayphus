@@ -1,6 +1,8 @@
 mod duck;
+mod events;
 mod session;
 mod tools;
+mod turn;
 
 pub use duck::{
     should_suppress_media_duck_restore_delegate_result, should_suppress_media_duck_restore_tool,
@@ -8,19 +10,20 @@ pub use duck::{
 #[cfg(test)]
 use duck::should_restore_ducked_media_from_status;
 pub use tools::{build_tool_card, voice_mode_directive};
-use crate::node::{now_unix_ms, spawn_display_forward, ws_msg_to_json, AppState, NodeDiagnostics};
+use crate::node::{spawn_display_forward, ws_msg_to_json, AppState, NodeDiagnostics};
 use crate::llm::{
     build_qwen_realtime_url, encode_qwen_audio_commit_frame, encode_qwen_image_frame,
     encode_qwen_pcm_frame, encode_qwen_tool_output_frames, DEFAULT_GEMINI_LIVE_WS,
 };
 use crate::mesh::{broadcast_and_sync, SyncKind};
 use duck::MediaDuckGuard;
+use events::{handle_gemini_event, handle_qwen_event, EventCtx, EventOutcome};
 use session::{
     build_initial_voice_context, connect_and_setup_gemini, connect_qwen_ws, finish_gemini_setup,
     finish_qwen_setup, is_control_only_turn, is_noise_turn, spawn_post_session_memory_synthesis,
     SessionTurn,
 };
-use tools::execute_live_tool;
+use turn::TurnState;
 #[cfg(test)]
 use tools::build_live_tools;
 use axum::{
@@ -43,7 +46,7 @@ use tokio_tungstenite::{
     connect_async, tungstenite::Message as TgMessage, MaybeTlsStream, WebSocketStream,
 };
 
-type PendingCameraMap =
+pub(super) type PendingCameraMap =
     Arc<tokio::sync::Mutex<HashMap<String, oneshot::Sender<Result<(String, String), String>>>>>;
 
 pub async fn handle_voice_ws(
@@ -124,50 +127,7 @@ enum ClientInput {
     Stop,
 }
 
-struct TurnState {
-    tts_started: bool,
-    has_activity: bool,
-    tools: Vec<Value>,
-    emitted_card: bool,
-    early_director_fired: bool,
-    early_director_emitted: Arc<std::sync::atomic::AtomicBool>,
-    user_buf: String,
-    assistant_buf: String,
-    pending_user_turn: Option<(String, tokio::time::Instant)>,
-}
-
-impl TurnState {
-    fn new() -> Self {
-        Self {
-            tts_started: false,
-            has_activity: false,
-            tools: Vec::new(),
-            emitted_card: false,
-            early_director_fired: false,
-            early_director_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            user_buf: String::new(),
-            assistant_buf: String::new(),
-            pending_user_turn: None,
-        }
-    }
-
-    fn reset_turn(&mut self) {
-        self.has_activity = false;
-        self.tools.clear();
-        self.emitted_card = false;
-        self.early_director_fired = false;
-        self.early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    }
-
-    fn on_interrupted(&mut self) {
-        self.early_director_fired = false;
-        self.early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.assistant_buf.clear();
-        self.tts_started = false;
-    }
-}
-
-enum SessionLoopExit {
+pub(super) enum SessionLoopExit {
     ClientClosed,
     Resume { reason: String, is_go_away: bool },
     Fatal { code: &'static str, message: String },
@@ -251,228 +211,6 @@ fn encode_image_for_provider(
     match provider {
         VoiceProvider::Gemini => encode_realtime_image_frame(data_b64, mime_type),
         VoiceProvider::Qwen => encode_qwen_image_frame(data_b64),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finalize_voice_turn(
-    state: &AppState,
-    c_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    turn: &mut TurnState,
-    session_turns: &Arc<RwLock<Vec<SessionTurn>>>,
-    session_had_completed_turn: &mut bool,
-    allow_split_defer: bool,
-) {
-    let mut u = turn.user_buf.trim().to_string();
-    let a = turn.assistant_buf.trim().to_string();
-    turn.user_buf.clear();
-    turn.assistant_buf.clear();
-    let now_inst = tokio::time::Instant::now();
-    let has_tools = !turn.tools.is_empty();
-
-    let mut defer_record = false;
-    if allow_split_defer && !u.is_empty() && a.is_empty() && !has_tools {
-        turn.pending_user_turn = Some((u.clone(), now_inst));
-        defer_record = true;
-    } else if allow_split_defer && u.is_empty() && (has_tools || !a.is_empty()) {
-        if let Some((prev_u, ts)) = turn.pending_user_turn.take() {
-            if now_inst.saturating_duration_since(ts) < Duration::from_secs(15) {
-                u = prev_u;
-            }
-        }
-    } else {
-        turn.pending_user_turn = None;
-    }
-
-    if !defer_record {
-        *session_had_completed_turn = true;
-    }
-    if !defer_record && !is_noise_turn(&u, &a, has_tools) {
-        if !u.is_empty() {
-            let _ = state.store.append_message("general", "user", &u);
-        }
-        if !a.is_empty() {
-            let _ = state.store.append_message("general", "assistant", &a);
-        }
-        tracing::info!("voice turn: user={u:?} assistant={a:?}");
-        let st_sync = state.clone();
-        tokio::spawn(async move {
-            broadcast_and_sync(st_sync, SyncKind::Messages).await;
-        });
-        let control_only = is_control_only_turn(&turn.tools);
-        let early_emitted = turn
-            .early_director_emitted
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let is_weather = crate::display_director::looks_like_weather_query(&u);
-        let allow_director = !control_only || is_weather;
-        let should_run_post_director =
-            !turn.early_director_fired || is_weather || a.chars().count() >= 60;
-        if !turn.emitted_card && allow_director && !early_emitted && should_run_post_director {
-            let expected_gen = state.display.generation();
-            crate::display_director::spawn_visual_director(
-                state.clone(),
-                u.clone(),
-                a.clone(),
-                expected_gen,
-            );
-        }
-        session_turns.write().await.push(SessionTurn {
-            user: u,
-            assistant: a,
-            control_only,
-        });
-    }
-    turn.reset_turn();
-    if turn.tts_started {
-        turn.tts_started = false;
-        let _ = c_tx
-            .send(Message::Text(json!({ "type": "tts_end" }).to_string().into()))
-            .await;
-    }
-    let _ = c_tx
-        .send(Message::Text(
-            json!({ "type": "turn_done", "ok": true }).to_string().into(),
-        ))
-        .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_tts_audio_chunk(
-    state: &AppState,
-    c_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    turn: &mut TurnState,
-    pcm: Vec<u8>,
-) -> bool {
-    if !turn.tts_started {
-        turn.tts_started = true;
-        let _ = c_tx
-            .send(Message::Text(
-                json!({ "type": "tts_start", "sampleRate": 24000 })
-                    .to_string()
-                    .into(),
-            ))
-            .await;
-        if !turn.emitted_card && !turn.early_director_fired && !is_control_only_turn(&turn.tools) {
-            let early_u = {
-                let cur = turn.user_buf.trim();
-                if !cur.is_empty() {
-                    cur.to_string()
-                } else if let Some((prev_u, ts)) = &turn.pending_user_turn {
-                    if tokio::time::Instant::now().saturating_duration_since(*ts)
-                        < Duration::from_secs(15)
-                    {
-                        prev_u.clone()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                }
-            };
-            if !early_u.is_empty() {
-                turn.early_director_fired = true;
-                crate::display_director::spawn_visual_director_with_flag(
-                    state.clone(),
-                    early_u,
-                    String::new(),
-                    state.display.generation(),
-                    turn.early_director_emitted.clone(),
-                );
-            }
-        }
-    }
-    c_tx.send(Message::Binary(pcm.into())).await.is_ok()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn spawn_voice_tool_call(
-    state: &AppState,
-    c_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    media_duck: &MediaDuckGuard,
-    pending_camera: &PendingCameraMap,
-    tool_owners: &Arc<HashMap<String, String>>,
-    tool_done_tx: &mpsc::UnboundedSender<(String, String, Value)>,
-    in_flight_tools: &mut HashMap<String, tokio::task::JoinHandle<()>>,
-    has_camera: bool,
-    call_id: String,
-    name: String,
-    args: Value,
-) {
-    if should_suppress_media_duck_restore_tool(&name, &args) {
-        media_duck.suppress_media_restore();
-    }
-    let _ = c_tx
-        .send(Message::Text(
-            json!({ "type": "tool_call", "name": name })
-                .to_string()
-                .into(),
-        ))
-        .await;
-    let st = state.clone();
-    let owners_arc = tool_owners.clone();
-    let done_tx = tool_done_tx.clone();
-    let cid = call_id.clone();
-    let name_bg = name.clone();
-    let handle = if name_bg == "camera_look" {
-        if !has_camera {
-            tokio::spawn(async move {
-                let _ = done_tx.send((
-                    cid,
-                    name_bg,
-                    json!({ "ok": false, "error": "client has no camera capability" }),
-                ));
-            })
-        } else {
-            let facing = args
-                .get("facing")
-                .and_then(|v| v.as_str())
-                .unwrap_or("back");
-            let (img_tx, img_rx) = oneshot::channel();
-            let req_id = if cid.is_empty() {
-                format!("cam-{}", now_unix_ms())
-            } else {
-                cid.clone()
-            };
-            pending_camera.lock().await.insert(req_id.clone(), img_tx);
-            let _ = c_tx
-                .send(Message::Text(
-                    json!({
-                        "type": "capture_image",
-                        "id": req_id,
-                        "facing": facing,
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
-            let pending_bg = pending_camera.clone();
-            tokio::spawn(async move {
-                let res = match tokio::time::timeout(Duration::from_secs(6), img_rx).await {
-                    Ok(Ok(Ok((mime, b64)))) => json!({
-                        "ok": true,
-                        "captured": true,
-                        "mimeType": mime,
-                        "bytes": (b64.len() * 3) / 4,
-                        "note": "Image frame sent to your vision input; describe what you see directly."
-                    }),
-                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e }),
-                    Ok(Err(_)) => json!({ "ok": false, "error": "camera capture cancelled" }),
-                    Err(_) => {
-                        pending_bg.lock().await.remove(&req_id);
-                        json!({ "ok": false, "error": "camera capture timed out" })
-                    }
-                };
-                let _ = done_tx.send((cid, name_bg, res));
-            })
-        }
-    } else {
-        tokio::spawn(async move {
-            let res = execute_live_tool(&st, &owners_arc, &name_bg, &args).await;
-            let _ = done_tx.send((cid, name_bg, res));
-        })
-    };
-    if !call_id.is_empty() {
-        in_flight_tools.insert(call_id, handle);
     }
 }
 
@@ -804,7 +542,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             mpsc::unbounded_channel::<(String, String, Value)>();
         let (a2ui_out_tx, mut a2ui_out_rx) = mpsc::unbounded_channel::<Value>();
 
-        let exit = 'session: loop {
+        let exit = loop {
             tokio::select! {
                 _ = async {
                     if let Some(dl) = quiet_deadline {
@@ -1108,336 +846,33 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         continue;
                     };
 
-                    if provider == VoiceProvider::Qwen {
-                        match ev.get("type").and_then(Value::as_str).unwrap_or("") {
-                            "input_audio_buffer.speech_started" => {
-                                state.display.bump_generation();
-                                if turn.tts_started {
-                                    turn.on_interrupted();
-                                    let _ = c_tx
-                                        .send(Message::Text(
-                                            json!({ "type": "tts_end", "interrupted": true })
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
-                                }
-                                turn.has_activity = true;
-                                let _ = c_tx
-                                    .send(Message::Text(
-                                        json!({ "type": "speech_started" }).to_string().into(),
-                                    ))
-                                    .await;
-                            }
-                            "conversation.item.input_audio_transcription.completed" => {
-                                if let Some(txt) = ev.get("transcript").and_then(Value::as_str) {
-                                    if !txt.trim().is_empty() {
-                                        if !turn.user_buf.is_empty() {
-                                            turn.user_buf.push(' ');
-                                        }
-                                        turn.user_buf.push_str(txt.trim());
-                                        turn.has_activity = true;
-                                        let _ = c_tx
-                                            .send(Message::Text(
-                                                json!({ "type": "transcript_interim", "text": txt })
-                                                    .to_string()
-                                                    .into(),
-                                            ))
-                                            .await;
-                                    }
-                                }
-                            }
-                            "response.audio_transcript.delta"
-                            | "response.output_audio_transcript.delta" => {
-                                if let Some(txt) = ev.get("delta").and_then(Value::as_str) {
-                                    turn.assistant_buf.push_str(txt);
-                                    if !txt.trim().is_empty() {
-                                        turn.has_activity = true;
-                                    }
-                                }
-                            }
-                            "response.audio.delta" | "response.output_audio.delta" => {
-                                if quiet_finish {
-                                    continue;
-                                }
-                                if let Some(data) = ev.get("delta").and_then(Value::as_str) {
-                                    if let Ok(pcm) = B64.decode(data) {
-                                        turn.has_activity = true;
-                                        if !emit_tts_audio_chunk(&state, &mut c_tx, &mut turn, pcm)
-                                            .await
-                                            && !quiet_finish
-                                        {
-                                            break 'session SessionLoopExit::ClientClosed;
-                                        }
-                                    }
-                                }
-                            }
-                            "response.function_call_arguments.done" => {
-                                let call_id = ev
-                                    .get("call_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                let name = ev
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                let args = ev
-                                    .get("arguments")
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                                    .unwrap_or_else(|| json!({}));
-                                if !name.is_empty() {
-                                    turn.has_activity = true;
-                                    if quiet_finish {
-                                        quiet_deadline = Some(
-                                            tokio::time::Instant::now() + Duration::from_secs(15),
-                                        );
-                                    }
-                                    spawn_voice_tool_call(
-                                        &state,
-                                        &mut c_tx,
-                                        &media_duck,
-                                        &pending_camera,
-                                        &tool_owners,
-                                        &tool_done_tx,
-                                        &mut in_flight_tools,
-                                        has_camera,
-                                        call_id,
-                                        name,
-                                        args,
-                                    )
-                                    .await;
-                                }
-                            }
-                            "response.done" => {
-                                let has_output_fc = ev
-                                    .pointer("/response/output")
-                                    .and_then(Value::as_array)
-                                    .map(|items| {
-                                        items.iter().any(|it| {
-                                            it.get("type").and_then(Value::as_str)
-                                                == Some("function_call")
-                                        })
-                                    })
-                                    .unwrap_or(false);
-                                if has_output_fc || !in_flight_tools.is_empty() {
-                                    continue;
-                                }
-                                finalize_voice_turn(
-                                    &state,
-                                    &mut c_tx,
-                                    &mut turn,
-                                    &session_turns,
-                                    &mut session_had_completed_turn,
-                                    false,
-                                )
-                                .await;
-                                if quiet_finish && in_flight_tools.is_empty() {
-                                    break SessionLoopExit::CleanClose;
-                                }
-                            }
-                            "error" => {
-                                let msg = ev
-                                    .pointer("/error/message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Qwen realtime error")
-                                    .to_string();
-                                let code = ev
-                                    .pointer("/error/code")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let fatal = msg.contains("InvalidParameter")
-                                    || msg.contains("InvalidApiKey")
-                                    || msg.contains("Unauthorized")
-                                    || msg.contains("AccessDenied")
-                                    || msg.contains("Arrearage")
-                                    || msg.contains("ModelNotFound")
-                                    || code.contains("InvalidApiKey")
-                                    || code.contains("Unauthorized");
-                                if fatal {
-                                    tracing::warn!("qwen realtime fatal error: {ev}");
-                                    break SessionLoopExit::Fatal {
-                                        code: "qwen_error",
-                                        message: msg,
-                                    };
-                                }
-                                // Non-fatal/transient errors (e.g. "Response request cancelled by new input",
-                                // "Cancellation failed", empty buffer commit) must NOT emit a client error
-                                // frame because edge_audio terminates the whole voice session on `type: "error"`.
-                                tracing::warn!("qwen realtime non-fatal error: {ev}");
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    if let Some(new_handle) = ev
-                        .pointer("/sessionResumptionUpdate/newHandle")
-                        .and_then(|v| v.as_str())
-                    {
-                        if !new_handle.trim().is_empty() {
-                            last_resumption_handle = Some(new_handle.to_string());
-                            tracing::debug!("gemini session resumption handle updated");
-                        }
-                    }
-
-                    if ev.get("goAway").is_some() {
-                        tracing::warn!(
-                            "gemini live goAway received (has_handle={}, tts_started={})",
-                            last_resumption_handle.is_some(),
-                            turn.tts_started
-                        );
-                        if last_resumption_handle.is_some() && resume_attempts < MAX_RESUMES {
-                            if !turn.tts_started {
-                                break SessionLoopExit::Resume {
-                                    reason: "goAway".into(),
-                                    is_go_away: true,
-                                };
-                            }
-                            pending_go_away_resume = true;
-                        } else {
-                            let _ = c_tx
-                                .send(Message::Text(
-                                    json!({
-                                        "type": "notice",
-                                        "code": "gemini_go_away",
-                                        "message": "Voice session expiring soon"
-                                    })
-                                    .to_string()
-                                    .into(),
-                                ))
-                                .await;
-                        }
-                    }
-
-                    if let Some(ids) = ev
-                        .pointer("/toolCallCancellation/ids")
-                        .and_then(|v| v.as_array())
-                    {
-                        for id_val in ids {
-                            if let Some(cid) = id_val.as_str() {
-                                cancelled_ids.insert(cid.to_string());
-                                if let Some(handle) = in_flight_tools.remove(cid) {
-                                    handle.abort();
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(calls) = ev
-                        .pointer("/toolCall/functionCalls")
-                        .and_then(|v| v.as_array())
-                    {
-                        if !calls.is_empty() {
-                            turn.has_activity = true;
-                        }
-                        if quiet_finish {
-                            quiet_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(15));
-                        }
-                        for call in calls {
-                            let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                            spawn_voice_tool_call(
-                                &state,
-                                &mut c_tx,
-                                &media_duck,
-                                &pending_camera,
-                                &tool_owners,
-                                &tool_done_tx,
-                                &mut in_flight_tools,
-                                has_camera,
-                                call_id,
-                                name,
-                                args,
-                            )
-                            .await;
-                        }
-                    }
-
-                    let Some(sc) = ev.get("serverContent") else {
-                        continue;
+                    let mut ctx = EventCtx {
+                        state: &state,
+                        c_tx: &mut c_tx,
+                        turn: &mut turn,
+                        media_duck: &media_duck,
+                        pending_camera: &pending_camera,
+                        tool_owners: &tool_owners,
+                        tool_done_tx: &tool_done_tx,
+                        in_flight_tools: &mut in_flight_tools,
+                        cancelled_ids: &mut cancelled_ids,
+                        session_turns: &session_turns,
+                        session_had_completed_turn: &mut session_had_completed_turn,
+                        last_resumption_handle: &mut last_resumption_handle,
+                        pending_go_away_resume: &mut pending_go_away_resume,
+                        quiet_deadline: &mut quiet_deadline,
+                        quiet_finish,
+                        has_camera,
+                        resume_attempts,
+                        max_resumes: MAX_RESUMES,
                     };
-                    if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
-                        state.display.bump_generation();
-                        turn.on_interrupted();
-                        turn.has_activity = true;
-                        let _ = c_tx
-                            .send(Message::Text(
-                                json!({ "type": "tts_end", "interrupted": true })
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        let _ = c_tx
-                            .send(Message::Text(
-                                json!({ "type": "speech_started" }).to_string().into(),
-                            ))
-                            .await;
-                    }
-                    if let Some(txt) = sc.pointer("/inputTranscription/text").and_then(|v| v.as_str()) {
-                        turn.user_buf.push_str(txt);
-                        if !txt.trim().is_empty() {
-                            turn.has_activity = true;
-                            let _ = c_tx
-                                .send(Message::Text(
-                                    json!({ "type": "transcript_interim", "text": txt })
-                                        .to_string()
-                                        .into(),
-                                ))
-                                .await;
-                        }
-                    }
-                    if let Some(txt) = sc
-                        .pointer("/outputTranscription/text")
-                        .and_then(|v| v.as_str())
-                    {
-                        turn.assistant_buf.push_str(txt);
-                    }
-                    if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
-                        for p in parts {
-                            if let Some(data) = p.pointer("/inlineData/data").and_then(|v| v.as_str()) {
-                                if quiet_finish {
-                                    continue;
-                                }
-                                if let Ok(pcm) = B64.decode(data) {
-                                    if !emit_tts_audio_chunk(&state, &mut c_tx, &mut turn, pcm)
-                                        .await
-                                        && !quiet_finish
-                                    {
-                                        break 'session SessionLoopExit::ClientClosed;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
-                        let prev_pending = turn.pending_user_turn.is_some();
-                        finalize_voice_turn(
-                            &state,
-                            &mut c_tx,
-                            &mut turn,
-                            &session_turns,
-                            &mut session_had_completed_turn,
-                            true,
-                        )
-                        .await;
-                        let defer_record = !prev_pending && turn.pending_user_turn.is_some();
-                        if quiet_finish && !defer_record && in_flight_tools.is_empty() {
-                            break SessionLoopExit::CleanClose;
-                        }
-                        if pending_go_away_resume
-                            && last_resumption_handle.is_some()
-                            && resume_attempts < MAX_RESUMES
-                        {
-                            break SessionLoopExit::Resume {
-                                reason: "goAway after turnComplete".into(),
-                                is_go_away: true,
-                            };
-                        }
+                    let outcome = if provider == VoiceProvider::Qwen {
+                        handle_qwen_event(&ev, &mut ctx).await
+                    } else {
+                        handle_gemini_event(&ev, &mut ctx).await
+                    };
+                    if let EventOutcome::Break(exit) = outcome {
+                        break exit;
                     }
                 }
             }

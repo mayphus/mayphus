@@ -10,7 +10,6 @@
 #include <unistd.h>
 
 #include "dtln_aec.h"
-#include "mww.h"
 #include "sherpa_kws.h"
 
 #if defined(__ARM_NEON)
@@ -24,11 +23,9 @@
 #define LD_MIC_RADIUS      0.034f
 #define LD_C_SOUND         343.0f
 #define LD_PLAYBACK_GAIN   16.0f  /* +24 dB fixed gain after DTLN-aec */
-#define LD_PREROLL_HOPS    20u    /* 20 * 16 ms = 320 ms per wake beam */
-#define LD_HOLD_INFERENCES 33     /* ~1s warmup matching ESPHome microWakeWord */
+#define LD_PREROLL_HOPS    20u    /* 20 * 16 ms = 320 ms wake preroll */
 
 static const int g_beam_deg[LOCAL_DSP_NUM_BEAMS] = {330, 30, 90, 150, 210, 270};
-static const int g_wake_beams[3] = {0, 2, 4}; /* 330, 90, 210 deg -> full 360 deg coverage */
 
 /* Exact scipy.signal.butter(2, 80.0, btype="highpass", fs=16000, output="sos") */
 static const float g_sos_b0 = 9.780304792066e-01f;
@@ -418,57 +415,7 @@ struct ld_beamformer {
     int best_beam;
 };
 
-/* Solve A * x = b for 7x7 complex Hermitian matrix A via Gaussian elimination with partial pivoting. */
-static int solve_c7x7(float Ar[7][7], float Ai[7][7],
-                      const float br[7], const float bi[7],
-                      float xr[7], float xi[7]) {
-    float Mr[7][8], Mi[7][8];
-    for (int i = 0; i < 7; i++) {
-        for (int j = 0; j < 7; j++) { Mr[i][j] = Ar[i][j]; Mi[i][j] = Ai[i][j]; }
-        Mr[i][7] = br[i]; Mi[i][7] = bi[i];
-    }
-    for (int col = 0; col < 7; col++) {
-        int piv = col;
-        float best = Mr[col][col] * Mr[col][col] + Mi[col][col] * Mi[col][col];
-        for (int r = col + 1; r < 7; r++) {
-            float m2 = Mr[r][col] * Mr[r][col] + Mi[r][col] * Mi[r][col];
-            if (m2 > best) { best = m2; piv = r; }
-        }
-        if (best < 1e-18f) return -1;
-        if (piv != col) {
-            for (int j = col; j < 8; j++) {
-                float tr = Mr[col][j]; Mr[col][j] = Mr[piv][j]; Mr[piv][j] = tr;
-                float ti = Mi[col][j]; Mi[col][j] = Mi[piv][j]; Mi[piv][j] = ti;
-            }
-        }
-        float pr = Mr[col][col], pi = Mi[col][col];
-        float inv = 1.0f / (pr * pr + pi * pi);
-        for (int r = col + 1; r < 7; r++) {
-            float ar = Mr[r][col], ai = Mi[r][col];
-            /* f = a / p */
-            float fr = (ar * pr + ai * pi) * inv;
-            float fi = (ai * pr - ar * pi) * inv;
-            for (int j = col; j < 8; j++) {
-                Mr[r][j] -= fr * Mr[col][j] - fi * Mi[col][j];
-                Mi[r][j] -= fr * Mi[col][j] + fi * Mr[col][j];
-            }
-        }
-    }
-    for (int i = 6; i >= 0; i--) {
-        float sr = Mr[i][7], si = Mi[i][7];
-        for (int j = i + 1; j < 7; j++) {
-            sr -= Mr[i][j] * xr[j] - Mi[i][j] * xi[j];
-            si -= Mr[i][j] * xi[j] + Mi[i][j] * xr[j];
-        }
-        float pr = Mr[i][i], pi = Mi[i][i];
-        float inv = 1.0f / (pr * pr + pi * pi);
-        xr[i] = (sr * pr + si * pi) * inv;
-        xi[i] = (si * pr - sr * pi) * inv;
-    }
-    return 0;
-}
-
-static void ld_bf_init(struct ld_beamformer *bf, int use_mvdr) {
+static void ld_bf_init(struct ld_beamformer *bf) {
     memset(bf, 0, sizeof(*bf));
     /* numpy.hanning(512): 0.5 - 0.5 * cos(2*pi*n / (N-1)) */
     for (uint32_t n = 0; n < DTLN_BLOCK_LEN; n++) {
@@ -476,38 +423,11 @@ static void ld_bf_init(struct ld_beamformer *bf, int use_mvdr) {
         bf->win[n] = sqrtf(h > 0.0f ? h : 0.0f);
     }
 
-    /* Mic positions on Echo Dot 2 (6 perimeter @ R=34mm + 1 center @ origin) */
-    float mx[7] = {0}, my[7] = {0};
-    for (uint32_t m = 0; m < 6u; m++) {
-        float mr = (float)g_beam_deg[m] * (float)M_PI / 180.0f;
-        mx[m] = LD_MIC_RADIUS * cosf(mr);
-        my[m] = LD_MIC_RADIUS * sinf(mr);
-    }
-    float dist[7][7];
-    for (int i = 0; i < 7; i++) {
-        for (int j = 0; j < 7; j++) {
-            float dx = mx[i] - mx[j], dy = my[i] - my[j];
-            dist[i][j] = sqrtf(dx * dx + dy * dy);
-        }
-    }
-
     const float inv7 = 1.0f / 7.0f;
     for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
         float freq = (float)k * (float)LOCAL_DSP_FS / (float)DTLN_BLOCK_LEN;
-        float Ar[7][7] = {{0}}, Ai[7][7] = {{0}};
-        if (use_mvdr) {
-            /* Spherical diffuse-field noise coherence Gamma_ij(f) = sinc(2*f*d_ij/c) + 0.08*I */
-            for (int i = 0; i < 7; i++) {
-                for (int j = 0; j < 7; j++) {
-                    float arg = 2.0f * (float)M_PI * freq * dist[i][j] / LD_C_SOUND;
-                    Ar[i][j] = (i == j) ? (1.0f + 0.08f) : ((arg > 1e-6f) ? (sinf(arg) / arg) : 1.0f);
-                    Ai[i][j] = 0.0f;
-                }
-            }
-        }
         for (uint32_t b = 0; b < LOCAL_DSP_NUM_BEAMS; b++) {
             float br = (float)g_beam_deg[b] * (float)M_PI / 180.0f;
-            float dr[7], di[7];
             for (uint32_t m = 0; m < 7u; m++) {
                 float delay = 0.0f;
                 if (m < 6u) {
@@ -515,45 +435,8 @@ static void ld_bf_init(struct ld_beamformer *bf, int use_mvdr) {
                     delay = (LD_MIC_RADIUS * cosf(br - mr)) / LD_C_SOUND;
                 }
                 float ph = 2.0f * (float)M_PI * delay * freq;
-                dr[m] = cosf(ph);
-                di[m] = -sinf(ph); /* steering vector d = exp(-j*2*pi*f*delay) so d^H aligns signals */
-            }
-            if (!use_mvdr) {
-                for (uint32_t m = 0; m < 7u; m++) {
-                    /* Match existing DS convention: steer = exp(+j*2*pi*f*delay) / 7 */
-                    bf->steer_re[b][m][k] = dr[m] * inv7;
-                    bf->steer_im[b][m][k] = -di[m] * inv7;
-                }
-            } else {
-                float wr[7], wi[7];
-                if (solve_c7x7(Ar, Ai, dr, di, wr, wi) == 0) {
-                    /* Distortionless normalization: denom = d^H * w (real since A is Hermitian SPD) */
-                    float den_r = 0.0f, den_i = 0.0f;
-                    for (int m = 0; m < 7; m++) {
-                        den_r += dr[m] * wr[m] + di[m] * wi[m];
-                        den_i += dr[m] * wi[m] - di[m] * wr[m];
-                    }
-                    float d2 = den_r * den_r + den_i * den_i;
-                    if (d2 > 1e-12f) {
-                        for (int m = 0; m < 7; m++) {
-                            float nr = (wr[m] * den_r + wi[m] * den_i) / d2;
-                            float ni = (wi[m] * den_r - wr[m] * den_i) / d2;
-                            /* Store w^H (conjugate) so sum(steer * F) computes w^H F */
-                            bf->steer_re[b][m][k] = nr;
-                            bf->steer_im[b][m][k] = -ni;
-                        }
-                    } else {
-                        for (uint32_t m = 0; m < 7u; m++) {
-                            bf->steer_re[b][m][k] = dr[m] * inv7;
-                            bf->steer_im[b][m][k] = -di[m] * inv7;
-                        }
-                    }
-                } else {
-                    for (uint32_t m = 0; m < 7u; m++) {
-                        bf->steer_re[b][m][k] = dr[m] * inv7;
-                        bf->steer_im[b][m][k] = -di[m] * inv7;
-                    }
-                }
+                bf->steer_re[b][m][k] = cosf(ph) * inv7;
+                bf->steer_im[b][m][k] = sinf(ph) * inv7;
             }
         }
     }
@@ -647,125 +530,6 @@ static void ld_bf_process_all(struct ld_beamformer *bf,
 }
 
 /* ============================================================================
- * microWakeWord runner (pure C, shared read-only .tflite buffer)
- * ============================================================================ */
-
-struct ld_mww {
-    struct mww_features fe;
-    struct mww_model *model;
-    uint16_t *ring;
-    int stride;
-    int frames;
-    int *win;
-    int window;
-    int win_pos;
-    int win_fill;
-    int cutoff_256;
-    int hold;
-    int active;
-};
-
-static uint8_t *ld_read_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > MWW_MODEL_MAX) { fclose(f); return NULL; }
-    uint8_t *buf = malloc((size_t)sz);
-    if (!buf) { fclose(f); return NULL; }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
-    fclose(f);
-    *out_len = (size_t)sz;
-    return buf;
-}
-
-static int ld_mww_open_mem(struct ld_mww *r, const uint8_t *buf, size_t len,
-                           float cutoff, int window) {
-    memset(r, 0, sizeof(*r));
-    char err[160];
-    r->model = mww_model_load(buf, len, err, sizeof(err));
-    if (!r->model) {
-        fprintf(stderr, "[local-dsp] mww_model_load failed: %s\n", err);
-        return -1;
-    }
-    if (mww_features_init(&r->fe) != 0) {
-        mww_model_free(r->model);
-        r->model = NULL;
-        return -1;
-    }
-    r->stride = mww_model_stride(r->model);
-    if (r->stride <= 0) r->stride = 1;
-    r->window = (window >= 1 && window <= 20) ? window : 5;
-    r->ring = calloc((size_t)r->stride * MWW_CHANNELS, sizeof(uint16_t));
-    r->win = calloc((size_t)r->window, sizeof(int));
-    if (!r->ring || !r->win) {
-        free(r->ring); free(r->win);
-        mww_features_free(&r->fe);
-        mww_model_free(r->model);
-        r->model = NULL;
-        return -1;
-    }
-    float c = cutoff;
-    if (c < 0.35f) c = 0.35f;
-    if (c > 0.99f) c = 0.99f;
-    r->cutoff_256 = (int)(c * 256.0f);
-    r->hold = LD_HOLD_INFERENCES;
-    r->active = 1;
-    return 0;
-}
-
-static void ld_mww_close(struct ld_mww *r) {
-    if (!r->active) return;
-    free(r->ring);
-    free(r->win);
-    mww_features_free(&r->fe);
-    mww_model_free(r->model);
-    memset(r, 0, sizeof(*r));
-}
-
-static void ld_mww_reset(struct ld_mww *r) {
-    if (!r->active) return;
-    mww_features_reset(&r->fe);
-    mww_model_reset(r->model);
-    r->frames = 0;
-    r->win_pos = 0;
-    r->win_fill = 0;
-    r->hold = LD_HOLD_INFERENCES;
-}
-
-static int ld_mww_feed(struct ld_mww *r, const int16_t *s, size_t n) {
-    if (!r->active) return -1;
-    size_t pos = 0;
-    while (pos < n) {
-        int done = 0;
-        uint16_t feat[MWW_CHANNELS];
-        size_t used = mww_features_run(&r->fe, s + pos, n - pos, feat, &done);
-        pos += used;
-        if (!done) continue;
-        memcpy(r->ring + (size_t)r->frames * MWW_CHANNELS, feat, MWW_CHANNELS * sizeof(uint16_t));
-        r->frames++;
-        if (r->frames < r->stride) continue;
-        r->frames = 0;
-        int p = mww_model_run(r->model, r->ring);
-        if (p < 0) continue;
-        r->win[r->win_pos] = p;
-        r->win_pos = (r->win_pos + 1) % r->window;
-        if (r->win_fill < r->window) r->win_fill++;
-        if (r->hold > 0) { r->hold--; continue; }
-        if (r->win_fill < r->window) continue;
-        int sum = 0;
-        for (int i = 0; i < r->window; i++) sum += r->win[i];
-        int mean = sum / r->window;
-        if (mean > r->cutoff_256) {
-            ld_mww_reset(r);
-            return mean;
-        }
-    }
-    return -1;
-}
-
-/* ============================================================================
  * Dual-mode local DSP context
  * ============================================================================ */
 
@@ -787,25 +551,20 @@ struct local_dsp_ctx {
     /* 6-beam beamformer + silent-path 4th-order 180 Hz HPF + smooth beam crossfade */
     struct ld_beamformer bf;
     struct ld_hpf4 sil_hpf;
-    struct ld_hpf4 wake_hpf[3];
     int prev_sil_beam;
 
     /* Optional DTLN-aec model & state */
     struct dtln_model *dtln_m;
     struct dtln_state *dtln_s;
 
-    /* 3-beam WAIT_WAKE AGCs, KWS, preroll */
-    struct ld_agc wake_agcs[3];
-    struct ld_mww wake_mww[3];
+    /* Single-stream Sherpa-ONNX KWS + 320 ms preroll */
     struct sherpa_kws *sherpa;
-    int sherpa_beams; /* 1 or 3 */
-    int16_t wake_preroll[3][LD_PREROLL_HOPS][LOCAL_DSP_HOP];
+    int16_t wake_preroll[LD_PREROLL_HOPS][LOCAL_DSP_HOP];
     uint32_t preroll_idx;
     uint32_t preroll_count;
 
-    /* ACTIVE AGC + optional wake-barge-in KWS during playback */
+    /* Shared silent-path AGC */
     struct ld_agc active_agc;
-    struct ld_mww barge_mww;
 
     /* Telemetry & state machine */
     uint64_t hops;
@@ -840,12 +599,8 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
 
     dtln_fft512_init();
     for (int c = 0; c < 7; c++) ld_pbfdaf_init(&ctx->aecs[c]);
-    const char *bf_env = getenv("MAYPHUS_BF_MODE");
-    int use_mvdr = (bf_env && strcmp(bf_env, "mvdr") == 0);
-    ld_bf_init(&ctx->bf, use_mvdr);
-    fprintf(stderr, "[local-dsp] beamformer=%s\n", use_mvdr ? "mvdr" : "ds");
+    ld_bf_init(&ctx->bf);
     ld_agc_init(&ctx->active_agc);
-    for (int i = 0; i < 3; i++) ld_agc_init(&ctx->wake_agcs[i]);
 
     char msg[256];
     if (cfg->pbfdaf_w_path && cfg->pbfdaf_w_path[0] &&
@@ -884,64 +639,37 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
         }
     }
 
-    if (cfg->sherpa_model_dir && cfg->sherpa_model_dir[0] &&
-        strcmp(cfg->sherpa_model_dir, "none") != 0) {
+    if (cfg->wake_mode) {
+        if (!cfg->sherpa_model_dir || !cfg->sherpa_model_dir[0] ||
+            strcmp(cfg->sherpa_model_dir, "none") == 0) {
+            emit_err_line(ctx, "[local-dsp] error: wake_mode=1 requires MAYPHUS_SHERPA_KWS_DIR\n");
+            local_dsp_free(ctx);
+            return NULL;
+        }
         struct sherpa_kws_config skcfg;
         memset(&skcfg, 0, sizeof(skcfg));
         skcfg.lib_dir = cfg->sherpa_lib_dir;
         skcfg.model_dir = cfg->sherpa_model_dir;
         skcfg.keywords_file = cfg->sherpa_keywords_file;
         skcfg.keywords_buf = cfg->sherpa_keywords_buf;
-        skcfg.keywords_score = cfg->sherpa_score > 0.0f ? cfg->sherpa_score : 2.0f;
-        skcfg.keywords_threshold = cfg->sherpa_thr > 0.0f ? cfg->sherpa_thr : 0.15f;
+        skcfg.keywords_score = cfg->sherpa_score > 0.0f ? cfg->sherpa_score : 2.6f;
+        skcfg.keywords_threshold = cfg->sherpa_thr > 0.0f ? cfg->sherpa_thr : 0.10f;
         skcfg.num_threads = cfg->sherpa_threads >= 2 ? 2 : 1;
-        skcfg.num_streams = (cfg->sherpa_beams == 1) ? 1 : 3;
+        skcfg.num_streams = 1;
         char serr[220];
         ctx->sherpa = sherpa_kws_open(&skcfg, serr, sizeof(serr));
-        if (ctx->sherpa) {
-            ctx->sherpa_beams = skcfg.num_streams;
+        if (!ctx->sherpa) {
             snprintf(msg, sizeof(msg),
-                     "[local-dsp] sherpa-onnx KWS ready (beams=%d threads=%d score=%.2f thr=%.2f model=%s)\n",
-                     ctx->sherpa_beams, skcfg.num_threads, skcfg.keywords_score,
-                     skcfg.keywords_threshold, cfg->sherpa_model_dir);
+                     "[local-dsp] error: sherpa-onnx KWS open failed (%s)\n", serr);
             emit_err_line(ctx, msg);
-        } else {
-            snprintf(msg, sizeof(msg),
-                     "[local-dsp] warning: sherpa-onnx KWS unavailable (%s); falling back to microWakeWord\n",
-                     serr);
-            emit_err_line(ctx, msg);
+            local_dsp_free(ctx);
+            return NULL;
         }
-    }
-
-    if (!ctx->sherpa) {
-        if (cfg->wake_model && cfg->wake_model[0] && access(cfg->wake_model, R_OK) == 0) {
-            size_t mlen = 0;
-            uint8_t *mbuf = ld_read_file(cfg->wake_model, &mlen);
-            if (mbuf) {
-                int ok_wake = 1;
-                for (int i = 0; i < 3; i++) {
-                    if (ld_mww_open_mem(&ctx->wake_mww[i], mbuf, mlen,
-                                        cfg->wake_cutoff, cfg->wake_window) != 0) {
-                        ok_wake = 0;
-                        break;
-                    }
-                }
-                /* Reuse a 4th lightweight microWakeWord instance for wake-barge-in during playback. */
-                float barge_cut = cfg->wake_cutoff + 0.04f;
-                if (barge_cut > 0.92f) barge_cut = 0.92f;
-                (void)ld_mww_open_mem(&ctx->barge_mww, mbuf, mlen, barge_cut, cfg->wake_window);
-                free(mbuf);
-                snprintf(msg, sizeof(msg),
-                         "[local-dsp] 3-beam microWakeWord %s (model=%s cutoff=%.2f window=%d)\n",
-                         ok_wake ? "ready" : "partial-fail", cfg->wake_model,
-                         cfg->wake_cutoff, cfg->wake_window);
-                emit_err_line(ctx, msg);
-            }
-        } else if (cfg->wake_mode) {
-            snprintf(msg, sizeof(msg), "[local-dsp] warning: wake_mode=1 but wake model missing: %s\n",
-                     cfg->wake_model ? cfg->wake_model : "(null)");
-            emit_err_line(ctx, msg);
-        }
+        snprintf(msg, sizeof(msg),
+                 "[local-dsp] sherpa-onnx KWS ready (threads=%d score=%.2f thr=%.2f model=%s)\n",
+                 skcfg.num_threads, skcfg.keywords_score,
+                 skcfg.keywords_threshold, cfg->sherpa_model_dir);
+        emit_err_line(ctx, msg);
     }
 
     return ctx;
@@ -953,8 +681,6 @@ void local_dsp_free(struct local_dsp_ctx *ctx) {
         sherpa_kws_close(ctx->sherpa);
         ctx->sherpa = NULL;
     }
-    for (int i = 0; i < 3; i++) ld_mww_close(&ctx->wake_mww[i]);
-    ld_mww_close(&ctx->barge_mww);
     dtln_state_free(ctx->dtln_s);
     dtln_model_free(ctx->dtln_m);
     free(ctx);
@@ -1028,7 +754,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
     char msg[200];
 
     if (!ctx->state_active && !ref_playing) {
-        /* Silent WAIT_WAKE: zero PBFDAF / DTLN-aec CPU, 3-beam 360-deg microWakeWord */
+        /* Silent WAIT_WAKE: zero PBFDAF / DTLN-aec CPU, single-stream sherpa-onnx KWS */
         ctx->aec_bypassed = 1;
         float mics7[LOCAL_DSP_HOP][7];
         for (uint32_t i = 0; i < LOCAL_DSP_HOP; i++) {
@@ -1036,72 +762,29 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         }
         ld_bf_process_all(&ctx->bf, mics7, beams, &best_beam, &best_deg);
 
-        int hit_idx = -1;
-        int hit_beam = 0;
-        int hit_mean = -1;
+        int16_t *slot = ctx->wake_preroll[ctx->preroll_idx];
+        float sel_beam[LOCAL_DSP_HOP];
+        float hp_beam[LOCAL_DSP_HOP];
+        select_silent_beam(ctx, beams, best_beam, sel_beam);
+        ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
+        ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
+        out_rms = rms_i16(slot, LOCAL_DSP_HOP);
+
         char hit_kw[64];
         hit_kw[0] = '\0';
+        int woke = sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
 
-        if (ctx->sherpa && ctx->sherpa_beams == 1) {
-            int16_t *slot = ctx->wake_preroll[0][ctx->preroll_idx];
-            float sel_beam[LOCAL_DSP_HOP];
-            float hp_beam[LOCAL_DSP_HOP];
-            select_silent_beam(ctx, beams, best_beam, sel_beam);
-            ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
-            ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
-            out_rms = rms_i16(slot, LOCAL_DSP_HOP);
-            if (sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw))) {
-                hit_idx = 0;
-                hit_beam = best_beam;
-                hit_mean = 250;
-            }
-        } else {
-            for (int wi = 0; wi < 3; wi++) {
-                int b = g_wake_beams[wi];
-                int16_t *slot = ctx->wake_preroll[wi][ctx->preroll_idx];
-                float hp_beam[LOCAL_DSP_HOP];
-                ld_hpf4_process(&ctx->wake_hpf[wi], beams[b], hp_beam);
-                ld_agc_process_i16(&ctx->wake_agcs[wi], hp_beam, slot);
-                if (b == best_beam || (best_beam != 0 && best_beam != 2 && best_beam != 4 && wi == 0)) {
-                    out_rms = rms_i16(slot, LOCAL_DSP_HOP);
-                }
-                if (ctx->sherpa) {
-                    if (hit_idx < 0 &&
-                        sherpa_kws_feed_i16(ctx->sherpa, wi, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw))) {
-                        hit_idx = wi;
-                        hit_beam = b;
-                        hit_mean = 250;
-                    }
-                } else if (ctx->wake_mww[wi].active) {
-                    int m = ld_mww_feed(&ctx->wake_mww[wi], slot, LOCAL_DSP_HOP);
-                    if (m >= 0 && hit_idx < 0) {
-                        hit_idx = wi;
-                        hit_beam = b;
-                        hit_mean = m;
-                    }
-                }
-            }
-        }
         ctx->preroll_idx = (ctx->preroll_idx + 1u) % LD_PREROLL_HOPS;
         if (ctx->preroll_count < LD_PREROLL_HOPS) ctx->preroll_count++;
 
-        if (hit_idx >= 0) {
-            if (!(ctx->sherpa && ctx->sherpa_beams == 1)) {
-                ctx->active_agc.gain = ctx->wake_agcs[hit_idx].gain;
-                ctx->active_agc.noise_rms = ctx->wake_agcs[hit_idx].noise_rms;
-            }
-            if (hit_kw[0]) {
-                snprintf(msg, sizeof(msg), "WAKE %d beam=%d deg=%d kw=%s\n",
-                         hit_mean, hit_beam, g_beam_deg[hit_beam], hit_kw);
-            } else {
-                snprintf(msg, sizeof(msg), "WAKE %d beam=%d deg=%d\n",
-                         hit_mean, hit_beam, g_beam_deg[hit_beam]);
-            }
+        if (woke) {
+            snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s\n",
+                     best_beam, g_beam_deg[best_beam], hit_kw[0] ? hit_kw : "COMPUTER");
             emit_err_line(ctx, msg);
 
             uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
             for (uint32_t h = 0; h < ctx->preroll_count; h++) {
-                const int16_t *p = ctx->wake_preroll[hit_idx][(start + h) % LD_PREROLL_HOPS];
+                const int16_t *p = ctx->wake_preroll[(start + h) % LD_PREROLL_HOPS];
                 if (fd_write_all(ctx->cfg.out_fd, p, LOCAL_DSP_HOP * sizeof(int16_t)) != 0) {
                     return -1;
                 }
@@ -1109,7 +792,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
             ctx->preroll_count = 0;
             ctx->preroll_idx = 0;
             ctx->state_active = 1;
-            ctx->last_beam = hit_beam;
+            ctx->last_beam = best_beam;
         }
     } else {
         int16_t pcm_i16[LOCAL_DSP_HOP];
@@ -1150,22 +833,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
 
         out_rms = rms_i16(pcm_i16, LOCAL_DSP_HOP);
 
-        int wake_hit = -1;
-        if (ref_playing && ctx->barge_mww.active) {
-            wake_hit = ld_mww_feed(&ctx->barge_mww, pcm_i16, LOCAL_DSP_HOP);
-        }
-
-        if (!ctx->state_active) {
-            /* WAIT_WAKE while speaker is playing (rare: e.g. earcon/notification) */
-            if (wake_hit >= 0) {
-                snprintf(msg, sizeof(msg), "WAKE %d beam=%d deg=%d\n",
-                         wake_hit, best_beam, best_deg);
-                emit_err_line(ctx, msg);
-                if (fd_write_all(ctx->cfg.out_fd, pcm_i16, sizeof(pcm_i16)) != 0) return -1;
-                ctx->state_active = 1;
-                ctx->last_beam = best_beam;
-            }
-        } else {
+        if (ctx->state_active) {
             if (fd_write_all(ctx->cfg.out_fd, pcm_i16, sizeof(pcm_i16)) != 0) return -1;
             if (best_beam != ctx->last_beam && out_rms > 250.0f) {
                 ctx->last_beam = best_beam;
@@ -1181,12 +849,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                              (double)ctx->hops * 0.016, out_rms, ctx->echo_floor, ref_dbfs, ctx->barge_streak);
                     emit_err_line(ctx, msg);
                 }
-                if (wake_hit >= 0 && ((int64_t)ctx->hops - ctx->last_barge_hop) >= 94) {
-                    snprintf(msg, sizeof(msg), "BARGE_IN voice\n");
-                    emit_err_line(ctx, msg);
-                    ctx->last_barge_hop = (int64_t)ctx->hops;
-                    ctx->barge_streak = 0;
-                } else if (ctx->ref_active_hops > 22) {
+                if (ctx->ref_active_hops > 22) {
                     float thr = ctx->echo_floor * 4.0f;
                     if (thr < 300.0f) thr = 300.0f;
                     if (out_rms > thr) {
@@ -1272,11 +935,9 @@ int local_dsp_bench(const char *raw_path, const char *dtln_path,
         const char *sc = getenv("MAYPHUS_SHERPA_SCORE");
         const char *th = getenv("MAYPHUS_SHERPA_THR");
         const char *st = getenv("MAYPHUS_SHERPA_THREADS");
-        const char *sb = getenv("MAYPHUS_SHERPA_BEAMS");
-        cfg.sherpa_score = (sc && sc[0]) ? (float)atof(sc) : 2.0f;
-        cfg.sherpa_thr = (th && th[0]) ? (float)atof(th) : 0.15f;
-        cfg.sherpa_threads = (st && st[0]) ? atoi(st) : 1;
-        cfg.sherpa_beams = (sb && sb[0]) ? atoi(sb) : 3;
+        cfg.sherpa_score = (sc && sc[0]) ? (float)atof(sc) : 2.6f;
+        cfg.sherpa_thr = (th && th[0]) ? (float)atof(th) : 0.10f;
+        cfg.sherpa_threads = (st && st[0]) ? atoi(st) : 2;
     }
     cfg.out_fd = fout ? fileno(fout) : -1;
     cfg.err_fd = STDERR_FILENO;

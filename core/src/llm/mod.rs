@@ -139,7 +139,7 @@ pub async fn call_text_llm(
     if !llm.llm_api_key.trim().is_empty() {
         let base = llm.llm_base_url.trim().trim_end_matches('/');
         let url = format!("{base}/chat/completions");
-        let llm_res: Result<String, String> = async {
+        return async {
             let bearer = format!("Bearer {}", llm.llm_api_key.trim());
             let payload = json!({
                 "model": llm.llm_model.trim(),
@@ -168,17 +168,10 @@ pub async fn call_text_llm(
                 .to_string())
         }
         .await;
-        match llm_res {
-            Ok(text) => return Ok(text),
-            Err(err) if !llm.gemini_api_key.trim().is_empty() => {
-                tracing::warn!("OpenAI-compatible text LLM failed ({err}); falling back to Gemini");
-            }
-            Err(err) => return Err(err),
-        }
     }
 
     if llm.gemini_api_key.trim().is_empty() {
-        return Err("Neither MAYPHUS_LLM_API_KEY/DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
+        return Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into());
     }
     let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
@@ -448,7 +441,7 @@ pub async fn call_text_llm_tool_step(
             payload["tools"] = Value::Array(to_openai_tool_decls(tools));
             payload["tool_choice"] = json!("auto");
         }
-        let llm_res: Result<LlmToolStep, String> = async {
+        return async {
             let bearer = format!("Bearer {}", llm.llm_api_key.trim());
             let res = post_json_with_retry(
                 client,
@@ -467,17 +460,10 @@ pub async fn call_text_llm_tool_step(
             parse_openai_tool_step(&body)
         }
         .await;
-        match llm_res {
-            Ok(step) => return Ok(step),
-            Err(err) if !llm.gemini_api_key.trim().is_empty() => {
-                tracing::warn!("OpenAI-compatible tool-step LLM failed ({err}); falling back to Gemini");
-            }
-            Err(err) => return Err(err),
-        }
     }
 
     if llm.gemini_api_key.trim().is_empty() {
-        return Err("Neither MAYPHUS_LLM_API_KEY/DEEPINFRA_API_KEY nor GEMINI_API_KEY is configured".into());
+        return Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into());
     }
     let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");

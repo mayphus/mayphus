@@ -739,44 +739,4 @@ mod tests {
             Some(ended)
         ));
     }
-
-    #[test]
-    fn edge_noise_gate_silences_ambient_and_flushes_preroll_on_speech() {
-        let t0 = tokio::time::Instant::now();
-        let mut gate = EdgeNoiseGate::new(t0, std::time::Duration::from_millis(100));
-        // Still within initial open window -> passes through.
-        let loud = vec![10u8; 640];
-        let out_init = gate.process(loud.clone(), false, 100, t0 + std::time::Duration::from_millis(50));
-        assert_eq!(out_init, vec![loud]);
-
-        // After initial open expires, ambient noise becomes equal-length digital silence.
-        let ambient = vec![3u8; 640];
-        let t_closed = t0 + std::time::Duration::from_millis(200);
-        let out_closed = gate.process(ambient.clone(), false, 120, t_closed);
-        assert_eq!(out_closed.len(), 1);
-        assert_eq!(out_closed[0].len(), 640);
-        assert!(out_closed[0].iter().all(|&b| b == 0));
-
-        // First soft speech frame buffers into preroll and emits silence.
-        let speech1 = vec![7u8; 640];
-        let out_s1 = gate.process(speech1.clone(), true, 1000, t_closed + std::time::Duration::from_millis(20));
-        assert_eq!(out_s1.len(), 1);
-        assert!(out_s1[0].iter().all(|&b| b == 0));
-
-        // Second consecutive speech frame opens gate and flushes preroll (ambient + speech1) + speech2.
-        let speech2 = vec![9u8; 640];
-        let t_open = t_closed + std::time::Duration::from_millis(40);
-        let out_s2 = gate.process(speech2.clone(), true, 1100, t_open);
-        assert_eq!(out_s2, vec![ambient, speech1, speech2]);
-
-        // Stays open inside 1200ms hangover.
-        let tail = vec![2u8; 640];
-        let out_hang = gate.process(tail.clone(), false, 80, t_open + std::time::Duration::from_millis(800));
-        assert_eq!(out_hang, vec![tail]);
-
-        // Closes again after hangover expires.
-        let out_reclosed = gate.process(vec![4u8; 640], false, 80, t_open + std::time::Duration::from_millis(1300));
-        assert_eq!(out_reclosed.len(), 1);
-        assert!(out_reclosed[0].iter().all(|&b| b == 0));
-    }
 }

@@ -34,88 +34,6 @@ pub(super) fn is_speech_rms(rms: u32, noise_floor: &mut f32) -> bool {
     r >= (*noise_floor * 2.6).max(900.0)
 }
 
-pub(super) fn edge_noise_gate_enabled() -> bool {
-    match std::env::var("MAYPHUS_EDGE_NOISE_GATE") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
-}
-
-pub(super) struct EdgeNoiseGate {
-    open_until: Option<tokio::time::Instant>,
-    onset_streak: u8,
-    preroll: std::collections::VecDeque<Vec<u8>>,
-    preroll_bytes: usize,
-}
-
-impl EdgeNoiseGate {
-    const HANGOVER: std::time::Duration = std::time::Duration::from_millis(1200);
-    const PREROLL_MAX_BYTES: usize = 7680; // ~240ms at 16kHz PCM16 mono
-
-    pub(super) fn new(now: tokio::time::Instant, initial_open: std::time::Duration) -> Self {
-        Self {
-            open_until: Some(now + initial_open),
-            onset_streak: 0,
-            preroll: std::collections::VecDeque::new(),
-            preroll_bytes: 0,
-        }
-    }
-
-    pub(super) fn force_open(&mut self, now: tokio::time::Instant, dur: std::time::Duration) {
-        self.open_until = Some(now + dur);
-        self.onset_streak = 0;
-    }
-
-    fn push_preroll(&mut self, pcm: Vec<u8>) {
-        if pcm.is_empty() {
-            return;
-        }
-        while self.preroll_bytes + pcm.len() > Self::PREROLL_MAX_BYTES {
-            if let Some(old) = self.preroll.pop_front() {
-                self.preroll_bytes = self.preroll_bytes.saturating_sub(old.len());
-            } else {
-                break;
-            }
-        }
-        self.preroll_bytes += pcm.len();
-        self.preroll.push_back(pcm);
-    }
-
-    pub(super) fn process(
-        &mut self,
-        pcm: Vec<u8>,
-        is_speech: bool,
-        rms: u32,
-        now: tokio::time::Instant,
-    ) -> Vec<Vec<u8>> {
-        let is_open = self.open_until.is_some_and(|u| now < u);
-        if is_speech {
-            self.onset_streak = self.onset_streak.saturating_add(1);
-            if is_open {
-                self.open_until = Some(now + Self::HANGOVER);
-                return vec![pcm];
-            }
-            if self.onset_streak >= 2 || rms >= 1800 {
-                self.open_until = Some(now + Self::HANGOVER);
-                let mut out: Vec<Vec<u8>> = self.preroll.drain(..).collect();
-                self.preroll_bytes = 0;
-                out.push(pcm);
-                return out;
-            }
-            let silence = vec![0u8; pcm.len()];
-            self.push_preroll(pcm);
-            return vec![silence];
-        }
-        self.onset_streak = 0;
-        if is_open {
-            return vec![pcm];
-        }
-        let silence = vec![0u8; pcm.len()];
-        self.push_preroll(pcm);
-        vec![silence]
-    }
-}
-
 pub(super) fn parse_barge_in_line(line: &str) -> Option<String> {
     let rest = line.trim_start().strip_prefix("BARGE_IN")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
@@ -171,15 +89,4 @@ pub(super) fn voice_idle_timeout(has_wake: bool) -> Option<std::time::Duration> 
     } else {
         None
     }
-}
-
-pub(super) fn duplex_aec_enabled() -> bool {
-    matches!(
-        std::env::var("MAYPHUS_DUPLEX_AEC")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    )
 }

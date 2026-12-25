@@ -64,10 +64,6 @@ dot_adb shell "date -u $UTC_NOW >/dev/null 2>&1 || true; echo \"[echo-dot] clock
 dot_adb shell "mkdir -p /data/local/mayphus/data"
 dot_adb push "$ROOT_DIR/build/mayphus-node" /data/local/mayphus/mayphus-node >/dev/null
 dot_adb push "$ROOT_DIR/build/mayphus-echo-audio" /data/local/mayphus/mayphus-echo-audio >/dev/null
-dot_adb push "$ROOT_DIR/models/alexa/alexa.tflite" /data/local/mayphus/alexa.tflite >/dev/null
-if [ -f "$ROOT_DIR/models/stop/stop.tflite" ]; then
-  dot_adb push "$ROOT_DIR/models/stop/stop.tflite" /data/local/mayphus/stop.tflite >/dev/null
-fi
 dot_adb push "$ROOT_DIR/scripts/start-mayphus.sh" /data/local/mayphus/start-mayphus.sh >/dev/null
 dot_adb push "$ROOT_DIR/config/services.disable" /data/local/mayphus/services.disable >/dev/null
 dot_adb push "$TMP_ENV" /data/local/mayphus/node.env >/dev/null
@@ -172,7 +168,7 @@ elif [ -n "${HUB_HOST:-}" ] && ssh -o ConnectTimeout=2 "$HUB_HOST" 'test -f ~/.m
   echo "[echo-dot] synced ~/.mayphus/mayphus.scm from $HUB_HOST"
 fi
 
-dot_adb shell "chmod 755 /data/local/mayphus/mayphus-node /data/local/mayphus/mayphus-echo-audio /data/local/mayphus/start-mayphus.sh && chmod 644 /data/local/mayphus/services.disable /data/local/mayphus/node.env /data/local/mayphus/alexa.tflite && ([ -f /data/local/mayphus/stop.tflite ] && chmod 644 /data/local/mayphus/stop.tflite || true)"
+dot_adb shell "chmod 755 /data/local/mayphus/mayphus-node /data/local/mayphus/mayphus-echo-audio /data/local/mayphus/start-mayphus.sh && chmod 644 /data/local/mayphus/services.disable /data/local/mayphus/node.env"
 
 if [ -n "${WIFI_SSID:-}" ] && [[ "${ECHO_DOT_SERIAL:-}" != *:* ]]; then
   bash "$ROOT_DIR/scripts/wifi.sh"

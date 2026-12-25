@@ -62,12 +62,9 @@ impl NodeConfig {
         let is_qwen = matches!(voice_provider.as_str(), "qwen" | "dashscope");
 
         let api_key = std::env::var("GEMINI_API_KEY")
-            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-            .or_else(|_| std::env::var("MAYPHUS_GEMINI_API_KEY"))
             .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/google/key", "/gemini/key"]));
 
         let dashscope_api_key = std::env::var("DASHSCOPE_API_KEY")
-            .or_else(|_| std::env::var("MAYPHUS_DASHSCOPE_API_KEY"))
             .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/dashscope/key", "/qwen/key"]));
 
         let qwen_realtime_model = std::env::var("MAYPHUS_QWEN_REALTIME_MODEL")
@@ -81,18 +78,14 @@ impl NodeConfig {
             .to_string();
 
         let mut llm_api_key = std::env::var("MAYPHUS_LLM_API_KEY")
-            .or_else(|_| std::env::var("DEEPINFRA_API_KEY"))
-            .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_API_KEY"))
             .unwrap_or_else(|_| extract_auth_key(auth_json.as_ref(), &["/llm/key", "/deepinfra/key"]));
 
         let env_llm_base = std::env::var("MAYPHUS_LLM_BASE_URL")
-            .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_BASE_URL"))
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
         let env_llm_model = std::env::var("MAYPHUS_LLM_MODEL")
-            .or_else(|_| std::env::var("MAYPHUS_DEEPINFRA_MODEL"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());

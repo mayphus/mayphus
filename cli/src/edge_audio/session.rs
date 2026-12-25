@@ -1,7 +1,7 @@
 use super::dsp::{
-    duplex_aec_enabled, echo_guard_duration, edge_noise_gate_enabled, is_speech_rms,
-    parse_barge_in_line, pcm16_rms, should_barge_in_on_post_turn_transcript,
-    should_drop_tts_during_local_barge, tts_pcm_duration, voice_idle_timeout, EdgeNoiseGate,
+    echo_guard_duration, is_speech_rms, parse_barge_in_line, pcm16_rms,
+    should_barge_in_on_post_turn_transcript, should_drop_tts_during_local_barge,
+    tts_pcm_duration, voice_idle_timeout,
 };
 use super::{
     mute_speaker_amp, play_earcon, send_sigterm, spawn_cmd_line, spawn_cmd_line_ex, SessionCmd,
@@ -199,12 +199,6 @@ pub(super) async fn run_edge_voice_session(
     let (mut play, mut play_tx, mut play_task) = spawn_playback_pipeline(play_cmd.as_deref());
 
     let echo_guard = echo_guard_duration();
-    let noise_gate_on = edge_noise_gate_enabled();
-    let mut noise_gate = EdgeNoiseGate::new(
-        tokio::time::Instant::now(),
-        std::time::Duration::from_millis(2500),
-    );
-    let duplex_aec = duplex_aec_enabled();
     let idle_timeout = voice_idle_timeout(has_wake);
     let mut ready = false;
     let mut prebuf: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
@@ -330,75 +324,24 @@ pub(super) async fn run_edge_voice_session(
                             continue;
                         }
                         let still_playing = speaking || now < playback_end_at;
-                        if duplex_aec {
-                            if !still_playing {
-                                let rms = pcm16_rms(&pcm);
-                                let speech = is_speech_rms(rms, &mut noise_floor_rms);
-                                if speech {
-                                    speech_streak = speech_streak.saturating_add(1);
-                                    if speech_streak >= 12 {
-                                        last_activity = now;
-                                    }
-                                } else {
-                                    speech_streak = 0;
-                                }
-                                let frames = if noise_gate_on {
-                                    noise_gate.process(pcm, speech, rms, now)
-                                } else {
-                                    vec![pcm]
-                                };
-                                let mut send_err = false;
-                                for frame in frames {
-                                    if tx.send(Message::Binary(frame.into())).await.is_err() {
-                                        send_err = true;
-                                        break;
-                                    }
-                                }
-                                if send_err {
-                                    exit_reason = "ws_send_err";
-                                    break;
-                                }
-                            } else {
-                                speech_streak = 0;
-                                if tx.send(Message::Binary(pcm.into())).await.is_err() {
-                                    exit_reason = "ws_send_err";
-                                    break;
-                                }
-                            }
-                        } else if !still_playing && now >= mute_mic_until {
+                        if !still_playing && now >= mute_mic_until {
                             if !barge_preroll.is_empty() {
                                 barge_preroll.clear();
                                 barge_preroll_bytes = 0;
                             }
                             let rms = pcm16_rms(&pcm);
                             let speech = is_speech_rms(rms, &mut noise_floor_rms);
-                            let local_activity = if noise_gate_on {
-                                speech
-                            } else {
-                                speech && (rms as f32) >= (noise_floor_rms * 3.5).max(1600.0)
-                            };
+                            let local_activity =
+                                speech && (rms as f32) >= (noise_floor_rms * 3.5).max(1600.0);
                             if local_activity {
                                 speech_streak = speech_streak.saturating_add(1);
-                                let needed = if noise_gate_on { 8 } else { 12 };
-                                if speech_streak >= needed {
+                                if speech_streak >= 12 {
                                     last_activity = now;
                                 }
                             } else {
                                 speech_streak = 0;
                             }
-                            let frames = if noise_gate_on {
-                                noise_gate.process(pcm, speech, rms, now)
-                            } else {
-                                vec![pcm]
-                            };
-                            let mut send_err = false;
-                            for frame in frames {
-                                if tx.send(Message::Binary(frame.into())).await.is_err() {
-                                    send_err = true;
-                                    break;
-                                }
-                            }
-                            if send_err {
+                            if tx.send(Message::Binary(pcm.into())).await.is_err() {
                                 exit_reason = "ws_send_err";
                                 break;
                             }
@@ -471,7 +414,6 @@ pub(super) async fn run_edge_voice_session(
                                     }
                                     if !speaking && now >= playback_end_at {
                                         led_is_speaking = false;
-                                        noise_gate.force_open(now, std::time::Duration::from_millis(2500));
                                         update_led_state(&current_led, "listening");
                                     }
                                 }

@@ -71,14 +71,8 @@ class EchoDotConfigTest(unittest.TestCase):
         self.assertTrue(CRITICAL_KEEP.issubset(keep), f"Missing critical keep: {CRITICAL_KEEP - keep}")
         self.assertTrue(REQUIRED_DISABLE.issubset(disable), f"Missing required disable: {REQUIRED_DISABLE - disable}")
 
-    def test_pb62_dsp_server_compiles(self) -> None:
-        server_py = ROOT / "pb62-dsp" / "dsp_server.py"
-        self.assertTrue(server_py.is_file(), f"Missing {server_py}")
-        source = server_py.read_text(encoding="utf-8")
-        compile(source, str(server_py), "exec")
-
     def test_export_local_assets_compiles(self) -> None:
-        export_py = ROOT / "pb62-dsp" / "export_local_assets.py"
+        export_py = ROOT / "scripts" / "export_local_assets.py"
         self.assertTrue(export_py.is_file(), f"Missing {export_py}")
         source = export_py.read_text(encoding="utf-8")
         compile(source, str(export_py), "exec")

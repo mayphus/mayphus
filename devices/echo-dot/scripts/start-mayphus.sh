@@ -11,7 +11,6 @@ PID_FILE="$BASE/mayphus-node.pid"
 SUPERVISOR_PID_FILE="$BASE/supervisor.pid"
 LED_DIR="/sys/devices/soc/11007000.i2c/i2c-0/0-003f"
 VOL_FILE="$BASE/volume"
-WAKE_MODEL="$BASE/alexa.tflite"
 TS_DIR="$BASE/tailscale"
 TS_BIN="$TS_DIR/tailscaled"
 TS_SOCK="$TS_DIR/tailscaled.sock"
@@ -506,52 +505,31 @@ export MAYPHUS_TZ_OFFSET_SECS="${MAYPHUS_TZ_OFFSET_SECS:-28800}"
 if [ "$AUDIO_BACKEND" = "mixer" ]; then
   export LD_LIBRARY_PATH="/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export MAYPHUS_AUDIO_BACKEND="mixer"
-  export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-0}"
-  export MAYPHUS_EDGE_NOISE_GATE="${MAYPHUS_EDGE_NOISE_GATE:-0}"
   export MAYPHUS_MIXER_MIC_LEVEL="${MAYPHUS_MIXER_MIC_LEVEL:--24}"
   export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-250}"
   export MAYPHUS_EVDEV_GRAB="${MAYPHUS_EVDEV_GRAB:-1}"
   rm -f "$BASE/.playing"
   export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
-  unset MAYPHUS_BARGE_WATCH_CMD
-elif [ "$AUDIO_BACKEND" = "pb62" ]; then
-  export MAYPHUS_AUDIO_BACKEND="pb62"
-  export MAYPHUS_DSP_ADDR="${MAYPHUS_DSP_ADDR:-192.168.66.170:9125}"
-  export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-0}"
-  export MAYPHUS_EDGE_NOISE_GATE="${MAYPHUS_EDGE_NOISE_GATE:-0}"
-  export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-150}"
-  export MAYPHUS_VAD_START_SENSITIVITY="${MAYPHUS_VAD_START_SENSITIVITY:-HIGH}"
-  export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
-  unset MAYPHUS_BARGE_WATCH_CMD
 else
   export MAYPHUS_AUDIO_BACKEND="alsa"
-  export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-0}"
-  export MAYPHUS_EDGE_NOISE_GATE="${MAYPHUS_EDGE_NOISE_GATE:-0}"
   export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-150}"
   export MAYPHUS_VAD_START_SENSITIVITY="${MAYPHUS_VAD_START_SENSITIVITY:-HIGH}"
   export MAYPHUS_DTLN_MODEL="${MAYPHUS_DTLN_MODEL:-$BASE/dtln_aec.bin}"
   export MAYPHUS_PBFDAF_WEIGHTS="${MAYPHUS_PBFDAF_WEIGHTS:-$BASE/pbfdaf_w.bin}"
   export MAYPHUS_DTLN_THREADS="${MAYPHUS_DTLN_THREADS:-2}"
-  if [ -f "$BASE/sherpa/kws-en/tokens.txt" ] && [ -f "$BASE/sherpa/lib/libsherpa-onnx-c-api.so" ]; then
-    export LD_LIBRARY_PATH="$BASE/sherpa/lib:/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export MAYPHUS_SHERPA_LIB_DIR="${MAYPHUS_SHERPA_LIB_DIR:-$BASE/sherpa/lib}"
-    export MAYPHUS_SHERPA_KWS_DIR="${MAYPHUS_SHERPA_KWS_DIR:-$BASE/sherpa/kws-en}"
-    export MAYPHUS_SHERPA_KEYWORDS_FILE="${MAYPHUS_SHERPA_KEYWORDS_FILE:-$BASE/sherpa/keywords.txt}"
-    export MAYPHUS_SHERPA_KEYWORDS="${MAYPHUS_SHERPA_KEYWORDS:-▁COMP U TER @COMPUTER}"
-    export MAYPHUS_SHERPA_SCORE="${MAYPHUS_SHERPA_SCORE:-2.6}"
-    export MAYPHUS_SHERPA_THR="${MAYPHUS_SHERPA_THR:-0.10}"
-    export MAYPHUS_SHERPA_THREADS="${MAYPHUS_SHERPA_THREADS:-2}"
-    export MAYPHUS_SHERPA_BEAMS="${MAYPHUS_SHERPA_BEAMS:-1}"
-    export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
-  else
-    export MAYPHUS_WAKE_MODEL="$WAKE_MODEL"
-    export MAYPHUS_WAKE_CUTOFF="${MAYPHUS_WAKE_CUTOFF:-0.72}"
-    export MAYPHUS_WAKE_WINDOW="${MAYPHUS_WAKE_WINDOW:-5}"
-    if [ -f "$WAKE_MODEL" ]; then
-      export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture $WAKE_MODEL $MAYPHUS_WAKE_CUTOFF $MAYPHUS_WAKE_WINDOW}"
-    fi
+  if [ ! -f "$BASE/sherpa/kws-en/tokens.txt" ] || [ ! -f "$BASE/sherpa/lib/libsherpa-onnx-c-api.so" ]; then
+    echo "[mayphus] ERROR: sherpa-onnx KWS assets missing in $BASE/sherpa" >&2
+    exit 1
   fi
-  unset MAYPHUS_BARGE_WATCH_CMD
+  export LD_LIBRARY_PATH="$BASE/sherpa/lib:/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export MAYPHUS_SHERPA_LIB_DIR="${MAYPHUS_SHERPA_LIB_DIR:-$BASE/sherpa/lib}"
+  export MAYPHUS_SHERPA_KWS_DIR="${MAYPHUS_SHERPA_KWS_DIR:-$BASE/sherpa/kws-en}"
+  export MAYPHUS_SHERPA_KEYWORDS_FILE="${MAYPHUS_SHERPA_KEYWORDS_FILE:-$BASE/sherpa/keywords.txt}"
+  export MAYPHUS_SHERPA_KEYWORDS="${MAYPHUS_SHERPA_KEYWORDS:-▁COMP U TER @COMPUTER}"
+  export MAYPHUS_SHERPA_SCORE="${MAYPHUS_SHERPA_SCORE:-2.6}"
+  export MAYPHUS_SHERPA_THR="${MAYPHUS_SHERPA_THR:-0.10}"
+  export MAYPHUS_SHERPA_THREADS="${MAYPHUS_SHERPA_THREADS:-2}"
+  export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
 fi
 export MAYPHUS_VOICE_URL="${MAYPHUS_VOICE_URL:-${VOICE_URL:-ws://127.0.0.1:9123/voice/stream}}"
 export MAYPHUS_PEERS="${MAYPHUS_PEERS:-${PEERS:-}}"

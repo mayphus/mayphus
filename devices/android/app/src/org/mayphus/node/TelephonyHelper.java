@@ -9,7 +9,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.ContactsContract;
 import android.provider.Telephony;
-import android.telephony.PhoneStateListener;
 import android.telephony.SmsManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
@@ -75,17 +74,13 @@ final class TelephonyHelper {
             Log.w(TAG, "Initial call state read error: " + err.getMessage());
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                CallStateCallbackApi31 cb = new CallStateCallbackApi31();
-                telephonyManager.registerTelephonyCallback(context.getMainExecutor(), cb);
-                callStateCallback = cb;
-                Log.i(TAG, "Registered TelephonyCallback call state listener");
-            } catch (Throwable err) {
-                Log.w(TAG, "Failed registering TelephonyCallback: " + err.getMessage());
-            }
-        } else {
-            registerLegacyListener();
+        try {
+            CallStateCallbackApi31 cb = new CallStateCallbackApi31();
+            telephonyManager.registerTelephonyCallback(context.getMainExecutor(), cb);
+            callStateCallback = cb;
+            Log.i(TAG, "Registered TelephonyCallback call state listener");
+        } catch (Throwable err) {
+            Log.w(TAG, "Failed registering TelephonyCallback: " + err.getMessage());
         }
     }
 
@@ -94,34 +89,13 @@ final class TelephonyHelper {
         return tm.getCallState();
     }
 
-    @SuppressWarnings("deprecation")
-    private void registerLegacyListener() {
-        try {
-            PhoneStateListener listener = new PhoneStateListener() {
-                @Override
-                public void onCallStateChanged(int state, String phoneNumber) {
-                    dispatchCallState(state);
-                }
-            };
-            telephonyManager.listen(listener, PhoneStateListener.LISTEN_CALL_STATE);
-            callStateCallback = listener;
-            Log.i(TAG, "Registered legacy PhoneStateListener");
-        } catch (Throwable err) {
-            Log.w(TAG, "Failed registering legacy PhoneStateListener: " + err.getMessage());
-        }
-    }
-
-    @SuppressWarnings("deprecation")
     void stop() {
         if (telephonyManager == null || callStateCallback == null) {
             return;
         }
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                    && callStateCallback instanceof TelephonyCallback) {
+            if (callStateCallback instanceof TelephonyCallback) {
                 telephonyManager.unregisterTelephonyCallback((TelephonyCallback) callStateCallback);
-            } else if (callStateCallback instanceof PhoneStateListener) {
-                telephonyManager.listen((PhoneStateListener) callStateCallback, PhoneStateListener.LISTEN_NONE);
             }
         } catch (Throwable ignored) {
         } finally {

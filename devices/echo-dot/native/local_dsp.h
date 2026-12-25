@@ -18,14 +18,11 @@ extern "C" {
 #define LOCAL_DSP_N_BINS     257u
 
 struct local_dsp_config {
-    int wake_mode;              /* 1 = start in WAIT_WAKE (3-beam KWS), 0 = start ACTIVE */
-    const char *wake_model;     /* path to microWakeWord .tflite (e.g. alexa.tflite) */
-    float wake_cutoff;          /* e.g. 0.72f */
-    int wake_window;            /* e.g. 5 */
+    int wake_mode;              /* 1 = start in WAIT_WAKE (sherpa-onnx KWS), 0 = start ACTIVE */
     const char *dtln_path;      /* path to DTLN v1 .bin, or NULL/"none" to skip */
     const char *pbfdaf_w_path;  /* path to PBFW v1 .bin, or NULL/"none" for zero init */
     int dtln_threads;           /* 1..4 */
-    /* Optional Sherpa-ONNX Zipformer KWS (takes exclusive priority over microWakeWord) */
+    /* Sherpa-ONNX Zipformer KWS (required when wake_mode=1) */
     const char *sherpa_lib_dir;
     const char *sherpa_model_dir;
     const char *sherpa_keywords_file;
@@ -33,7 +30,6 @@ struct local_dsp_config {
     float sherpa_score;
     float sherpa_thr;
     int sherpa_threads;         /* 1 or 2 */
-    int sherpa_beams;           /* 1 (best beam) or 3 (360-deg beams 0,2,4) */
     int out_fd;                 /* STDOUT_FILENO for PCM S16_LE */
     int err_fd;                 /* STDERR_FILENO for WAKE / DOA / BARGE_IN / stats */
 };

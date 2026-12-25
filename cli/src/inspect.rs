@@ -708,27 +708,19 @@ pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
     let file_env = load_node_env_fallbacks(&data_dir);
     let mut cfg = mayphus_core::config::NodeConfig::from_env();
     if cfg.llm_api_key.trim().is_empty() {
-        if let Some(k) = env_or_fallback("MAYPHUS_LLM_API_KEY", &file_env)
-            .or_else(|| env_or_fallback("DEEPINFRA_API_KEY", &file_env))
-        {
+        if let Some(k) = env_or_fallback("MAYPHUS_LLM_API_KEY", &file_env) {
             cfg.llm_api_key = k;
         }
     }
     if cfg.gemini_api_key.trim().is_empty() {
-        if let Some(k) = env_or_fallback("GEMINI_API_KEY", &file_env)
-            .or_else(|| env_or_fallback("GOOGLE_API_KEY", &file_env))
-        {
+        if let Some(k) = env_or_fallback("GEMINI_API_KEY", &file_env) {
             cfg.gemini_api_key = k;
         }
     }
-    if let Some(u) = env_or_fallback("MAYPHUS_LLM_BASE_URL", &file_env)
-        .or_else(|| env_or_fallback("MAYPHUS_DEEPINFRA_BASE_URL", &file_env))
-    {
+    if let Some(u) = env_or_fallback("MAYPHUS_LLM_BASE_URL", &file_env) {
         cfg.llm_base_url = u;
     }
-    if let Some(m) = env_or_fallback("MAYPHUS_LLM_MODEL", &file_env)
-        .or_else(|| env_or_fallback("MAYPHUS_DEEPINFRA_MODEL", &file_env))
-    {
+    if let Some(m) = env_or_fallback("MAYPHUS_LLM_MODEL", &file_env) {
         cfg.llm_model = m;
     }
     if let Some(m) = env_or_fallback("MAYPHUS_GEMINI_MEMORY_MODEL", &file_env) {
