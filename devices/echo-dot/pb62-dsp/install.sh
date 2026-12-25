@@ -25,19 +25,12 @@ for part in 1 2; do
   fi
 done
 
-echo "[pb62-dsp] ensuring Sherpa-ONNX Zipformer KWS models (EN + ZH)..."
+echo "[pb62-dsp] ensuring Sherpa-ONNX Zipformer KWS model (EN: ALEXA)..."
 if [ ! -d "$MODELS_DIR/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01" ]; then
   curl -sSL -o "$MODELS_DIR/kws-en.tar.bz2" \
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
   tar -xjf "$MODELS_DIR/kws-en.tar.bz2" -C "$MODELS_DIR"
   rm -f "$MODELS_DIR/kws-en.tar.bz2"
-fi
-
-if [ ! -d "$MODELS_DIR/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01" ]; then
-  curl -sSL -o "$MODELS_DIR/kws-zh.tar.bz2" \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2"
-  tar -xjf "$MODELS_DIR/kws-zh.tar.bz2" -C "$MODELS_DIR"
-  rm -f "$MODELS_DIR/kws-zh.tar.bz2"
 fi
 
 echo "[pb62-dsp] installing dsp_server.py and systemd user unit..."

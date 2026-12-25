@@ -1,6 +1,6 @@
 # `pb62-dsp` — Remote 9-ch DSP + Neural AEC + KWS Server for Echo Dot 2
 
-Offloads Echo Dot 2's 7-mic beamforming, linear + neural AEC (`DTLN-aec-512`), speech-only AGC, and bilingual custom wake-word spotting (`Sherpa-ONNX Zipformer`) to a LAN host such as `pb62`.
+Offloads Echo Dot 2's 7-mic beamforming, linear + neural AEC (`DTLN-aec-512`), speech-only AGC, and 3-beam `"ALEXA"` wake-word spotting (`Sherpa-ONNX Zipformer`) to a LAN host such as `pb62`.
 
 ## Echo Dot Audio Backends (`MAYPHUS_AUDIO_BACKEND`)
 
@@ -26,6 +26,6 @@ bash install.sh
 
 Large model weights, virtual environment, captures (optional `doubletalk.raw` for PBFDAF pre-warming), and logs live under `~/mayphus-audio-lab/` (not committed to git).
 
-## Custom Wake Words
+## Custom Wake Word
 
-Keywords are written at startup in `dsp_server.py` (currently `"ALEXA"` and `"你好小迈"`). Edit `en_kw` / `zh_kw` in `DspResources.__init__` and tune `--kws-thr` (default `0.14`).
+The keyword file is written at startup in `dsp_server.py` (`live_kw_en.txt`, currently `"ALEXA"`). Edit `en_kw` in `DspResources.__init__` and tune `--kws-thr` (default `0.14`).

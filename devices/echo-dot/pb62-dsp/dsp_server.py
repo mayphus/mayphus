@@ -278,13 +278,9 @@ class DspResources:
         self.w_init = [a.W.copy() for a in self.aecs]
 
         en_dir = os.path.join(model_dir, "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")
-        zh_dir = os.path.join(model_dir, "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01")
         en_kw = os.path.join(model_dir, "live_kw_en.txt")
-        zh_kw = os.path.join(model_dir, "live_kw_zh.txt")
         with open(en_kw, "w") as f:
             f.write("▁A LE X A @ALEXA\n")
-        with open(zh_kw, "w") as f:
-            f.write("n ǐ h ǎo x iǎo m ài @你好小迈\n")
 
         self.kws_en = sherpa_onnx.KeywordSpotter(
             tokens=os.path.join(en_dir, "tokens.txt"),
@@ -296,18 +292,8 @@ class DspResources:
             keywords_score=2.2,
             keywords_threshold=kws_thr,
         )
-        self.kws_zh = sherpa_onnx.KeywordSpotter(
-            tokens=os.path.join(zh_dir, "tokens.txt"),
-            encoder=os.path.join(zh_dir, "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-            decoder=os.path.join(zh_dir, "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-            joiner=os.path.join(zh_dir, "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-            num_threads=1,
-            keywords_file=zh_kw,
-            keywords_score=2.2,
-            keywords_threshold=kws_thr,
-        )
         self.kws_thr = kws_thr
-        log(f"models loaded: DTLN-aec-{dtln_variant} (threads={dtln_threads}) + 3-beam KWS(ALEXA, 你好小迈, score=2.2, thr={kws_thr})")
+        log(f"models loaded: DTLN-aec-{dtln_variant} (threads={dtln_threads}) + 3-beam KWS(ALEXA, score=2.2, thr={kws_thr})")
 
 
 def send_frame(sock: socket.socket, ftype: int, payload: bytes):
@@ -326,25 +312,15 @@ def recv_exact(sock: socket.socket, n: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def feed_kws_pair(kws_en, st_en, kws_zh, st_zh, chunk_f32: np.ndarray) -> str | None:
-    hit = None
-    st_en.accept_waveform(FS, chunk_f32)
-    while kws_en.is_ready(st_en):
-        kws_en.decode_stream(st_en)
-    r_en = kws_en.get_result(st_en)
-    if r_en:
-        hit = r_en
-        kws_en.reset_stream(st_en)
-    st_zh.accept_waveform(FS, chunk_f32)
-    while kws_zh.is_ready(st_zh):
-        kws_zh.decode_stream(st_zh)
-    r_zh = kws_zh.get_result(st_zh)
-    if r_zh and not hit:
-        hit = r_zh
-        kws_zh.reset_stream(st_zh)
-    elif r_zh:
-        kws_zh.reset_stream(st_zh)
-    return hit
+def feed_kws(kws, stream, chunk_f32: np.ndarray) -> str | None:
+    stream.accept_waveform(FS, chunk_f32)
+    while kws.is_ready(stream):
+        kws.decode_stream(stream)
+    hit = kws.get_result(stream)
+    if hit:
+        kws.reset_stream(stream)
+        return hit
+    return None
 
 
 def handle_client(conn: socket.socket, addr, res: DspResources, dump_barge: bool = False):
@@ -369,14 +345,12 @@ def handle_client(conn: socket.socket, addr, res: DspResources, dump_barge: bool
     # 3 fixed 120-deg beams for 360-deg zero-lag WAIT_WAKE KWS
     wake_agcs = {b: SpeechAgc() for b in WAKE_BEAMS}
     wake_st_en = {b: res.kws_en.create_stream() for b in WAKE_BEAMS}
-    wake_st_zh = {b: res.kws_zh.create_stream() for b in WAKE_BEAMS}
     wake_acc = {b: [] for b in WAKE_BEAMS}
     wake_preroll = {b: collections.deque(maxlen=20) for b in WAKE_BEAMS}
 
     # Single active AGC + KWS stream for ACTIVE state
     active_agc = SpeechAgc()
     st_en = res.kws_en.create_stream()
-    st_zh = res.kws_zh.create_stream()
     kws_acc = []
     kws_acc_len = 0
     wake_acc_len = 0
@@ -449,7 +423,7 @@ def handle_client(conn: socket.socket, addr, res: DspResources, dump_barge: bool
                     for b in WAKE_BEAMS:
                         chunk = np.concatenate(wake_acc[b])
                         wake_acc[b].clear()
-                        h = feed_kws_pair(res.kws_en, wake_st_en[b], res.kws_zh, wake_st_zh[b], chunk)
+                        h = feed_kws(res.kws_en, wake_st_en[b], chunk)
                         if h and hit_word is None:
                             hit_word = h
                             hit_beam = b
@@ -498,7 +472,7 @@ def handle_client(conn: socket.socket, addr, res: DspResources, dump_barge: bool
                         chunk = np.concatenate(kws_acc)
                         kws_acc.clear()
                         kws_acc_len = 0
-                        kws_hit = feed_kws_pair(res.kws_en, st_en, res.kws_zh, st_zh, chunk)
+                        kws_hit = feed_kws(res.kws_en, st_en, chunk)
 
                 if state == "WAIT_WAKE":
                     if kws_hit:
