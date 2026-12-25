@@ -109,15 +109,19 @@ async fn agent_turn_can_emit_dynamic_ui_card() {
 
     assert!(res.ok, "agent turn failed: {:?}", res.error);
     let card = res.a2ui_card.expect("expected dynamic a2ui card");
-    let comps = card["a2ui"]["components"].as_array().unwrap();
-    assert!(comps.iter().any(|c| c["component"].get("Metric").is_some()));
-    assert!(comps.iter().any(|c| c["component"].get("ListItem").is_some()));
+    assert_eq!(card["a2ui"]["version"], "1.0");
+    let comps = card
+        .pointer("/a2ui/createSurface/components")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(comps.iter().any(|c| c["component"] == "Metric"));
+    assert!(comps.iter().any(|c| c["component"] == "ListItem"));
     assert!(comps
         .iter()
-        .any(|c| c["component"]["Button"]["action"]["name"] == "agent"));
+        .any(|c| c["component"] == "Button" && c["action"]["name"] == "agent"));
     assert!(!comps
         .iter()
-        .any(|c| c["component"]["Button"]["action"]["name"] == "shell_exec"));
+        .any(|c| c["component"] == "Button" && c["action"]["name"] == "shell_exec"));
 }
 
 #[tokio::test]

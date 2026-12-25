@@ -453,7 +453,7 @@ public final class MayphusVoiceService extends Service {
                     new JSONObject().put("percent", new JSONObject().put("type", "number"))));
             tools.put(makeTool(
                     "display_show_card",
-                    "Show an ephemeral pure A2UI v0.8 surface on this node's #000000 screen (auto-dismisses unless sticky).",
+                    "Show an ephemeral pure A2UI v1.0 surface on this node's #000000 screen (auto-dismisses unless sticky).",
                     new String[]{"a2ui"},
                     new JSONObject()
                             .put("kind", new JSONObject().put("type", "string"))
@@ -728,22 +728,22 @@ public final class MayphusVoiceService extends Service {
             String displayBody = body.length() > 240 ? (body.substring(0, 237) + "...") : body;
             JSONObject eyebrow = new JSONObject()
                     .put("id", "eyebrow")
-                    .put("component", new JSONObject().put("Text", new JSONObject()
-                            .put("text", "SMS")
-                            .put("usageHint", "caption")
-                            .put("color", "#9CA3AF")));
+                    .put("component", "Text")
+                    .put("text", "SMS")
+                    .put("variant", "caption")
+                    .put("color", "#9CA3AF");
             JSONObject title = new JSONObject()
                     .put("id", "title")
-                    .put("component", new JSONObject().put("Text", new JSONObject()
-                            .put("text", sender)
-                            .put("usageHint", "h1")
-                            .put("color", "#FFFFFF")));
+                    .put("component", "Text")
+                    .put("text", sender)
+                    .put("variant", "h1")
+                    .put("color", "#FFFFFF");
             JSONObject bodyComp = new JSONObject()
                     .put("id", "body")
-                    .put("component", new JSONObject().put("Text", new JSONObject()
-                            .put("text", displayBody)
-                            .put("usageHint", "body")
-                            .put("color", "#D1D5DB")));
+                    .put("component", "Text")
+                    .put("text", displayBody)
+                    .put("variant", "body")
+                    .put("color", "#D1D5DB");
             JSONArray rootChildren = new JSONArray().put("eyebrow").put("title");
             JSONArray components = new JSONArray().put(eyebrow).put(title);
             if (!displayBody.isEmpty()) {
@@ -752,19 +752,20 @@ public final class MayphusVoiceService extends Service {
             }
             JSONObject rootCol = new JSONObject()
                     .put("id", "root")
-                    .put("component", new JSONObject().put("Column", new JSONObject()
-                            .put("children", rootChildren)
-                            .put("gap", "sm")));
+                    .put("component", "Column")
+                    .put("children", rootChildren)
+                    .put("gap", "sm");
             components.put(rootCol);
 
-            JSONObject a2ui = new JSONObject()
-                    .put("version", "0.8")
+            JSONObject createSurface = new JSONObject()
                     .put("surfaceId", "main")
-                    .put("root", "root")
-                    .put("styles", new JSONObject()
-                            .put("primaryColor", "#22C55E")
-                            .put("background", "#000000"))
+                    .put("catalogId", "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json")
+                    .put("dataModel", new JSONObject().put("accent", "#22C55E"))
                     .put("components", components);
+
+            JSONObject a2ui = new JSONObject()
+                    .put("version", "1.0")
+                    .put("createSurface", createSurface);
 
             return new JSONObject()
                     .put("type", "show_card")

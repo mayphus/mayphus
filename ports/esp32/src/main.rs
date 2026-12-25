@@ -1,3 +1,4 @@
+mod a2ui;
 mod audio;
 mod board;
 mod config;
@@ -7,17 +8,17 @@ mod ws;
 
 use anyhow::Result;
 use audio::{AudioIo, MIC_FRAME_SAMPLES};
-use board::{BUTTON_MUTE, BUTTON_PTT, BUTTON_UNMUTE, LCD_HEIGHT, LCD_WIDTH};
+use board::{BUTTON_MUTE, BUTTON_PTT, BUTTON_UNMUTE};
 use config::{ConfigStore, RuntimeConfig};
 use display::{Display, IndicatorState};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_sys as sys;
-use net::{fetch_display_frame, server_to_ws_url};
+use net::server_to_ws_url;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ws::{WsClient, WsEvent};
 
 static CANCEL_PLAYBACK: AtomicBool = AtomicBool::new(false);
@@ -26,7 +27,7 @@ enum SerialCmd {
     Status,
     Set { key: String, value: String },
     Mic,
-    Frame,
+    Demo,
     Voice,
     Clear,
     Reboot,
@@ -44,7 +45,7 @@ fn parse_serial_cmd(line: &str) -> Option<SerialCmd> {
     match verb.as_str() {
         "STATUS" => Some(SerialCmd::Status),
         "MIC" => Some(SerialCmd::Mic),
-        "FRAME" => Some(SerialCmd::Frame),
+        "DEMO" => Some(SerialCmd::Demo),
         "VOICE" => Some(SerialCmd::Voice),
         "CLEAR" => Some(SerialCmd::Clear),
         "REBOOT" => Some(SerialCmd::Reboot),
@@ -60,10 +61,18 @@ fn parse_serial_cmd(line: &str) -> Option<SerialCmd> {
 }
 
 struct CardState {
+    card: Value,
     kind: String,
     expires_at: Option<Instant>,
     countdown: bool,
     last_refresh: Instant,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn init_usb_serial() {
@@ -132,51 +141,42 @@ fn print_status(
     ));
 }
 
-fn pull_and_render_frame(
-    cfg: &RuntimeConfig,
+fn render_and_show_card(
+    envelope: Value,
     display: &mut Display,
     card_state: &mut Option<CardState>,
     fallback: IndicatorState,
 ) -> bool {
-    if cfg.server_url.is_empty() {
+    let Some(rendered) = a2ui::render_card(&envelope, now_unix_ms()) else {
+        log::warn!("invalid A2UI v1.0 card payload");
+        write_usb_line("ERR;card=invalid_a2ui");
+        return false;
+    };
+    if let Err(e) = display.draw_rgb565_frame(&rendered.rgb565_be) {
+        log::warn!("display blit failed: {e}");
+        write_usb_line(&format!("ERR;card=blit:{e}"));
+        let _ = fallback;
         return false;
     }
-    match fetch_display_frame(&cfg.server_url, &cfg.token, LCD_WIDTH as u32, LCD_HEIGHT as u32) {
-        Ok(Some(frame)) => {
-            if let Err(e) = display.draw_rgb565_frame(&frame.rgb565_be) {
-                log::warn!("display blit failed: {e}");
-                return false;
-            }
-            let expires_at = if frame.ttl_secs > 0 {
-                Some(Instant::now() + Duration::from_secs(frame.ttl_secs))
-            } else {
-                None
-            };
-            let kind = frame.kind.clone();
-            *card_state = Some(CardState {
-                kind: frame.kind,
-                expires_at,
-                countdown: frame.countdown,
-                last_refresh: Instant::now(),
-            });
-            write_usb_line(&format!(
-                "EVT;frame=ok;kind={kind};gen={};ttl={}",
-                frame.generation, frame.ttl_secs
-            ));
-            true
-        }
-        Ok(None) => {
-            *card_state = None;
-            display.clear_card(fallback);
-            write_usb_line("EVT;frame=empty");
-            false
-        }
-        Err(e) => {
-            log::warn!("fetch_display_frame failed: {e}");
-            write_usb_line(&format!("ERR;frame={e}"));
-            false
-        }
-    }
+    let expires_at = if !rendered.sticky && rendered.ttl_secs > 0 {
+        Some(Instant::now() + Duration::from_secs(rendered.ttl_secs))
+    } else {
+        None
+    };
+    let kind = rendered.kind.clone();
+    write_usb_line(&format!(
+        "EVT;card=ok;kind={kind};ttl={};countdown={}",
+        rendered.ttl_secs,
+        if rendered.countdown { 1 } else { 0 }
+    ));
+    *card_state = Some(CardState {
+        card: envelope,
+        kind: rendered.kind,
+        expires_at,
+        countdown: rendered.countdown,
+        last_refresh: Instant::now(),
+    });
+    true
 }
 
 fn connect_mesh(cfg: &RuntimeConfig) -> Option<WsClient> {
@@ -201,7 +201,7 @@ fn connect_mesh(cfg: &RuntimeConfig) -> Option<WsClient> {
         "tools": [
             {
                 "name": "display_show_card",
-                "description": "Show a backend-rendered A2UI v0.8 card on this 240x240 display.",
+                "description": "Show a native device-rendered A2UI v1.0 card on this 240x240 display.",
                 "gated": false,
                 "voice": false,
                 "parameters": {
@@ -235,7 +235,6 @@ fn connect_mesh(cfg: &RuntimeConfig) -> Option<WsClient> {
 fn handle_mesh_text(
     text: &str,
     mesh: &mut WsClient,
-    cfg: &RuntimeConfig,
     display: &mut Display,
     card_state: &mut Option<CardState>,
     fallback: IndicatorState,
@@ -250,8 +249,9 @@ fn handle_mesh_text(
     let tool = msg.get("toolName").and_then(Value::as_str).unwrap_or("");
     let (ok, output) = match tool {
         "display_show_card" => {
-            let shown = pull_and_render_frame(cfg, display, card_state, fallback);
-            (shown, if shown { "Shown card" } else { "Frame unavailable" })
+            let args = msg.get("args").cloned().unwrap_or(Value::Null);
+            let shown = render_and_show_card(args, display, card_state, fallback);
+            (shown, if shown { "Shown card" } else { "Invalid A2UI v1.0 card" })
         }
         "display_clear_card" => {
             *card_state = None;
@@ -424,7 +424,7 @@ fn run_voice_session(
                         }
                     }
                     "show_card" => {
-                        pull_and_render_frame(cfg, display, card_state, fallback);
+                        render_and_show_card(frame, display, card_state, fallback);
                     }
                     "clear_card" => {
                         *card_state = None;
@@ -594,16 +594,16 @@ fn main() -> Result<()> {
                                     )),
                                     Err(e) => write_usb_line(&format!("ERR;mic={e}")),
                                 },
-                                SerialCmd::Frame => {
-                                    let ok = pull_and_render_frame(
-                                        &cfg,
+                                SerialCmd::Demo => {
+                                    let ok = render_and_show_card(
+                                        a2ui::demo_card(),
                                         &mut display,
                                         &mut card_state,
                                         fallback,
                                     );
                                     write_usb_line(&format!(
-                                        "OK;frame={}",
-                                        if ok { "shown" } else { "empty" }
+                                        "OK;demo={}",
+                                        if ok { "shown" } else { "error" }
                                     ));
                                 }
                                 SerialCmd::Voice => {
@@ -648,7 +648,6 @@ fn main() -> Result<()> {
                         handle_mesh_text(
                             &raw,
                             &mut ws,
-                            &cfg,
                             &mut display,
                             &mut card_state,
                             fallback,
@@ -714,7 +713,7 @@ fn main() -> Result<()> {
         last_mute = mute_btn;
         last_unmute = unmute_btn;
 
-        // 4. Expire or refresh live countdown cards via backend frame renderer.
+        // 4. Expire or re-render live countdown cards locally on device.
         let mut expired = false;
         let mut needs_refresh = false;
         if let Some(cs) = &card_state {
@@ -731,7 +730,12 @@ fn main() -> Result<()> {
             card_state = None;
             display.clear_card(fallback);
         } else if needs_refresh {
-            let _ = pull_and_render_frame(&cfg, &mut display, &mut card_state, fallback);
+            if let Some(cs) = card_state.as_mut() {
+                if let Some(rendered) = a2ui::render_card(&cs.card, now_unix_ms()) {
+                    let _ = display.draw_rgb565_frame(&rendered.rgb565_be);
+                }
+                cs.last_refresh = Instant::now();
+            }
         }
 
         if last_status.elapsed() >= Duration::from_secs(10) {

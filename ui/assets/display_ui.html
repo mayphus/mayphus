@@ -354,7 +354,7 @@
 
   function renderWeather(envelope) {
     var w = envelope.weather;
-    var accent = (envelope.a2ui && envelope.a2ui.styles && envelope.a2ui.styles.primaryColor) || '#4E8FD9';
+    var accent = (envelope.a2ui && envelope.a2ui.createSurface && envelope.a2ui.createSurface.dataModel && envelope.a2ui.createSurface.dataModel.accent) || '#4E8FD9';
     clearCard(false);
 
     var wrap = el('div', 'surface wx-wrap');
@@ -480,93 +480,94 @@
       renderPicture(envelope);
       return;
     }
-    var surface = envelope && envelope.a2ui;
+    var surface = envelope && envelope.a2ui && envelope.a2ui.createSurface;
     if (!surface || !Array.isArray(surface.components)) return;
     clearCard(false);
 
     var map = {};
     for (var i = 0; i < surface.components.length; i++) {
       var c = surface.components[i];
-      if (c && c.id && c.component) map[c.id] = c.component;
+      if (c && c.id && c.component) map[c.id] = c;
     }
 
     function mk(id) {
       var def = map[id];
       if (!def) return null;
+      var kind = def.component;
       var node = null;
-      if (def.Column) {
-        node = el('div', 'col gap-' + (def.Column.gap || 'md'));
-        var kids = def.Column.children || [];
+      if (kind === 'Column') {
+        node = el('div', 'col gap-' + (def.gap || 'md'));
+        var kids = def.children || [];
         for (var j = 0; j < kids.length; j++) { var ch = mk(kids[j]); if (ch) node.appendChild(ch); }
-      } else if (def.Row) {
-        var rkids = def.Row.children || [];
-        var hasBtn = rkids.some(function (k) { return map[k] && map[k].Button; });
-        node = el('div', 'row gap-' + (def.Row.gap || 'md') + (def.Row.wrap ? ' wrap' : '') + (hasBtn ? ' actions-row' : ''));
-        if (rkids.some(function (k) { return map[k] && map[k].Metric; })) node.style.alignItems = 'stretch';
+      } else if (kind === 'Row') {
+        var rkids = def.children || [];
+        var hasBtn = rkids.some(function (k) { return map[k] && map[k].component === 'Button'; });
+        node = el('div', 'row gap-' + (def.gap || 'md') + (def.wrap ? ' wrap' : '') + (hasBtn ? ' actions-row' : ''));
+        if (rkids.some(function (k) { return map[k] && map[k].component === 'Metric'; })) node.style.alignItems = 'stretch';
         for (var r = 0; r < rkids.length; r++) { var rch = mk(rkids[r]); if (rch) node.appendChild(rch); }
-      } else if (def.Card) {
+      } else if (kind === 'Card') {
         node = el('div', 'card');
-        var cch = mk(def.Card.child);
+        var cch = mk(def.child);
         if (cch) node.appendChild(cch);
-      } else if (def.Metric) {
+      } else if (kind === 'Metric') {
         node = el('div', 'metric-tile');
-        var mv = el('div', 'metric-val', def.Metric.value || '');
-        if (def.Metric.color) mv.style.color = def.Metric.color;
+        var mv = el('div', 'metric-val', def.value || '');
+        if (def.color) mv.style.color = def.color;
         node.appendChild(mv);
-        if (def.Metric.label) node.appendChild(el('div', 'metric-lbl', def.Metric.label));
-      } else if (def.ListItem) {
+        if (def.label) node.appendChild(el('div', 'metric-lbl', def.label));
+      } else if (kind === 'ListItem') {
         node = el('div', 'list-item');
         var lm = el('div', 'list-main');
-        lm.appendChild(el('div', 'list-title', def.ListItem.title || ''));
-        if (def.ListItem.subtitle) lm.appendChild(el('div', 'list-sub', def.ListItem.subtitle));
+        lm.appendChild(el('div', 'list-title', def.title || ''));
+        if (def.subtitle) lm.appendChild(el('div', 'list-sub', def.subtitle));
         node.appendChild(lm);
-        if (def.ListItem.trailing || def.ListItem.badge) {
+        if (def.trailing || def.badge) {
           var lr = el('div', 'list-right');
-          if (def.ListItem.trailing) lr.appendChild(el('div', 'list-trailing', def.ListItem.trailing));
-          if (def.ListItem.badge) {
-            var lb = el('span', 'badge', def.ListItem.badge);
-            if (def.ListItem.color) lb.style.color = def.ListItem.color;
+          if (def.trailing) lr.appendChild(el('div', 'list-trailing', def.trailing));
+          if (def.badge) {
+            var lb = el('span', 'badge', def.badge);
+            if (def.color) lb.style.color = def.color;
             lr.appendChild(lb);
           }
           node.appendChild(lr);
         }
-      } else if (def.Progress) {
-        var pv = Math.max(0, Math.min(100, Number(def.Progress.value || 0)));
+      } else if (kind === 'Progress') {
+        var pv = Math.max(0, Math.min(100, Number(def.value || 0)));
         node = el('div', 'prog');
         var ph = el('div', 'prog-head');
-        ph.appendChild(el('span', '', def.Progress.label || ''));
+        ph.appendChild(el('span', '', def.label || ''));
         ph.appendChild(el('span', '', Math.round(pv) + '%'));
         var pt = el('div', 'prog-track');
         var pf = el('div', 'prog-fill');
         pf.style.width = pv + '%';
-        if (def.Progress.color) pf.style.background = def.Progress.color;
+        if (def.color) pf.style.background = def.color;
         pt.appendChild(pf);
         node.appendChild(ph);
         node.appendChild(pt);
-      } else if (def.Text) {
-        node = el('div', def.Text.usageHint || 'body', def.Text.text || '');
-        if (def.Text.color) node.style.color = def.Text.color;
-      } else if (def.Badge) {
-        node = el('span', 'badge', def.Badge.text || '');
-      } else if (def.Divider) {
+      } else if (kind === 'Text') {
+        node = el('div', def.variant || 'body', def.text || '');
+        if (def.color) node.style.color = def.color;
+      } else if (kind === 'Badge') {
+        node = el('span', 'badge', def.text || '');
+      } else if (kind === 'Divider') {
         node = el('div', 'divider');
-      } else if (def.Image) {
+      } else if (kind === 'Image') {
         node = document.createElement('img');
         node.className = 'img';
-        node.src = def.Image.url || '';
-        node.alt = def.Image.alt || '';
-      } else if (def.Svg) {
-        var svgNode = buildSvgNode(def.Svg.markup || '');
+        node.src = def.url || '';
+        node.alt = def.alt || '';
+      } else if (kind === 'Svg') {
+        var svgNode = buildSvgNode(def.markup || '');
         if (svgNode) {
           node = el('div', 'svg-wrap');
           node.appendChild(svgNode);
         }
-      } else if (def.Button) {
-        var btn = el('button', 'btn btn-' + (def.Button.variant || 'secondary'), def.Button.label || 'OK');
+      } else if (kind === 'Button') {
+        var btn = el('button', 'btn btn-' + (def.variant || 'secondary'), def.label || 'OK');
         btn.type = 'button';
         btn.addEventListener('click', function (ev) {
           ev.stopPropagation();
-          var act = def.Button.action || {};
+          var act = def.action || {};
           if (!act.name || btn.disabled) return;
           if (act.name === 'dismiss') { clearCard(true); return; }
           btn.disabled = true;
@@ -591,7 +592,7 @@
       return node;
     }
 
-    var root = mk(surface.root || 'root');
+    var root = mk('root');
     if (root) {
       var wrap = el('div', 'surface');
       wrap.appendChild(root);
@@ -648,7 +649,7 @@
     eventSource.onmessage = function (ev) {
       try {
         var msg = JSON.parse(ev.data);
-        if (msg.type === 'clear_card') clearCard(true);
+        if (msg.type === 'clear_card' || (msg.a2ui && msg.a2ui.deleteSurface)) clearCard(true);
         else if (msg.a2ui || msg.weather || msg.picture) renderA2UI(msg);
       } catch (e) {}
     };

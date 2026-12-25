@@ -6,8 +6,6 @@ pub mod director;
 #[cfg(feature = "server")]
 pub mod visuals;
 #[cfg(feature = "web")]
-pub mod frame;
-#[cfg(feature = "web")]
 pub mod web;
 
 #[cfg(feature = "server")]
@@ -240,20 +238,24 @@ mod tests {
             .expect("weather card");
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "weather");
-        assert_eq!(card["a2ui"]["version"], "0.8");
+        assert_eq!(card["a2ui"]["version"], "1.0");
         assert!(card.get("title").is_none());
-        let comps = card["a2ui"]["components"].as_array().unwrap();
+        let comps = card
+            .pointer("/a2ui/createSurface/components")
+            .and_then(serde_json::Value::as_array)
+            .unwrap();
         assert!(comps
             .iter()
-            .any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "3°"));
+            .any(|c| c["id"] == "temp" && c["component"] == "Text" && c["text"] == "3°"));
         assert!(comps.iter().any(|c| c["id"] == "sub"
-            && c["component"]["Text"]["text"]
+            && c["component"] == "Text"
+            && c["text"]
                 .as_str()
                 .unwrap()
                 .contains("Hangzhou, China")));
         assert!(comps
             .iter()
-            .any(|c| c["component"]["Badge"]["text"] == "Rain 10%"));
+            .any(|c| c["component"] == "Badge" && c["text"] == "Rain 10%"));
         assert!(hooks.build_tool_card("memory_write", &wrapped).is_none());
     }
 }

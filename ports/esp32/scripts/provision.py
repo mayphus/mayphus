@@ -60,7 +60,7 @@ def main():
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--set", nargs=2, metavar=("KEY", "VALUE"), action="append", default=[])
     ap.add_argument("--mic", action="store_true")
-    ap.add_argument("--frame", action="store_true")
+    ap.add_argument("--demo", action="store_true")
     ap.add_argument("--voice", action="store_true")
     ap.add_argument("--clear", action="store_true")
     ap.add_argument("--reboot", action="store_true")
@@ -73,8 +73,8 @@ def main():
             send_and_wait(ser, f"SET {k} {v}", wait_secs=2.0, prefix=(f"OK;set={k}", "ERR;"))
         if args.mic:
             send_and_wait(ser, "MIC", wait_secs=5.0, prefix=("OK;mic_", "ERR;"))
-        if args.frame:
-            send_and_wait(ser, "FRAME", wait_secs=10.0, prefix=("OK;frame=", "ERR;"))
+        if args.demo:
+            send_and_wait(ser, "DEMO", wait_secs=10.0, prefix=("OK;demo=", "ERR;"))
         if args.voice:
             send_and_wait(ser, "VOICE", wait_secs=30.0, prefix=("EVT;voice=ended", "ERR;"))
         if args.clear:

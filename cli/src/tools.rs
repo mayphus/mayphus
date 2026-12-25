@@ -63,11 +63,11 @@ pub fn display_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "display_show_card",
-            "description": "Display a pure A2UI v0.8 surface on this node's #000000 OLED canvas. Auto-dismisses after ttlSecs unless sticky is true.",
+            "description": "Display a pure A2UI v1.0 surface on this node's #000000 OLED canvas. Auto-dismisses after ttlSecs unless sticky is true.",
             "voice": false,
             "parameters": {
                 "kind": { "type": "string" },
-                "a2ui": { "type": "object", "description": "A2UI v0.8 surface object ({ version, surfaceId, root, styles, components })" },
+                "a2ui": { "type": "object", "description": "A2UI v1.0 surface object ({ version, createSurface: { surfaceId, catalogId, dataModel, components } })" },
                 "sticky": { "type": "boolean" },
                 "ttlSecs": { "type": "integer" }
             }
@@ -210,12 +210,11 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                 }
                 "display_show_card" => {
                     let valid = args
-                        .get("a2ui")
-                        .and_then(|v| v.get("components"))
-                        .and_then(|v| v.as_array())
+                        .pointer("/a2ui/createSurface/components")
+                        .and_then(Value::as_array)
                         .is_some();
                     if !valid {
-                        return Err("a2ui surface with components array required".into());
+                        return Err("a2ui v1.0 createSurface with components array required".into());
                     }
                     let sticky = args.get("sticky").and_then(Value::as_bool) == Some(true);
                     let ttl_secs = args
@@ -368,7 +367,14 @@ mod tests {
         let exec = exec.expect("display executor must exist");
         let card = json!({
             "kind": "notice",
-            "a2ui": { "version": "0.8", "components": [{ "id": "root" }] }
+            "a2ui": {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "main",
+                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                    "components": [{ "id": "root", "component": "Column", "children": [] }]
+                }
+            }
         });
 
         // No subscriber attached

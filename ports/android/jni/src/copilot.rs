@@ -600,13 +600,19 @@ fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) ->
     let accent = "#34D399";
     let mut components = vec![json!({
         "id": "title",
-        "component": { "Text": { "text": title, "usageHint": "hero", "color": "#FFFFFF" } }
+        "component": "Text",
+        "text": title,
+        "variant": "hero",
+        "color": "#FFFFFF"
     })];
     let mut root_children = vec!["title".to_string()];
     if !body.trim().is_empty() {
         components.push(json!({
             "id": "body",
-            "component": { "Text": { "text": body, "usageHint": "h2", "color": "#D1D5DB" } }
+            "component": "Text",
+            "text": body,
+            "variant": "h2",
+            "color": "#D1D5DB"
         }));
         root_children.push("body".to_string());
     }
@@ -614,41 +620,35 @@ fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) ->
         let id = format!("it{i}");
         components.push(json!({
             "id": id,
-            "component": { "Text": { "text": line, "usageHint": "body", "color": "#9CA3AF" } }
+            "component": "Text",
+            "text": line,
+            "variant": "body",
+            "color": "#9CA3AF"
         }));
         root_children.push(id);
     }
     if active {
         components.push(json!({
             "id": "btn_stop",
-            "component": {
-                "Button": {
-                    "label": "Stop",
-                    "variant": "danger",
-                    "action": { "name": "copilot_stop", "context": {} }
-                }
-            }
+            "component": "Button",
+            "label": "Stop",
+            "variant": "danger",
+            "action": { "name": "copilot_stop", "context": {} }
         }));
         components.push(json!({
             "id": "actions",
-            "component": {
-                "Row": {
-                    "children": { "explicitList": ["btn_stop"] },
-                    "gap": "md",
-                    "wrap": false
-                }
-            }
+            "component": "Row",
+            "children": ["btn_stop"],
+            "gap": "md",
+            "wrap": false
         }));
         root_children.push("actions".to_string());
     }
     components.push(json!({
         "id": "root",
-        "component": {
-            "Column": {
-                "children": { "explicitList": root_children },
-                "gap": "md"
-            }
-        }
+        "component": "Column",
+        "children": root_children,
+        "gap": "md"
     }));
 
     json!({
@@ -657,11 +657,13 @@ fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) ->
         "sticky": active,
         "ttlSecs": if active { 0 } else { 10 },
         "a2ui": {
-            "version": "0.8",
-            "surfaceId": "mayphus",
-            "root": "root",
-            "styles": { "primaryColor": accent },
-            "components": components
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "main",
+                "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                "dataModel": { "accent": accent },
+                "components": components
+            }
         }
     })
 }
@@ -1174,23 +1176,27 @@ mod tests {
         assert_eq!(card["kind"], "nav");
         assert_eq!(card["sticky"], true);
         assert!(card.get("title").is_none());
-        assert_eq!(card["a2ui"]["version"], "0.8");
-        let comps = card["a2ui"]["components"].as_array().unwrap();
-        assert!(comps.iter().any(|c| c["id"] == "title" && c["component"]["Text"]["text"] == "↑  West Lake · 18 min"));
+        assert_eq!(card["a2ui"]["version"], "1.0");
+        let comps = card
+            .pointer("/a2ui/createSurface/components")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(comps.iter().any(|c| c["id"] == "title" && c["component"] == "Text" && c["text"] == "↑  West Lake · 18 min"));
         assert!(comps.iter().any(|c| c["id"] == "it2"));
         assert!(comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "copilot_stop"));
         assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");
         assert_eq!(turn_arrow("左转"), "↰");
         assert_eq!(turn_arrow("掉头"), "↺");
 
         let idle = build_nav_surface("Station", "Summary", &[], false);
         assert_eq!(idle["sticky"], false);
-        assert!(!idle["a2ui"]["components"]
-            .as_array()
+        assert!(!idle
+            .pointer("/a2ui/createSurface/components")
+            .and_then(Value::as_array)
             .unwrap()
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "copilot_stop"));
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "copilot_stop"));
     }
 }

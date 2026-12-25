@@ -15,14 +15,6 @@ pub struct WifiHandle {
     pub ip: String,
 }
 
-pub struct DisplayFrame {
-    pub rgb565_be: Vec<u8>,
-    pub kind: String,
-    pub ttl_secs: u64,
-    pub countdown: bool,
-    pub generation: u64,
-}
-
 pub fn connect_wifi(
     modem: Modem,
     sysloop: EspSystemEventLoop,
@@ -78,18 +70,12 @@ pub fn server_to_ws_url(server_url: &str, path: &str) -> String {
     format!("{ws_base}{path}")
 }
 
-/// Fetch a backend-rendered RGB565 frame from any Mayphus server (`GET /api/display/frame`).
-pub fn fetch_display_frame(
-    server_url: &str,
-    token: &str,
-    w: u32,
-    h: u32,
-) -> Result<Option<DisplayFrame>> {
-    let base = server_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Ok(None);
+/// Fetch raw bytes over HTTP/HTTPS (used for A2UI `Image` URLs), capped at `max_bytes`.
+pub fn fetch_http_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(anyhow!("unsupported image URL scheme"));
     }
-    let url = format!("{base}/api/display/frame?w={w}&h={h}&fmt=rgb565");
     let cfg = HttpConfig {
         use_global_ca_store: true,
         crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
@@ -99,64 +85,24 @@ pub fn fetch_display_frame(
         ..Default::default()
     };
     let mut conn = EspHttpConnection::new(&cfg)?;
-    let auth_val = format!("Bearer {}", token.trim());
-    let headers: Vec<(&str, &str)> = if token.trim().is_empty() {
-        vec![]
-    } else {
-        vec![("Authorization", auth_val.as_str())]
-    };
-    conn.initiate_request(Method::Get, &url, &headers)?;
+    conn.initiate_request(Method::Get, trimmed, &[])?;
     conn.initiate_response()?;
     let status = conn.status();
-    if status == 204 {
-        return Ok(None);
-    }
     if !(200..300).contains(&status) {
-        return Err(anyhow!("frame HTTP {status}"));
+        return Err(anyhow!("image HTTP {status}"));
     }
 
-    let kind = conn
-        .header("X-Mayphus-Card-Kind")
-        .unwrap_or("notice")
-        .to_string();
-    let ttl_secs = conn
-        .header("X-Mayphus-Ttl-Secs")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(20);
-    let countdown = conn
-        .header("X-Mayphus-Countdown")
-        .map(|s| s == "1")
-        .unwrap_or(false);
-    let generation = conn
-        .header("X-Mayphus-Generation")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let expected = (w * h * 2) as usize;
-    let mut data = Vec::with_capacity(expected);
+    let mut data = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         let n = conn.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        data.extend_from_slice(&buf[..n]);
-        if data.len() > expected + 1024 {
-            return Err(anyhow!("frame payload exceeded expected {expected} bytes"));
+        if data.len() + n > max_bytes {
+            return Err(anyhow!("image exceeded {max_bytes} byte limit"));
         }
+        data.extend_from_slice(&buf[..n]);
     }
-    if data.len() != expected {
-        return Err(anyhow!(
-            "frame payload size mismatch: got {}, expected {expected}",
-            data.len()
-        ));
-    }
-
-    Ok(Some(DisplayFrame {
-        rgb565_be: data,
-        kind,
-        ttl_secs,
-        countdown,
-        generation,
-    }))
+    Ok(data)
 }

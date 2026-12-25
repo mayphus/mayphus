@@ -84,7 +84,7 @@ fn sanitize_card_kind(raw: Option<&str>) -> String {
     }
 }
 
-/// Compile high-level semantic card blocks from LLM `ui_show` args into validated A2UI v0.8 JSON.
+/// Compile high-level semantic card blocks from LLM `ui_show` args into validated A2UI v1.0 JSON.
 pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     let kind = sanitize_card_kind(args.get("kind").and_then(Value::as_str));
     let accent = sanitize_hex_color(args.get("accent").and_then(Value::as_str), "#3B82F6");

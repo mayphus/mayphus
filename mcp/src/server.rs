@@ -711,7 +711,7 @@ mod tests {
                 "/api/display/card",
                 post(|Json(body): Json<Value>| async move {
                     let has_components = body
-                        .pointer("/a2ui/components")
+                        .pointer("/a2ui/createSurface/components")
                         .and_then(Value::as_array)
                         .is_some();
                     Json(json!({ "ok": has_components, "kind": body["kind"] }))

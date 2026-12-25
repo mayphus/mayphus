@@ -18,9 +18,9 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
   - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `session.rs`, `turn.rs`, `events.rs`, `tools.rs`, `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, and `tts.rs` (cached server TTS).
 - `ui/` (`mayphus-ui`) — Presentation & visual layer depending one-way on `mayphus`:
-  - `a2ui/` (`mod.rs`, `surfaces.rs`) — Portable A2UI v0.8 component builders, weather/picture/dynamic/timer/notice surfaces, SVG sanitization, and `extract_card_summary` (compiles with `--no-default-features`).
+  - `a2ui/` (`mod.rs`, `surfaces.rs`) — Portable A2UI v1.0 component builders (`createSurface` + flat components), weather/picture/dynamic/timer/notice surfaces, SVG sanitization, and `extract_card_summary` (compiles with `--no-default-features`).
   - `actions.rs` / `director.rs` / `visuals.rs` (`server` feature) — UI action dispatcher, dual-channel async Visual Director (early `tts_start` launch via fast Flash-Lite JSON), real photo fetcher/cache, and `DefaultUi` (`mayphus_ui::hooks()`).
-  - `web.rs` + `frame.rs` + `assets/` (`web` feature, omitted on headless `echo-dot`) — Embedded `#000000` `/display` canvas, server-side RGB565/PNG frame renderer (`GET /api/display/frame`), setup UI, SSE display events, and `/api/display/*` + `/api/a2ui/action` routes.
+  - `web.rs` + `assets/` (`web` feature, omitted on headless `echo-dot`) — Embedded `#000000` `/display` canvas, setup UI, SSE display events, and `/api/display/*` + `/api/a2ui/action` routes.
 - `mcp/` (`mayphus-mcp`) — Symmetric MCP client & server depending one-way on `mayphus` (plus `mayphus-ui` without `server` for `mayphus_display`):
   - `client.rs` (`McpManager`, `/api/mcp/config`, `attach(&mut NodeRunOptions)`) — stdio + HTTP/SSE MCP transports and pending-server retry (optional feature on `cli`, omitted on headless `echo-dot` and Android).
   - `server.rs` (`HubClient`, `run_stdio_server`) — standard stdio JSON-RPC MCP server backing `mayphus mcp`.
@@ -28,7 +28,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `cli/` (`mayphus-cli`, `mayphus` binary) — Lean CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) and local speaker playback (`speaker.rs`). Features: `web-ui` + `mcp` (default), `media`, `edge`, `eval-memory`.
 - `ports/android/` — Shared Rust JNI (`jni/`, `mayphus-android` → `libmayphus_android.so`, `arm64-v8a` with rolling `{data_dir}/core.log` and optional `copilot` feature) + shared Java core (`common/`) + 3 APK flavors (`flavors/appliance/` for Mi 8 headless `org.mayphus.node` + `native/mayphus-hw.c`, `flavors/phone/` for non-root `org.mayphus.app`, `flavors/tv/` for Android TV `org.mayphus.tv` with `LEANBACK_LAUNCHER` and D-pad controls).
 - `ports/echo-dot/` — `edge/` (`mayphus-edge`, Rust audio/evdev/LED-ring bridge for `cli --features edge`), ARMv7 cross-build (`--no-default-features --features edge`), `native/mayphus-echo-audio.c` + `native/audio_out.c` + `native/local_dsp.c` + `native/dtln_aec.c` + `native/pryon_kws.c` + `native/sherpa_kws.c` (9-ch PBFDAF + 6-beam BF + SpeechAgc + NEON INT8 `DTLN-aec-256` + `MAYPHUS_KWS=pryon|sherpa` KWS, 6-beam parallel Pryon default), `native/mixer_backend.c` (stock reference), `native/ntp.c`, and Fire OS runtime scripts.
-- `ports/esp32/` — Generic ESP32-S3 thin client (`ws://`/`wss://` to any `server_url` for `/voice/stream` Gemini Live + `/mesh/ws`, backend-rendered 240×240 RGB565 display via `GET /api/display/frame`; zero dependency on server crates or `pb62`).
+- `ports/esp32/` — Generic ESP32-S3 thin client (`ws://`/`wss://` to any `server_url` for `/voice/stream` Gemini Live + `/mesh/ws`, native device-side A2UI v1.0 240×240 renderer with embedded CJK+Latin font, JPEG/PNG decoding, and local countdowns; zero dependency on server crates or `pb62`).
 
 ## Verification & Deploy
 - `make build` — builds `mayphus-core` and `mayphus-cli`.

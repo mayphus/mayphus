@@ -4,9 +4,17 @@ pub use surfaces::*;
 
 use serde_json::{json, Value};
 
-pub const A2UI_VERSION: &str = "0.8";
+pub const A2UI_VERSION: &str = "1.0";
+pub const A2UI_BASIC_CATALOG_ID: &str =
+    "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 
-/// Compact platform-agnostic view extracted from any Mayphus A2UI v0.8 `show_card` surface.
+/// Return the flat component array inside an A2UI v1.0 `createSurface` envelope.
+pub fn a2ui_components(card: &Value) -> Option<&Vec<Value>> {
+    card.pointer("/a2ui/createSurface/components")
+        .and_then(Value::as_array)
+}
+
+/// Compact platform-agnostic view extracted from any Mayphus A2UI v1.0 `show_card` surface.
 /// Used by small displays (e.g. ESP32-S3 240x240 TFT, OLED, e-ink) without duplicating card schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A2uiCardSummary {
@@ -45,7 +53,7 @@ pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
         .unwrap_or("notice")
         .to_string();
     let primary_color_rgb = a2ui
-        .pointer("/styles/primaryColor")
+        .pointer("/createSurface/dataModel/accent")
         .and_then(Value::as_str)
         .and_then(parse_hex_rgb)
         .unwrap_or((255, 255, 255));
@@ -61,60 +69,67 @@ pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
     let mut badges = Vec::new();
     let mut list_summaries = Vec::new();
 
-    if let Some(comps) = a2ui.get("components").and_then(Value::as_array) {
+    if let Some(comps) = a2ui_components(card) {
         for c in comps {
-            if let Some(txt_obj) = c.pointer("/component/Text") {
-                let text = txt_obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                if text.is_empty() {
-                    continue;
+            match c.get("component").and_then(Value::as_str).unwrap_or("") {
+                "Text" => {
+                    let text = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    match c.get("variant").and_then(Value::as_str).unwrap_or("body") {
+                        "hero" if hero.is_none() => hero = Some(text.to_string()),
+                        "h1" if heading.is_none() => heading = Some(text.to_string()),
+                        "h2" | "caption" if subtitle.is_none() => subtitle = Some(text.to_string()),
+                        _ if body.is_none() => body = Some(text.to_string()),
+                        _ => {}
+                    }
                 }
-                match txt_obj.get("usageHint").and_then(Value::as_str).unwrap_or("body") {
-                    "hero" if hero.is_none() => hero = Some(text.to_string()),
-                    "h1" if heading.is_none() => heading = Some(text.to_string()),
-                    "h2" | "caption" if subtitle.is_none() => subtitle = Some(text.to_string()),
-                    _ if body.is_none() => body = Some(text.to_string()),
-                    _ => {}
-                }
-            } else if let Some(m_obj) = c.pointer("/component/Metric") {
-                let val = m_obj.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                let lbl = m_obj.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                if !val.is_empty() {
-                    if hero.is_none() {
-                        hero = Some(val.to_string());
-                        if subtitle.is_none() && !lbl.is_empty() {
-                            subtitle = Some(lbl.to_string());
+                "Metric" => {
+                    let val = c.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                    let lbl = c.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                    if !val.is_empty() {
+                        if hero.is_none() {
+                            hero = Some(val.to_string());
+                            if subtitle.is_none() && !lbl.is_empty() {
+                                subtitle = Some(lbl.to_string());
+                            }
+                        }
+                        if !lbl.is_empty() {
+                            badges.push(format!("{lbl} {val}"));
+                        } else {
+                            badges.push(val.to_string());
                         }
                     }
+                }
+                "ListItem" => {
+                    let title = c.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                    if !title.is_empty() && list_summaries.len() < 3 {
+                        let trailing = c.get("trailing").and_then(Value::as_str).unwrap_or("").trim();
+                        let badge = c.get("badge").and_then(Value::as_str).unwrap_or("").trim();
+                        if !trailing.is_empty() {
+                            list_summaries.push(format!("{title}: {trailing}"));
+                        } else if !badge.is_empty() {
+                            list_summaries.push(format!("{title} [{badge}]"));
+                        } else {
+                            list_summaries.push(title.to_string());
+                        }
+                    }
+                }
+                "Progress" => {
+                    let lbl = c.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                    let val = c.get("value").and_then(Value::as_u64).unwrap_or(0).min(100);
                     if !lbl.is_empty() {
-                        badges.push(format!("{lbl} {val}"));
-                    } else {
-                        badges.push(val.to_string());
+                        badges.push(format!("{lbl} {val}%"));
                     }
                 }
-            } else if let Some(li_obj) = c.pointer("/component/ListItem") {
-                let title = li_obj.get("title").and_then(Value::as_str).unwrap_or("").trim();
-                if !title.is_empty() && list_summaries.len() < 3 {
-                    let trailing = li_obj.get("trailing").and_then(Value::as_str).unwrap_or("").trim();
-                    let badge = li_obj.get("badge").and_then(Value::as_str).unwrap_or("").trim();
-                    if !trailing.is_empty() {
-                        list_summaries.push(format!("{title}: {trailing}"));
-                    } else if !badge.is_empty() {
-                        list_summaries.push(format!("{title} [{badge}]"));
-                    } else {
-                        list_summaries.push(title.to_string());
+                "Badge" => {
+                    let text = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !text.is_empty() {
+                        badges.push(text.to_string());
                     }
                 }
-            } else if let Some(p_obj) = c.pointer("/component/Progress") {
-                let lbl = p_obj.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                let val = p_obj.get("value").and_then(Value::as_u64).unwrap_or(0).min(100);
-                if !lbl.is_empty() {
-                    badges.push(format!("{lbl} {val}%"));
-                }
-            } else if let Some(b_obj) = c.pointer("/component/Badge") {
-                let text = b_obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                if !text.is_empty() {
-                    badges.push(text.to_string());
-                }
+                _ => {}
             }
         }
     }
@@ -138,82 +153,70 @@ pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
     })
 }
 
-pub(super) fn a2ui_surface(primary_color: &str, root_id: &str, components: Vec<Value>) -> Value {
+pub(super) fn a2ui_surface(primary_color: &str, _root_id: &str, components: Vec<Value>) -> Value {
     json!({
         "version": A2UI_VERSION,
-        "surfaceId": "main",
-        "root": root_id,
-        "styles": {
-            "primaryColor": primary_color,
-            "background": "#000000"
-        },
-        "components": components
+        "createSurface": {
+            "surfaceId": "main",
+            "catalogId": A2UI_BASIC_CATALOG_ID,
+            "dataModel": {
+                "accent": primary_color
+            },
+            "components": components
+        }
     })
 }
 
 pub(super) fn comp_column(id: &str, children: Vec<&str>, gap: &str) -> Value {
     json!({
         "id": id,
-        "component": {
-            "Column": {
-                "children": children,
-                "gap": gap
-            }
-        }
+        "component": "Column",
+        "children": children,
+        "gap": gap
     })
 }
 
 pub(super) fn comp_row(id: &str, children: Vec<&str>, gap: &str, wrap: bool) -> Value {
     json!({
         "id": id,
-        "component": {
-            "Row": {
-                "children": children,
-                "gap": gap,
-                "wrap": wrap
-            }
-        }
+        "component": "Row",
+        "children": children,
+        "gap": gap,
+        "wrap": wrap
     })
 }
 
-pub(super) fn comp_text(id: &str, text: &str, usage_hint: &str, color: Option<&str>) -> Value {
+pub(super) fn comp_text(id: &str, text: &str, variant: &str, color: Option<&str>) -> Value {
     let mut obj = json!({
+        "id": id,
+        "component": "Text",
         "text": text,
-        "usageHint": usage_hint
+        "variant": variant
     });
     if let Some(c) = color {
         obj["color"] = json!(c);
     }
-    json!({
-        "id": id,
-        "component": { "Text": obj }
-    })
+    obj
 }
 
 pub(super) fn comp_badge(id: &str, text: &str, color: &str) -> Value {
     json!({
         "id": id,
-        "component": {
-            "Badge": {
-                "text": text,
-                "color": color
-            }
-        }
+        "component": "Badge",
+        "text": text,
+        "color": color
     })
 }
 
 pub(super) fn comp_button(id: &str, label: &str, variant: &str, action_name: &str, context: Value) -> Value {
     json!({
         "id": id,
-        "component": {
-            "Button": {
-                "label": label,
-                "variant": variant,
-                "action": {
-                    "name": action_name,
-                    "context": context
-                }
-            }
+        "component": "Button",
+        "label": label,
+        "variant": variant,
+        "action": {
+            "name": action_name,
+            "context": context
         }
     })
 }
@@ -221,22 +224,21 @@ pub(super) fn comp_button(id: &str, label: &str, variant: &str, action_name: &st
 pub(super) fn comp_divider(id: &str) -> Value {
     json!({
         "id": id,
-        "component": { "Divider": {} }
+        "component": "Divider"
     })
 }
 
 pub(super) fn comp_metric(id: &str, value: &str, label: &str, color: Option<&str>) -> Value {
     let mut obj = json!({
+        "id": id,
+        "component": "Metric",
         "value": value,
         "label": label
     });
     if let Some(c) = color {
         obj["color"] = json!(c);
     }
-    json!({
-        "id": id,
-        "component": { "Metric": obj }
-    })
+    obj
 }
 
 pub(super) fn comp_list_item(
@@ -247,59 +249,53 @@ pub(super) fn comp_list_item(
     badge: Option<&str>,
     color: Option<&str>,
 ) -> Value {
-    let mut obj = json!({ "title": title });
+    let mut obj = json!({
+        "id": id,
+        "component": "ListItem",
+        "title": title
+    });
     if let Some(s) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
         obj["subtitle"] = json!(s);
     }
-    if let Some(t) = trailing.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(t) = trailing.map(str::trim).filter(|t| !t.is_empty()) {
         obj["trailing"] = json!(t);
     }
-    if let Some(b) = badge.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(b) = badge.map(str::trim).filter(|b| !b.is_empty()) {
         obj["badge"] = json!(b);
     }
     if let Some(c) = color {
         obj["color"] = json!(c);
     }
-    json!({
-        "id": id,
-        "component": { "ListItem": obj }
-    })
+    obj
 }
 
 pub(super) fn comp_progress(id: &str, label: &str, value: u8, color: Option<&str>) -> Value {
     let mut obj = json!({
+        "id": id,
+        "component": "Progress",
         "label": label,
         "value": value.min(100)
     });
     if let Some(c) = color {
         obj["color"] = json!(c);
     }
-    json!({
-        "id": id,
-        "component": { "Progress": obj }
-    })
+    obj
 }
 
 pub(super) fn comp_image(id: &str, url: &str, alt: &str) -> Value {
     json!({
         "id": id,
-        "component": {
-            "Image": {
-                "url": url,
-                "alt": alt
-            }
-        }
+        "component": "Image",
+        "url": url,
+        "alt": alt
     })
 }
 
 pub(super) fn comp_svg(id: &str, svg: &str) -> Value {
     json!({
         "id": id,
-        "component": {
-            "Svg": {
-                "markup": svg
-            }
-        }
+        "component": "Svg",
+        "markup": svg
     })
 }
 
@@ -367,18 +363,19 @@ mod tests {
         let card = build_weather_surface(&res).expect("weather card");
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "weather");
-        assert_eq!(card["a2ui"]["version"], "0.8");
+        assert_eq!(card["a2ui"]["version"], "1.0");
+        assert_eq!(card["a2ui"]["createSurface"]["catalogId"], A2UI_BASIC_CATALOG_ID);
         assert!(card.get("title").is_none());
         assert!(card.get("body").is_none());
         assert!(card.get("items").is_none());
         assert!(card.get("svg").is_none());
-        let comps = card["a2ui"]["components"].as_array().unwrap();
-        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
-        assert!(!comps.iter().any(|c| c["component"].get("Divider").is_some()));
+        let comps = a2ui_components(&card).unwrap();
+        assert!(!comps.iter().any(|c| c["component"] == "Card"));
+        assert!(!comps.iter().any(|c| c["component"] == "Divider"));
         assert!(!comps.iter().any(|c| c["id"] == "loc"));
-        assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"]["Text"]["text"] == "18°"));
-        assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"]["Text"]["text"].as_str().unwrap().contains("Hangzhou & West Lake")));
-        assert!(comps.iter().any(|c| c["component"]["Badge"]["text"] == "Rain 70%"));
+        assert!(comps.iter().any(|c| c["id"] == "temp" && c["component"] == "Text" && c["text"] == "18°" && c["variant"] == "hero"));
+        assert!(comps.iter().any(|c| c["id"] == "sub" && c["component"] == "Text" && c["text"].as_str().unwrap().contains("Hangzhou & West Lake")));
+        assert!(comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "Rain 70%"));
     }
 
     #[test]
@@ -401,26 +398,28 @@ mod tests {
         assert_eq!(fired["countdown"], false);
         assert!(fired.get("title").is_none());
         assert!(fired.get("svg").is_none());
-        let comps = fired["a2ui"]["components"].as_array().unwrap();
-        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
-        assert!(!comps.iter().any(|c| c["component"].get("Badge").is_some()));
+        let comps = a2ui_components(&fired).unwrap();
+        assert!(!comps.iter().any(|c| c["component"] == "Card"));
+        assert!(!comps.iter().any(|c| c["component"] == "Badge"));
         assert!(comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "timer"
-                && c["component"]["Button"]["action"]["context"]["action"] == "snooze"));
+            .any(|c| c["component"] == "Button"
+                && c["action"]["name"] == "timer"
+                && c["action"]["context"]["action"] == "snooze"));
         assert!(comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "dismiss"));
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "dismiss"));
 
         let active = build_timer_surface(&rec, 1_700_000_000_000, 28_800, false);
-        let active_comps = active["a2ui"]["components"].as_array().unwrap();
+        let active_comps = a2ui_components(&active).unwrap();
         assert!(active_comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "timer"
-                && c["component"]["Button"]["action"]["context"]["action"] == "cancel"));
+            .any(|c| c["component"] == "Button"
+                && c["action"]["name"] == "timer"
+                && c["action"]["context"]["action"] == "cancel"));
         assert!(!active_comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "dismiss"));
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "dismiss"));
 
         let countdown_rec = TimerRecord {
             kind: "timer".into(),
@@ -437,20 +436,20 @@ mod tests {
         assert_eq!(card["kind"], "job");
         assert_eq!(card["ttlSecs"], 12);
         assert!(card.get("title").is_none());
-        assert_eq!(card["a2ui"]["styles"]["primaryColor"], "#30D158");
-        let comps = card["a2ui"]["components"].as_array().unwrap();
-        assert!(!comps.iter().any(|c| c["component"].get("Card").is_some()));
-        assert!(!comps.iter().any(|c| c["component"].get("Badge").is_some()));
-        assert!(comps.iter().any(|c| c["id"] == "eyebrow" && c["component"]["Text"]["text"] == "JOB COMPLETE"));
+        assert_eq!(card["a2ui"]["createSurface"]["dataModel"]["accent"], "#30D158");
+        let comps = a2ui_components(&card).unwrap();
+        assert!(!comps.iter().any(|c| c["component"] == "Card"));
+        assert!(!comps.iter().any(|c| c["component"] == "Badge"));
+        assert!(comps.iter().any(|c| c["id"] == "eyebrow" && c["component"] == "Text" && c["text"] == "JOB COMPLETE"));
 
         let dup = build_notice_surface("notice", "Mayphus", "mayphus", "hi", "#4E8FD9", 10);
-        let dup_comps = dup["a2ui"]["components"].as_array().unwrap();
+        let dup_comps = a2ui_components(&dup).unwrap();
         assert!(!dup_comps.iter().any(|c| c["id"] == "eyebrow"));
 
         let empty = build_notice_surface("notice", "", "Hello", "", "#4E8FD9", 10);
-        let empty_comps = empty["a2ui"]["components"].as_array().unwrap();
+        let empty_comps = a2ui_components(&empty).unwrap();
         assert!(!empty_comps.iter().any(|c| c["id"] == "eyebrow"));
-        assert!(empty_comps.iter().any(|c| c["id"] == "title" && c["component"]["Text"]["text"] == "Hello"));
+        assert!(empty_comps.iter().any(|c| c["id"] == "title" && c["component"] == "Text" && c["text"] == "Hello"));
     }
 
     #[test]
@@ -485,17 +484,17 @@ mod tests {
         assert_eq!(card["type"], "show_card");
         assert_eq!(card["kind"], "homestatus");
         assert_eq!(card["ttlSecs"], 40);
-        let comps = card["a2ui"]["components"].as_array().unwrap();
-        assert!(comps.iter().any(|c| c["component"].get("Metric").is_some()));
-        assert!(comps.iter().any(|c| c["component"].get("ListItem").is_some()));
-        assert!(comps.iter().any(|c| c["component"].get("Progress").is_some()));
-        assert!(comps.iter().any(|c| c["component"].get("Divider").is_some()));
+        let comps = a2ui_components(&card).unwrap();
+        assert!(comps.iter().any(|c| c["component"] == "Metric"));
+        assert!(comps.iter().any(|c| c["component"] == "ListItem"));
+        assert!(comps.iter().any(|c| c["component"] == "Progress"));
+        assert!(comps.iter().any(|c| c["component"] == "Divider"));
         assert!(comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "agent"));
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "agent"));
         assert!(!comps
             .iter()
-            .any(|c| c["component"]["Button"]["action"]["name"] == "shell_exec"));
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "shell_exec"));
 
         let sum = extract_card_summary(&card).expect("summary");
         assert_eq!(sum.hero.as_deref(), Some("23°C"));
