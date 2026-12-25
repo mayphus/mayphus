@@ -12,6 +12,10 @@
 #include "dtln_aec.h"
 #include "mww.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -248,10 +252,29 @@ static void ld_pbfdaf_process_7ch(struct ld_pbfdaf aecs[7],
             const float *xi = aecs[0].X_im[idx];
             const float *wr = a->W_re[pt];
             const float *wi = a->W_im[pt];
+#if defined(__ARM_NEON)
+            for (uint32_t k = 0; k < 256u; k += 4u) {
+                float32x4_t xrv = vld1q_f32(xr + k);
+                float32x4_t xiv = vld1q_f32(xi + k);
+                float32x4_t wrv = vld1q_f32(wr + k);
+                float32x4_t wiv = vld1q_f32(wi + k);
+                float32x4_t yrv = vld1q_f32(y_re + k);
+                float32x4_t yiv = vld1q_f32(y_im + k);
+                yrv = vmlaq_f32(yrv, wrv, xrv);
+                yrv = vmlsq_f32(yrv, wiv, xiv);
+                yiv = vmlaq_f32(yiv, wrv, xiv);
+                yiv = vmlaq_f32(yiv, wiv, xrv);
+                vst1q_f32(y_re + k, yrv);
+                vst1q_f32(y_im + k, yiv);
+            }
+            y_re[256] += wr[256] * xr[256] - wi[256] * xi[256];
+            y_im[256] += wr[256] * xi[256] + wi[256] * xr[256];
+#else
             for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
                 y_re[k] += wr[k] * xr[k] - wi[k] * xi[k];
                 y_im[k] += wr[k] * xi[k] + wi[k] * xr[k];
             }
+#endif
         }
         dtln_irfft512(y_re, y_im, y_time);
 
@@ -279,13 +302,32 @@ static void ld_pbfdaf_process_7ch(struct ld_pbfdaf aecs[7],
                 const float *xi = aecs[0].X_im[idx];
                 float *wr = a->W_re[pt];
                 float *wi = a->W_im[pt];
-                for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
-                    float s = mu_eff * inv_denom[k];
-                    float er = e_re[k] * s;
-                    float ei = e_im[k] * s;
-                    /* E * conj(X) */
-                    wr[k] += er * xr[k] + ei * xi[k];
-                    wi[k] += ei * xr[k] - er * xi[k];
+                for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k += 4u) {
+#if defined(__ARM_NEON)
+                    if (k < 256u) {
+                        float32x4_t sv = vmulq_n_f32(vld1q_f32(inv_denom + k), mu_eff);
+                        float32x4_t erv = vmulq_f32(vld1q_f32(e_re + k), sv);
+                        float32x4_t eiv = vmulq_f32(vld1q_f32(e_im + k), sv);
+                        float32x4_t xrv = vld1q_f32(xr + k);
+                        float32x4_t xiv = vld1q_f32(xi + k);
+                        float32x4_t wrv = vld1q_f32(wr + k);
+                        float32x4_t wiv = vld1q_f32(wi + k);
+                        wrv = vmlaq_f32(wrv, erv, xrv);
+                        wrv = vmlaq_f32(wrv, eiv, xiv);
+                        wiv = vmlaq_f32(wiv, eiv, xrv);
+                        wiv = vmlsq_f32(wiv, erv, xiv);
+                        vst1q_f32(wr + k, wrv);
+                        vst1q_f32(wi + k, wiv);
+                        continue;
+                    }
+#endif
+                    for (uint32_t j = k; j < k + 4u && j < LOCAL_DSP_N_BINS; j++) {
+                        float s = mu_eff * inv_denom[j];
+                        float er = e_re[j] * s;
+                        float ei = e_im[j] * s;
+                        wr[j] += er * xr[j] + ei * xi[j];
+                        wi[j] += ei * xr[j] - er * xi[j];
+                    }
                 }
                 /* Alternate-partition constraint: cuts 112 FFTs/hop down to 14 FFTs/hop. */
                 if (pt == c_pt) {
@@ -349,28 +391,146 @@ struct ld_beamformer {
     int best_beam;
 };
 
-static void ld_bf_init(struct ld_beamformer *bf) {
+/* Solve A * x = b for 7x7 complex Hermitian matrix A via Gaussian elimination with partial pivoting. */
+static int solve_c7x7(float Ar[7][7], float Ai[7][7],
+                      const float br[7], const float bi[7],
+                      float xr[7], float xi[7]) {
+    float Mr[7][8], Mi[7][8];
+    for (int i = 0; i < 7; i++) {
+        for (int j = 0; j < 7; j++) { Mr[i][j] = Ar[i][j]; Mi[i][j] = Ai[i][j]; }
+        Mr[i][7] = br[i]; Mi[i][7] = bi[i];
+    }
+    for (int col = 0; col < 7; col++) {
+        int piv = col;
+        float best = Mr[col][col] * Mr[col][col] + Mi[col][col] * Mi[col][col];
+        for (int r = col + 1; r < 7; r++) {
+            float m2 = Mr[r][col] * Mr[r][col] + Mi[r][col] * Mi[r][col];
+            if (m2 > best) { best = m2; piv = r; }
+        }
+        if (best < 1e-18f) return -1;
+        if (piv != col) {
+            for (int j = col; j < 8; j++) {
+                float tr = Mr[col][j]; Mr[col][j] = Mr[piv][j]; Mr[piv][j] = tr;
+                float ti = Mi[col][j]; Mi[col][j] = Mi[piv][j]; Mi[piv][j] = ti;
+            }
+        }
+        float pr = Mr[col][col], pi = Mi[col][col];
+        float inv = 1.0f / (pr * pr + pi * pi);
+        for (int r = col + 1; r < 7; r++) {
+            float ar = Mr[r][col], ai = Mi[r][col];
+            /* f = a / p */
+            float fr = (ar * pr + ai * pi) * inv;
+            float fi = (ai * pr - ar * pi) * inv;
+            for (int j = col; j < 8; j++) {
+                Mr[r][j] -= fr * Mr[col][j] - fi * Mi[col][j];
+                Mi[r][j] -= fr * Mi[col][j] + fi * Mr[col][j];
+            }
+        }
+    }
+    for (int i = 6; i >= 0; i--) {
+        float sr = Mr[i][7], si = Mi[i][7];
+        for (int j = i + 1; j < 7; j++) {
+            sr -= Mr[i][j] * xr[j] - Mi[i][j] * xi[j];
+            si -= Mr[i][j] * xi[j] + Mi[i][j] * xr[j];
+        }
+        float pr = Mr[i][i], pi = Mi[i][i];
+        float inv = 1.0f / (pr * pr + pi * pi);
+        xr[i] = (sr * pr + si * pi) * inv;
+        xi[i] = (si * pr - sr * pi) * inv;
+    }
+    return 0;
+}
+
+static void ld_bf_init(struct ld_beamformer *bf, int use_mvdr) {
     memset(bf, 0, sizeof(*bf));
     /* numpy.hanning(512): 0.5 - 0.5 * cos(2*pi*n / (N-1)) */
     for (uint32_t n = 0; n < DTLN_BLOCK_LEN; n++) {
         float h = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)n / (float)(DTLN_BLOCK_LEN - 1u));
         bf->win[n] = sqrtf(h > 0.0f ? h : 0.0f);
     }
-    for (uint32_t b = 0; b < LOCAL_DSP_NUM_BEAMS; b++) {
-        float br = (float)g_beam_deg[b] * (float)M_PI / 180.0f;
-        for (uint32_t m = 0; m < 7u; m++) {
-            float delay = 0.0f;
-            if (m < 6u) {
-                float mr = (float)g_beam_deg[m] * (float)M_PI / 180.0f;
-                delay = (LD_MIC_RADIUS * cosf(br - mr)) / LD_C_SOUND;
-            }
-            for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
-                float freq = (float)k * (float)LOCAL_DSP_FS / (float)DTLN_BLOCK_LEN;
-                float ph = 2.0f * (float)M_PI * delay * freq;
-                bf->steer_re[b][m][k] = cosf(ph);
-                bf->steer_im[b][m][k] = sinf(ph);
+
+    /* Mic positions on Echo Dot 2 (6 perimeter @ R=34mm + 1 center @ origin) */
+    float mx[7] = {0}, my[7] = {0};
+    for (uint32_t m = 0; m < 6u; m++) {
+        float mr = (float)g_beam_deg[m] * (float)M_PI / 180.0f;
+        mx[m] = LD_MIC_RADIUS * cosf(mr);
+        my[m] = LD_MIC_RADIUS * sinf(mr);
+    }
+    float dist[7][7];
+    for (int i = 0; i < 7; i++) {
+        for (int j = 0; j < 7; j++) {
+            float dx = mx[i] - mx[j], dy = my[i] - my[j];
+            dist[i][j] = sqrtf(dx * dx + dy * dy);
+        }
+    }
+
+    const float inv7 = 1.0f / 7.0f;
+    for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
+        float freq = (float)k * (float)LOCAL_DSP_FS / (float)DTLN_BLOCK_LEN;
+        float Ar[7][7] = {{0}}, Ai[7][7] = {{0}};
+        if (use_mvdr) {
+            /* Spherical diffuse-field noise coherence Gamma_ij(f) = sinc(2*f*d_ij/c) + 0.08*I */
+            for (int i = 0; i < 7; i++) {
+                for (int j = 0; j < 7; j++) {
+                    float arg = 2.0f * (float)M_PI * freq * dist[i][j] / LD_C_SOUND;
+                    Ar[i][j] = (i == j) ? (1.0f + 0.08f) : ((arg > 1e-6f) ? (sinf(arg) / arg) : 1.0f);
+                    Ai[i][j] = 0.0f;
+                }
             }
         }
+        for (uint32_t b = 0; b < LOCAL_DSP_NUM_BEAMS; b++) {
+            float br = (float)g_beam_deg[b] * (float)M_PI / 180.0f;
+            float dr[7], di[7];
+            for (uint32_t m = 0; m < 7u; m++) {
+                float delay = 0.0f;
+                if (m < 6u) {
+                    float mr = (float)g_beam_deg[m] * (float)M_PI / 180.0f;
+                    delay = (LD_MIC_RADIUS * cosf(br - mr)) / LD_C_SOUND;
+                }
+                float ph = 2.0f * (float)M_PI * delay * freq;
+                dr[m] = cosf(ph);
+                di[m] = -sinf(ph); /* steering vector d = exp(-j*2*pi*f*delay) so d^H aligns signals */
+            }
+            if (!use_mvdr) {
+                for (uint32_t m = 0; m < 7u; m++) {
+                    /* Match existing DS convention: steer = exp(+j*2*pi*f*delay) / 7 */
+                    bf->steer_re[b][m][k] = dr[m] * inv7;
+                    bf->steer_im[b][m][k] = -di[m] * inv7;
+                }
+            } else {
+                float wr[7], wi[7];
+                if (solve_c7x7(Ar, Ai, dr, di, wr, wi) == 0) {
+                    /* Distortionless normalization: denom = d^H * w (real since A is Hermitian SPD) */
+                    float den_r = 0.0f, den_i = 0.0f;
+                    for (int m = 0; m < 7; m++) {
+                        den_r += dr[m] * wr[m] + di[m] * wi[m];
+                        den_i += dr[m] * wi[m] - di[m] * wr[m];
+                    }
+                    float d2 = den_r * den_r + den_i * den_i;
+                    if (d2 > 1e-12f) {
+                        for (int m = 0; m < 7; m++) {
+                            float nr = (wr[m] * den_r + wi[m] * den_i) / d2;
+                            float ni = (wi[m] * den_r - wr[m] * den_i) / d2;
+                            /* Store w^H (conjugate) so sum(steer * F) computes w^H F */
+                            bf->steer_re[b][m][k] = nr;
+                            bf->steer_im[b][m][k] = -ni;
+                        }
+                    } else {
+                        for (uint32_t m = 0; m < 7u; m++) {
+                            bf->steer_re[b][m][k] = dr[m] * inv7;
+                            bf->steer_im[b][m][k] = -di[m] * inv7;
+                        }
+                    }
+                } else {
+                    for (uint32_t m = 0; m < 7u; m++) {
+                        bf->steer_re[b][m][k] = dr[m] * inv7;
+                        bf->steer_im[b][m][k] = -di[m] * inv7;
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t b = 0; b < LOCAL_DSP_NUM_BEAMS; b++) {
         bf->beam_energy[b] = 1e-8f;
     }
     bf->best_beam = 0;
@@ -398,7 +558,6 @@ static void ld_bf_process_all(struct ld_beamformer *bf,
     float b_re[LOCAL_DSP_N_BINS];
     float b_im[LOCAL_DSP_N_BINS];
     float b_time[DTLN_BLOCK_LEN];
-    const float inv7 = 1.0f / 7.0f;
 
     int cand = 0;
     float cand_e = -1.0f;
@@ -410,14 +569,29 @@ static void ld_bf_process_all(struct ld_beamformer *bf,
             const float *si = bf->steer_im[b][m];
             const float *fr = f_re[m];
             const float *fi = f_im[m];
+#if defined(__ARM_NEON)
+            for (uint32_t k = 0; k < 256u; k += 4u) {
+                float32x4_t srv = vld1q_f32(sr + k);
+                float32x4_t siv = vld1q_f32(si + k);
+                float32x4_t frv = vld1q_f32(fr + k);
+                float32x4_t fiv = vld1q_f32(fi + k);
+                float32x4_t brv = vld1q_f32(b_re + k);
+                float32x4_t biv = vld1q_f32(b_im + k);
+                brv = vmlaq_f32(brv, srv, frv);
+                brv = vmlsq_f32(brv, siv, fiv);
+                biv = vmlaq_f32(biv, srv, fiv);
+                biv = vmlaq_f32(biv, siv, frv);
+                vst1q_f32(b_re + k, brv);
+                vst1q_f32(b_im + k, biv);
+            }
+            b_re[256] += sr[256] * fr[256] - si[256] * fi[256];
+            b_im[256] += sr[256] * fi[256] + si[256] * fr[256];
+#else
             for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
                 b_re[k] += sr[k] * fr[k] - si[k] * fi[k];
                 b_im[k] += sr[k] * fi[k] + si[k] * fr[k];
             }
-        }
-        for (uint32_t k = 0; k < LOCAL_DSP_N_BINS; k++) {
-            b_re[k] *= inv7;
-            b_im[k] *= inv7;
+#endif
         }
         dtln_irfft512(b_re, b_im, b_time);
 
@@ -630,7 +804,10 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
 
     dtln_fft512_init();
     for (int c = 0; c < 7; c++) ld_pbfdaf_init(&ctx->aecs[c]);
-    ld_bf_init(&ctx->bf);
+    const char *bf_env = getenv("MAYPHUS_BF_MODE");
+    int use_mvdr = (bf_env && strcmp(bf_env, "mvdr") == 0);
+    ld_bf_init(&ctx->bf, use_mvdr);
+    fprintf(stderr, "[local-dsp] beamformer=%s\n", use_mvdr ? "mvdr" : "ds");
     ld_agc_init(&ctx->active_agc);
     for (int i = 0; i < 3; i++) ld_agc_init(&ctx->wake_agcs[i]);
 
@@ -657,7 +834,9 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
         char err[160];
         ctx->dtln_m = dtln_model_load(cfg->dtln_path, err, sizeof(err));
         if (ctx->dtln_m) {
-            int threads = cfg->dtln_threads >= 2 ? 2 : 1;
+            int threads = cfg->dtln_threads;
+            if (threads < 1) threads = 1;
+            if (threads > 4) threads = 4;
             ctx->dtln_s = dtln_state_create(ctx->dtln_m, threads);
             snprintf(msg, sizeof(msg),
                      "[local-dsp] loaded DTLN-aec H=%u E=%u threads=%d from %s\n",
@@ -883,7 +1062,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                     ctx->barge_streak = 0;
                 } else if (ctx->ref_active_hops > 22) {
                     float thr = ctx->echo_floor * 4.0f;
-                    if (thr < 550.0f) thr = 550.0f;
+                    if (thr < 380.0f) thr = 380.0f;
                     if (out_rms > thr) {
                         ctx->barge_streak++;
                         if (ctx->barge_streak >= 6 && ((int64_t)ctx->hops - ctx->last_barge_hop) >= 94) {

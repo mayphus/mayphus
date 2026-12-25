@@ -34,6 +34,10 @@ DTLN_URLS = {
         "https://github.com/breizhn/DTLN-aec/raw/main/pretrained_models/dtln_aec_256_1.tflite",
         "https://github.com/breizhn/DTLN-aec/raw/main/pretrained_models/dtln_aec_256_2.tflite",
     ],
+    512: [
+        "https://github.com/breizhn/DTLN-aec/raw/main/pretrained_models/dtln_aec_512_1.tflite",
+        "https://github.com/breizhn/DTLN-aec/raw/main/pretrained_models/dtln_aec_512_2.tflite",
+    ],
 }
 
 

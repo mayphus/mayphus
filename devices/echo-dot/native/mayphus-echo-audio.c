@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1740,6 +1741,7 @@ static int cmd_remote_dsp(struct tinyalsa_api *api, int wake_mode) {
 
 static int cmd_local_dsp(struct tinyalsa_api *api, int wake_mode,
                          const char *wake_model, float cutoff, int window) {
+    (void)setpriority(PRIO_PROCESS, 0, -10);
     struct pcm_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.channels = CAPTURE_CHANS;

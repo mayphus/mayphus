@@ -27,7 +27,7 @@ for tool in "$NDK_CC" "$NDK_AR" "$NDK_RANLIB"; do
 done
 
 echo "[echo-dot/build] compiling mayphus-echo-audio + local DSP + microWakeWord (armv7a-linux-androideabi24)..."
-"$NDK_CC" -O3 -mfpu=neon -Wall -Wextra -fPIE -pie \
+"$NDK_CC" -O3 -mcpu=cortex-a53 -mfpu=neon-vfpv4 -fno-math-errno -Wall -Wextra -fPIE -pie \
   -I "$ROOT_DIR/native" \
   -I "$ROOT_DIR/native/mww" \
   "$ROOT_DIR/native/mayphus-echo-audio.c" \
