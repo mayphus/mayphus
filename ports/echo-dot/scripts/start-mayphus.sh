@@ -527,6 +527,7 @@ else
     fi
     export LD_LIBRARY_PATH="/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export MAYPHUS_PRYON_MANIFEST="$PRYON_MANIFEST"
+    export MAYPHUS_PRYON_STREAMS="${MAYPHUS_PRYON_STREAMS:-6}"
   elif [ "$KWS_ENGINE" = "sherpa" ]; then
     if [ ! -f "$BASE/sherpa/kws-en/tokens.txt" ] || [ ! -f "$BASE/sherpa/lib/libsherpa-onnx-c-api.so" ]; then
       echo "[mayphus] ERROR: sherpa-onnx KWS assets missing in $BASE/sherpa" >&2

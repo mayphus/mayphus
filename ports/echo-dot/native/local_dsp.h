@@ -21,6 +21,7 @@ struct local_dsp_config {
     int wake_mode;              /* 1 = start in WAIT_WAKE (KWS), 0 = start ACTIVE */
     const char *kws_engine;     /* "pryon" or "sherpa" (default: "sherpa" if unset) */
     const char *pryon_manifest; /* optional Pryon manifest path */
+    int pryon_streams;          /* 1..6 parallel Pryon decoders across beams (default: 6) */
     const char *dtln_path;      /* path to DTLN v1 .bin, or NULL/"none" to skip */
     const char *pbfdaf_w_path;  /* path to PBFW v1 .bin, or NULL/"none" for zero init */
     int dtln_threads;           /* 1..4 */

@@ -558,10 +558,12 @@ struct local_dsp_ctx {
     struct dtln_model *dtln_m;
     struct dtln_state *dtln_s;
 
-    /* Wake-word KWS (Pryon or single-stream Sherpa-ONNX) + 320 ms preroll */
+    /* Wake-word KWS (6-beam parallel Pryon or single-stream Sherpa-ONNX) + per-beam 320 ms preroll */
+    struct ld_hpf4 wake_hpf[LOCAL_DSP_NUM_BEAMS];
+    struct ld_agc wake_agc[LOCAL_DSP_NUM_BEAMS];
     struct pryon_kws *pryon;
     struct sherpa_kws *sherpa;
-    int16_t wake_preroll[LD_PREROLL_HOPS][LOCAL_DSP_HOP];
+    int16_t wake_preroll[LOCAL_DSP_NUM_BEAMS][LD_PREROLL_HOPS][LOCAL_DSP_HOP];
     uint32_t preroll_idx;
     uint32_t preroll_count;
 
@@ -603,6 +605,9 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
     for (int c = 0; c < 7; c++) ld_pbfdaf_init(&ctx->aecs[c]);
     ld_bf_init(&ctx->bf);
     ld_agc_init(&ctx->active_agc);
+    for (uint32_t b = 0; b < LOCAL_DSP_NUM_BEAMS; b++) {
+        ld_agc_init(&ctx->wake_agc[b]);
+    }
 
     char msg[256];
     if (cfg->pbfdaf_w_path && cfg->pbfdaf_w_path[0] &&
@@ -647,8 +652,11 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
             const char *manifest = (cfg->pryon_manifest && cfg->pryon_manifest[0])
                 ? cfg->pryon_manifest
                 : PRYON_DEFAULT_MANIFEST;
+            int n_streams = cfg->pryon_streams;
+            if (n_streams <= 0) n_streams = (int)LOCAL_DSP_NUM_BEAMS;
+            if (n_streams > PRYON_KWS_MAX_STREAMS) n_streams = PRYON_KWS_MAX_STREAMS;
             char perr[220];
-            ctx->pryon = pryon_kws_open(manifest, perr, sizeof(perr));
+            ctx->pryon = pryon_kws_open(manifest, n_streams, perr, sizeof(perr));
             if (!ctx->pryon) {
                 snprintf(msg, sizeof(msg),
                          "[local-dsp] error: pryon KWS open failed (%s)\n", perr);
@@ -657,7 +665,8 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
                 return NULL;
             }
             snprintf(msg, sizeof(msg),
-                     "[local-dsp] pryon KWS ready (manifest=%s)\n", manifest);
+                     "[local-dsp] pryon KWS ready (streams=%d manifest=%s)\n",
+                     pryon_kws_num_streams(ctx->pryon), manifest);
             emit_err_line(ctx, msg);
         } else if (strcmp(engine, "sherpa") == 0) {
             if (!cfg->sherpa_model_dir || !cfg->sherpa_model_dir[0] ||
@@ -717,9 +726,37 @@ void local_dsp_free(struct local_dsp_ctx *ctx) {
     free(ctx);
 }
 
-static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, const int16_t pcm_i16[LOCAL_DSP_HOP],
+static int local_dsp_emit_wake(struct local_dsp_ctx *ctx, int win_b, const char *kw,
+                               int handoff_beam_state) {
+    char msg[200];
+    const char *fallback_kw = ctx->pryon ? "ALEXA" : "COMPUTER";
+    snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s\n",
+             win_b, g_beam_deg[win_b], (kw && kw[0]) ? kw : fallback_kw);
+    emit_err_line(ctx, msg);
+
+    uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
+    for (uint32_t h = 0; h < ctx->preroll_count; h++) {
+        const int16_t *p = ctx->wake_preroll[win_b][(start + h) % LD_PREROLL_HOPS];
+        if (fd_write_all(ctx->cfg.out_fd, p, LOCAL_DSP_HOP * sizeof(int16_t)) != 0) {
+            return -1;
+        }
+    }
+    ctx->preroll_count = 0;
+    ctx->preroll_idx = 0;
+    if (handoff_beam_state) {
+        ctx->sil_hpf = ctx->wake_hpf[win_b];
+        ctx->active_agc = ctx->wake_agc[win_b];
+        ctx->prev_sil_beam = win_b;
+    }
+    ctx->state_active = 1;
+    ctx->last_beam = win_b;
+    return 0;
+}
+
+static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, int stream_idx,
+                               const int16_t pcm_i16[LOCAL_DSP_HOP],
                                int best_beam, int ref_playing) {
-    int16_t *slot = ctx->wake_preroll[ctx->preroll_idx];
+    int16_t *slot = ctx->wake_preroll[stream_idx][ctx->preroll_idx];
     if (slot != pcm_i16) {
         memcpy(slot, pcm_i16, LOCAL_DSP_HOP * sizeof(int16_t));
     }
@@ -728,8 +765,8 @@ static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, const int16_t pcm_i16[
     hit_kw[0] = '\0';
     int woke = 0;
     if (ctx->pryon) {
-        pryon_kws_set_playback(ctx->pryon, ref_playing);
-        woke = pryon_kws_feed_i16(ctx->pryon, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
+        pryon_kws_set_playback(ctx->pryon, stream_idx, ref_playing);
+        woke = pryon_kws_feed_i16(ctx->pryon, stream_idx, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
     } else if (ctx->sherpa) {
         woke = sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
     }
@@ -746,7 +783,7 @@ static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, const int16_t pcm_i16[
 
         uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
         for (uint32_t h = 0; h < ctx->preroll_count; h++) {
-            const int16_t *p = ctx->wake_preroll[(start + h) % LD_PREROLL_HOPS];
+            const int16_t *p = ctx->wake_preroll[stream_idx][(start + h) % LD_PREROLL_HOPS];
             if (fd_write_all(ctx->cfg.out_fd, p, LOCAL_DSP_HOP * sizeof(int16_t)) != 0) {
                 return -1;
             }
@@ -835,16 +872,50 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         }
         ld_bf_process_all(&ctx->bf, mics7, beams, &best_beam, &best_deg);
 
-        int16_t *slot = ctx->wake_preroll[ctx->preroll_idx];
-        float sel_beam[LOCAL_DSP_HOP];
-        float hp_beam[LOCAL_DSP_HOP];
-        select_silent_beam(ctx, beams, best_beam, sel_beam);
-        ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
-        ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
-        out_rms = rms_i16(slot, LOCAL_DSP_HOP);
+        if (ctx->pryon && pryon_kws_num_streams(ctx->pryon) == (int)LOCAL_DSP_NUM_BEAMS) {
+            int win_b = -1;
+            float win_e = -1.0f;
+            char win_kw[64];
+            win_kw[0] = '\0';
 
-        if (local_dsp_feed_wake(ctx, slot, best_beam, 0) != 0) {
-            return -1;
+            for (int b = 0; b < (int)LOCAL_DSP_NUM_BEAMS; b++) {
+                float hp_beam[LOCAL_DSP_HOP];
+                int16_t *slot = ctx->wake_preroll[b][ctx->preroll_idx];
+                ld_hpf4_process(&ctx->wake_hpf[b], beams[b], hp_beam);
+                ld_agc_process_i16(&ctx->wake_agc[b], hp_beam, slot);
+                pryon_kws_set_playback(ctx->pryon, b, 0);
+                char kw_b[64];
+                kw_b[0] = '\0';
+                if (pryon_kws_feed_i16(ctx->pryon, b, slot, LOCAL_DSP_HOP, kw_b, sizeof(kw_b))) {
+                    float e = ctx->bf.beam_energy[b];
+                    if (win_b < 0 || e > win_e) {
+                        win_b = b;
+                        win_e = e;
+                        snprintf(win_kw, sizeof(win_kw), "%s", kw_b);
+                    }
+                }
+            }
+            out_rms = rms_i16(ctx->wake_preroll[best_beam][ctx->preroll_idx], LOCAL_DSP_HOP);
+            ctx->preroll_idx = (ctx->preroll_idx + 1u) % LD_PREROLL_HOPS;
+            if (ctx->preroll_count < LD_PREROLL_HOPS) ctx->preroll_count++;
+
+            if (win_b >= 0) {
+                if (local_dsp_emit_wake(ctx, win_b, win_kw, 1) != 0) {
+                    return -1;
+                }
+            }
+        } else {
+            int16_t *slot = ctx->wake_preroll[0][ctx->preroll_idx];
+            float sel_beam[LOCAL_DSP_HOP];
+            float hp_beam[LOCAL_DSP_HOP];
+            select_silent_beam(ctx, beams, best_beam, sel_beam);
+            ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
+            ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
+            out_rms = rms_i16(slot, LOCAL_DSP_HOP);
+
+            if (local_dsp_feed_wake(ctx, 0, slot, best_beam, 0) != 0) {
+                return -1;
+            }
         }
     } else {
         int16_t pcm_i16[LOCAL_DSP_HOP];
@@ -887,7 +958,8 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
 
         if (!ctx->state_active) {
             if (ctx->pryon) {
-                if (local_dsp_feed_wake(ctx, pcm_i16, best_beam, ref_playing) != 0) {
+                int sidx = (pryon_kws_num_streams(ctx->pryon) > best_beam) ? best_beam : 0;
+                if (local_dsp_feed_wake(ctx, sidx, pcm_i16, best_beam, ref_playing) != 0) {
                     return -1;
                 }
             }
@@ -988,6 +1060,8 @@ int local_dsp_bench(const char *raw_path, const char *dtln_path,
     if (cfg.wake_mode) {
         cfg.kws_engine = getenv("MAYPHUS_KWS");
         cfg.pryon_manifest = getenv("MAYPHUS_PRYON_MANIFEST");
+        const char *ps = getenv("MAYPHUS_PRYON_STREAMS");
+        cfg.pryon_streams = (ps && ps[0]) ? atoi(ps) : (int)LOCAL_DSP_NUM_BEAMS;
         cfg.sherpa_lib_dir = getenv("MAYPHUS_SHERPA_LIB_DIR");
         cfg.sherpa_model_dir = getenv("MAYPHUS_SHERPA_KWS_DIR");
         cfg.sherpa_keywords_file = getenv("MAYPHUS_SHERPA_KEYWORDS_FILE");

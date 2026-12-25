@@ -12,7 +12,7 @@
 #define PRYON_MAX_CHANNELS     32
 #define PRYON_DETECTION_ACCEPT 2
 #define PRYON_MODEL_SET_ID     "mayphus_dsp_ms"
-#define PRYON_DECODER_ID       "mayphus_dsp_dec"
+#define PRYON_DECODER_PREFIX   "mayphus_dsp_dec_"
 
 /* ---- libpryon.so ABI (32-bit ARM) ---- */
 typedef struct PryonMultichannelAudioFormat {
@@ -50,6 +50,15 @@ typedef struct PryonClientEvent {
 typedef void (*PryonLoggingCallback)(int level, const char *tag, const char *message);
 typedef void (*PryonEnumeratedResultCallback)(const char *decoder_id, PryonEnumeratedResult *result);
 
+struct pryon_stream {
+    char dec_id[32];
+    int created;
+    int dead;
+    int cur_playing;
+    uint64_t sample_index;
+    long long next_restart_ms;
+};
+
 struct pryon_kws {
     void *handle;
     int (*set_log_cb)(PryonLoggingCallback cb);
@@ -65,16 +74,13 @@ struct pryon_kws {
     int (*decoder_delete)(const char *dec_id);
 
     int model_set_created;
-    int decoder_created;
-    int decoder_dead;
-    int cur_playing;
-    uint64_t sample_index;
-    long long next_restart_ms;
+    int num_streams;
+    struct pryon_stream streams[PRYON_KWS_MAX_STREAMS];
 };
 
 static pthread_mutex_t g_pryon_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_pryon_hit = 0;
-static char g_pryon_kw[64];
+static int g_pryon_hit[PRYON_KWS_MAX_STREAMS];
+static char g_pryon_kw[PRYON_KWS_MAX_STREAMS][64];
 
 static long long pryon_mono_ms(void) {
     struct timespec t;
@@ -91,22 +97,33 @@ static void pryon_on_log(int level, const char *tag, const char *msg) {
     fprintf(stderr, "[pryon] %s: %s\n", tag ? tag : "", msg ? msg : "");
 }
 
+static int parse_stream_idx(const char *decoder_id) {
+    if (!decoder_id) return -1;
+    size_t plen = strlen(PRYON_DECODER_PREFIX);
+    if (strncmp(decoder_id, PRYON_DECODER_PREFIX, plen) != 0) return -1;
+    const char *p = decoder_id + plen;
+    if (p[0] < '0' || p[0] > '9' || p[1] != '\0') return -1;
+    int idx = p[0] - '0';
+    return (idx >= 0 && idx < PRYON_KWS_MAX_STREAMS) ? idx : -1;
+}
+
 static void pryon_on_result(const char *decoder_id, PryonEnumeratedResult *r) {
-    (void)decoder_id;
     if (!r || r->detection_type != PRYON_DETECTION_ACCEPT || !r->keyword || !r->keyword[0]) {
         return;
     }
     if (strcasecmp(r->keyword, "STOP") == 0) {
         return;
     }
+    int idx = parse_stream_idx(decoder_id);
+    if (idx < 0) return;
     pthread_mutex_lock(&g_pryon_mu);
-    g_pryon_hit = 1;
-    snprintf(g_pryon_kw, sizeof(g_pryon_kw), "%s", r->keyword);
+    g_pryon_hit[idx] = 1;
+    snprintf(g_pryon_kw[idx], sizeof(g_pryon_kw[idx]), "%s", r->keyword);
     pthread_mutex_unlock(&g_pryon_mu);
 }
 
-static int pryon_push_playback_event(struct pryon_kws *pk, int playing) {
-    if (!pk || !pk->push_client_events || !pk->decoder_created || pk->decoder_dead) {
+static int pryon_push_playback_event(struct pryon_kws *pk, struct pryon_stream *st, int playing) {
+    if (!pk || !st || !pk->push_client_events || !st->created || st->dead) {
         return 0;
     }
     int64_t val = playing ? 1 : 0;
@@ -118,43 +135,51 @@ static int pryon_push_playback_event(struct pryon_kws *pk, int playing) {
         { 1, &props[0] },
         { 1, &props[1] },
     };
-    return pk->push_client_events(PRYON_DECODER_ID, events, 2);
+    return pk->push_client_events(st->dec_id, events, 2);
 }
 
-static int pryon_restart_decoder(struct pryon_kws *pk) {
+static int pryon_restart_stream(struct pryon_kws *pk, int stream_idx) {
+    struct pryon_stream *st = &pk->streams[stream_idx];
     long long now = pryon_mono_ms();
-    if (now < pk->next_restart_ms) return -1;
-    pk->next_restart_ms = now + 10000LL;
+    if (now < st->next_restart_ms) return -1;
+    st->next_restart_ms = now + 10000LL;
 
-    if (pk->decoder_created && !pk->decoder_dead && pk->decoder_delete) {
-        (void)pk->decoder_delete(PRYON_DECODER_ID);
+    if (st->created && !st->dead && pk->decoder_delete) {
+        (void)pk->decoder_delete(st->dec_id);
     }
-    pk->decoder_created = 0;
+    st->created = 0;
 
     PryonMultichannelAudioFormat fmt;
     pk->format_default(&fmt);
-    if (pk->decoder_new_spotter(PRYON_DECODER_ID, PRYON_MODEL_SET_ID, "pryon", fmt, "{}") != 0) {
-        pk->decoder_dead = 1;
-        fprintf(stderr, "[pryon] decoder restart failed\n");
+    if (pk->decoder_new_spotter(st->dec_id, PRYON_MODEL_SET_ID, "pryon", fmt, "{}") != 0) {
+        st->dead = 1;
+        fprintf(stderr, "[pryon] decoder[%d] restart failed\n", stream_idx);
         return -1;
     }
-    pk->decoder_created = 1;
-    pk->decoder_dead = 0;
-    pk->sample_index = 0;
-    (void)pryon_push_playback_event(pk, pk->cur_playing);
-    fprintf(stderr, "[pryon] decoder restarted ok\n");
+    st->created = 1;
+    st->dead = 0;
+    st->sample_index = 0;
+    (void)pryon_push_playback_event(pk, st, st->cur_playing);
+    fprintf(stderr, "[pryon] decoder[%d] restarted ok\n", stream_idx);
     return 0;
 }
 
-struct pryon_kws *pryon_kws_open(const char *manifest_path, char *err, size_t errsz) {
+struct pryon_kws *pryon_kws_open(const char *manifest_path, int num_streams,
+                                 char *err, size_t errsz) {
     const char *manifest = (manifest_path && manifest_path[0]) ? manifest_path : PRYON_DEFAULT_MANIFEST;
+    if (num_streams < 1) num_streams = 1;
+    if (num_streams > PRYON_KWS_MAX_STREAMS) num_streams = PRYON_KWS_MAX_STREAMS;
 
     struct pryon_kws *pk = calloc(1, sizeof(*pk));
     if (!pk) {
         if (err && errsz) snprintf(err, errsz, "oom");
         return NULL;
     }
-    pk->cur_playing = -1;
+    pk->num_streams = num_streams;
+    for (int i = 0; i < num_streams; i++) {
+        snprintf(pk->streams[i].dec_id, sizeof(pk->streams[i].dec_id), "%s%d", PRYON_DECODER_PREFIX, i);
+        pk->streams[i].cur_playing = -1;
+    }
 
     pk->handle = dlopen("/system/lib/libpryon.so", RTLD_NOW);
     if (!pk->handle) pk->handle = dlopen("libpryon.so", RTLD_NOW);
@@ -183,8 +208,8 @@ struct pryon_kws *pryon_kws_open(const char *manifest_path, char *err, size_t er
     }
 
     pthread_mutex_lock(&g_pryon_mu);
-    g_pryon_hit = 0;
-    g_pryon_kw[0] = '\0';
+    memset(g_pryon_hit, 0, sizeof(g_pryon_hit));
+    memset(g_pryon_kw, 0, sizeof(g_pryon_kw));
     pthread_mutex_unlock(&g_pryon_mu);
 
     if (pk->set_log_cb) pk->set_log_cb(pryon_on_log);
@@ -197,52 +222,72 @@ struct pryon_kws *pryon_kws_open(const char *manifest_path, char *err, size_t er
     }
     pk->model_set_created = 1;
 
-    PryonMultichannelAudioFormat fmt;
-    pk->format_default(&fmt);
-    if (pk->decoder_new_spotter(PRYON_DECODER_ID, PRYON_MODEL_SET_ID, "pryon", fmt, "{}") != 0) {
-        if (err && errsz) snprintf(err, errsz, "PryonDecoder_NewSpotterAudioDecoder failed");
-        pryon_kws_close(pk);
-        return NULL;
+    static const int16_t k_zero_pad[PRYON_KWS_MAX_STREAMS * 160];
+    for (int i = 0; i < num_streams; i++) {
+        struct pryon_stream *st = &pk->streams[i];
+        PryonMultichannelAudioFormat fmt;
+        pk->format_default(&fmt);
+        if (pk->decoder_new_spotter(st->dec_id, PRYON_MODEL_SET_ID, "pryon", fmt, "{}") != 0) {
+            if (err && errsz) {
+                snprintf(err, errsz, "PryonDecoder_NewSpotterAudioDecoder[%d] failed", i);
+            }
+            pryon_kws_close(pk);
+            return NULL;
+        }
+        st->created = 1;
+        st->cur_playing = 0;
+        (void)pryon_push_playback_event(pk, st, 0);
+
+        /* Phase-stagger decoders by i * 10 ms so 50 ms NN scorer frames spread across hops. */
+        if (i > 0) {
+            uint32_t pad_n = (uint32_t)(i * 160);
+            if (pk->decoder_push_samples(st->dec_id, 0, k_zero_pad, pad_n) == 0) {
+                st->sample_index = pad_n;
+            }
+        }
     }
-    pk->decoder_created = 1;
-    pk->cur_playing = 0;
-    (void)pryon_push_playback_event(pk, 0);
     return pk;
 }
 
-void pryon_kws_set_playback(struct pryon_kws *pk, int playing) {
-    if (!pk) return;
-    int norm = playing ? 1 : 0;
-    if (pk->cur_playing == norm) return;
-    pk->cur_playing = norm;
-    (void)pryon_push_playback_event(pk, norm);
+int pryon_kws_num_streams(const struct pryon_kws *pk) {
+    return pk ? pk->num_streams : 0;
 }
 
-int pryon_kws_feed_i16(struct pryon_kws *pk, const int16_t *samples, size_t n,
-                       char *out_kw, size_t out_kw_sz) {
-    if (!pk || !samples || n == 0) return 0;
+void pryon_kws_set_playback(struct pryon_kws *pk, int stream_idx, int playing) {
+    if (!pk || stream_idx < 0 || stream_idx >= pk->num_streams) return;
+    struct pryon_stream *st = &pk->streams[stream_idx];
+    int norm = playing ? 1 : 0;
+    if (st->cur_playing == norm) return;
+    st->cur_playing = norm;
+    (void)pryon_push_playback_event(pk, st, norm);
+}
 
-    if (pk->decoder_dead) {
-        if (pryon_restart_decoder(pk) != 0) return 0;
+int pryon_kws_feed_i16(struct pryon_kws *pk, int stream_idx, const int16_t *samples, size_t n,
+                       char *out_kw, size_t out_kw_sz) {
+    if (!pk || !samples || n == 0 || stream_idx < 0 || stream_idx >= pk->num_streams) return 0;
+
+    struct pryon_stream *st = &pk->streams[stream_idx];
+    if (st->dead) {
+        if (pryon_restart_stream(pk, stream_idx) != 0) return 0;
     }
 
-    int rc = pk->decoder_push_samples(PRYON_DECODER_ID, pk->sample_index, samples, (uint32_t)n);
-    pk->sample_index += (uint64_t)n;
+    int rc = pk->decoder_push_samples(st->dec_id, st->sample_index, samples, (uint32_t)n);
+    st->sample_index += (uint64_t)n;
     if (rc != 0) {
-        fprintf(stderr, "[pryon] PushAudioEventSamples failed rc=%d\n", rc);
-        pk->decoder_dead = 1;
-        (void)pryon_restart_decoder(pk);
+        fprintf(stderr, "[pryon] PushAudioEventSamples[%d] failed rc=%d\n", stream_idx, rc);
+        st->dead = 1;
+        (void)pryon_restart_stream(pk, stream_idx);
         return 0;
     }
 
     int fired = 0;
     pthread_mutex_lock(&g_pryon_mu);
-    if (g_pryon_hit) {
+    if (g_pryon_hit[stream_idx]) {
         if (out_kw && out_kw_sz > 0) {
-            snprintf(out_kw, out_kw_sz, "%s", g_pryon_kw);
+            snprintf(out_kw, out_kw_sz, "%s", g_pryon_kw[stream_idx]);
         }
-        g_pryon_hit = 0;
-        g_pryon_kw[0] = '\0';
+        g_pryon_hit[stream_idx] = 0;
+        g_pryon_kw[stream_idx][0] = '\0';
         fired = 1;
     }
     pthread_mutex_unlock(&g_pryon_mu);
@@ -251,9 +296,12 @@ int pryon_kws_feed_i16(struct pryon_kws *pk, const int16_t *samples, size_t n,
 
 void pryon_kws_close(struct pryon_kws *pk) {
     if (!pk) return;
-    if (pk->decoder_created && !pk->decoder_dead && pk->decoder_delete) {
-        (void)pk->decoder_delete(PRYON_DECODER_ID);
-        pk->decoder_created = 0;
+    for (int i = 0; i < pk->num_streams; i++) {
+        struct pryon_stream *st = &pk->streams[i];
+        if (st->created && !st->dead && pk->decoder_delete) {
+            (void)pk->decoder_delete(st->dec_id);
+            st->created = 0;
+        }
     }
     if (pk->model_set_created && pk->model_set_delete) {
         (void)pk->model_set_delete(PRYON_MODEL_SET_ID);
