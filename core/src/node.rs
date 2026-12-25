@@ -459,7 +459,7 @@ pub async fn forward_display_sync(state: &AppState, tool: &'static str, args: Va
                         "{owner}: no active display canvas subscribed to /api/display/events"
                     ));
                 }
-                if media_playing == Some(true) {
+                if media_playing == Some(true) && !visible {
                     target_warnings.push(format!(
                         "{owner}: media is currently playing fullscreen and may cover the card"
                     ));

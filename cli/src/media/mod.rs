@@ -17,6 +17,82 @@ static ACTIVE_MEDIA_PATH: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_COLLECTION: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_POS: Mutex<(f64, f64)> = Mutex::const_new((0.0, 0.0));
 
+#[derive(Debug, Clone, PartialEq)]
+struct YieldedMedia {
+    url: String,
+    title: Option<String>,
+    collection_key: Option<String>,
+    start_sec: f64,
+    card_generation: u64,
+}
+
+static YIELDED_MEDIA: Mutex<Option<YieldedMedia>> = Mutex::const_new(None);
+
+pub async fn is_video_playing() -> bool {
+    ACTIVE_MEDIA_PID.lock().await.is_some()
+        && *ACTIVE_MEDIA_KIND.lock().await == Some("video")
+}
+
+pub async fn has_yielded_media() -> bool {
+    YIELDED_MEDIA.lock().await.is_some()
+}
+
+pub async fn clear_yielded_media() {
+    *YIELDED_MEDIA.lock().await = None;
+}
+
+pub async fn yield_media_for_card(card_generation: u64) -> bool {
+    if is_video_playing().await {
+        snapshot_active_media_progress(false).await;
+        let url = ACTIVE_MEDIA_PATH.lock().await.clone();
+        let title = ACTIVE_MEDIA_TITLE.lock().await.clone();
+        let collection_key = ACTIVE_MEDIA_COLLECTION.lock().await.clone();
+        let start_sec = ACTIVE_MEDIA_POS.lock().await.0;
+        stop_mpv_process_only().await;
+        if let Some(url) = url {
+            *YIELDED_MEDIA.lock().await = Some(YieldedMedia {
+                url,
+                title,
+                collection_key,
+                start_sec,
+                card_generation,
+            });
+            tracing::info!("stage: yielded video for card gen={card_generation} at {start_sec:.1}s");
+            return true;
+        }
+        return false;
+    }
+    let mut yielded = YIELDED_MEDIA.lock().await;
+    if let Some(ref mut y) = *yielded {
+        y.card_generation = card_generation;
+        return true;
+    }
+    false
+}
+
+pub async fn restore_yielded_media(expected_generation: Option<u64>) -> Result<Option<Value>, String> {
+    let taken = {
+        let mut yielded = YIELDED_MEDIA.lock().await;
+        match yielded.as_ref() {
+            Some(y) if expected_generation.is_none_or(|g| y.card_generation == g) => yielded.take(),
+            _ => None,
+        }
+    };
+    let Some(y) = taken else {
+        return Ok(None);
+    };
+    play_media_url_full(&y.url, y.title.as_deref(), y.collection_key.clone(), y.start_sec).await?;
+    let title = y.title.unwrap_or_else(|| y.url.clone());
+    tracing::info!("stage: restored yielded video '{title}' at {:.1}s", y.start_sec);
+    Ok(Some(json!({
+        "ok": true,
+        "resumed": true,
+        "playing": y.url,
+        "title": title,
+        "resumedFromSec": y.start_sec,
+    })))
+}
+
 pub async fn is_media_playing() -> bool {
     ACTIVE_MEDIA_PID.lock().await.is_some()
 }
@@ -114,8 +190,12 @@ async fn try_switch_running_mpv(
     title: Option<&str>,
     collection_key: Option<String>,
     start_sec: f64,
+    media_kind: &'static str,
 ) -> bool {
     if ACTIVE_MEDIA_PID.lock().await.is_none() {
+        return false;
+    }
+    if *ACTIVE_MEDIA_KIND.lock().await != Some(media_kind) {
         return false;
     }
     if mpv_ipc(json!(["loadfile", url, "replace"])).await.is_err() {
@@ -131,7 +211,6 @@ async fn try_switch_running_mpv(
     } else {
         0.0
     };
-    let media_kind: &'static str = if is_audio_file(url) { "audio" } else { "video" };
     let display_title = title
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -160,10 +239,12 @@ pub async fn play_media_url_full(
     collection_key: Option<String>,
     start_sec: f64,
 ) -> Result<(), String> {
-    if try_switch_running_mpv(url, title, collection_key.clone(), start_sec).await {
+    clear_yielded_media().await;
+    let media_kind: &'static str = if is_audio_file(url) { "audio" } else { "video" };
+    if try_switch_running_mpv(url, title, collection_key.clone(), start_sec, media_kind).await {
         return Ok(());
     }
-    stop_local_media().await;
+    stop_mpv_process_only().await;
 
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/dev/cec0").exists() {
@@ -197,17 +278,27 @@ pub async fn play_media_url_full(
 
     let mut cmd = tokio::process::Command::new("mpv");
     let hwdec_arg = format!("--hwdec={}", mpv_hwdec());
-    cmd.args([
-        "--fs",
-        "--no-terminal",
-        "--profile=fast",
-        "--vo=gpu",
-        &hwdec_arg,
-        &ytdl_fmt_arg,
-        "--save-position-on-quit",
-        &watch_arg,
-        &ipc_arg,
-    ]);
+    if media_kind == "audio" {
+        cmd.args([
+            "--no-video",
+            "--no-terminal",
+            "--save-position-on-quit",
+            &watch_arg,
+            &ipc_arg,
+        ]);
+    } else {
+        cmd.args([
+            "--fs",
+            "--no-terminal",
+            "--profile=fast",
+            "--vo=gpu",
+            &hwdec_arg,
+            &ytdl_fmt_arg,
+            "--save-position-on-quit",
+            &watch_arg,
+            &ipc_arg,
+        ]);
+    }
     if eff_start >= 2.0 {
         cmd.arg("--no-resume-playback");
         cmd.arg(format!("--start=+{eff_start:.1}"));
@@ -227,7 +318,6 @@ pub async fn play_media_url_full(
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
-    let media_kind: &'static str = if is_audio_file(url) { "audio" } else { "video" };
     let display_title = title
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -529,7 +619,7 @@ fn format_media_search_error(query: &str, yt_err: &str, library: &Value) -> Stri
     parts.join("; ")
 }
 
-pub async fn stop_local_media() {
+async fn stop_mpv_process_only() {
     snapshot_active_media_progress(false).await;
     let pid = ACTIVE_MEDIA_PID.lock().await.take();
     if pid.is_some() {
@@ -550,6 +640,11 @@ pub async fn stop_local_media() {
     *ACTIVE_MEDIA_COLLECTION.lock().await = None;
     *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
     let _ = tokio::fs::remove_file(mpv_socket_path()).await;
+}
+
+pub async fn stop_local_media() {
+    clear_yielded_media().await;
+    stop_mpv_process_only().await;
 }
 
 pub async fn mpv_ipc(command: Value) -> Result<Value, String> {
@@ -613,6 +708,9 @@ pub async fn mpv_control(action: &str) -> Result<Value, String> {
     if matches!(norm.as_str(), "resume" | "play" | "play_pause" | "toggle") {
         let has_pid = ACTIVE_MEDIA_PID.lock().await.is_some();
         if !has_pid {
+            if let Some(res) = restore_yielded_media(None).await? {
+                return Ok(res);
+            }
             return resume_last_media().await;
         }
     }
@@ -688,6 +786,14 @@ pub async fn mpv_status() -> Value {
     let fallback_title = ACTIVE_MEDIA_TITLE.lock().await.clone().unwrap_or_default();
     let has_pid = ACTIVE_MEDIA_PID.lock().await.is_some();
     if !has_pid {
+        if let Some(y) = YIELDED_MEDIA.lock().await.clone() {
+            return json!({
+                "active": false,
+                "yielded": true,
+                "title": y.title.unwrap_or(y.url),
+                "positionSec": y.start_sec
+            });
+        }
         return json!({ "active": false });
     }
     let cmds = [
@@ -953,5 +1059,37 @@ mod tests {
         assert!(!mpv_hwdec().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn yielded_media_tracks_generation_and_clears_cleanly() {
+        clear_yielded_media().await;
+        assert!(!has_yielded_media().await);
+        assert!(!yield_media_for_card(1).await);
+
+        *YIELDED_MEDIA.lock().await = Some(YieldedMedia {
+            url: "/tmp/nonexistent-video.mp4".into(),
+            title: Some("Bluey".into()),
+            collection_key: Some("videos/bluey".into()),
+            start_sec: 42.5,
+            card_generation: 1,
+        });
+        assert!(has_yielded_media().await);
+
+        // Status reports inactive+yielded so voice ducking won't prematurely resume.
+        let st = mpv_status().await;
+        assert_eq!(st["active"], false);
+        assert_eq!(st["yielded"], true);
+        assert_eq!(st["title"], "Bluey");
+
+        // A second foreground card bumps the generation that owns restoration.
+        assert!(yield_media_for_card(2).await);
+        assert!(restore_yielded_media(Some(1)).await.unwrap().is_none());
+        assert!(has_yielded_media().await);
+
+        // Clearing discards pending auto-resume.
+        clear_yielded_media().await;
+        assert!(!has_yielded_media().await);
+        assert!(restore_yielded_media(None).await.unwrap().is_none());
     }
 }

@@ -2,8 +2,9 @@
 use crate::led::{set_led, write_led_ring_frame};
 #[cfg(feature = "media")]
 use crate::media::{
-    hdmi_cec_power, list_media_library, mpv_control, mpv_status, play_media_target,
-    play_next_media, stop_local_media,
+    clear_yielded_media, has_yielded_media, hdmi_cec_power, is_video_playing, list_media_library,
+    mpv_control, mpv_status, play_media_target, play_next_media, restore_yielded_media,
+    stop_local_media, yield_media_for_card,
 };
 use crate::speaker::{play_tts_locally_with_client, stop_local_audio};
 use mayphus::{
@@ -158,6 +159,8 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                 }
                 "speaker_calm" => {
                     stop_local_audio().await;
+                    #[cfg(feature = "media")]
+                    clear_yielded_media().await;
                     display.clear_card();
                     Ok(json!({ "calmed": true }))
                 }
@@ -194,7 +197,14 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                         }
                         "status" => Ok(mpv_status().await),
                         "play_pause" | "pause" | "resume" | "mute" | "volume_up"
-                        | "volume_down" => mpv_control(action).await,
+                        | "volume_down" => {
+                            if matches!(action, "resume" | "play_pause")
+                                && (has_yielded_media().await || !crate::media::is_media_playing().await)
+                            {
+                                display.clear_card();
+                            }
+                            mpv_control(action).await
+                        }
                         other => Err(format!("Unknown media_control action: {other}")),
                     }
                 }
@@ -207,24 +217,62 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                     if !valid {
                         return Err("a2ui surface with components array required".into());
                     }
+                    let sticky = args.get("sticky").and_then(Value::as_bool) == Some(true);
+                    let ttl_secs = args
+                        .get("ttlSecs")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                        .unwrap_or(30)
+                        .clamp(3, 3600);
                     display.show_card(args);
+                    let card_gen = display.generation();
                     let subscribers = display.subscriber_count();
                     #[cfg(feature = "media")]
-                    let media_playing = crate::media::is_media_playing().await;
+                    let (media_yielded, video_covering) = {
+                        let yielded = yield_media_for_card(card_gen).await;
+                        if yielded && !sticky {
+                            let disp_bg = display.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(ttl_secs)).await;
+                                if disp_bg.generation() == card_gen {
+                                    disp_bg.clear_card();
+                                    if let Err(err) = restore_yielded_media(Some(card_gen)).await {
+                                        tracing::warn!("stage auto-resume yielded media failed: {err}");
+                                    }
+                                }
+                            });
+                        }
+                        (yielded, is_video_playing().await)
+                    };
                     #[cfg(not(feature = "media"))]
-                    let media_playing = false;
+                    let (media_yielded, video_covering) = {
+                        let _ = (sticky, ttl_secs, card_gen);
+                        (false, false)
+                    };
                     Ok(json!({
                         "shown": true,
                         "subscribers": subscribers,
-                        "mediaPlaying": media_playing,
-                        "visible": subscribers > 0 && !media_playing
+                        "mediaPlaying": video_covering,
+                        "mediaYielded": media_yielded,
+                        "visible": subscribers > 0 && !video_covering
                     }))
                 }
                 "display_clear_card" => {
                     display.clear_card();
+                    #[cfg(feature = "media")]
+                    let media_resumed = match restore_yielded_media(None).await {
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
+                        Err(err) => {
+                            tracing::warn!("stage restore yielded media on clear failed: {err}");
+                            false
+                        }
+                    };
+                    #[cfg(not(feature = "media"))]
+                    let media_resumed = false;
                     Ok(json!({
                         "cleared": true,
-                        "subscribers": display.subscriber_count()
+                        "subscribers": display.subscriber_count(),
+                        "mediaResumed": media_resumed
                     }))
                 }
                 other => Err(format!("Unknown node I/O tool: {other}")),
