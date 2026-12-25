@@ -1,7 +1,10 @@
 package org.mayphus.node;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
@@ -9,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.UserManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -31,7 +35,9 @@ public final class BlackHomeActivity extends Activity {
     private static final String DISPLAY_URL = "http://127.0.0.1:9123/display?mode=touch";
     private static final int MAX_LOAD_RETRIES = 3;
 
+    private FrameLayout rootLayout;
     private WebView a2uiView;
+    private BroadcastReceiver unlockReceiver;
     private String authToken = "";
     private int loadRetries = 0;
     private boolean usingFallbackHtml = false;
@@ -40,10 +46,68 @@ public final class BlackHomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        authToken = loadAuthToken();
 
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(Color.BLACK);
+        setContentView(rootLayout);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().setDecorFitsSystemWindows(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
+        hideSystemBars();
+        startMayphusService();
+
+        if (isUserUnlocked()) {
+            initWebViewIfNeeded();
+        } else {
+            unlockReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null || !Intent.ACTION_USER_UNLOCKED.equals(intent.getAction())) {
+                        return;
+                    }
+                    unregisterUnlockReceiver();
+                    initWebViewIfNeeded();
+                }
+            };
+            IntentFilter filter = new IntentFilter(Intent.ACTION_USER_UNLOCKED);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(unlockReceiver, filter);
+            }
+        }
+    }
+
+    private boolean isUserUnlocked() {
+        UserManager um = getSystemService(UserManager.class);
+        return um == null || um.isUserUnlocked();
+    }
+
+    private void unregisterUnlockReceiver() {
+        if (unlockReceiver != null) {
+            try {
+                unregisterReceiver(unlockReceiver);
+            } catch (Throwable ignored) {
+            }
+            unlockReceiver = null;
+        }
+    }
+
+    private void initWebViewIfNeeded() {
+        if (a2uiView != null || rootLayout == null || isDestroyed() || isFinishing() || !isUserUnlocked()) {
+            return;
+        }
+        authToken = loadAuthToken();
 
         a2uiView = new WebView(this);
         a2uiView.setBackgroundColor(Color.BLACK);
@@ -105,31 +169,15 @@ public final class BlackHomeActivity extends Activity {
                 }
             }
         });
-        root.addView(a2uiView, new FrameLayout.LayoutParams(
+        rootLayout.addView(a2uiView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
-
-        setContentView(root);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            getWindow().setAttributes(lp);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            getWindow().setDecorFitsSystemWindows(false);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true);
-            setTurnScreenOn(true);
-        }
-        hideSystemBars();
-        startMayphusService();
         a2uiView.loadUrl(DISPLAY_URL);
     }
 
     @Override
     protected void onDestroy() {
+        unregisterUnlockReceiver();
         mainHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
@@ -152,6 +200,17 @@ public final class BlackHomeActivity extends Activity {
         super.onResume();
         hideSystemBars();
         startMayphusService();
+        if (isUserUnlocked()) {
+            initWebViewIfNeeded();
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            hideSystemBars();
+        }
     }
 
     private String loadDisplayHtml() {
@@ -169,10 +228,14 @@ public final class BlackHomeActivity extends Activity {
     }
 
     private String loadAuthToken() {
-        File[] candidates = new File[] {
-                new File(getFilesDir(), "config.properties"),
-                new File(createDeviceProtectedStorageContext().getFilesDir(), "config.properties")
-        };
+        File[] candidates = isUserUnlocked()
+                ? new File[] {
+                        new File(getFilesDir(), "config.properties"),
+                        new File(createDeviceProtectedStorageContext().getFilesDir(), "config.properties")
+                }
+                : new File[] {
+                        new File(createDeviceProtectedStorageContext().getFilesDir(), "config.properties")
+                };
         for (File f : candidates) {
             if (!f.isFile()) continue;
             try (FileInputStream fis = new FileInputStream(f)) {

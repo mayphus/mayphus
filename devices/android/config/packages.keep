@@ -1,44 +1,106 @@
 # Core boot & Android 15 required
 android
+android.auto_generated_rro_product__
+android.auto_generated_rro_vendor__
 # Required by Android 15 PackageManagerService at boot (disabling causes system_server crash loop)
 com.android.sdksandbox
+android.ext.services
+android.ext.shared
+com.android.appsearch.apk
+com.android.cts.ctsshim
+com.android.cts.priv.ctsshim
+com.android.inputdevices
+com.android.internal.systemui.navbar.gestural
+com.android.internal.systemui.navbar.threebutton
+com.android.internal.systemui.navbar.transparent
+com.android.keychain
 com.android.systemui
+com.android.systemui.auto_generated_rro_product__
+com.android.systemui.auto_generated_rro_vendor__
 com.android.settings
+com.android.settings.auto_generated_rro_product__
+com.android.settings.auto_generated_rro_vendor__
 com.android.providers.settings
+com.android.providers.settings.auto_generated_rro_product__
+com.android.providers.settings.auto_generated_rro_vendor__
 com.android.shell
 com.android.webview
 com.android.packageinstaller
 com.android.permissioncontroller
+com.android.permissioncontroller.overlay
 com.android.intentresolver
+com.android.intentresolver.auto_generated_rro_product__
 com.android.modulemetadata
 com.android.externalstorage
+com.android.providers.downloads
 com.android.providers.media
 com.android.providers.media.module
+com.android.rkpdapp
+com.android.safetycenter.resources
+com.android.server.deviceconfig.resources
+com.android.uwb.resources
+com.android.virtualmachine.res
 
-# Network / Wi-Fi / Bluetooth
+# Network / Wi-Fi / Bluetooth / VPN / Location
+com.android.captiveportallogin
+com.android.connectivity.resources
+com.android.location.fused
 com.android.networkstack
+com.android.networkstack.overlay
 com.android.networkstack.tethering
+com.android.pacprocessor
+com.android.proxyhandler
+com.android.vpndialogs
 com.android.bluetooth
+com.android.wifi.dialog
 com.android.wifi.resources
 com.android.wifi.resources.dipper
+com.android.wifi.resources.xiaomi_sdm845
+com.qti.dpmserviceapp
+com.qualcomm.qti.cne
+vendor.qti.iwlan
 
-# Telephony / SIM / IMS / SMS
+# Telephony / SIM / IMS / SMS / Emergency / Qualcomm RTC
+com.android.dialer
+com.android.dialer.auto_generated_rro_product__
+com.android.dialer.auto_generated_rro_vendor__
 com.android.phone
+com.android.phone.auto_generated_rro_product__
+com.android.phone.auto_generated_rro_vendor__
 com.android.server.telecom
 com.android.providers.telephony
+com.android.providers.blockednumber
 com.android.providers.contacts
+com.android.cellbroadcastreceiver
+com.android.cellbroadcastreceiver.module
+com.android.cellbroadcastservice
+com.android.imsserviceentitlement
+com.android.imsserviceentitlement.auto_generated_rro_product__
 com.android.mms.service
+com.android.smspush
+com.android.se
 com.android.carrierconfig
+com.android.carrierconfig.auto_generated_rro_vendor__
 com.android.carrierdefaultapp
 org.codeaurora.ims
 com.qualcomm.qti.telephonyservice
+com.qualcomm.qti.uceShimService
 com.qualcomm.qcrilmsgtunnel
+com.qualcomm.timeservice
 
-# LineageOS platform & Charging Control
+# LineageOS platform, DeviceConfig & Charging Control
 lineageos.platform
+lineageos.platform.auto_generated_rro_vendor__
 org.lineageos.lineagesettings
+org.lineageos.lineagesettings.auto_generated_rro_product__
+org.lineageos.lineagesettings.auto_generated_rro_vendor__
 org.lineageos.lineageparts
+org.lineageos.lineageparts.auto_generated_rro_product__
 org.lineageos.settings
+org.lineageos.settings.auto_generated_rro_product__
+org.lineageos.settingsconfig
+org.protonaosp.deviceconfig
+org.protonaosp.deviceconfig.auto_generated_rro_product__
 
 # Mayphus headless node
 org.mayphus.node

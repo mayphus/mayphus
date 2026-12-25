@@ -9,6 +9,7 @@ CRITICAL_KEEP = {
     "com.android.sdksandbox",
     "com.android.systemui",
     "com.android.settings",
+    "com.android.dialer",
     "com.android.phone",
     "com.android.server.telecom",
     "com.android.providers.telephony",

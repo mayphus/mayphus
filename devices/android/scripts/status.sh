@@ -35,6 +35,7 @@ echo "__META__wlan0=$(ip -4 addr show wlan0 2>/dev/null | grep -oE 'inet [0-9.]+
 echo "__META__wakefulness=$(dumpsys power 2>/dev/null | grep -m1 'mWakefulness=' | cut -d= -f2 | tr -d '\r\n ')"
 echo "__META__crash_lines=$(logcat -d -b crash 2>/dev/null | grep -c 'FATAL EXCEPTION' || true)"
 echo "__META__home_activity=$(cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN 2>/dev/null | tail -n 1 | tr -d '\r\n')"
+echo "__META__dialer_role=$(cmd role get-role-holders android.app.role.DIALER 2>/dev/null | tr -d '\r\n')"
 echo "__META__hw_pid=$(pidof mayphus-hw 2>/dev/null | tr -d '\r\n')"
 echo "__META__node_pid=$(pidof org.mayphus.node 2>/dev/null | tr -d '\r\n')"
 echo "__META__led_brightness=$(cat /sys/class/leds/white/brightness 2>/dev/null | tr -d '\r\n')"
@@ -187,11 +188,16 @@ if int(meta.get("crash_lines") or "0") > 0:
 if meta.get("home_activity") != "org.mayphus.node/.BlackHomeActivity":
     drift.append(f"HOME activity expected org.mayphus.node/.BlackHomeActivity, got {meta.get('home_activity')!r}")
 
+if "com.android.dialer" not in (meta.get("dialer_role") or ""):
+    drift.append(f"DIALER role expected com.android.dialer, got {meta.get('dialer_role')!r}")
+
 if not meta.get("hw_pid"):
     drift.append("mayphus-hw daemon is not running")
 
 if not meta.get("node_pid"):
     drift.append("org.mayphus.node service is not running")
+
+unclassified = sorted(sys_enabled - set(keep_pkgs))
 
 print(f"Device:   {meta.get('model', '?')} ({meta.get('codename', '?')}) · {meta.get('build', '?')}")
 print(f"Network:  wlan0={meta.get('wlan0') or 'down'}")
@@ -199,8 +205,13 @@ print(f"Memory:   total={meta.get('mem_total', '?')} used={meta.get('mem_used', 
 print(f"Power:    wakefulness={meta.get('wakefulness', '?')} battery={meta.get('bat_level', '?')}% usb={meta.get('usb_powered', '?')} ac={meta.get('ac_powered', '?')}")
 print(f"Charging: enabled={meta.get('cc_enabled', '?')} mode={meta.get('cc_mode', '?')} limit={meta.get('cc_limit', '?')}%")
 print(f"Headless: home={meta.get('home_activity', '?')} hw_pid={meta.get('hw_pid') or 'down'} node_pid={meta.get('node_pid') or 'down'} led={meta.get('led_brightness', '?')}")
+print(f"Dialer:   {meta.get('dialer_role') or '<none>'}")
 print(f"Packages: sys_enabled={len(sys_enabled)} disabled={len(disabled)} third_party={len(third_party)} keep_ok={len(keep_pkgs)}")
 print(f"Crashes:  {meta.get('crash_lines', '0')} FATAL EXCEPTION")
+if unclassified:
+    print(f"Unclassified enabled system packages ({len(unclassified)}):")
+    for pkg in unclassified:
+        print(f"  ? {pkg}")
 
 if drift:
     print("Status:   DRIFT DETECTED")

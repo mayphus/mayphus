@@ -102,7 +102,7 @@ pub fn build_voice_tool_guidance_with_caps(
         parts.push("Use `web_search` for current news, prices, sports, or live web facts—do NOT use `web_search` for weather (always use `weather`).".into());
     }
     if has("voice_mode") {
-        parts.push("Use `voice_mode` to switch speaking mood/style or speed.".into());
+        parts.push("Use `voice_mode` to switch speaking mood/style.".into());
     }
     if has("camera_look") {
         parts.push("Use `camera_look` to inspect what the device camera sees.".into());

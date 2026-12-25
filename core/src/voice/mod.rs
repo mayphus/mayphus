@@ -7,7 +7,7 @@ pub use duck::{
 };
 #[cfg(test)]
 use duck::should_restore_ducked_media_from_status;
-pub use tools::{build_tool_card, resolve_voice_speed, voice_mode_directive};
+pub use tools::{build_tool_card, voice_mode_directive};
 use crate::node::{now_unix_ms, spawn_display_forward, ws_msg_to_json, AppState, NodeDiagnostics};
 use crate::llm::{
     build_qwen_realtime_url, encode_qwen_audio_commit_frame, encode_qwen_image_frame,
@@ -514,7 +514,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         tool_decls,
         tool_owners,
         active_mode,
-        effective_speed,
     ) = match provider {
         VoiceProvider::Gemini => {
             if state.config.gemini_api_key.trim().is_empty() {
@@ -535,7 +534,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 "{DEFAULT_GEMINI_LIVE_WS}?key={}",
                 state.config.gemini_api_key.trim()
             );
-            let (conn_res, (instructions, tool_decls, tool_owners, active_mode, effective_speed)) = tokio::join!(
+            let (conn_res, (instructions, tool_decls, tool_owners, active_mode)) = tokio::join!(
                 tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
                 build_initial_voice_context(&state, has_camera),
             );
@@ -603,7 +602,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 tool_decls,
                 tool_owners,
                 active_mode,
-                effective_speed,
             )
         }
         VoiceProvider::Qwen => {
@@ -625,7 +623,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 &state.config.qwen_realtime_url,
                 &state.config.qwen_realtime_model,
             );
-            let (conn_res, (instructions, tool_decls, tool_owners, active_mode, effective_speed)) = tokio::join!(
+            let (conn_res, (instructions, tool_decls, tool_owners, active_mode)) = tokio::join!(
                 connect_qwen_ws(&url, &state.config.dashscope_api_key),
                 build_initial_voice_context(&state, has_camera),
             );
@@ -671,7 +669,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 tool_decls,
                 tool_owners,
                 active_mode,
-                effective_speed,
             )
         }
     };
@@ -686,7 +683,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 "model": active_model,
                 "voice": state.config.voice,
                 "ttsSampleRate": 24000,
-                "playbackSpeed": effective_speed,
                 "voiceMode": active_mode,
                 "volume": state.config.volume
             })
@@ -1016,7 +1012,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     json!({
                                         "type": "voice_config",
                                         "mode": res.get("mode").cloned().unwrap_or(Value::Null),
-                                        "playbackSpeed": res.get("playbackSpeed").cloned().unwrap_or(Value::Null),
                                     })
                                     .to_string()
                                     .into(),

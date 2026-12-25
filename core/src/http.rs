@@ -127,6 +127,11 @@ pub struct AgentRequest {
 }
 
 #[derive(Deserialize)]
+pub struct PhoneCallStateRequest {
+    pub active: bool,
+}
+
+#[derive(Deserialize)]
 pub struct EnrollRequest {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -179,6 +184,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/auth/enroll", post(handle_enroll))
         .route("/api/agent", post(handle_agent))
+        .route("/api/diagnostics/phone-call", post(handle_phone_call_state))
         .route("/api/context/reset", post(handle_context_reset))
         .route(
             "/api/memory",
@@ -221,7 +227,6 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "nodeId": state.config.node_id,
         "features": state.config.features,
         "voice": state.config.voice,
-        "playbackSpeed": state.config.playback_speed,
         "volume": state.config.volume,
         "peers": peer_count,
         "activeVoiceSessions": diag.active_voice_sessions,
@@ -230,6 +235,14 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "mcpTools": mcp_tools_count,
         "displaySubscribers": state.display.subscriber_count(),
     }))
+}
+
+async fn handle_phone_call_state(
+    State(state): State<AppState>,
+    Json(req): Json<PhoneCallStateRequest>,
+) -> Json<Value> {
+    state.diagnostics.write().await.phone_call_active = req.active;
+    Json(json!({ "ok": true, "phoneCallActive": req.active }))
 }
 
 async fn handle_context_reset(State(state): State<AppState>) -> impl IntoResponse {
@@ -897,6 +910,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_reset.status(), StatusCode::OK);
+
+        // Phone call diagnostics endpoint enforces auth and updates /health.
+        let unauth_call = client
+            .post(format!("{base}/api/diagnostics/phone-call"))
+            .json(&json!({ "active": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_call.status(), StatusCode::UNAUTHORIZED);
+
+        let call_on = client
+            .post(format!("{base}/api/diagnostics/phone-call"))
+            .bearer_auth("secret-tok")
+            .json(&json!({ "active": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call_on.status(), StatusCode::OK);
+        let health_on: Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health_on.get("phoneCallActive").and_then(Value::as_bool), Some(true));
+
+        let call_off = client
+            .post(format!("{base}/api/diagnostics/phone-call"))
+            .bearer_auth("secret-tok")
+            .json(&json!({ "active": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call_off.status(), StatusCode::OK);
+        let health_off: Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health_off.get("phoneCallActive").and_then(Value::as_bool), Some(false));
 
         // SSE route rejects unauthenticated access and accepts `?token=`.
         let sse_unauth = client

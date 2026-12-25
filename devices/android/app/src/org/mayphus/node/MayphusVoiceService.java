@@ -11,6 +11,7 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.telephony.TelephonyManager;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -44,7 +45,6 @@ public final class MayphusVoiceService extends Service {
     private static final int TCP_BUTTON_PORT = 9140;
     private static final int UDP_LED_PORT = 9141;
     private static final long VOICE_IDLE_TIMEOUT_MS = 25_000L;
-    private static final float DEFAULT_PLAYBACK_SPEED = 0.80f;
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object voiceLock = new Object();
@@ -64,6 +64,8 @@ public final class MayphusVoiceService extends Service {
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock screenWakeLock;
     private LocationCopilotHelper locationHelper;
+    private TelephonyHelper telephonyHelper;
+    private volatile boolean phoneCallActive = false;
     private ServerSocket tcpServer;
     private SimpleWebSocket meshWs;
     private volatile long meshBackoffMs = 3_000L;
@@ -128,7 +130,9 @@ public final class MayphusVoiceService extends Service {
             locationHelper = null;
             Log.i(TAG, "LocationCopilotHelper disabled (copilot feature off)");
         }
-        audio = new AudioEngine(this, executor, 70, DEFAULT_PLAYBACK_SPEED);
+        audio = new AudioEngine(this, executor, 70);
+        telephonyHelper = new TelephonyHelper(this, this::handlePhoneCallState);
+        telephonyHelper.start();
         registerStageEmptyReceiver();
         audio.applySpeakerVolume(audio.getTargetVolumePct(), true);
         connectMesh();
@@ -145,6 +149,11 @@ public final class MayphusVoiceService extends Service {
             } else if ("led".equals(action)) {
                 String state = intent.getStringExtra("state");
                 if (state != null && !state.isEmpty()) sendLed(state);
+            } else if ("incoming_sms".equals(action)) {
+                final String sender = intent.getStringExtra("sender");
+                final String body = intent.getStringExtra("body");
+                final long ts = intent.getLongExtra("timestamp", System.currentTimeMillis());
+                handleIncomingSms(sender, body, ts);
             }
         }
         return START_STICKY;
@@ -171,6 +180,10 @@ public final class MayphusVoiceService extends Service {
         if (locationHelper != null) {
             locationHelper.stop();
             locationHelper = null;
+        }
+        if (telephonyHelper != null) {
+            telephonyHelper.stop();
+            telephonyHelper = null;
         }
         releaseScreenWakeLock();
         if (wakeLock != null && wakeLock.isHeld()) {
@@ -435,6 +448,8 @@ public final class MayphusVoiceService extends Service {
             caps.put("display");
             caps.put("led");
             caps.put("android");
+            caps.put("phone");
+            caps.put("sms");
 
             JSONArray tools = new JSONArray();
             tools.put(makeTool(
@@ -471,6 +486,23 @@ public final class MayphusVoiceService extends Service {
                     "Dismiss any active card on this node's screen and return to pure black.",
                     new String[]{},
                     new JSONObject()));
+            tools.put(makeTool(
+                    "phone_call",
+                    "Place a cellular phone call on Mi 8 to a phone number or contact name.",
+                    new String[]{"to"},
+                    new JSONObject().put("to", new JSONObject().put("type", "string"))));
+            tools.put(makeTool(
+                    "sms_send",
+                    "Send an SMS text message from Mi 8 to a phone number or contact name.",
+                    new String[]{"to", "text"},
+                    new JSONObject()
+                            .put("to", new JSONObject().put("type", "string"))
+                            .put("text", new JSONObject().put("type", "string"))));
+            tools.put(makeTool(
+                    "sms_list",
+                    "Read recent SMS messages and verification codes received on Mi 8.",
+                    new String[]{},
+                    new JSONObject().put("limit", new JSONObject().put("type", "number"))));
 
             String regNodeId = localCoreStarted ? (nodeId + "-hw") : nodeId;
             JSONObject reg = new JSONObject();
@@ -533,7 +565,10 @@ public final class MayphusVoiceService extends Service {
                     output = "LED set to " + state;
                 } else if ("speaker_speak".equals(toolName)) {
                     String text = args.optString("text", "").trim();
-                    if (text.isEmpty()) {
+                    if (phoneCallActive) {
+                        ok = false;
+                        output = "Skipped: phone call active";
+                    } else if (text.isEmpty()) {
                         ok = false;
                         output = "text is required";
                     } else {
@@ -547,6 +582,7 @@ public final class MayphusVoiceService extends Service {
                     st.put("nodeId", nodeId);
                     st.put("batteryPct", level);
                     st.put("voiceActive", voiceWs != null);
+                    st.put("phoneCallActive", phoneCallActive);
                     st.put("ledState", currentLedState);
                     st.put("volumePct", audio.getSpeakerVolumePct());
                     st.put("wakeWord", false);
@@ -564,6 +600,33 @@ public final class MayphusVoiceService extends Service {
                 } else if ("display_clear_card".equals(toolName)) {
                     dispatchClearCard(!localCoreStarted);
                     output = "Cleared card on " + nodeId;
+                } else if ("phone_call".equals(toolName)) {
+                    String to = args.optString("to", "").trim();
+                    if (telephonyHelper == null) {
+                        ok = false;
+                        output = "Telephony unavailable";
+                    } else {
+                        String number = telephonyHelper.placeCall(to);
+                        output = "Calling " + number;
+                    }
+                } else if ("sms_send".equals(toolName)) {
+                    String to = args.optString("to", "").trim();
+                    String text = args.optString("text", "").trim();
+                    if (telephonyHelper == null) {
+                        ok = false;
+                        output = "Telephony unavailable";
+                    } else {
+                        String number = telephonyHelper.sendSms(to, text);
+                        output = "Sent SMS to " + number;
+                    }
+                } else if ("sms_list".equals(toolName)) {
+                    int limit = args.optInt("limit", 10);
+                    JSONArray messages = telephonyHelper != null
+                            ? telephonyHelper.readRecentSms(limit)
+                            : new JSONArray();
+                    JSONObject res = new JSONObject();
+                    res.put("messages", messages);
+                    output = res.toString();
                 } else {
                     ok = false;
                     output = "Unknown tool: " + toolName;
@@ -592,6 +655,10 @@ public final class MayphusVoiceService extends Service {
     }
 
     private void speakTts(String text) {
+        if (phoneCallActive) {
+            Log.i(TAG, "Skipping TTS while phone call is active");
+            return;
+        }
         sendLed("speaking");
         try {
             String ttsUrl = (localCoreStarted && !geminiApiKey.isEmpty())
@@ -629,12 +696,153 @@ public final class MayphusVoiceService extends Service {
 
     private void toggleVoiceSession() {
         synchronized (voiceLock) {
+            if (phoneCallActive) {
+                Log.i(TAG, "Ignoring voice session toggle while phone call is active");
+                return;
+            }
             if (voiceWs != null) {
                 Log.i(TAG, "Physical button pressed: finishing voice session quietly");
                 finishVoiceSessionQuietly();
                 return;
             }
             startVoiceSession();
+        }
+    }
+
+    private void handlePhoneCallState(int state, boolean active) {
+        phoneCallActive = active;
+        Log.i(TAG, "Phone call state changed: state=" + state + " active=" + active);
+        if (active) {
+            stopVoiceSession();
+            if (state == TelephonyManager.CALL_STATE_RINGING) {
+                sendLed("alert");
+            } else {
+                sendLed("idle");
+            }
+        } else if (voiceWs == null) {
+            sendLed("idle");
+        }
+        reportPhoneCallState(active);
+    }
+
+    private void reportPhoneCallState(boolean active) {
+        executor.execute(() -> {
+            JSONObject body = new JSONObject();
+            try {
+                body.put("active", active);
+            } catch (Throwable ignored) {
+                return;
+            }
+            if (localCoreStarted) {
+                postJson("http://127.0.0.1:9123/api/diagnostics/phone-call", body);
+            }
+            String trimmedBase = baseUrl == null ? "" : baseUrl.trim();
+            if (!trimmedBase.isEmpty()
+                    && !trimmedBase.contains("127.0.0.1:9123")
+                    && !trimmedBase.contains("localhost:9123")) {
+                postJson(trimmedBase + "/api/diagnostics/phone-call", body);
+            }
+        });
+    }
+
+    private void postJson(String url, JSONObject body) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(6000);
+            conn.setRequestProperty("Content-Type", "application/json");
+            for (Map.Entry<String, String> h : authHeaders().entrySet()) {
+                conn.setRequestProperty(h.getKey(), h.getValue());
+            }
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+            conn.getResponseCode();
+        } catch (Throwable err) {
+            Log.w(TAG, "postJson failed (" + url + "): " + err.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void handleIncomingSms(String sender, String body, long timestampMs) {
+        final String cleanSender = (sender == null || sender.trim().isEmpty()) ? "Unknown" : sender.trim();
+        final String cleanBody = body == null ? "" : body.trim();
+        final long ts = timestampMs > 0L ? timestampMs : System.currentTimeMillis();
+        executor.execute(() -> {
+            if (telephonyHelper != null) {
+                telephonyHelper.recordIncomingSms(cleanSender, cleanBody, ts);
+            }
+            if (!phoneCallActive) {
+                if (voiceWs == null) {
+                    sendLed("pulse");
+                }
+                JSONObject card = buildSmsCard(cleanSender, cleanBody);
+                if (card != null) {
+                    dispatchShowCard(card, true);
+                }
+            } else {
+                Log.i(TAG, "Stored incoming SMS from " + cleanSender + " without waking screen (phone call active)");
+            }
+        });
+    }
+
+    private JSONObject buildSmsCard(String sender, String body) {
+        try {
+            String displayBody = body.length() > 240 ? (body.substring(0, 237) + "...") : body;
+            JSONObject eyebrow = new JSONObject()
+                    .put("id", "eyebrow")
+                    .put("component", new JSONObject().put("Text", new JSONObject()
+                            .put("text", "SMS")
+                            .put("usageHint", "caption")
+                            .put("color", "#9CA3AF")));
+            JSONObject title = new JSONObject()
+                    .put("id", "title")
+                    .put("component", new JSONObject().put("Text", new JSONObject()
+                            .put("text", sender)
+                            .put("usageHint", "h1")
+                            .put("color", "#FFFFFF")));
+            JSONObject bodyComp = new JSONObject()
+                    .put("id", "body")
+                    .put("component", new JSONObject().put("Text", new JSONObject()
+                            .put("text", displayBody)
+                            .put("usageHint", "body")
+                            .put("color", "#D1D5DB")));
+            JSONArray rootChildren = new JSONArray().put("eyebrow").put("title");
+            JSONArray components = new JSONArray().put(eyebrow).put(title);
+            if (!displayBody.isEmpty()) {
+                components.put(bodyComp);
+                rootChildren.put("body");
+            }
+            JSONObject rootCol = new JSONObject()
+                    .put("id", "root")
+                    .put("component", new JSONObject().put("Column", new JSONObject()
+                            .put("children", rootChildren)
+                            .put("gap", "sm")));
+            components.put(rootCol);
+
+            JSONObject a2ui = new JSONObject()
+                    .put("version", "0.8")
+                    .put("surfaceId", "main")
+                    .put("root", "root")
+                    .put("styles", new JSONObject()
+                            .put("primaryColor", "#22C55E")
+                            .put("background", "#000000"))
+                    .put("components", components);
+
+            return new JSONObject()
+                    .put("type", "show_card")
+                    .put("kind", "sms")
+                    .put("sticky", false)
+                    .put("ttlSecs", 25)
+                    .put("a2ui", a2ui);
+        } catch (Throwable err) {
+            Log.w(TAG, "buildSmsCard failed: " + err.getMessage());
+            return null;
         }
     }
 
@@ -722,8 +930,6 @@ public final class MayphusVoiceService extends Service {
             String type = frame.optString("type", "");
             voiceLastActivityMs = System.currentTimeMillis();
             if ("ready".equals(type)) {
-                double srvSpeed = frame.optDouble("playbackSpeed", audio.getPlaybackSpeed());
-                audio.setPlaybackSpeed((float) srvSpeed);
                 if (frame.has("volume")) {
                     int srvVol = Math.max(0, Math.min(100, frame.optInt("volume", audio.getTargetVolumePct())));
                     if (srvVol != audio.getTargetVolumePct()) {
@@ -768,12 +974,6 @@ public final class MayphusVoiceService extends Service {
             } else if ("clear_card".equals(type)) {
                 dispatchClearCard(!localCoreStarted);
                 syncLocationModeWithTrip();
-            } else if ("voice_config".equals(type)) {
-                if (!frame.isNull("playbackSpeed")) {
-                    double srvSpeed = frame.optDouble("playbackSpeed", audio.getPlaybackSpeed());
-                    audio.setPlaybackSpeed((float) srvSpeed);
-                    Log.i(TAG, "Updated playbackSpeed=" + audio.getPlaybackSpeed());
-                }
             } else if ("capture_image".equals(type)) {
                 final String reqId = frame.optString("id", "");
                 final String facing = frame.optString("facing", "back");

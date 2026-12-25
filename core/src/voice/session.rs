@@ -233,7 +233,6 @@ pub(super) async fn build_initial_voice_context(
     Vec<Value>,
     Arc<HashMap<String, String>>,
     String,
-    f32,
 ) {
     let media_peer: Option<String> = {
         let peers = state.peers.read().await;
@@ -329,14 +328,6 @@ pub(super) async fn build_initial_voice_context(
             instructions.push_str(&format!("\n\nActive voice mode ({active_mode}): {dir}\n"));
         }
     }
-    let effective_speed = state
-        .store
-        .kv_get("voice:speed")
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<f32>().ok())
-        .map(|s| s.clamp(0.65, 1.4))
-        .unwrap_or(state.config.playback_speed);
     if let Ok(active_timers) = state.store.list_timers(false) {
         if !active_timers.is_empty() {
             let now_ms = now_unix_ms();
@@ -386,7 +377,6 @@ pub(super) async fn build_initial_voice_context(
         tool_decls,
         Arc::new(tool_owners_map),
         active_mode,
-        effective_speed,
     )
 }
 

@@ -13,7 +13,6 @@ pub const DEFAULT_DASHSCOPE_LLM_BASE_URL: &str = "https://dashscope.aliyuncs.com
 pub const DEFAULT_DASHSCOPE_LLM_MODEL: &str = "qwen-flash";
 pub const DEFAULT_LLM_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 pub const DEFAULT_LLM_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
-pub const DEFAULT_PLAYBACK_SPEED: f32 = 0.80;
 pub const DEFAULT_VOLUME: u8 = 70;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +34,6 @@ pub struct NodeConfig {
     pub llm_base_url: String,
     pub llm_model: String,
     pub voice: String,
-    pub playback_speed: f32,
     pub volume: u8,
     pub admin_token: String,
 }
@@ -140,12 +138,6 @@ impl NodeConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let playback_speed = std::env::var("MAYPHUS_VOICE_PLAYBACK_SPEED")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| v.clamp(0.5, 2.0))
-            .unwrap_or(DEFAULT_PLAYBACK_SPEED);
-
         let volume = std::env::var("MAYPHUS_VOICE_VOLUME")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
@@ -188,7 +180,6 @@ impl NodeConfig {
             llm_base_url,
             llm_model,
             voice,
-            playback_speed,
             volume,
             admin_token,
         }

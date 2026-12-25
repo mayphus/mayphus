@@ -158,7 +158,6 @@ pub async fn handle_config_get(State(state): State<AppState>) -> Response {
             "listenAddr": state.config.listen_addr,
             "features": state.config.features,
             "voice": state.config.voice,
-            "playbackSpeed": state.config.playback_speed,
             "volume": state.config.volume,
             "peers": state.config.peers,
             "geminiKeyConfigured": !state.config.gemini_api_key.trim().is_empty(),
@@ -174,7 +173,6 @@ pub struct ConfigSaveRequest {
     pub node_id: Option<String>,
     pub gemini_api_key: Option<String>,
     pub voice: Option<String>,
-    pub playback_speed: Option<f32>,
     pub volume: Option<u8>,
     pub peers: Option<Vec<String>>,
 }
@@ -198,9 +196,6 @@ pub async fn handle_config_save(
     }
     if let Some(v) = req.voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         env_updates.push(("MAYPHUS_GEMINI_LIVE_VOICE", v.to_string()));
-    }
-    if let Some(spd) = req.playback_speed {
-        env_updates.push(("MAYPHUS_VOICE_PLAYBACK_SPEED", format!("{:.2}", spd.clamp(0.5, 2.0))));
     }
     if let Some(vol) = req.volume {
         env_updates.push(("MAYPHUS_VOICE_VOLUME", vol.min(100).to_string()));

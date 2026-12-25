@@ -31,30 +31,6 @@ pub fn voice_mode_directive(mode: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-pub fn resolve_voice_speed(speed_arg: Option<&Value>, current: f32) -> Option<f32> {
-    let val = speed_arg?;
-    if let Some(n) = val.as_f64() {
-        if n.is_finite() {
-            return Some((n as f32).clamp(0.65, 1.4));
-        }
-    }
-    if let Some(s) = val.as_str() {
-        let lower = s.trim().to_ascii_lowercase();
-        if let Ok(n) = lower.parse::<f32>() {
-            if n.is_finite() {
-                return Some(n.clamp(0.65, 1.4));
-            }
-        }
-        return match lower.as_str() {
-            "slower" | "slow" => Some((current - 0.12).clamp(0.65, 1.4)),
-            "normal" | "default" | "reset" => Some(crate::config::DEFAULT_PLAYBACK_SPEED),
-            "faster" | "fast" => Some((current + 0.12).clamp(0.65, 1.4)),
-            _ => None,
-        };
-    }
-    None
-}
-
 pub fn build_tool_card(name: &str, res: &Value) -> Option<Value> {
     if let Some(card) = res.get("a2uiCard").cloned() {
         if card.is_object() {
@@ -96,12 +72,11 @@ pub(super) async fn build_live_tools(
     let mut decls = vec![
         json!({
             "name": "voice_mode",
-            "description": "Switch the assistant's speaking mode/mood or playback speed on the fly (e.g. 'be brief', 'storyteller mode', 'speak slower/faster').",
+            "description": "Switch the assistant's speaking mode/mood on the fly (e.g. 'be brief', 'storyteller mode', 'calm mode').",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "mode": { "type": "STRING", "description": "One of: default, brief, storyteller, tutor, playful, calm" },
-                    "speed": { "type": "STRING", "description": "Optional speed: 'slower', 'normal', 'faster', or number between 0.65 and 1.4" }
+                    "mode": { "type": "STRING", "description": "One of: default, brief, storyteller, tutor, playful, calm" }
                 }
             }
         }),
@@ -290,13 +265,6 @@ pub(super) async fn execute_live_tool(
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "default".into());
-            let cur_speed = state
-                .store
-                .kv_get("voice:speed")
-                .ok()
-                .flatten()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(state.config.playback_speed);
 
             let mut next_mode = cur_mode;
             let mut directive = "";
@@ -315,16 +283,9 @@ pub(super) async fn execute_live_tool(
                 directive = dir;
                 let _ = state.store.kv_set("voice:mode", &next_mode);
             }
-            let next_speed = if let Some(sp) = resolve_voice_speed(args.get("speed"), cur_speed) {
-                let _ = state.store.kv_set("voice:speed", &format!("{sp:.2}"));
-                sp
-            } else {
-                cur_speed
-            };
             json!({
                 "ok": true,
                 "mode": next_mode,
-                "playbackSpeed": (next_speed * 100.0).round() / 100.0,
                 "directive": directive,
                 "note": "Applied immediately; match this mode and tone starting with this reply."
             })

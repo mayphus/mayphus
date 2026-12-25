@@ -8,7 +8,6 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
-import android.media.PlaybackParams;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
 import android.util.Log;
@@ -30,7 +29,6 @@ final class AudioEngine {
     private int micPrebufBytes = 0;
 
     private volatile int targetVolumePct;
-    private volatile float playbackSpeed;
     private volatile int ttsSampleRate = 24000;
     private volatile boolean voiceReady = false;
     private volatile AudioRecord audioRecord;
@@ -38,11 +36,10 @@ final class AudioEngine {
     private AcousticEchoCanceler aec;
     private NoiseSuppressor ns;
 
-    AudioEngine(Context context, ExecutorService executor, int initialVolumePct, float initialSpeed) {
+    AudioEngine(Context context, ExecutorService executor, int initialVolumePct) {
         this.context = context;
         this.executor = executor;
         this.targetVolumePct = initialVolumePct;
-        this.playbackSpeed = initialSpeed;
     }
 
     int getTargetVolumePct() {
@@ -51,16 +48,6 @@ final class AudioEngine {
 
     void setTargetVolumePct(int pct) {
         this.targetVolumePct = Math.max(0, Math.min(100, pct));
-    }
-
-    float getPlaybackSpeed() {
-        return playbackSpeed;
-    }
-
-    void setPlaybackSpeed(float speed) {
-        if (speed >= 0.5f && speed <= 2.0f) {
-            this.playbackSpeed = speed;
-        }
     }
 
     int getTtsSampleRate() {
@@ -207,7 +194,6 @@ final class AudioEngine {
                         .setBufferSizeInBytes(Math.max(minBuf, 16384))
                         .build();
                 preferBuiltInSpeaker(audioTrack);
-                applyPlaybackSpeed(audioTrack);
                 audioTrack.play();
             }
             audioTrack.write(pcm, 0, pcm.length);
@@ -281,13 +267,11 @@ final class AudioEngine {
                 .setBufferSizeInBytes(Math.max(minBuf, 8192))
                 .build();
         preferBuiltInSpeaker(track);
-        applyPlaybackSpeed(track);
         try {
             track.play();
             track.write(wav, 44, wav.length - 44);
             long baseDurationMs = ((long) (wav.length - 44) * 1000L) / (sampleRate * 2L);
-            long scaledDurationMs = Math.round(baseDurationMs / Math.max(0.5f, playbackSpeed));
-            Thread.sleep(Math.max(150L, scaledDurationMs + 150L));
+            Thread.sleep(Math.max(150L, baseDurationMs + 150L));
         } catch (Throwable ignored) {
         } finally {
             try {
@@ -334,17 +318,6 @@ final class AudioEngine {
 
     private void ensureSpeakerVolume() {
         applySpeakerVolume(targetVolumePct, false);
-    }
-
-    private void applyPlaybackSpeed(AudioTrack track) {
-        try {
-            float speed = Math.max(0.5f, Math.min(2.0f, playbackSpeed));
-            track.setPlaybackParams(new PlaybackParams()
-                    .setSpeed(speed)
-                    .setPitch(1.0f));
-        } catch (Throwable err) {
-            Log.w(TAG, "setPlaybackParams failed: " + err.getMessage());
-        }
     }
 
     private void preferBuiltInSpeaker(AudioTrack track) {

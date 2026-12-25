@@ -6,7 +6,6 @@ com.android.calculator2
 com.android.contacts
 com.android.customization.themes
 com.android.deskclock
-com.android.dialer
 com.android.documentsui
 com.android.dreams.basic
 com.android.dreams.phototable
@@ -122,3 +121,25 @@ com.android.theme.icon_pack.victor.systemui
 org.lineageos.overlay.customization.blacktheme
 org.lineageos.overlay.font.lato
 org.lineageos.overlay.font.rubik
+
+# Orphan overlays for disabled packages
+com.android.devicediagnostics.auto_generated_rro_product__
+com.android.documentsui.overlay
+com.android.emergency.auto_generated_rro_product__
+com.android.inputmethod.latin.auto_generated_rro_product__
+com.android.launcher3.auto_generated_rro_product__
+com.android.launcher3.overlay
+com.android.managedprovisioning.auto_generated_rro_product__
+org.lineageos.setupwizard.auto_generated_rro_product__
+org.lineageos.updater.auto_generated_rro_product__
+
+# Unused consumer / legacy services
+com.android.certinstaller
+com.android.credentialmanager
+com.android.localtransport
+com.android.mtp
+com.android.ons
+com.android.simappdialog
+com.android.stk
+com.android.storagemanager
+com.android.storagemanager.auto_generated_rro_product__

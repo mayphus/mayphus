@@ -142,6 +142,12 @@ pm grant org.mayphus.node android.permission.POST_NOTIFICATIONS 2>/dev/null || t
 pm grant org.mayphus.node android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
 pm grant org.mayphus.node android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
 pm grant org.mayphus.node android.permission.CAMERA 2>/dev/null || true
+pm grant org.mayphus.node android.permission.READ_PHONE_STATE 2>/dev/null || true
+pm grant org.mayphus.node android.permission.CALL_PHONE 2>/dev/null || true
+pm grant org.mayphus.node android.permission.RECEIVE_SMS 2>/dev/null || true
+pm grant org.mayphus.node android.permission.READ_SMS 2>/dev/null || true
+pm grant org.mayphus.node android.permission.SEND_SMS 2>/dev/null || true
+pm grant org.mayphus.node android.permission.READ_CONTACTS 2>/dev/null || true
 dumpsys deviceidle whitelist +org.mayphus.node >/dev/null 2>&1 || true
 appops set org.mayphus.node RUN_IN_BACKGROUND allow 2>/dev/null || true
 appops set org.mayphus.node RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
@@ -149,7 +155,9 @@ appops set org.mayphus.node SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow 2>/dev/n
 appops set org.mayphus.node SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION allow 2>/dev/null || true
 
 cmd role add-role-holder android.app.role.HOME org.mayphus.node >/dev/null 2>&1 || true
+cmd role add-role-holder android.app.role.DIALER com.android.dialer >/dev/null 2>&1 || true
 cmd package set-home-activity org.mayphus.node/.BlackHomeActivity >/dev/null 2>&1 || true
+cmd statusbar send-disable-flag statusbar-expansion quick-settings system-icons clock notification-icons >/dev/null 2>&1 || true
 
 APP_UID=\$(stat -c '%u' /data/user/0/org.mayphus.node 2>/dev/null || dumpsys package org.mayphus.node | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -n 1)
 for dir in /data/user/0/org.mayphus.node/files /data/user_de/0/org.mayphus.node/files; do
