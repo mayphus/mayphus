@@ -32,7 +32,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(25);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 const PEER_TIMEOUT: Duration = Duration::from_secs(75);
 
-pub(crate) async fn refresh_outbound_registrations(state: &AppState) {
+pub async fn refresh_outbound_registrations(state: &AppState) {
     let outbound_targets: Vec<(Option<String>, mpsc::UnboundedSender<String>)> = {
         let peers = state.peers.read().await;
         let senders = state.peer_senders.read().await;

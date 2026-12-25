@@ -1,10 +1,10 @@
 use anyhow::Result;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
-use mayphus_core::config::{
+use mayphus::config::{
     DEFAULT_DASHSCOPE_BASE_URL, DEFAULT_PIPELINE_ASR_MODEL, DEFAULT_PIPELINE_LLM_MODEL,
     DEFAULT_PIPELINE_TTS_MODEL, DEFAULT_PIPELINE_VOICE,
 };
-use mayphus_core::pipeline::PipelineConfig;
+use mayphus::pipeline::PipelineConfig;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {

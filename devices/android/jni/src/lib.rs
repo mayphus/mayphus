@@ -3,7 +3,7 @@ mod copilot;
 
 #[cfg(not(feature = "copilot"))]
 mod copilot {
-    use mayphus_core::node::ToolExecutor;
+    use mayphus::node::ToolExecutor;
     use serde_json::{json, Value};
 
     pub fn set_amap_key(_key: &str) {}
@@ -30,7 +30,7 @@ mod copilot {
 use jni::objects::{JClass, JString};
 use jni::sys::jboolean;
 use jni::JNIEnv;
-use mayphus_core::{config::NodeConfig, run_node_with_tools};
+use mayphus::{config::NodeConfig, run_node_with_options, NodeRunOptions};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -137,11 +137,17 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         }
 
         rt.block_on(async move {
-            let _ = run_node_with_tools(
-                cfg,
-                copilot::copilot_tool_decls(),
-                Some(copilot::copilot_tool_executor()),
-            )
+            let _ = run_node_with_options(NodeRunOptions {
+                config: cfg,
+                local_tools: copilot::copilot_tool_decls(),
+                tool_executor: Some(copilot::copilot_tool_executor()),
+                display: None,
+                ui: Some(mayphus_ui::hooks()),
+                skills: mayphus_skills::default_skills(),
+                extra_public_routes: vec![],
+                extra_protected_routes: vec![mayphus_voice::routes()],
+                on_start: vec![],
+            })
             .await;
         });
     });

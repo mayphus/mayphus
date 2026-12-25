@@ -14,14 +14,14 @@ use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_sys as sys;
-use mayphus_core::a2ui::{build_notice_surface, build_timer_surface};
-use mayphus_core::pipeline::{
+use mayphus_ui::a2ui::{build_notice_surface, build_timer_surface};
+use mayphus::pipeline::{
     call_peer_tool, encode_wav_16k_mono, pull_peer_memories, run_text_turn, speak_text,
     transcribe_wav, ChatMsg, PipelineHost, PipelineState,
 };
-use mayphus_core::prompt::format_local_time;
-use mayphus_core::timers::LocalTimerStore;
-use mayphus_core::weather::fetch_weather_with;
+use mayphus::prompt::format_local_time;
+use mayphus_skills::timers::LocalTimerStore;
+use mayphus_skills::weather::fetch_weather_with;
 use net::EspHttpTransport;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -315,7 +315,7 @@ fn main() -> Result<()> {
     let mut last_unmute = false;
 
     loop {
-        let now_ms = mayphus_core::types::now_unix_ms();
+        let now_ms = mayphus::types::now_unix_ms();
 
         // 1. Poll USB-Serial/JTAG non-blockingly for provisioning/test commands.
         let n = unsafe {
@@ -433,7 +433,7 @@ fn main() -> Result<()> {
 }
 
 fn current_local_time_label() -> String {
-    let secs = mayphus_core::types::now_unix_ms() / 1000;
+    let secs = mayphus::types::now_unix_ms() / 1000;
     if secs < 1_700_000_000 {
         String::new()
     } else {
@@ -458,7 +458,7 @@ fn handle_serial_cmd(
         write_usb_line("ERR;unknown_cmd");
         return;
     };
-    let now_ms = mayphus_core::types::now_unix_ms();
+    let now_ms = mayphus::types::now_unix_ms();
     match cmd {
         SerialCmd::Status => print_status(cfg, ip, muted, timers, display),
         SerialCmd::Set { key, value } => match store.set_field(cfg, &key, &value) {
@@ -613,7 +613,7 @@ fn run_voice_turn(
         return;
     }
 
-    let now_ms = mayphus_core::types::now_unix_ms();
+    let now_ms = mayphus::types::now_unix_ms();
     let memories = cfg.memories.clone();
     let local_time = current_local_time_label();
     let mut host = EspHost {

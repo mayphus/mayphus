@@ -2,9 +2,9 @@ use crate::board::*;
 use crate::font::{glyph_5x7, to_renderable};
 use anyhow::Result;
 use esp_idf_sys as sys;
-use mayphus_core::a2ui::{extract_card_summary, A2uiCardSummary};
-use mayphus_core::timers::format_remaining;
-use mayphus_core::types::truncate_chars_slice as truncate_chars;
+use mayphus_ui::a2ui::{extract_card_summary, A2uiCardSummary};
+use mayphus_skills::timers::format_remaining;
+use mayphus::types::truncate_chars_slice as truncate_chars;
 use serde_json::Value;
 use std::ptr;
 

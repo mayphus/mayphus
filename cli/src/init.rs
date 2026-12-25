@@ -1,4 +1,4 @@
-use mayphus_core::config::set_mode_600;
+use mayphus::config::set_mode_600;
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};

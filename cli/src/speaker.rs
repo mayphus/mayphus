@@ -1,4 +1,5 @@
-use mayphus_core::{audio::cached_tts_wav, config::NodeConfig};
+use mayphus::config::NodeConfig;
+use mayphus_voice::tts::cached_tts_wav;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::Mutex;
 

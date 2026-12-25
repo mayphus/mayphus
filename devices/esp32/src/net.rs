@@ -7,7 +7,7 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::EspSntp;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 use esp_idf_sys as sys;
-use mayphus_core::pipeline::{HttpTransport, SseLineDecoder};
+use mayphus::pipeline::{HttpTransport, SseLineDecoder};
 use std::time::Duration;
 
 pub struct WifiHandle {

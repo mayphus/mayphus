@@ -4,7 +4,7 @@ use crate::cli::{
 };
 #[cfg(feature = "eval-memory")]
 use crate::cli::{default_data_dir, env_or_fallback, load_node_env_fallbacks};
-use mayphus_core::store::{memory_recall_score_tiered, MemoryRecord, MEMORY_VOICE_MIN_SCORE};
+use mayphus::store::{memory_recall_score_tiered, MemoryRecord, MEMORY_VOICE_MIN_SCORE};
 use serde_json::{json, Value};
 #[cfg(feature = "eval-memory")]
 use std::time::Duration;
@@ -114,7 +114,7 @@ fn parse_memory_args(args: &[String]) -> Result<MemoryCmd, String> {
                         let t = rest
                             .get(i + 1)
                             .ok_or_else(|| format!("missing value for --tier\n{MEMORY_USAGE}"))?;
-                        tier = Some(mayphus_core::store::normalize_memory_tier(t).to_string());
+                        tier = Some(mayphus::store::normalize_memory_tier(t).to_string());
                         i += 2;
                     }
                     "--json" => {
@@ -126,7 +126,7 @@ fn parse_memory_args(args: &[String]) -> Result<MemoryCmd, String> {
                         if t.is_empty() {
                             return Err(format!("empty value for --tier\n{MEMORY_USAGE}"));
                         }
-                        tier = Some(mayphus_core::store::normalize_memory_tier(t).to_string());
+                        tier = Some(mayphus::store::normalize_memory_tier(t).to_string());
                         i += 1;
                     }
                     other if other.starts_with('-') => {
@@ -557,16 +557,16 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                     println!("No active timers.");
                 } else {
                     let now = now_ms();
-                    let tz = mayphus_core::config::tz_offset_secs();
+                    let tz = mayphus::config::tz_offset_secs();
                     println!("{:<9} {:<9} {:<8} {:<10} LABEL", "KIND", "STATUS", "AT", "LEFT");
                     for t in timers {
                         let kind = t.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
                         let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                         let fire_ms = t.get("fireAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
                         let label = t.get("label").and_then(|v| v.as_str()).unwrap_or("");
-                        let at = mayphus_core::timers::format_local_hhmm(fire_ms, tz);
+                        let at = mayphus_skills::timers::format_local_hhmm(fire_ms, tz);
                         let left = if status == "active" {
-                            mayphus_core::timers::format_remaining(fire_ms - now)
+                            mayphus_skills::timers::format_remaining(fire_ms - now)
                         } else {
                             "-".into()
                         };
@@ -633,7 +633,7 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                 let k = t.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
                 let lbl = t.get("label").and_then(|v| v.as_str()).unwrap_or("");
                 let fire_ms = t.get("fireAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
-                let hhmm = mayphus_core::timers::format_local_hhmm(fire_ms, mayphus_core::config::tz_offset_secs());
+                let hhmm = mayphus_skills::timers::format_local_hhmm(fire_ms, mayphus::config::tz_offset_secs());
                 println!("Set {k}: '{lbl}' for {hhmm}");
             }
         }
@@ -706,7 +706,7 @@ pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
     }
     let data_dir = default_data_dir();
     let file_env = load_node_env_fallbacks(&data_dir);
-    let mut cfg = mayphus_core::config::NodeConfig::from_env();
+    let mut cfg = mayphus::config::NodeConfig::from_env();
     if cfg.llm_api_key.trim().is_empty() {
         if let Some(k) = env_or_fallback("MAYPHUS_LLM_API_KEY", &file_env) {
             cfg.llm_api_key = k;
@@ -726,7 +726,7 @@ pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
     if let Some(m) = env_or_fallback("MAYPHUS_GEMINI_MEMORY_MODEL", &file_env) {
         cfg.gemini_memory_model = m;
     }
-    let llm = mayphus_core::llm::TextLlmConfig {
+    let llm = mayphus::llm::TextLlmConfig {
         llm_api_key: &cfg.llm_api_key,
         llm_base_url: &cfg.llm_base_url,
         llm_model: &cfg.llm_model,

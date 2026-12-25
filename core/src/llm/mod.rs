@@ -1,17 +1,11 @@
-mod gemini_live;
 mod memory;
-mod qwen_realtime;
 
-pub use gemini_live::*;
 pub use memory::*;
-pub use qwen_realtime::*;
 
 use serde_json::{json, Value};
 
 pub const DEFAULT_GEMINI_TTS_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_FAST_GEMINI_MODEL: &str = "gemini-2.5-flash-lite";
-pub const DEFAULT_GEMINI_LIVE_WS: &str =
-    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 #[derive(Debug, Clone, Copy)]
 pub struct TextLlmConfig<'a> {
@@ -498,51 +492,87 @@ pub async fn call_text_llm_tool_step(
     parse_gemini_tool_step(&body)
 }
 
+pub fn web_search_tool_decl() -> Value {
+    json!({
+        "name": "web_search",
+        "description": "Search the live web for current news, prices, sports, facts, or up-to-date information. Do not use for weather (use weather tool).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": { "type": "STRING", "description": "Concise search query" }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
+pub async fn search_web_dashscope(
+    client: &reqwest::Client,
+    api_key: &str,
+    query: &str,
+) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("DASHSCOPE_API_KEY is not configured".into());
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("query is empty".into());
+    }
+    let model = std::env::var("MAYPHUS_QWEN_SEARCH_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::config::DEFAULT_DASHSCOPE_LLM_MODEL.into());
+    let url = format!("{}/chat/completions", crate::config::DEFAULT_DASHSCOPE_LLM_BASE_URL);
+    let bearer = format!("Bearer {key}");
+    let payload = json!({
+        "model": model,
+        "enable_search": true,
+        "search_options": {
+            "forced_search": true,
+            "search_strategy": "turbo"
+        },
+        "messages": [
+            {
+                "role": "system",
+                "content": "Answer concisely and factually in plain text based on live web search results. Include specific dates/numbers when relevant. No markdown or URLs."
+            },
+            {
+                "role": "user",
+                "content": q
+            }
+        ]
+    });
+    let res = post_json_with_retry(
+        client,
+        &url,
+        ("Authorization", &bearer),
+        &payload,
+        15,
+    )
+    .await?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!("DashScope web search HTTP {status}: {body}"));
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let text = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err("DashScope web search returned empty content".into());
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builds_wav_header_and_setup_json() {
-        let wav = encode_pcm16_wav(&[0u8; 480], 24_000, 1);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(wav.len(), 44 + 480);
-
-        let setup = build_gemini_live_setup("gemini-live-1", "Charon", "Be concise.", &[], None, false);
-        assert_eq!(setup["setup"]["model"], "models/gemini-live-1");
-        assert_eq!(setup["setup"]["sessionResumption"], json!({}));
-        assert_eq!(
-            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
-            600
-        );
-        assert_eq!(
-            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
-            "END_SENSITIVITY_LOW"
-        );
-        assert_eq!(
-            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["startOfSpeechSensitivity"],
-            "START_SENSITIVITY_LOW"
-        );
-        assert_eq!(
-            setup["setup"]["contextWindowCompression"],
-            json!({ "slidingWindow": {} })
-        );
-        assert_eq!(
-            setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
-            "Charon"
-        );
-
-        let resumed = build_gemini_live_setup(
-            "gemini-live-1",
-            "Charon",
-            "Be concise.",
-            &[],
-            Some("tok-123"),
-            false,
-        );
-        assert_eq!(resumed["setup"]["sessionResumption"]["handle"], "tok-123");
-    }
 
     #[test]
     fn parses_memory_updates_for_add_reinforce_replace_and_forget() {
@@ -607,36 +637,6 @@ Unprefixed note to ignore
                 },
             ]
         );
-    }
-
-    #[test]
-    fn build_gemini_live_setup_combines_google_search_and_functions() {
-        let fns = vec![json!({ "name": "timer" })];
-        let with_search = build_gemini_live_setup(
-            "gemini-live-1",
-            "Aoede",
-            "Be concise.",
-            &fns,
-            None,
-            true,
-        );
-        let tools = with_search["setup"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0], json!({ "googleSearch": {} }));
-        assert_eq!(tools[1]["functionDeclarations"], json!(fns));
-
-        let without_search = build_gemini_live_setup(
-            "gemini-live-1",
-            "Aoede",
-            "Be concise.",
-            &fns,
-            Some("tok-1"),
-            false,
-        );
-        let tools2 = without_search["setup"]["tools"].as_array().unwrap();
-        assert_eq!(tools2.len(), 1);
-        assert!(tools2[0].get("functionDeclarations").is_some());
-        assert_eq!(without_search["setup"]["sessionResumption"]["handle"], "tok-1");
     }
 
     #[test]

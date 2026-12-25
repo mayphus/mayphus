@@ -14,10 +14,10 @@ mod speaker;
 mod status;
 mod tools;
 
-use mayphus_core::{
+use mayphus::{
     config::NodeConfig,
     node::{DisplayHandle, ToolExecutor},
-    run_node_with_display,
+    run_node_with_options, NodeRunOptions,
 };
 use serde_json::Value;
 use tools::tools_for_features;
@@ -163,7 +163,22 @@ async fn main() {
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
 
-    if let Err(err) = run_node_with_display(config, tools, exec, Some(display)).await {
+    #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
+    let mut opts = NodeRunOptions {
+        config,
+        local_tools: tools,
+        tool_executor: exec,
+        display: Some(display),
+        ui: Some(mayphus_ui::hooks()),
+        skills: mayphus_skills::default_skills(),
+        extra_public_routes: vec![],
+        extra_protected_routes: vec![mayphus_voice::routes()],
+        on_start: vec![],
+    };
+    #[cfg(feature = "mcp")]
+    mayphus_mcp::attach(&mut opts).await;
+
+    if let Err(err) = run_node_with_options(opts).await {
         eprintln!("mayphus fatal error: {err}");
         std::process::exit(1);
     }

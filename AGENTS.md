@@ -2,18 +2,28 @@
 
 Mayphus is a unified **Rust Personal Agent Core** monorepo:
 
-- `core/` (`mayphus-core`) — Shared immutable peer core:
+- `core/` (`mayphus`) — Pure Personal Agent + synced peer mesh kernel:
   - `agent/` (`mod.rs`, `tools.rs`, `consolidation.rs`) — Unified Personal Agent Core (`run_agent_turn`, `execute_core_tool`, `build_agent_tools`, sleep-time memory consolidation loop) powering voice `delegate`, `POST /api/agent`, and `mayphus ask`.
   - `prompt.rs` — Default voice persona, prompt builders, `fnv1a_hex`, and hard-coded speaker output gates (`phone_call_active`, default quiet hours `23:00–06:00`). Compiles with and without `server` feature.
-  - `llm/` — OpenAI-compatible + Gemini text LLM tool-step adapter (with `thoughtSignature` preservation & 1-retry transient transport recovery), Gemini Live setup/TTS (`gemini_live.rs`), and memory synthesis/consolidation (`memory.rs`).
-  - `voice/` — Realtime duplex voice (`TurnState`), barge-in, media ducking, lean voice toolset (≤ 12 default tools).
-  - `display/` (`mod.rs`, `director.rs`, `visuals.rs`) — Dual-channel async Visual Director (early `tts_start` launch via fast Flash-Lite JSON) and real photo fetcher/cache (`display_director` / `visuals` re-exported at crate root).
-  - `a2ui/` (`mod.rs`, `surfaces.rs`, `actions.rs`) — Pure A2UI v0.8 component builders, weather/picture/dynamic/timer/notice surfaces, SVG sanitization, and UI actions.
+  - `llm/` (`mod.rs`, `memory.rs`) — OpenAI-compatible + Gemini text LLM tool-step adapter (with `thoughtSignature` preservation & 1-retry transient transport recovery), DashScope web search, and memory synthesis/consolidation.
   - `mesh/` (`mod.rs`, `routing.rs`, `sync.rs`) — HTTP/WS mesh, tool capability routing, and LWW sync (`memories`, `messages`, `timers`).
-  - `audio.rs` — Portable PCM16/WAV encoder + server-side cached TTS.
+  - `node.rs` — `AppState`, `DisplayHandle`, `UiHooks` / `NoopUiHooks`, and `Skill` boundary decoupling `core/` from `ui/` and `skills/`.
+  - `http/` (`mod.rs`, `config.rs`) — Core REST/WS routes, `/api/config`, and pluggable route extension (`build_router_with_routes`).
+  - `audio.rs` — Portable PCM16/WAV encoder.
   - `store/` — SQLite living memory (tiered Ebbinghaus decay + FTS5 + tombstone sync), messages, timers.
-  - `http.rs` / `mcp.rs` / `web_ui.rs` — REST/WS routes, MCP client, and embedded `#000000` `/display` + onboarding UI.
-- `cli/` (`mayphus-cli`, `mayphus` CLI/daemon) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) and local speaker playback (`speaker.rs`). Optional Cargo features: `media`, `edge`, `eval-memory`.
+  - `types.rs` — Portable shared types (`TimerRecord`, `url_encode_component`, `normalize_tool_schema`).
+- `skills/` (`mayphus-skills`) — Built-in agent skills depending one-way on `mayphus`:
+  - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersSkill` (`/api/timers*` routes + scheduler).
+  - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherSkill`.
+- `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
+  - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `session.rs`, `turn.rs`, `events.rs`, `tools.rs`, `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, and `tts.rs` (cached server TTS).
+- `ui/` (`mayphus-ui`) — Presentation & visual layer depending one-way on `mayphus`:
+  - `a2ui/` (`mod.rs`, `surfaces.rs`) — Portable A2UI v0.8 component builders, weather/picture/dynamic/timer/notice surfaces, SVG sanitization, and `extract_card_summary` (compiles with `--no-default-features`).
+  - `actions.rs` / `director.rs` / `visuals.rs` (`server` feature) — UI action dispatcher, dual-channel async Visual Director (early `tts_start` launch via fast Flash-Lite JSON), real photo fetcher/cache, and `DefaultUi` (`mayphus_ui::hooks()`).
+  - `web.rs` + `assets/` (`web` feature, omitted on headless `echo-dot`) — Embedded `#000000` `/display` canvas, setup UI, SSE display events, and `/api/display/*` + `/api/a2ui/action` routes.
+- `mcp/` (`mayphus-mcp`) — External MCP client depending one-way on `mayphus`:
+  - `lib.rs` (`McpManager`, `/api/mcp/config`, `attach(&mut NodeRunOptions)`) — stdio + HTTP/SSE MCP transports and pending-server retry (optional feature on `cli`, omitted on headless `echo-dot` and Android).
+- `cli/` (`mayphus-cli`, `mayphus` binary) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) and local speaker playback (`speaker.rs`). Features: `web-ui` + `mcp` (default), `media`, `edge`, `eval-memory`.
 - `devices/android/` — `jni/` (`mayphus-android` → `libmayphus_android.so`, `arm64-v8a` JNI with rolling `{data_dir}/core.log` and optional `copilot` feature) + `org.mayphus.node` headless Java APK (`AudioEngine.java` + `MayphusVoiceService.java` + `BlackHomeActivity.java`) + `native/mayphus-hw.c`.
 - `devices/echo-dot/` — ARMv7 cross-build (`--no-default-features --features edge`), `native/mayphus-echo-audio.c` + `native/audio_out.c` + `native/local_dsp.c` + `native/dtln_aec.c` + `native/sherpa_kws.c` (9-ch PBFDAF + 6-beam BF + SpeechAgc + NEON INT8 `DTLN-aec-256` + `sherpa-onnx` KWS), `native/mixer_backend.c` (stock reference), `native/ntp.c`, and Fire OS runtime scripts.
 - `devices/esp32/` — Shelved experimental ESP32-S3 firmware (planned migration from synchronous STT→LLM→TTS to Realtime voice API such as Qwen/Doubao).

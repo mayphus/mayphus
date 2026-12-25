@@ -1,7 +1,7 @@
 use crate::cli::{extract_url_flags, now_ms, CliClient};
 use crate::inspect::{filter_memories_by_query, score_and_sort_memories, scored_to_json};
-use mayphus_core::a2ui::{build_dynamic_surface, build_picture_surface};
-use mayphus_core::store::{normalize_memory_tier, MemoryRecord};
+use mayphus_ui::a2ui::{build_dynamic_surface, build_picture_surface};
+use mayphus::store::{normalize_memory_tier, MemoryRecord};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

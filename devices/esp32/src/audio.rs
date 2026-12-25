@@ -1,7 +1,7 @@
 use crate::board::*;
 use anyhow::Result;
 use esp_idf_sys as sys;
-use mayphus_core::pipeline::{
+use mayphus::pipeline::{
     VadState, VadTracker, FRAME_SAMPLES_20MS, MAX_UTTERANCE_SAMPLES, MIC_SAMPLE_RATE,
     SPK_SAMPLE_RATE,
 };

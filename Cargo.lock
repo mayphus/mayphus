@@ -711,11 +711,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "mayphus"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "mayphus-android"
 version = "0.1.0"
 dependencies = [
  "jni",
- "mayphus-core",
+ "mayphus",
+ "mayphus-skills",
+ "mayphus-ui",
+ "mayphus-voice",
  "reqwest",
  "serde_json",
  "tokio",
@@ -729,7 +747,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
- "mayphus-core",
+ "mayphus",
+ "mayphus-mcp",
+ "mayphus-skills",
+ "mayphus-ui",
+ "mayphus-voice",
  "reqwest",
  "serde",
  "serde_json",
@@ -740,14 +762,57 @@ dependencies = [
 ]
 
 [[package]]
-name = "mayphus-core"
+name = "mayphus-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "mayphus",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mayphus-skills"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "mayphus",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mayphus-ui"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "mayphus",
+ "mayphus-skills",
  "reqwest",
- "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mayphus-voice"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "mayphus",
+ "mayphus-skills",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

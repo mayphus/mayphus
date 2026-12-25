@@ -16,7 +16,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -135,6 +135,84 @@ pub struct NodeDiagnostics {
     pub phone_call_active: bool,
 }
 
+pub trait UiHooks: Send + Sync {
+    fn build_timer_card(
+        &self,
+        _rec: &crate::types::TimerRecord,
+        _now_ms: i64,
+        _tz_offset_secs: i64,
+        _fired: bool,
+    ) -> Option<Value> {
+        None
+    }
+
+    fn build_tool_card(&self, _name: &str, res: &Value) -> Option<Value> {
+        res.get("a2uiCard").filter(|c| c.is_object()).cloned()
+    }
+
+    fn render_ui_show(
+        &self,
+        _state: &AppState,
+        _args: &Value,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send>> {
+        Box::pin(async {
+            json!({ "ok": false, "error": "UI surface rendering is disabled on this node" })
+        })
+    }
+
+    fn execute_a2ui_action(
+        &self,
+        _state: &AppState,
+        _name: &str,
+        _context: &Value,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send>> {
+        Box::pin(async {
+            json!({ "ok": false, "error": "A2UI actions are disabled on this node" })
+        })
+    }
+
+    fn looks_like_weather_query(&self, _user_text: &str) -> bool {
+        false
+    }
+
+    fn spawn_visual_director(
+        &self,
+        _state: AppState,
+        _user_text: String,
+        _assistant_text: String,
+        _expected_gen: u64,
+        _emitted_flag: Option<Arc<AtomicBool>>,
+    ) {
+    }
+
+    fn public_routes(&self) -> axum::Router<AppState> {
+        axum::Router::new()
+    }
+
+    fn protected_routes(&self) -> axum::Router<AppState> {
+        axum::Router::new()
+    }
+}
+
+pub struct NoopUiHooks;
+
+impl UiHooks for NoopUiHooks {}
+
+pub trait Skill: Send + Sync {
+    fn tool_decls(&self) -> Vec<Value>;
+    fn handles(&self, tool_name: &str) -> bool;
+    fn execute(
+        &self,
+        state: &AppState,
+        tool_name: &str,
+        args: &Value,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send>>;
+    fn routes(&self) -> axum::Router<AppState> {
+        axum::Router::new()
+    }
+    fn on_start(&self, _state: AppState) {}
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: NodeConfig,
@@ -147,6 +225,8 @@ pub struct AppState {
     pub local_tools: Arc<std::sync::RwLock<Vec<Value>>>,
     pub tool_executor: Option<ToolExecutor>,
     pub display: DisplayHandle,
+    pub ui: Arc<dyn UiHooks>,
+    pub skills: Vec<Arc<dyn Skill>>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -282,7 +362,7 @@ impl AppState {
     }
 }
 
-pub(crate) fn pick_display_peers_from_map(
+pub fn pick_display_peers_from_map(
     peers: &HashMap<String, Value>,
     preferred: Option<&str>,
 ) -> Vec<String> {
@@ -528,6 +608,8 @@ mod tests {
             local_tools: Arc::new(std::sync::RwLock::new(vec![])),
             tool_executor: None,
             display: DisplayHandle::new(),
+            ui: Arc::new(NoopUiHooks),
+            skills: vec![],
             shutdown_rx: tokio::sync::watch::channel(false).1,
         };
         let empty = HeaderMap::new();

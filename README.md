@@ -8,8 +8,12 @@ Systems & AI engineer building calm, local-first personal agent infrastructure i
 
 This repository doubles as my profile and the **Mayphus** monorepo: one immutable Rust peer core running across heterogeneous home hardware, with thin native shells for audio, displays, and smart-home control.
 
-- **Core (`core/`)** — Unified Personal Agent loop (`delegate`, REST, CLI), realtime duplex voice (Gemini Live & Qwen Realtime), tiered SQLite living memory (Ebbinghaus decay + FTS5 + tombstone LWW sync), dual-channel `#000000` A2UI v0.8 visuals, and MCP client.
-- **CLI & Node Daemon (`cli/`)** — `mayphus` binary (`serve`, `ask`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) with optional `media`, `edge`, and `eval-memory` features.
+- **Core (`core/`, `mayphus`)** — Unified Personal Agent loop (`delegate`, REST, CLI), tiered SQLite living memory (Ebbinghaus decay + FTS5 + tombstone LWW sync), mesh routing, and text LLM adapters.
+- **Skills (`skills/`, `mayphus-skills`)** — Built-in pluggable skills (`timers`, `weather`) compiled with or without `server`.
+- **Voice (`voice/`, `mayphus-voice`)** — Realtime duplex voice (Gemini Live & Qwen Realtime), barge-in, media ducking, and cached server TTS.
+- **UI (`ui/`, `mayphus-ui`)** — Dual-channel `#000000` A2UI v0.8 surfaces, Visual Director, photo cache, and embedded web display/setup UI (feature-gated so headless speakers skip web assets).
+- **MCP (`mcp/`, `mayphus-mcp`)** — External stdio & HTTP/SSE MCP client with schema normalization (optional on `cli`, omitted on headless `echo-dot` and Android).
+- **CLI & Node Daemon (`cli/`, `mayphus-cli`)** — `mayphus` binary (`serve`, `ask`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) with `web-ui` + `mcp` (default) and optional `media`, `edge`, and `eval-memory` features.
 - **Edge Devices (`devices/`)**
   - `echo-dot/` — Echo Dot 2 (`RS03QR`) standalone pure-C + ARMv7 NEON 7-mic far-field audio (9-ch PBFDAF + 6-beam Delay-and-Sum + 180 Hz HPF + INT8 `DTLN-aec-256` + `sherpa-onnx` Zipformer KWS), plus stock `mixer` reference mode.
   - `android/` — Headless Xiaomi Mi 8 (`dipper`) JNI core + Java APK (voice, camera, telephony/SMS state integration, black HOME launcher).

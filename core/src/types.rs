@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,34 +103,6 @@ pub fn to_openai_tool_decls(decls: &[Value]) -> Vec<Value> {
 
 pub fn builtin_agent_tool_decls() -> Vec<Value> {
     vec![
-        json!({
-            "name": "timer",
-            "description": "Manage one-shot timers, alarms, and reminders synced across devices. Actions: set (inMinutes/inSeconds or at='HH:MM'), list, cancel (query), snooze (query, minutes).",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "action": { "type": "STRING", "description": "One of: set, list, cancel, snooze" },
-                    "kind": { "type": "STRING", "description": "For set: timer, alarm, or reminder" },
-                    "label": { "type": "STRING", "description": "Short label" },
-                    "inMinutes": { "type": "NUMBER", "description": "Relative duration in minutes" },
-                    "inSeconds": { "type": "INTEGER", "description": "Relative duration in seconds" },
-                    "at": { "type": "STRING", "description": "Local wall-clock 'HH:MM' or 'YYYY-MM-DD HH:MM'" },
-                    "query": { "type": "STRING", "description": "For cancel/snooze: label, kind, id, or 'all'" },
-                    "minutes": { "type": "INTEGER", "description": "For snooze: minutes (default 5)" }
-                },
-                "required": ["action"]
-            }
-        }),
-        json!({
-            "name": "weather",
-            "description": "Get live weather (Celsius), humidity, wind, and today/tomorrow forecast for a city, and display the live weather card on screen. Always call this tool for weather queries.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "city": { "type": "STRING", "description": "City name (e.g. Hangzhou, Tokyo; use city from memory if known)" }
-                }
-            }
-        }),
         json!({
             "name": "memory_search",
             "description": "Search saved personal memories and earlier conversations using FTS/keywords.",
@@ -260,4 +232,187 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
             }
         }),
     ]
+}
+
+pub fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn normalize_schema_type(ty: &Value) -> &'static str {
+    let s = match ty {
+        Value::String(s) => s.as_str(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|s| *s != "null")
+            .unwrap_or("string"),
+        _ => "string",
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "string" => "STRING",
+        "integer" => "INTEGER",
+        "number" => "NUMBER",
+        "boolean" => "BOOLEAN",
+        "array" => "ARRAY",
+        "object" => "OBJECT",
+        _ => "STRING",
+    }
+}
+
+fn schema_branch_priority(branch: &Value) -> u8 {
+    let ty = branch
+        .get("type")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).find(|s| *s != "null"),
+            _ => None,
+        })
+        .map(|s| s.to_ascii_lowercase());
+    match ty.as_deref() {
+        Some("string") => 0,
+        Some("integer") => 1,
+        Some("number") => 2,
+        Some("boolean") => 3,
+        Some("array") => 4,
+        Some("object") => 5,
+        None if branch.get("enum").is_some() => 0,
+        None if branch.get("items").is_some() => 4,
+        None if branch.get("properties").is_some() => 5,
+        _ => 6,
+    }
+}
+
+fn is_null_schema_branch(branch: &Value) -> bool {
+    branch
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("null"))
+}
+
+fn normalize_schema_node(node: &Value) -> Value {
+    let Some(obj) = node.as_object() else {
+        return json!({ "type": "STRING" });
+    };
+    let parent_desc = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    // Unwrap JSON Schema union nodes (e.g. Home Assistant Pydantic v2 `anyOf` / `oneOf`).
+    if obj.get("type").is_none() {
+        for union_key in ["anyOf", "oneOf"] {
+            if let Some(branches) = obj.get(union_key).and_then(Value::as_array) {
+                if let Some(chosen) = branches
+                    .iter()
+                    .filter(|b| !is_null_schema_branch(b))
+                    .min_by_key(|b| schema_branch_priority(b))
+                {
+                    let mut normalized = normalize_schema_node(chosen);
+                    if let Some(desc) = parent_desc {
+                        if let Some(norm_obj) = normalized.as_object_mut() {
+                            let has_desc = norm_obj
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty());
+                            if !has_desc {
+                                norm_obj.insert("description".into(), json!(desc));
+                            }
+                        }
+                    }
+                    return normalized;
+                }
+            }
+        }
+    }
+
+    let mut out = Map::new();
+    let ty = if let Some(raw_ty) = obj.get("type") {
+        normalize_schema_type(raw_ty)
+    } else if obj.get("enum").is_some() {
+        "STRING"
+    } else if obj.get("items").is_some() {
+        "ARRAY"
+    } else if obj.get("properties").is_some() {
+        "OBJECT"
+    } else {
+        "STRING"
+    };
+    out.insert("type".into(), json!(ty));
+    if let Some(desc) = parent_desc {
+        out.insert("description".into(), json!(desc));
+    }
+    if ty == "OBJECT" {
+        if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+            let mut clean_props = Map::new();
+            for (k, v) in props {
+                clean_props.insert(k.clone(), normalize_schema_node(v));
+            }
+            out.insert("properties".into(), Value::Object(clean_props));
+        } else {
+            out.insert("properties".into(), json!({}));
+        }
+        if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {
+            let clean_req: Vec<Value> = req
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| json!(s)))
+                .collect();
+            if !clean_req.is_empty() {
+                out.insert("required".into(), Value::Array(clean_req));
+            }
+        }
+    } else if ty == "ARRAY" {
+        let items = obj
+            .get("items")
+            .map(normalize_schema_node)
+            .unwrap_or_else(|| json!({ "type": "STRING" }));
+        out.insert("items".into(), items);
+    }
+    if let Some(en) = obj.get("enum").and_then(|v| v.as_array()) {
+        let clean_en: Vec<Value> = en.iter().filter(|v| v.is_string()).cloned().collect();
+        if !clean_en.is_empty() {
+            out.insert("enum".into(), Value::Array(clean_en));
+        }
+    }
+    Value::Object(out)
+}
+
+pub fn normalize_mcp_input_schema(input_schema: Option<&Value>) -> Value {
+    match input_schema {
+        Some(s) if s.is_object() => {
+            let mut normalized = normalize_schema_node(s);
+            if let Some(obj) = normalized.as_object_mut() {
+                obj.insert("type".into(), json!("OBJECT"));
+                if !obj.contains_key("properties") {
+                    obj.insert("properties".into(), json!({}));
+                }
+            }
+            normalized
+        }
+        _ => json!({ "type": "OBJECT", "properties": {} }),
+    }
+}
+
+/// Normalize either a full JSON Schema (`{ type, properties, required }`) or a
+/// flat shorthand map (`{ param: { type: "string" } }`) into Gemini-compatible schema.
+pub fn normalize_tool_schema(raw: Value) -> Value {
+    let is_json_schema = raw
+        .get("properties")
+        .map(|p| p.is_object())
+        .unwrap_or(false);
+    if is_json_schema {
+        normalize_mcp_input_schema(Some(&raw))
+    } else {
+        normalize_mcp_input_schema(Some(&json!({
+            "type": "object",
+            "properties": raw
+        })))
+    }
 }

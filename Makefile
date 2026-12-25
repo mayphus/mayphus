@@ -9,11 +9,19 @@ build:
 check:
 	@cargo clippy --workspace --exclude mayphus-android --all-targets -- -D warnings
 	@cargo clippy -p mayphus-cli --features media,edge --all-targets -- -D warnings
-	@cargo check -p mayphus-core --no-default-features
+	@cargo check -p mayphus --no-default-features
+	@cargo check -p mayphus-skills --no-default-features
+	@cargo check -p mayphus-ui --no-default-features
+	@cargo check -p mayphus-ui --no-default-features --features server
 	@cargo check -p mayphus-cli --no-default-features --features edge
+	@cargo check -p mayphus-android
 
 test:
-	@cargo test -p mayphus-core --all-features
+	@cargo test -p mayphus --all-features
+	@cargo test -p mayphus-skills --all-features
+	@cargo test -p mayphus-voice
+	@cargo test -p mayphus-ui --all-features
+	@cargo test -p mayphus-mcp
 	@cargo test -p mayphus-cli --features media,edge
 	@cd devices/android && python3 -m unittest discover -s test -p "test_*.py"
 	@cd devices/echo-dot && python3 -m unittest discover -s test -p "test_*.py"

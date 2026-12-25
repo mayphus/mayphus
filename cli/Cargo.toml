@@ -9,7 +9,9 @@ name = "mayphus"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["web-ui", "mcp"]
+web-ui = ["mayphus-ui/web"]
+mcp = ["dep:mayphus-mcp"]
 media = []
 edge = []
 eval-memory = []
@@ -17,7 +19,11 @@ eval-memory = []
 [dependencies]
 axum = { workspace = true }
 futures-util = { workspace = true }
-mayphus-core = { path = "../core" }
+mayphus = { path = "../core" }
+mayphus-mcp = { path = "../mcp", optional = true }
+mayphus-skills = { path = "../skills" }
+mayphus-ui = { path = "../ui", default-features = false, features = ["server"] }
+mayphus-voice = { path = "../voice" }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

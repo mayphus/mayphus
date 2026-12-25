@@ -1,4 +1,4 @@
-use mayphus_core::weather::{fetch_weather, fetch_weather_by_coords};
+use mayphus_skills::weather::{fetch_weather, fetch_weather_by_coords};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::{OnceLock, RwLock};
@@ -698,7 +698,7 @@ pub fn copilot_tool_decls() -> Vec<Value> {
     ]
 }
 
-pub fn copilot_tool_executor() -> mayphus_core::node::ToolExecutor {
+pub fn copilot_tool_executor() -> mayphus::node::ToolExecutor {
     let http = Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()

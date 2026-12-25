@@ -6,7 +6,7 @@ use crate::media::{
     play_next_media, stop_local_media,
 };
 use crate::speaker::{play_tts_locally_with_client, stop_local_audio};
-use mayphus_core::{
+use mayphus::{
     config::NodeConfig,
     node::{DisplayHandle, ToolExecutor},
 };

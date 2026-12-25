@@ -1,4 +1,4 @@
-pub(crate) use mayphus_core::node::now_unix_ms as now_ms;
+pub(crate) use mayphus::node::now_unix_ms as now_ms;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
