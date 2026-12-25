@@ -49,16 +49,6 @@ pub(super) async fn build_live_tools(
     let dev_tools = voice_dev_tools_enabled();
     let mut decls = vec![
         json!({
-            "name": "voice_mode",
-            "description": "Switch the assistant's speaking mode/mood on the fly (e.g. 'be brief', 'storyteller mode', 'calm mode').",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "mode": { "type": "STRING", "description": "One of: default, brief, storyteller, tutor, playful, calm" }
-                }
-            }
-        }),
-        json!({
             "name": "end_session",
             "description": "Close the current voice conversation and return to wake-word standby mode. Call this whenever the user intends to end the conversation (e.g. goodbye, bye, see you, good night, stop listening, never mind, that's all). Reply with at most one word or stay silent.",
             "parameters": {

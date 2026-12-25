@@ -30,6 +30,7 @@ pub(super) struct EventCtx<'a> {
     pub(super) session_had_completed_turn: &'a mut bool,
     pub(super) last_resumption_handle: &'a mut Option<String>,
     pub(super) pending_go_away_resume: &'a mut bool,
+    pub(super) pending_persona_reload: &'a mut Option<Option<String>>,
     pub(super) quiet_deadline: &'a mut Option<tokio::time::Instant>,
     pub(super) quiet_finish: bool,
     pub(super) has_camera: bool,
@@ -373,6 +374,11 @@ pub(super) async fn handle_gemini_event(ev: &Value, ctx: &mut EventCtx<'_>) -> E
         let defer_record = !prev_pending && ctx.turn.pending_user_turn.is_some();
         if ctx.quiet_finish && !defer_record && ctx.in_flight_tools.is_empty() {
             return EventOutcome::Break(SessionLoopExit::CleanClose);
+        }
+        if let Some(greeting) = ctx.pending_persona_reload.take() {
+            return EventOutcome::Break(SessionLoopExit::ReloadPersona {
+                announce_greeting: greeting,
+            });
         }
         if *ctx.pending_go_away_resume
             && ctx.last_resumption_handle.is_some()

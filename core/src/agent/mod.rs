@@ -139,6 +139,8 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         .list_recent_context_messages("general", 6, crate::store::CONTEXT_WINDOW_MS)
         .unwrap_or_default();
 
+    let (persona_spec, active_persona) = state.active_persona();
+    let persona_block = crate::persona::render_persona_prompt_block(&persona_spec, &active_persona);
     let mut system = format!(
         "You are the user's personal agent.\n\
          Local time: {local_time}\n\
@@ -149,6 +151,9 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
+    if !persona_block.is_empty() {
+        system.push_str(&persona_block);
+    }
     if tools.iter().any(|t| {
         t.get("name")
             .and_then(Value::as_str)

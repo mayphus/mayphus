@@ -102,9 +102,13 @@ pub async fn cached_tts_wav(
         .await?
     } else if let Some(peer) = config.peers.first() {
         let base = peer.trim().trim_end_matches('/');
+        let mut body = json!({ "text": text });
+        if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+            body["voice"] = json!(v);
+        }
         let mut req = client
             .post(format!("{base}/api/voice/tts"))
-            .json(&json!({ "text": text, "voice": eff_voice }));
+            .json(&body);
         let tok = config.admin_token.trim();
         if !tok.is_empty() {
             req = req.bearer_auth(tok);
@@ -128,7 +132,14 @@ pub async fn handle_tts(
     State(state): State<AppState>,
     Json(req): Json<TtsRequest>,
 ) -> impl IntoResponse {
-    match cached_tts_wav(&state.http, &state.config, &req.text, req.voice.as_deref()).await {
+    let fallback_voice = state.active_voice_name();
+    let eff_voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_voice);
+    match cached_tts_wav(&state.http, &state.config, &req.text, Some(eff_voice)).await {
         Ok((wav, hit)) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, "audio/wav".parse().unwrap());

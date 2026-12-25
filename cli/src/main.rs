@@ -25,6 +25,7 @@ Commands:
   status [--json] [URL]      Show live fleet status
   memory [list|search|add|forget]    Inspect, add, or forget synced living memories
   timers [list|set|cancel|snooze]    Manage synced timers, alarms, and reminders
+  persona [list|set|tune|reset]      Switch or tune the shared fleet-wide AI persona
   nodes [--json] [URL]       List all nodes (self + connected peers)
   doctor [--e2e] [URL]       Check local config and daemon health (and live E2E)
   mcp [--url URL]            Run standard stdio MCP server for AI agents (Antigravity, CrewAI, etc.)
@@ -69,6 +70,13 @@ async fn main() {
         Some("timers") => {
             if let Err(err) = inspect::run_timers_cli(&args[1..]).await {
                 eprintln!("mayphus timers error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("persona") => {
+            if let Err(err) = inspect::run_persona_cli(&args[1..]).await {
+                eprintln!("mayphus persona error: {err}");
                 std::process::exit(1);
             }
             return;

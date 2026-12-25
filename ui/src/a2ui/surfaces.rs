@@ -546,6 +546,16 @@ pub fn build_standby_surface(
     tz_offset_secs: i64,
     weather: Option<&Value>,
 ) -> Value {
+    build_standby_surface_for_persona(unix_secs, tz_offset_secs, weather, None, None)
+}
+
+pub fn build_standby_surface_for_persona(
+    unix_secs: i64,
+    tz_offset_secs: i64,
+    weather: Option<&Value>,
+    persona: Option<&mayphus::persona::PersonaSpec>,
+    active: Option<&mayphus::persona::ActivePersona>,
+) -> Value {
     const DOW: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MON: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -557,13 +567,27 @@ pub fn build_standby_surface(
     let clock = format!("{hour:02}:{min:02}");
     let date_label = format!("{dow}, {mon} {d}");
 
-    let city_eyebrow = weather
-        .and_then(|w| w.get("location").and_then(Value::as_str))
-        .and_then(|loc| loc.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
-        .unwrap_or_else(|| "MAYPHUS".into());
+    let themed = persona.filter(|p| p.id != mayphus::persona::DEFAULT_PERSONA_ID);
+    let accent = themed
+        .map(|p| sanitize_hex_color(Some(&p.accent), "#34D399"))
+        .unwrap_or_else(|| "#34D399".to_string());
+
+    let eyebrow = if let Some(p) = themed {
+        p.standby_eyebrow
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| p.name.to_ascii_uppercase())
+    } else {
+        weather
+            .and_then(|w| w.get("location").and_then(Value::as_str))
+            .and_then(|loc| loc.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| "MAYPHUS".into())
+    };
 
     let weather_line = weather.and_then(|w| {
         let temp = w.get("temperature_c").and_then(Value::as_f64);
@@ -580,24 +604,61 @@ pub fn build_standby_surface(
         }
     });
 
-    let mut components = vec![
-        comp_text("eyebrow", &city_eyebrow, "caption", Some("#34D399")),
-        comp_text("clock", &clock, "hero", Some("#FFFFFF")),
-        comp_text("date", &date_label, "h2", Some("#D1D5DB")),
-    ];
-    let mut root_children = vec!["eyebrow", "clock", "date"];
+    let mut components = Vec::new();
+    let mut root_children: Vec<String> = Vec::new();
+
+    if let Some(p) = themed {
+        if let Some(art_id) = p.standby_art.as_deref() {
+            if let Some(uri) = super::art::persona_art_data_uri(art_id) {
+                components.push(comp_image("art", uri, &p.name));
+                root_children.push("art".into());
+            }
+        }
+    }
+
+    components.push(comp_text("eyebrow", &eyebrow, "caption", Some(&accent)));
+    components.push(comp_text("clock", &clock, "hero", Some("#FFFFFF")));
+    components.push(comp_text("date", &date_label, "h2", Some("#D1D5DB")));
+    root_children.extend(["eyebrow".into(), "clock".into(), "date".into()]);
+
+    if let Some(p) = themed {
+        let params = match active {
+            Some(a) => mayphus::persona::effective_params(p, a),
+            None => p.default_params.clone(),
+        };
+        if !params.is_empty() {
+            let mut badge_ids = Vec::new();
+            for (i, (k, v)) in params.iter().take(4).enumerate() {
+                let label = if v.chars().all(|c| c.is_ascii_digit()) {
+                    format!("{} {v}%", k.to_ascii_uppercase())
+                } else {
+                    v.clone()
+                };
+                let id = format!("pb{i}");
+                components.push(comp_badge(&id, &label, &accent));
+                badge_ids.push(id);
+            }
+            if !badge_ids.is_empty() {
+                let refs: Vec<&str> = badge_ids.iter().map(String::as_str).collect();
+                components.push(comp_row("persona_badges", refs, "sm", true));
+                root_children.push("persona_badges".into());
+            }
+        }
+    }
+
     if let Some(ref line) = weather_line {
         components.push(comp_text("weather", line, "body", Some("#9CA3AF")));
-        root_children.push("weather");
+        root_children.push("weather".into());
     }
-    components.push(comp_column("root", root_children, "sm"));
+    let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
+    components.push(comp_column("root", root_refs, "sm"));
 
     json!({
         "type": "show_card",
         "kind": "standby",
         "sticky": true,
         "ttlSecs": 0,
-        "a2ui": a2ui_surface("#34D399", "root", components)
+        "a2ui": a2ui_surface(&accent, "root", components)
     })
 }
 
@@ -628,6 +689,40 @@ mod tests {
         let comps_nw = a2ui_components(&no_w).expect("components");
         assert!(comps_nw.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "MAYPHUS"));
         assert!(!comps_nw.iter().any(|c| c["id"] == "weather"));
+    }
+
+    #[test]
+    fn builds_themed_persona_standby_surfaces_with_art_and_badges() {
+        let cat = mayphus::persona::builtin_personas();
+        let hal = mayphus::persona::resolve_persona(&cat, "hal9000").unwrap();
+        let hal_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(hal), None);
+        assert_eq!(hal_card["a2ui"]["createSurface"]["dataModel"]["accent"], "#EF4444");
+        let hal_comps = a2ui_components(&hal_card).unwrap();
+        assert!(hal_comps.iter().any(|c| c["component"] == "Image" && c["url"].as_str().unwrap().starts_with("data:image/png;base64,")));
+        assert!(hal_comps.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "HAL 9000"));
+
+        let baymax = mayphus::persona::resolve_persona(&cat, "baymax").unwrap();
+        let b_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(baymax), None);
+        let b_comps = a2ui_components(&b_card).unwrap();
+        assert!(b_comps.iter().any(|c| c["component"] == "Image"));
+        assert!(b_comps.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "BAYMAX"));
+
+        let tars = mayphus::persona::resolve_persona(&cat, "tars").unwrap();
+        let t_active = mayphus::persona::ActivePersona {
+            id: "tars".into(),
+            params: [("humor".into(), "40".into())].into_iter().collect(),
+            updated_at_ms: 100,
+        };
+        let t_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(tars), Some(&t_active));
+        let t_comps = a2ui_components(&t_card).unwrap();
+        assert!(t_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "HUMOR 40%"));
+        assert!(t_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "HONESTY 90%"));
+
+        let shaniu = mayphus::persona::resolve_persona(&cat, "shaniu").unwrap();
+        let s_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(shaniu), None);
+        let s_comps = a2ui_components(&s_card).unwrap();
+        assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "真人模式"));
+        assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "乖"));
     }
 }
 

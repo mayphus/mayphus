@@ -1,0 +1,14 @@
+{
+  "id": "default",
+  "name": "Mayphus",
+  "aliases": ["normal", "assistant", "reset", "默认", "恢复默认", "正常"],
+  "prompt": "",
+  "greeting": "Back to default mode.",
+  "geminiVoice": "",
+  "qwenVoice": "",
+  "accent": "#34D399",
+  "ledRgb": null,
+  "standbyEyebrow": null,
+  "standbyArt": null,
+  "defaultParams": {}
+}

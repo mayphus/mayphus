@@ -121,6 +121,7 @@ pub fn encode_realtime_image_frame(data_b64: &str, mime_type: &str) -> Result<St
 pub(crate) type GeminiWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const MAX_RESUMES: u8 = 3;
+const MAX_PERSONA_RELOADS: u8 = 12;
 const RESUME_PCM_MAX_BYTES: usize = 64 * 1024;
 
 enum ClientInput {
@@ -143,6 +144,7 @@ enum ClientInput {
 pub(crate) enum SessionLoopExit {
     ClientClosed,
     Resume { reason: String, is_go_away: bool },
+    ReloadPersona { announce_greeting: Option<String> },
     Fatal { code: &'static str, message: String },
     CleanClose,
 }
@@ -261,10 +263,11 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         active_model,
         enable_google_search,
         mut active_gemini,
-        instructions,
-        tool_decls,
-        tool_owners,
-        active_mode,
+        mut instructions,
+        mut tool_decls,
+        mut tool_owners,
+        mut active_persona_id,
+        mut active_voice,
     ) = match provider {
         VoiceProvider::Gemini => {
             if state.config.gemini_api_key.trim().is_empty() {
@@ -285,7 +288,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 "{DEFAULT_GEMINI_LIVE_WS}?key={}",
                 state.config.gemini_api_key.trim()
             );
-            let (conn_res, (instructions, tool_decls, tool_owners, active_mode)) = tokio::join!(
+            let (conn_res, (instructions, tool_decls, tool_owners, active_persona_id, active_voice)) = tokio::join!(
                 tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
                 build_initial_voice_context(&state, has_camera),
             );
@@ -324,7 +327,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             let active_ws = match finish_gemini_setup(
                 initial_ws,
                 &state.config.gemini_live_model,
-                &state.config.voice,
+                &active_voice,
                 &instructions,
                 &tool_decls,
                 None,
@@ -352,7 +355,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 instructions,
                 tool_decls,
                 tool_owners,
-                active_mode,
+                active_persona_id,
+                active_voice,
             )
         }
         VoiceProvider::Qwen => {
@@ -374,7 +378,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 &state.config.qwen_realtime_url,
                 &state.config.qwen_realtime_model,
             );
-            let (conn_res, (instructions, tool_decls, tool_owners, active_mode)) = tokio::join!(
+            let (conn_res, (instructions, tool_decls, tool_owners, active_persona_id, active_voice)) = tokio::join!(
                 connect_qwen_ws(&url, &state.config.dashscope_api_key),
                 build_initial_voice_context(&state, has_camera),
             );
@@ -393,7 +397,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             };
             let active_ws = match finish_qwen_setup(
                 initial_ws,
-                &state.config.voice,
+                &active_voice,
                 &instructions,
                 &tool_decls,
             )
@@ -419,7 +423,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 instructions,
                 tool_decls,
                 tool_owners,
-                active_mode,
+                active_persona_id,
+                active_voice,
             )
         }
     };
@@ -432,9 +437,10 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 "provider": provider.as_str(),
                 "engine": "mayphus",
                 "model": active_model,
-                "voice": state.config.voice,
+                "voice": active_voice,
+                "persona": active_persona_id,
                 "ttsSampleRate": 24000,
-                "voiceMode": active_mode,
+                "voiceMode": active_persona_id,
                 "volume": state.config.volume
             })
             .to_string()
@@ -442,9 +448,8 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         ))
         .await;
     tracing::info!(
-        "voice session ready (provider={}, model={active_model}, voice={}, tools={}, googleSearch={enable_google_search}, mode={active_mode}, camera={has_camera})",
+        "voice session ready (provider={}, model={active_model}, voice={active_voice}, persona={active_persona_id}, tools={}, googleSearch={enable_google_search}, camera={has_camera})",
         provider.as_str(),
-        state.config.voice,
         tool_decls.len()
     );
     let _session_guard = VoiceSessionGuard::enter(state.diagnostics.clone()).await;
@@ -519,6 +524,10 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     let pending_camera: PendingCameraMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let session_turns = Arc::new(RwLock::new(Vec::<SessionTurn>::new()));
+    let mut persona_rx = state.store.subscribe_persona();
+    let mut active_persona_ts: i64 = persona_rx.borrow().updated_at_ms;
+    let mut persona_reloads: u8 = 0;
+    let mut pending_greeting: Option<(String, String)> = None;
     let mut last_resumption_handle: Option<String> = None;
     let mut resume_attempts: u8 = 0;
     let mut pending_resume_pcm: VecDeque<Vec<u8>> = VecDeque::new();
@@ -526,6 +535,30 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
     loop {
         let (mut g_tx, mut g_rx) = active_gemini.split();
+        if let Some((pname, greeting)) = pending_greeting.take() {
+            if provider == VoiceProvider::Gemini {
+                let prompt = if greeting.trim().is_empty() {
+                    format!(
+                        "System event: You have just been activated as {pname}. Give a very brief in-character activation greeting matching the user's language."
+                    )
+                } else {
+                    format!(
+                        "System event: You have just been activated as {pname}. Deliver your brief activation greeting in character now (match the user's language; signature line reference: {greeting})."
+                    )
+                };
+                let frame = json!({
+                    "clientContent": {
+                        "turns": [{
+                            "role": "user",
+                            "parts": [{ "text": prompt }]
+                        }],
+                        "turnComplete": true
+                    }
+                })
+                .to_string();
+                let _ = g_tx.send(TgMessage::Text(frame.into())).await;
+            }
+        }
         while let Some(pcm) = pending_resume_pcm.pop_front() {
             pending_resume_bytes = pending_resume_bytes.saturating_sub(pcm.len());
             let payload = encode_pcm_for_provider(provider, &pcm);
@@ -546,6 +579,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         let mut turn = TurnState::new();
         let mut session_had_completed_turn = false;
         let mut pending_go_away_resume = false;
+        let mut pending_persona_reload: Option<Option<String>> = None;
         let mut c_in_closed = false;
         let mut quiet_finish = false;
         let mut quiet_deadline: Option<tokio::time::Instant> = None;
@@ -721,6 +755,47 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         spawn_display_forward(&state, "display_show_card", card);
                     }
                 }
+                _ = persona_rx.changed() => {
+                    let cur = persona_rx.borrow_and_update().clone();
+                    if cur.id == active_persona_id && cur.updated_at_ms == active_persona_ts {
+                        continue;
+                    }
+                    active_persona_ts = cur.updated_at_ms;
+                    let (new_instructions, new_tools, new_owners, new_persona_id, new_voice) =
+                        build_initial_voice_context(&state, has_camera).await;
+                    match provider {
+                        VoiceProvider::Qwen => {
+                            let upd = build_qwen_session_update(&new_voice, &new_instructions, &new_tools);
+                            let _ = g_out_tx.send(upd.to_string());
+                            instructions = new_instructions;
+                            tool_decls = new_tools;
+                            tool_owners = new_owners;
+                            active_persona_id = new_persona_id;
+                            active_voice = new_voice;
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({
+                                        "type": "voice_config",
+                                        "persona": active_persona_id,
+                                        "voice": active_voice,
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                        VoiceProvider::Gemini => {
+                            if persona_reloads < MAX_PERSONA_RELOADS {
+                                if !turn.has_activity && in_flight_tools.is_empty() {
+                                    break SessionLoopExit::ReloadPersona {
+                                        announce_greeting: None,
+                                    };
+                                }
+                                pending_persona_reload = Some(None);
+                            }
+                        }
+                    }
+                }
                 done = tool_done_rx.recv() => {
                     let Some((call_id, name, res)) = done else { continue };
                     in_flight_tools.remove(&call_id);
@@ -768,6 +843,57 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                     .into(),
                                 ))
                                 .await;
+                        }
+                        if name == "persona"
+                            && res.get("changed").and_then(Value::as_bool) == Some(true)
+                        {
+                            let new_id = res
+                                .pointer("/persona/id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("default")
+                                .to_string();
+                            let new_voice = res
+                                .pointer("/persona/voice")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&active_voice)
+                                .to_string();
+                            let greeting = res
+                                .get("greeting")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            active_persona_ts = persona_rx.borrow_and_update().updated_at_ms;
+                            let _ = c_tx
+                                .send(Message::Text(
+                                    json!({
+                                        "type": "voice_config",
+                                        "persona": new_id,
+                                        "voice": new_voice,
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            match provider {
+                                VoiceProvider::Qwen => {
+                                    let (new_instructions, new_tools, new_owners, pid, pv) =
+                                        build_initial_voice_context(&state, has_camera).await;
+                                    let upd = build_qwen_session_update(&pv, &new_instructions, &new_tools);
+                                    let _ = g_out_tx.send(upd.to_string());
+                                    instructions = new_instructions;
+                                    tool_decls = new_tools;
+                                    tool_owners = new_owners;
+                                    active_persona_id = pid;
+                                    active_voice = pv;
+                                }
+                                VoiceProvider::Gemini => {
+                                    if persona_reloads < MAX_PERSONA_RELOADS {
+                                        break SessionLoopExit::ReloadPersona {
+                                            announce_greeting: Some(greeting),
+                                        };
+                                    }
+                                }
+                            }
                         }
                         if name == "end_session" {
                             let reason = res
@@ -873,6 +999,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         session_had_completed_turn: &mut session_had_completed_turn,
                         last_resumption_handle: &mut last_resumption_handle,
                         pending_go_away_resume: &mut pending_go_away_resume,
+                        pending_persona_reload: &mut pending_persona_reload,
                         quiet_deadline: &mut quiet_deadline,
                         quiet_finish,
                         has_camera,
@@ -908,6 +1035,105 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     .await;
                 break;
             }
+            SessionLoopExit::ReloadPersona { announce_greeting } => {
+                if provider != VoiceProvider::Gemini {
+                    break;
+                }
+                persona_reloads = persona_reloads.saturating_add(1);
+                let (new_instructions, new_tools, new_owners, new_persona_id, new_voice) =
+                    build_initial_voice_context(&state, has_camera).await;
+                let (new_spec, new_active) = state.active_persona();
+                tracing::info!(
+                    "reloading gemini live session for persona '{new_persona_id}' (voice={new_voice}, reload={persona_reloads}/{MAX_PERSONA_RELOADS})"
+                );
+                let mut reconnect_fut = Box::pin(connect_and_setup_gemini(
+                    &url,
+                    &state.config.gemini_live_model,
+                    &new_voice,
+                    &new_instructions,
+                    &new_tools,
+                    None,
+                    enable_google_search,
+                ));
+                let mut client_stopped = false;
+                let reconnected = loop {
+                    tokio::select! {
+                        res = &mut reconnect_fut => break Some(res),
+                        cin = c_in_rx.recv() => {
+                            match cin {
+                                Some(ClientInput::Pcm(pcm)) => {
+                                    push_bounded_pcm(
+                                        &mut pending_resume_pcm,
+                                        &mut pending_resume_bytes,
+                                        pcm,
+                                        RESUME_PCM_MAX_BYTES,
+                                    );
+                                }
+                                Some(ClientInput::Image { id, .. }) => {
+                                    if let Some(req_id) = id.as_deref() {
+                                        if let Some(tx) = pending_camera.lock().await.remove(req_id) {
+                                            let _ = tx.send(Err("voice session switching persona".into()));
+                                        }
+                                    }
+                                }
+                                Some(ClientInput::A2uiAction { name, context }) => {
+                                    let _ = state.ui.execute_a2ui_action(&state, &name, &context).await;
+                                }
+                                Some(ClientInput::BargeIn) => {}
+                                Some(ClientInput::FinishQuietly)
+                                | Some(ClientInput::Stop)
+                                | None => {
+                                    client_stopped = true;
+                                    break None;
+                                }
+                            }
+                        }
+                    }
+                };
+                drop(reconnect_fut);
+                if client_stopped {
+                    break;
+                }
+                match reconnected {
+                    Some(Ok(ws)) => {
+                        active_gemini = ws;
+                        instructions = new_instructions;
+                        tool_decls = new_tools;
+                        tool_owners = new_owners;
+                        active_persona_id = new_persona_id;
+                        active_voice = new_voice;
+                        active_persona_ts = new_active.updated_at_ms;
+                        last_resumption_handle = None;
+                        resume_attempts = 0;
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({
+                                    "type": "voice_config",
+                                    "persona": active_persona_id,
+                                    "voice": active_voice,
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        if let Some(greeting) = announce_greeting {
+                            pending_greeting = Some((new_spec.name, greeting));
+                        }
+                    }
+                    Some(Err((code, msg))) => {
+                        tracing::warn!("gemini live persona reload failed ({code}): {msg}");
+                        let _ = c_tx
+                            .send(Message::Text(
+                                json!({ "type": "error", "code": code, "message": msg })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                    None => break,
+                }
+            }
             SessionLoopExit::Resume { reason, is_go_away } => {
                 let Some(handle) = last_resumption_handle.clone() else {
                     break;
@@ -921,7 +1147,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 let mut reconnect_fut = Box::pin(connect_and_setup_gemini(
                     &url,
                     &state.config.gemini_live_model,
-                    &state.config.voice,
+                    &active_voice,
                     &instructions,
                     &tool_decls,
                     Some(&handle),

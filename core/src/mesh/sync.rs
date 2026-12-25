@@ -58,6 +58,29 @@ pub async fn broadcast_state_updated(state: &AppState, kind: SyncKind) {
     broadcast_frame(state, frame).await;
 }
 
+pub async fn broadcast_persona_updated(
+    state: &AppState,
+    persona: &crate::persona::ActivePersona,
+    exclude_peer: Option<&str>,
+) {
+    let frame = json!({
+        "type": "persona.updated",
+        "persona": persona,
+        "from": state.config.node_id
+    })
+    .to_string();
+    let senders: Vec<_> = {
+        let map = state.peer_senders.read().await;
+        map.iter()
+            .filter(|(id, _)| exclude_peer.is_none_or(|ex| id.as_str() != ex))
+            .map(|(_, tx)| tx.clone())
+            .collect()
+    };
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
+}
+
 pub async fn sync_kind_with_peer(
     state: &AppState,
     peer_url: &str,

@@ -231,6 +231,124 @@ pub async fn execute_core_tool(
             }
         }
         "ui_show" => state.ui.render_ui_show(state, args).await,
+        "persona" => {
+            let role = args
+                .get("role")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut param_map = std::collections::BTreeMap::new();
+            if let Some(obj) = args.get("params").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    let val_str = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    param_map.insert(k.clone(), val_str);
+                }
+            }
+            let raw_action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let action = match raw_action.as_deref() {
+                Some(a) => a,
+                None if role.is_some() => "set",
+                None if !param_map.is_empty() => "tune",
+                None => "get",
+            };
+            let format_persona = |spec: &crate::persona::PersonaSpec,
+                                  active: &crate::persona::ActivePersona| {
+                let voice = crate::persona::effective_voice(
+                    spec,
+                    state.config.uses_qwen_voice(),
+                    &state.config.voice,
+                );
+                let eff_params = crate::persona::effective_params(spec, active);
+                json!({
+                    "id": spec.id,
+                    "name": spec.name,
+                    "voice": voice,
+                    "accent": spec.accent,
+                    "params": eff_params,
+                    "updatedAtMs": active.updated_at_ms,
+                })
+            };
+            match action {
+                "list" => {
+                    let catalog = state.persona_catalog();
+                    let (spec, active) = state.active_persona();
+                    let list: Vec<Value> = catalog
+                        .iter()
+                        .map(|p| {
+                            json!({
+                                "id": p.id,
+                                "name": p.name,
+                                "aliases": p.aliases,
+                                "accent": p.accent,
+                                "voice": crate::persona::effective_voice(
+                                    p,
+                                    state.config.uses_qwen_voice(),
+                                    &state.config.voice
+                                ),
+                                "defaultParams": p.default_params,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "ok": true,
+                        "active": format_persona(&spec, &active),
+                        "personas": list,
+                    })
+                }
+                "get" | "status" => {
+                    let (spec, active) = state.active_persona();
+                    json!({
+                        "ok": true,
+                        "persona": format_persona(&spec, &active),
+                    })
+                }
+                "set" | "switch" | "tune" | "reset" => {
+                    let eff_role = if action == "reset" {
+                        Some(crate::persona::DEFAULT_PERSONA_ID)
+                    } else {
+                        role
+                    };
+                    let reset_params = args.get("reset").and_then(Value::as_bool) == Some(true)
+                        || action == "reset";
+                    let patch_opt = if param_map.is_empty() {
+                        None
+                    } else {
+                        Some(&param_map)
+                    };
+                    match state
+                        .apply_persona_update(eff_role, patch_opt, reset_params)
+                        .await
+                    {
+                        Ok((spec, active, changed)) => {
+                            let directive =
+                                crate::persona::render_persona_prompt_block(&spec, &active);
+                            json!({
+                                "ok": true,
+                                "changed": changed,
+                                "persona": format_persona(&spec, &active),
+                                "greeting": spec.greeting,
+                                "directive": directive,
+                            })
+                        }
+                        Err(err) => json!({ "ok": false, "error": err }),
+                    }
+                }
+                other => json!({
+                    "ok": false,
+                    "error": format!("unknown persona action '{other}' (use set, get, list, tune, reset)")
+                }),
+            }
+        }
         _ => {
             if let Some(skill) = state.skills.iter().find(|s| s.handles(name)) {
                 return skill.execute(state, name, args).await;

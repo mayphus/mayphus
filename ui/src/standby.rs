@@ -71,16 +71,22 @@ pub fn spawn_standby_loop(state: AppState) {
 
         let mut last_pushed_minute: Option<i64> = None;
         let mut last_pushed_peers: Vec<String> = Vec::new();
+        let mut last_persona_key: Option<(String, i64)> = None;
         let mut tv_cleared_for_quiet: HashSet<String> = HashSet::new();
         let mut was_interrupted = false;
+        let mut persona_rx = state.store.subscribe_persona();
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
 
+            let (persona_spec, active_persona) = state.active_persona();
+            let persona_key = (persona_spec.id.clone(), active_persona.updated_at_ms);
+            let persona_changed = last_persona_key.as_ref() != Some(&persona_key);
+
             let active_voice = state.diagnostics.read().await.active_voice_sessions > 0;
-            if active_voice {
+            if active_voice && !persona_changed {
                 was_interrupted = true;
             } else {
                 let active_card = state.display.active_card();
@@ -90,7 +96,7 @@ pub fn spawn_standby_loop(state: AppState) {
                     .map(|k| k != "standby")
                     .unwrap_or(false);
 
-                if non_standby_active {
+                if non_standby_active && !persona_changed {
                     was_interrupted = true;
                 } else {
                     let now_secs = now_unix_ms() / 1000;
@@ -124,7 +130,8 @@ pub fn spawn_standby_loop(state: AppState) {
                         }
                     }
 
-                    let need_push = was_interrupted
+                    let need_push = persona_changed
+                        || was_interrupted
                         || last_pushed_minute != Some(cur_minute)
                         || show_peers != last_pushed_peers;
 
@@ -135,8 +142,13 @@ pub fn spawn_standby_loop(state: AppState) {
                                 .ok(),
                             None => None,
                         };
-                        let card =
-                            crate::a2ui::build_standby_surface(now_secs, tz_offset, weather.as_ref());
+                        let card = crate::a2ui::build_standby_surface_for_persona(
+                            now_secs,
+                            tz_offset,
+                            weather.as_ref(),
+                            Some(&persona_spec),
+                            Some(&active_persona),
+                        );
                         state.display.show_card(card.clone());
 
                         let mut join_set = tokio::task::JoinSet::new();
@@ -161,6 +173,7 @@ pub fn spawn_standby_loop(state: AppState) {
 
                         last_pushed_minute = Some(cur_minute);
                         last_pushed_peers = show_peers;
+                        last_persona_key = Some(persona_key);
                         was_interrupted = false;
                     }
                 }
@@ -168,6 +181,9 @@ pub fn spawn_standby_loop(state: AppState) {
 
             tokio::select! {
                 _ = tokio::time::sleep(TICK_INTERVAL) => {}
+                Ok(()) = persona_rx.changed() => {
+                    let _ = persona_rx.borrow_and_update();
+                }
                 _ = shutdown_rx.changed() => break,
             }
         }

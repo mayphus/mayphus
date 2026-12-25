@@ -1,5 +1,7 @@
+mod art;
 mod surfaces;
 
+pub use art::persona_art_data_uri;
 pub use surfaces::*;
 
 use serde_json::{json, Value};

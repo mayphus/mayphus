@@ -104,6 +104,9 @@ pub fn build_voice_tool_guidance_with_caps(
     if has("voice_mode") {
         parts.push("Use `voice_mode` to switch speaking mood/style.".into());
     }
+    if has("persona") {
+        parts.push("Use `persona` to switch the shared system role across all devices (default, shaniu, hal9000, jarvis, her, tars, glados, moss, baymax) or tune role parameters (e.g. TARS humor/honesty, Shaniu mode/mood).".into());
+    }
     if has("camera_look") {
         parts.push("Use `camera_look` to inspect what the device camera sees.".into());
     }

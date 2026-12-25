@@ -81,6 +81,18 @@ pub struct AgentRequest {
 }
 
 #[derive(Deserialize)]
+pub struct PersonaUpdateRequest {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub params: Option<std::collections::BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(Deserialize)]
 pub struct PhoneCallStateRequest {
     pub active: bool,
 }
@@ -140,6 +152,10 @@ pub fn build_router_with_routes(
         )
         .route("/api/auth/enroll", post(handle_enroll))
         .route("/api/agent", post(handle_agent))
+        .route(
+            "/api/persona",
+            get(handle_persona_get).post(handle_persona_set),
+        )
         .route("/api/diagnostics/phone-call", post(handle_phone_call_state))
         .route("/api/context/reset", post(handle_context_reset))
         .route(
@@ -178,12 +194,15 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
                 .is_some_and(|n| n.starts_with("mcp_"))
         })
         .count();
+    let (persona_spec, _) = state.active_persona();
+    let active_voice = state.active_voice_name();
     Json(json!({
         "ok": true,
         "engine": "mayphus",
         "nodeId": state.config.node_id,
         "features": state.config.features,
-        "voice": state.config.voice,
+        "persona": persona_spec.id,
+        "voice": active_voice,
         "volume": state.config.volume,
         "peers": peer_count,
         "activeVoiceSessions": diag.active_voice_sessions,
@@ -192,6 +211,102 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
         "mcpTools": mcp_tools_count,
         "displaySubscribers": state.display.subscriber_count(),
     }))
+}
+
+async fn handle_persona_get(State(state): State<AppState>) -> Json<Value> {
+    let catalog = state.persona_catalog();
+    let (spec, active) = state.active_persona();
+    let voice = crate::persona::effective_voice(
+        &spec,
+        state.config.uses_qwen_voice(),
+        &state.config.voice,
+    );
+    let eff_params = crate::persona::effective_params(&spec, &active);
+    let personas: Vec<Value> = catalog
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "aliases": p.aliases,
+                "accent": p.accent,
+                "voice": crate::persona::effective_voice(
+                    p,
+                    state.config.uses_qwen_voice(),
+                    &state.config.voice,
+                ),
+                "defaultParams": p.default_params,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "active": {
+            "id": spec.id,
+            "name": spec.name,
+            "voice": voice,
+            "accent": spec.accent,
+            "params": eff_params,
+            "updatedAtMs": active.updated_at_ms,
+        },
+        "personas": personas,
+    }))
+}
+
+async fn handle_persona_set(
+    State(state): State<AppState>,
+    Json(req): Json<PersonaUpdateRequest>,
+) -> Response {
+    let role = req.role.as_deref().or(req.id.as_deref());
+    let mut param_map = std::collections::BTreeMap::new();
+    if let Some(map) = req.params {
+        for (k, v) in map {
+            let val_str = match v {
+                Value::String(s) => s,
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            param_map.insert(k, val_str);
+        }
+    }
+    let patch_opt = if param_map.is_empty() {
+        None
+    } else {
+        Some(&param_map)
+    };
+    match state.apply_persona_update(role, patch_opt, req.reset).await {
+        Ok((spec, active, changed)) => {
+            let voice = crate::persona::effective_voice(
+                &spec,
+                state.config.uses_qwen_voice(),
+                &state.config.voice,
+            );
+            let eff_params = crate::persona::effective_params(&spec, &active);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "changed": changed,
+                    "active": {
+                        "id": spec.id,
+                        "name": spec.name,
+                        "voice": voice,
+                        "accent": spec.accent,
+                        "params": eff_params,
+                        "updatedAtMs": active.updated_at_ms,
+                    },
+                    "greeting": spec.greeting,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_phone_call_state(

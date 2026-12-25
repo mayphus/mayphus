@@ -409,6 +409,13 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
                             "node.register" => {
                                 if let Some(id) = frame.get("nodeId").and_then(|v| v.as_str()) {
                                     peer_id = Some(id.to_string());
+                                    if let Some(p_val) = frame.get("persona") {
+                                        if let Ok(p) = serde_json::from_value::<crate::persona::ActivePersona>(p_val.clone()) {
+                                            if state.store.set_active_persona(p.clone()).unwrap_or(false) {
+                                                broadcast_persona_updated(&state, &p, Some(id)).await;
+                                            }
+                                        }
+                                    }
                                     let mut meta = frame.clone();
                                     if let Some(obj) = meta.as_object_mut() {
                                         obj.insert("lastSeenMs".into(), json!(now_unix_ms()));
@@ -424,11 +431,21 @@ async fn mesh_ws_loop(socket: WebSocket, state: AppState) {
                                         json!({
                                             "type": "node.ack",
                                             "nodeId": state.config.node_id,
+                                            "persona": state.store.active_persona(),
                                         })
                                         .to_string(),
                                     );
                                     broadcast_peers_snapshot(&state).await;
                                     refresh_outbound_registrations(&state).await;
+                                }
+                            }
+                            "persona.updated" => {
+                                if let Some(p_val) = frame.get("persona") {
+                                    if let Ok(p) = serde_json::from_value::<crate::persona::ActivePersona>(p_val.clone()) {
+                                        if state.store.set_active_persona(p.clone()).unwrap_or(false) {
+                                            broadcast_persona_updated(&state, &p, peer_id.as_deref()).await;
+                                        }
+                                    }
                                 }
                             }
                             "node.heartbeat" => {
@@ -527,6 +544,7 @@ pub async fn run_peer_connectors(state: AppState) {
                             "nodeId": state.config.node_id,
                             "features": state.config.features,
                             "tools": advertised_tools,
+                            "persona": state.store.active_persona(),
                         });
                         let _ = out_tx.send(reg.to_string());
 
@@ -571,10 +589,22 @@ pub async fn run_peer_connectors(state: AppState) {
                                     let msg_type = frame.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                     match msg_type {
                                         "node.ack" => {
+                                            if let Some(p_val) = frame.get("persona") {
+                                                if let Ok(p) = serde_json::from_value::<crate::persona::ActivePersona>(p_val.clone()) {
+                                                    let _ = state.store.set_active_persona(p);
+                                                }
+                                            }
                                             if let Some(hub_id) = frame.get("nodeId").and_then(Value::as_str) {
                                                 let mut peers = state.peers.write().await;
                                                 if let Some(meta) = peers.get_mut(hub_id).and_then(Value::as_object_mut) {
                                                     meta.insert("hubFor".into(), json!(peer_url));
+                                                }
+                                            }
+                                        }
+                                        "persona.updated" => {
+                                            if let Some(p_val) = frame.get("persona") {
+                                                if let Ok(p) = serde_json::from_value::<crate::persona::ActivePersona>(p_val.clone()) {
+                                                    let _ = state.store.set_active_persona(p);
                                                 }
                                             }
                                         }

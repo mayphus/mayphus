@@ -360,6 +360,124 @@ impl AppState {
             warn!("announcement had no speaker available ({res}): {spoken_text}");
         }
     }
+
+    pub fn persona_catalog(&self) -> Vec<crate::persona::PersonaSpec> {
+        crate::persona::load_persona_catalog()
+    }
+
+    pub fn active_persona(&self) -> (crate::persona::PersonaSpec, crate::persona::ActivePersona) {
+        let catalog = self.persona_catalog();
+        let active = self.store.active_persona();
+        let spec = crate::persona::resolve_persona(&catalog, &active.id)
+            .or_else(|| crate::persona::resolve_persona(&catalog, crate::persona::DEFAULT_PERSONA_ID))
+            .cloned()
+            .unwrap_or_else(|| crate::persona::builtin_personas().remove(0));
+        (spec, active)
+    }
+
+    pub fn active_voice_name(&self) -> String {
+        let (spec, _) = self.active_persona();
+        crate::persona::effective_voice(&spec, self.config.uses_qwen_voice(), &self.config.voice)
+    }
+
+    pub async fn apply_persona_update(
+        &self,
+        role: Option<&str>,
+        params: Option<&std::collections::BTreeMap<String, String>>,
+        reset_params: bool,
+    ) -> Result<(crate::persona::PersonaSpec, crate::persona::ActivePersona, bool), String> {
+        let catalog = self.persona_catalog();
+        let cur = self.store.active_persona();
+        let target_spec = match role.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => crate::persona::resolve_persona(&catalog, q)
+                .cloned()
+                .ok_or_else(|| {
+                    let ids: Vec<&str> = catalog.iter().map(|p| p.id.as_str()).collect();
+                    format!("unknown persona '{q}' (available: {})", ids.join(", "))
+                })?,
+            None => crate::persona::resolve_persona(&catalog, &cur.id)
+                .or_else(|| crate::persona::resolve_persona(&catalog, crate::persona::DEFAULT_PERSONA_ID))
+                .cloned()
+                .unwrap_or_else(|| crate::persona::builtin_personas().remove(0)),
+        };
+
+        let switching_role = target_spec.id != cur.id;
+        let mut next_params = if switching_role || reset_params {
+            target_spec.default_params.clone()
+        } else {
+            crate::persona::effective_params(&target_spec, &cur)
+        };
+        if let Some(patch) = params {
+            for (k, v) in crate::persona::sanitize_params(patch) {
+                next_params.insert(k, v);
+            }
+        }
+        next_params = crate::persona::sanitize_params(&next_params);
+
+        let same_role = !switching_role;
+        let same_params = next_params == crate::persona::effective_params(&target_spec, &cur);
+        if same_role && same_params && !reset_params {
+            return Ok((target_spec, cur, false));
+        }
+
+        let next = crate::persona::ActivePersona {
+            id: target_spec.id.clone(),
+            params: next_params,
+            updated_at_ms: now_unix_ms().max(cur.updated_at_ms.saturating_add(1)),
+        };
+        let changed = self.store.set_active_persona(next.clone())?;
+        if changed {
+            crate::mesh::broadcast_persona_updated(self, &next, None).await;
+            spawn_persona_led_feedback(self.clone(), target_spec.led_rgb.clone());
+        }
+        Ok((target_spec, next, changed))
+    }
+}
+
+pub fn spawn_persona_led_feedback(state: AppState, led_rgb: Option<String>) {
+    tokio::spawn(async move {
+        let mut owners: Vec<String> = Vec::new();
+        if state.has_local_tool("led_set") {
+            owners.push(state.config.node_id.clone());
+        }
+        {
+            let peers = state.peers.read().await;
+            for (id, meta) in peers.iter() {
+                let has_led = meta
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|t| t.get("name").and_then(Value::as_str) == Some("led_set"))
+                    });
+                if has_led && !owners.contains(id) {
+                    owners.push(id.clone());
+                }
+            }
+        }
+        if owners.is_empty() {
+            return;
+        }
+        let rgb = led_rgb
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(hex6) = rgb {
+            let frame = hex6.repeat(12);
+            for owner in &owners {
+                let _ = state
+                    .invoke_tool(Some(owner), "led_set", &json!({ "frame": frame }), None)
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        }
+        if state.diagnostics.read().await.active_voice_sessions == 0 {
+            for owner in &owners {
+                let _ = state
+                    .invoke_tool(Some(owner), "led_set", &json!({ "state": "idle" }), None)
+                    .await;
+            }
+        }
+    });
 }
 
 pub fn pick_display_peers_from_map(

@@ -18,6 +18,7 @@ use std::sync::Mutex;
 
 pub struct NodeStore {
     conn: Mutex<Connection>,
+    persona_tx: tokio::sync::watch::Sender<crate::persona::ActivePersona>,
 }
 
 impl NodeStore {
@@ -168,8 +169,20 @@ impl NodeStore {
         ensure_fts_healthy(&conn, "memories_fts");
         ensure_fts_healthy(&conn, "messages_fts");
 
+        let initial_persona: crate::persona::ActivePersona = conn
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                params!["persona:active"],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let (persona_tx, _) = tokio::sync::watch::channel(initial_persona);
+
         Ok(Self {
             conn: Mutex::new(conn),
+            persona_tx,
         })
     }
 
@@ -220,6 +233,51 @@ impl NodeStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn active_persona(&self) -> crate::persona::ActivePersona {
+        self.persona_tx.borrow().clone()
+    }
+
+    pub fn subscribe_persona(&self) -> tokio::sync::watch::Receiver<crate::persona::ActivePersona> {
+        self.persona_tx.subscribe()
+    }
+
+    pub fn set_active_persona(&self, next: crate::persona::ActivePersona) -> Result<bool, String> {
+        let mut next = next;
+        let trimmed_id = next.id.trim().to_ascii_lowercase();
+        next.id = if trimmed_id.is_empty() {
+            crate::persona::DEFAULT_PERSONA_ID.to_string()
+        } else {
+            trimmed_id
+        };
+        next.params = crate::persona::sanitize_params(&next.params);
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let cur: crate::persona::ActivePersona = conn
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                params!["persona:active"],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if next.updated_at_ms < cur.updated_at_ms
+            || (next.updated_at_ms == cur.updated_at_ms && next == cur)
+        {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+        let now = now_ms().max(next.updated_at_ms);
+        conn.execute(
+            "INSERT INTO kv (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+            params!["persona:active", encoded, now],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        let _ = self.persona_tx.send(next);
+        Ok(true)
     }
 
 
@@ -724,6 +782,47 @@ mod tests {
         let found = reopened.search_memories("Home Assistant", 5).unwrap();
         assert_eq!(found.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_active_persona_with_lww_and_watch_updates() {
+        let dir = std::env::temp_dir().join(format!("mayphus-persona-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rx;
+        {
+            let store = NodeStore::open(&dir).expect("open store");
+            rx = store.subscribe_persona();
+            assert_eq!(store.active_persona().id, "default");
+
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("Humor".into(), "85".into());
+            let next = crate::persona::ActivePersona {
+                id: "TARS".into(),
+                params,
+                updated_at_ms: 200,
+            };
+            assert!(store.set_active_persona(next.clone()).unwrap());
+            assert!(rx.has_changed().unwrap());
+            let cur = rx.borrow_and_update().clone();
+            assert_eq!(cur.id, "tars");
+            assert_eq!(cur.params.get("humor").map(String::as_str), Some("85"));
+
+            // Stale update is ignored (LWW).
+            let stale = crate::persona::ActivePersona {
+                id: "hal9000".into(),
+                params: std::collections::BTreeMap::new(),
+                updated_at_ms: 150,
+            };
+            assert!(!store.set_active_persona(stale).unwrap());
+            assert_eq!(store.active_persona().id, "tars");
+            assert!(!rx.has_changed().unwrap());
+        }
+        let reopened = NodeStore::open(&dir).expect("reopen store");
+        let persisted = reopened.active_persona();
+        assert_eq!(persisted.id, "tars");
+        assert_eq!(persisted.params.get("humor").map(String::as_str), Some("85"));
+        assert_eq!(persisted.updated_at_ms, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

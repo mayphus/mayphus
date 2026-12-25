@@ -10,6 +10,7 @@ pub mod llm;
 pub mod mesh;
 #[cfg(feature = "server")]
 pub mod node;
+pub mod persona;
 pub mod prompt;
 #[cfg(feature = "server")]
 pub mod store;

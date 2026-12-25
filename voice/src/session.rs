@@ -232,6 +232,7 @@ pub(super) async fn build_initial_voice_context(
     Vec<Value>,
     Arc<HashMap<String, String>>,
     String,
+    String,
 ) {
     let media_peer: Option<String> = {
         let peers = state.peers.read().await;
@@ -315,6 +316,16 @@ pub(super) async fn build_initial_voice_context(
             "\n- Active TV media on {peer_id}: {state_label} \"{title}\"\n"
         ));
     }
+    let (persona_spec, active_persona) = state.active_persona();
+    let active_voice = mayphus::persona::effective_voice(
+        &persona_spec,
+        state.config.uses_qwen_voice(),
+        &state.config.voice,
+    );
+    let persona_block = mayphus::persona::render_persona_prompt_block(&persona_spec, &active_persona);
+    if !persona_block.is_empty() {
+        instructions.push_str(&persona_block);
+    }
     let active_mode = state
         .store
         .kv_get("voice:mode")
@@ -322,9 +333,11 @@ pub(super) async fn build_initial_voice_context(
         .flatten()
         .and_then(|m| voice_mode_directive(&m).map(|(c, _)| c.to_string()))
         .unwrap_or_else(|| "default".into());
-    if let Some((_, dir)) = voice_mode_directive(&active_mode) {
-        if !dir.is_empty() {
-            instructions.push_str(&format!("\n\nActive voice mode ({active_mode}): {dir}\n"));
+    if persona_spec.id == mayphus::persona::DEFAULT_PERSONA_ID {
+        if let Some((_, dir)) = voice_mode_directive(&active_mode) {
+            if !dir.is_empty() {
+                instructions.push_str(&format!("\n\nActive voice mode ({active_mode}): {dir}\n"));
+            }
         }
     }
     if let Ok(active_timers) = state.store.list_timers(false) {
@@ -375,7 +388,8 @@ pub(super) async fn build_initial_voice_context(
         instructions,
         tool_decls,
         Arc::new(tool_owners_map),
-        active_mode,
+        persona_spec.id,
+        active_voice,
     )
 }
 
@@ -410,7 +424,7 @@ pub(super) fn is_control_only_turn(tools: &[Value]) -> bool {
             || name.starts_with("mcp_")
             || matches!(
                 name,
-                "timer" | "weather" | "end_session" | "voice_mode" | "delegate" | "camera_look"
+                "timer" | "weather" | "end_session" | "voice_mode" | "persona" | "delegate" | "camera_look"
             )
     })
 }
