@@ -324,13 +324,14 @@ pub fn render_card_rgba(
     let (ar, ag, ab) = summary.primary_color_rgb;
     let accent = [ar, ag, ab];
     let white = [255u8, 255, 255];
-    let light = [214u8, 219, 226];
-    let muted = [148u8, 156, 168];
+    let light = [229u8, 231, 235];
+    let muted = [209u8, 213, 219];
 
+    let s = (width.min(height) as f32) / 240.0;
     let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]));
     let font = load_system_font();
-    let pad = (width as f32 * 0.065).round().max(8.0) as i32;
-    let inner_w = (width as i32 - pad * 2).max(32) as f32;
+    let pad = (12.0 * s).round().max(8.0) as i32;
+    let inner_w = (width as i32 - pad * 2).max(40) as f32;
 
     let img_uri = find_image_data_uri(card);
     let svg_markup = find_svg_markup(card);
@@ -339,15 +340,22 @@ pub fn render_card_rgba(
         || summary.subtitle.is_some()
         || summary.body.is_some();
 
-    // Top thin accent bar on pure #000000 canvas.
-    fill_rect(&mut canvas, 0, 0, width as i32, 4, Rgba([ar, ag, ab, 255]));
+    // Top accent bar on pure #000000 canvas.
+    fill_rect(
+        &mut canvas,
+        0,
+        0,
+        width as i32,
+        (6.0 * s).round().max(4.0) as i32,
+        Rgba([ar, ag, ab, 255]),
+    );
 
     if let Some(uri) = img_uri {
         if let Some(pic) = decode_data_uri_image(&uri) {
             let max_h = if has_text {
                 (height as f32 * 0.68) as u32
             } else {
-                height.saturating_sub(16)
+                (height as f32 * 0.90) as u32
             };
             let max_w = width.saturating_sub((pad * 2) as u32);
             let scale = (max_w as f32 / pic.width().max(1) as f32)
@@ -357,27 +365,29 @@ pub fn render_card_rgba(
             let resized = image::imageops::resize(&pic, nw, nh, FilterType::Triangle);
             let ox = (width as i32 - nw as i32) / 2;
             let oy = if has_text {
-                12 + (max_h as i32 - nh as i32) / 2
+                (10.0 * s).round() as i32 + (max_h as i32 - nh as i32) / 2
             } else {
                 (height as i32 - nh as i32) / 2
             };
             blit_rgba_blend(&mut canvas, &resized, ox, oy);
             if let Some(f) = font {
-                let mut ty = oy as f32 + nh as f32 + 10.0;
+                let h_px = 28.0 * s;
+                let sub_px = 20.0 * s;
+                let mut ty = oy as f32 + nh as f32 + 8.0 * s;
                 if let Some(h) = summary.heading.as_deref() {
-                    let lines = wrap_text(f, h, 20.0, inner_w, 1);
+                    let lines = wrap_text(f, h, h_px, inner_w, 1);
                     if let Some(l) = lines.first() {
-                        let tw = measure_text_width(f, l, 20.0);
-                        draw_text(&mut canvas, f, (width as f32 - tw) / 2.0, ty, l, 20.0, white);
-                        ty += 24.0;
+                        let tw = measure_text_width(f, l, h_px);
+                        draw_text(&mut canvas, f, (width as f32 - tw) / 2.0, ty, l, h_px, white);
+                        ty += h_px * 1.18;
                     }
                 }
                 if let Some(sub) = summary.subtitle.as_deref() {
-                    let lines = wrap_text(f, sub, 14.0, inner_w, 2);
+                    let lines = wrap_text(f, sub, sub_px, inner_w, 2);
                     for l in lines {
-                        let tw = measure_text_width(f, &l, 14.0);
-                        draw_text(&mut canvas, f, (width as f32 - tw) / 2.0, ty, &l, 14.0, muted);
-                        ty += 17.0;
+                        let tw = measure_text_width(f, &l, sub_px);
+                        draw_text(&mut canvas, f, (width as f32 - tw) / 2.0, ty, &l, sub_px, muted);
+                        ty += sub_px * 1.2;
                     }
                 }
             }
@@ -396,30 +406,33 @@ pub fn render_card_rgba(
     let mut svg_right_margin = 0.0f32;
     if let Some(svg) = svg_markup {
         let icon_sz = if summary.kind == "weather" {
-            (width as f32 * 0.30).round() as u32
+            (width as f32 * 0.34).round() as u32
         } else {
-            (width as f32 * 0.48).round() as u32
+            (width as f32 * 0.46).round() as u32
         };
         if let Some(svg_img) = rasterize_svg(&svg, icon_sz, icon_sz) {
             if summary.kind == "weather" {
                 let ox = width as i32 - pad - svg_img.width() as i32;
-                let oy = 18;
+                let oy = (18.0 * s).round() as i32;
                 blit_rgba_blend(&mut canvas, &svg_img, ox, oy);
-                svg_right_margin = svg_img.width() as f32 + 8.0;
+                svg_right_margin = svg_img.width() as f32 + 8.0 * s;
             } else {
                 let ox = (width as i32 - svg_img.width() as i32) / 2;
-                let oy = if has_text { 28 } else { (height as i32 - svg_img.height() as i32) / 2 };
+                let oy = if has_text {
+                    (20.0 * s).round() as i32
+                } else {
+                    (height as i32 - svg_img.height() as i32) / 2
+                };
                 blit_rgba_blend(&mut canvas, &svg_img, ox, oy);
-                svg_bottom_y = Some(oy as f32 + svg_img.height() as f32 + 10.0);
+                svg_bottom_y = Some(oy as f32 + svg_img.height() as f32 + 8.0 * s);
             }
         }
     }
 
     if let Some(f) = font {
+        let eyebrow_px = 16.0 * s;
         let eyebrow = summary.kind.to_ascii_uppercase();
-        draw_text(&mut canvas, f, pad as f32, 12.0, &eyebrow, 13.0, accent);
 
-        let mut y = svg_bottom_y.unwrap_or(34.0);
         let hero_text = if summary.countdown {
             summary
                 .fire_at_ms
@@ -428,58 +441,161 @@ pub fn render_card_rgba(
         } else {
             summary.hero.clone()
         };
-        if let Some(hero) = hero_text.as_deref().filter(|s| !s.is_empty()) {
-            let hero_w = (inner_w - svg_right_margin).max(60.0);
-            let mut h_px = 54.0f32;
-            while h_px > 26.0 && measure_text_width(f, hero, h_px) > hero_w {
-                h_px -= 4.0;
+        let hero_opt = hero_text.as_deref().filter(|t| !t.is_empty());
+        let hero_px = if let Some(hero) = hero_opt {
+            let hero_w = (inner_w - svg_right_margin).max(60.0 * s);
+            let mut px = 84.0 * s;
+            while px > 42.0 * s && measure_text_width(f, hero, px) > hero_w {
+                px -= 4.0 * s;
             }
-            draw_text(&mut canvas, f, pad as f32, y, hero, h_px, white);
-            y += h_px + 8.0;
-        }
-        if let Some(heading) = summary.heading.as_deref().filter(|s| !s.is_empty()) {
-            let lines = wrap_text(f, heading, 21.0, inner_w, 2);
-            for l in lines {
-                draw_text(&mut canvas, f, pad as f32, y, &l, 21.0, white);
-                y += 25.0;
+            px
+        } else {
+            0.0
+        };
+
+        let mut heading_px = 36.0 * s;
+        let heading_lines = if let Some(heading) = summary.heading.as_deref().filter(|t| !t.is_empty()) {
+            let mut lines = wrap_text(f, heading, heading_px, inner_w, 3);
+            if lines.len() >= 3 && measure_text_width(f, heading, heading_px) > inner_w * 2.1 {
+                heading_px = 30.0 * s;
+                lines = wrap_text(f, heading, heading_px, inner_w, 3);
             }
-            y += 2.0;
-        }
-        if let Some(sub) = summary.subtitle.as_deref().filter(|s| !s.is_empty()) {
-            let lines = wrap_text(f, sub, 15.0, inner_w, 2);
-            for l in lines {
-                draw_text(&mut canvas, f, pad as f32, y, &l, 15.0, light);
-                y += 19.0;
-            }
-            y += 4.0;
-        }
-        if let Some(body) = summary.body.as_deref().filter(|s| !s.is_empty()) {
-            let max_y = height as f32 - 34.0;
-            if y < max_y {
-                let max_lines = (((max_y - y) / 16.0).floor() as usize).clamp(1, 5);
-                let lines = wrap_text(f, body, 13.5, inner_w, max_lines);
-                for l in lines {
-                    draw_text(&mut canvas, f, pad as f32, y, &l, 13.5, muted);
-                    y += 16.5;
-                }
-            }
-        }
+            lines
+        } else {
+            Vec::new()
+        };
+
+        let sub_px = 24.0 * s;
+        let sub_lines = summary
+            .subtitle
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|sub| wrap_text(f, sub, sub_px, inner_w, 2))
+            .unwrap_or_default();
+
+        let body_px = 21.0 * s;
+        let body_lines = summary
+            .body
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|body| wrap_text(f, body, body_px, inner_w, 4))
+            .unwrap_or_default();
+
+        // Pre-compute badge rows so total height centers vertically on small screens.
+        let badge_px = 17.0 * s;
+        let badge_h = 28.0 * s;
+        let badge_gap = 6.0 * s;
+        let mut badge_rows: Vec<Vec<(String, f32)>> = Vec::new();
         if !summary.badges.is_empty() {
-            let badge_bg = Rgba([ar / 4, ag / 4, ab / 4, 255]);
-            let mut bx = pad as f32;
-            let mut by = (y + 4.0).max(height as f32 - 52.0).min(height as f32 - 26.0);
+            let mut cur_row: Vec<(String, f32)> = Vec::new();
+            let mut row_w = 0.0f32;
             for b in summary.badges.iter().take(4) {
-                let bw = measure_text_width(f, b, 12.0) + 12.0;
-                if bx + bw > width as f32 - pad as f32 && bx > pad as f32 {
-                    bx = pad as f32;
-                    by += 22.0;
+                let bw = (measure_text_width(f, b, badge_px) + 16.0 * s).min(inner_w);
+                if !cur_row.is_empty() && row_w + badge_gap + bw > inner_w {
+                    badge_rows.push(std::mem::take(&mut cur_row));
+                    if badge_rows.len() >= 2 {
+                        break;
+                    }
+                    row_w = 0.0;
                 }
-                if by + 18.0 > height as f32 - 4.0 {
+                if !cur_row.is_empty() {
+                    row_w += badge_gap;
+                }
+                row_w += bw;
+                cur_row.push((b.clone(), bw));
+            }
+            if !cur_row.is_empty() && badge_rows.len() < 2 {
+                badge_rows.push(cur_row);
+            }
+        }
+
+        let mut total_h = eyebrow_px + 6.0 * s;
+        if hero_opt.is_some() {
+            total_h += hero_px + 8.0 * s;
+        }
+        if !heading_lines.is_empty() {
+            total_h += heading_lines.len() as f32 * (heading_px * 1.16) + 6.0 * s;
+        }
+        if !sub_lines.is_empty() {
+            total_h += sub_lines.len() as f32 * (sub_px * 1.20) + 6.0 * s;
+        }
+        if !body_lines.is_empty() {
+            total_h += body_lines.len() as f32 * (body_px * 1.22) + 6.0 * s;
+        }
+        if !badge_rows.is_empty() {
+            total_h += badge_rows.len() as f32 * (badge_h + 6.0 * s);
+        }
+
+        let min_top = svg_bottom_y.unwrap_or(16.0 * s);
+        let mut y = if svg_bottom_y.is_some() {
+            min_top
+        } else {
+            ((height as f32 - total_h) * 0.5).max(16.0 * s)
+        };
+        if svg_right_margin > 0.0 {
+            // Keep weather eyebrow + hero aligned with the top-right weather SVG.
+            y = 18.0 * s;
+        }
+
+        draw_text(&mut canvas, f, pad as f32, y, &eyebrow, eyebrow_px, accent);
+        y += eyebrow_px + 6.0 * s;
+
+        if let Some(hero) = hero_opt {
+            draw_text(&mut canvas, f, pad as f32, y, hero, hero_px, white);
+            y += hero_px + 8.0 * s;
+        }
+        if !heading_lines.is_empty() {
+            for l in &heading_lines {
+                draw_text(&mut canvas, f, pad as f32, y, l, heading_px, white);
+                y += heading_px * 1.16;
+            }
+            y += 6.0 * s;
+        }
+        if !sub_lines.is_empty() {
+            for l in &sub_lines {
+                draw_text(&mut canvas, f, pad as f32, y, l, sub_px, light);
+                y += sub_px * 1.20;
+            }
+            y += 6.0 * s;
+        }
+        if !body_lines.is_empty() {
+            let max_y = height as f32 - (if badge_rows.is_empty() { 10.0 * s } else { badge_h + 16.0 * s });
+            for l in &body_lines {
+                if y + body_px > max_y {
                     break;
                 }
-                fill_rounded_rect(&mut canvas, bx.round() as i32, by.round() as i32, bw.round() as i32, 18, 6, badge_bg);
-                draw_text(&mut canvas, f, bx + 6.0, by + 3.0, b, 12.0, white);
-                bx += bw + 6.0;
+                draw_text(&mut canvas, f, pad as f32, y, l, body_px, muted);
+                y += body_px * 1.22;
+            }
+            y += 6.0 * s;
+        }
+        if !badge_rows.is_empty() {
+            let badge_bg = Rgba([ar / 4, ag / 4, ab / 4, 255]);
+            let mut by = y.min(height as f32 - badge_rows.len() as f32 * (badge_h + 4.0 * s) - 6.0 * s);
+            for row in &badge_rows {
+                let mut bx = pad as f32;
+                for (b, bw) in row {
+                    fill_rounded_rect(
+                        &mut canvas,
+                        bx.round() as i32,
+                        by.round() as i32,
+                        bw.round() as i32,
+                        badge_h.round() as i32,
+                        (8.0 * s).round() as i32,
+                        badge_bg,
+                    );
+                    draw_text(
+                        &mut canvas,
+                        f,
+                        bx + 8.0 * s,
+                        by + (badge_h - badge_px) * 0.45,
+                        b,
+                        badge_px,
+                        white,
+                    );
+                    bx += bw + badge_gap;
+                }
+                by += badge_h + 6.0 * s;
             }
         }
     }
