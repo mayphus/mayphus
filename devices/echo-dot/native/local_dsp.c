@@ -122,26 +122,26 @@ struct ld_agc {
 };
 
 static void ld_agc_init(struct ld_agc *a) {
-    a->target_rms = 0.08f;
-    a->min_gain = 8.0f;
-    a->max_gain = 64.0f;
-    a->gain = 24.0f;
+    a->target_rms = 0.14f;
+    a->min_gain = 14.0f;
+    a->max_gain = 128.0f;
+    a->gain = 44.0f;
     a->noise_rms = 2e-4f;
 }
 
 static void ld_agc_process_i16(struct ld_agc *a, const float in[LOCAL_DSP_HOP],
                                int16_t out[LOCAL_DSP_HOP]) {
     float hop_rms = rms_f32(in, LOCAL_DSP_HOP);
-    if (hop_rms < a->noise_rms * 1.8f) {
+    if (hop_rms < a->noise_rms * 1.45f) {
         float n = 0.96f * a->noise_rms + 0.04f * hop_rms;
         if (n < 1e-5f) n = 1e-5f;
-        if (n > 5e-3f) n = 5e-3f;
+        if (n > 2.5e-3f) n = 2.5e-3f;
         a->noise_rms = n;
-    } else if (hop_rms > a->noise_rms * 2.2f) {
+    } else if (hop_rms > a->noise_rms * 1.60f) {
         float d = a->target_rms / (hop_rms > 1e-6f ? hop_rms : 1e-6f);
         if (d < a->min_gain) d = a->min_gain;
         if (d > a->max_gain) d = a->max_gain;
-        float alpha = (d < a->gain) ? 0.25f : 0.06f;
+        float alpha = (d < a->gain) ? 0.22f : 0.14f;
         a->gain = (1.0f - alpha) * a->gain + alpha * d;
     }
     soft_limit_i16(in, out, LOCAL_DSP_HOP, a->gain);
@@ -604,13 +604,13 @@ static void ld_bf_process_all(struct ld_beamformer *bf,
             bf->ola_buf[b][i] = b_time[LOCAL_DSP_HOP + i] * bf->win[LOCAL_DSP_HOP + i];
         }
         float e_now = (float)(esum / (double)LOCAL_DSP_HOP);
-        bf->beam_energy[b] = 0.85f * bf->beam_energy[b] + 0.15f * e_now;
+        bf->beam_energy[b] = 0.70f * bf->beam_energy[b] + 0.30f * e_now;
         if (bf->beam_energy[b] > cand_e) {
             cand_e = bf->beam_energy[b];
             cand = (int)b;
         }
     }
-    if (bf->beam_energy[cand] > bf->beam_energy[bf->best_beam] * 1.25f) {
+    if (bf->beam_energy[cand] > bf->beam_energy[bf->best_beam] * 1.12f) {
         bf->best_beam = cand;
     }
     if (out_best_beam) *out_best_beam = bf->best_beam;
