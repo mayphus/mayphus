@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=adb.sh
+source "$ROOT_DIR/scripts/adb.sh"
+
 EXPECTED_BYTES=16777216 # 16 MiB (16384 * 1024) for boot_a, boot_b, recovery on RS03QR
 
 if ! command -v adb >/dev/null 2>&1; then
@@ -8,16 +12,18 @@ if ! command -v adb >/dev/null 2>&1; then
   exit 1
 fi
 
-SERIAL="$(adb shell getprop ro.serialno 2>/dev/null | tr -d '\r\n' || true)"
+echo_dot_select_adb
+
+SERIAL="$(dot_adb shell getprop ro.serialno 2>/dev/null | tr -d '\r\n' || true)"
 if [ -z "$SERIAL" ]; then
-  SERIAL="$(adb get-serialno 2>/dev/null | tr -d '\r\n' || true)"
+  SERIAL="$(dot_adb get-serialno 2>/dev/null | tr -d '\r\n' || true)"
 fi
 if [ -z "$SERIAL" ] || [ "$SERIAL" = "unknown" ]; then
   echo "[echo-dot/backup] ERROR: no adb device connected" >&2
   exit 1
 fi
 
-CODENAME="$(adb shell getprop ro.product.device 2>/dev/null | tr -d '\r\n' || true)"
+CODENAME="$(dot_adb shell getprop ro.product.device 2>/dev/null | tr -d '\r\n' || true)"
 if [ "${FORCE:-0}" != "1" ] && [ "$CODENAME" != "biscuit_puffin" ] && [ "$CODENAME" != "biscuit" ]; then
   echo "[echo-dot/backup] ERROR: expected ro.product.device=biscuit_puffin or biscuit, got '$CODENAME' (set FORCE=1 to override)" >&2
   exit 1
@@ -41,7 +47,7 @@ dump_part() {
   local dev="/dev/block/platform/bootdevice/by-name/$name"
   local out="$BACKUP_DIR/${name}.img"
   echo "[echo-dot/backup] dumping $name ($dev) -> $out"
-  adb exec-out "dd if=$dev bs=1048576 2>/dev/null" > "$out"
+  dot_adb exec-out "dd if=$dev bs=1048576 2>/dev/null" > "$out"
   local size
   size="$(wc -c < "$out" | tr -d ' ')"
   if [ "$size" != "$EXPECTED_BYTES" ]; then
@@ -59,18 +65,18 @@ echo "[echo-dot/backup] saving device-info.txt"
   echo "=== serial ==="
   echo "$SERIAL"
   echo "=== uname ==="
-  adb shell uname -a
+  dot_adb shell uname -a
   echo "=== device_type_id ==="
-  adb shell cat /proc/idme/device_type_id 2>/dev/null || true
+  dot_adb shell cat /proc/idme/device_type_id 2>/dev/null || true
   echo ""
   echo "=== getprop ==="
-  adb shell getprop
+  dot_adb shell getprop
   echo "=== partitions ==="
-  adb shell cat /proc/partitions
+  dot_adb shell cat /proc/partitions
   echo "=== asound/pcm ==="
-  adb shell cat /proc/asound/pcm
+  dot_adb shell cat /proc/asound/pcm
   echo "=== tinymix ==="
-  adb shell tinymix 2>/dev/null || true
+  dot_adb shell tinymix 2>/dev/null || true
 } > "$BACKUP_DIR/device-info.txt"
 
 (

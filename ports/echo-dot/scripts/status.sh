@@ -24,7 +24,11 @@ echo "=== Mayphus Processes ==="
 ps | grep -E "mayphus-node|mayphus-echo-audio" | grep -v grep || echo "mayphus-node NOT running"
 '
 if dot_adb forward tcp:19123 tcp:9123 >/dev/null 2>&1; then
-  curl -fsS http://127.0.0.1:19123/health 2>/dev/null || true
+  if [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
+    ssh "$ADB_HOST" 'curl -fsS http://127.0.0.1:19123/health 2>/dev/null || true'
+  else
+    curl -fsS http://127.0.0.1:19123/health 2>/dev/null || true
+  fi
   dot_adb forward --remove tcp:19123 >/dev/null 2>&1 || true
 fi
 echo ""
