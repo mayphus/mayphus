@@ -37,6 +37,32 @@ static const float g_sos_b2 = 9.780304792066e-01f;
 static const float g_sos_a1 = -1.955578240315e+00f;
 static const float g_sos_a2 = 9.565436765112e-01f;
 
+/* Exact butter(4, 180.0, btype="highpass", fs=16000, output="sos") for silent path */
+static const float g_hpf4_b0[2] = {9.724677561717e-01f, 9.375739245002e-01f};
+static const float g_hpf4_b1[2] = {-1.944935512343e+00f, -1.875147849000e+00f};
+static const float g_hpf4_b2[2] = {9.724677561717e-01f, 9.375739245002e-01f};
+static const float g_hpf4_a1[2] = {-1.942504026420e+00f, -1.872803609014e+00f};
+static const float g_hpf4_a2[2] = {9.473669982669e-01f, 8.774920889868e-01f};
+
+struct ld_hpf4 {
+    float z1[2];
+    float z2[2];
+};
+
+static void ld_hpf4_process(struct ld_hpf4 *h, const float in[LOCAL_DSP_HOP],
+                            float out[LOCAL_DSP_HOP]) {
+    for (uint32_t i = 0; i < LOCAL_DSP_HOP; i++) {
+        float x = in[i];
+        for (int s = 0; s < 2; s++) {
+            float y = g_hpf4_b0[s] * x + h->z1[s];
+            h->z1[s] = g_hpf4_b1[s] * x - g_hpf4_a1[s] * y + h->z2[s];
+            h->z2[s] = g_hpf4_b2[s] * x - g_hpf4_a2[s] * y;
+            x = y;
+        }
+        out[i] = x;
+    }
+}
+
 /* ============================================================================
  * Utilities
  * ============================================================================ */
@@ -124,9 +150,9 @@ struct ld_agc {
 static void ld_agc_init(struct ld_agc *a) {
     a->target_rms = 0.14f;
     a->min_gain = 14.0f;
-    a->max_gain = 128.0f;
-    a->gain = 44.0f;
-    a->noise_rms = 2e-4f;
+    a->max_gain = 100.0f;
+    a->gain = 48.0f;
+    a->noise_rms = 1.2e-4f;
 }
 
 static void ld_agc_process_i16(struct ld_agc *a, const float in[LOCAL_DSP_HOP],
@@ -135,13 +161,13 @@ static void ld_agc_process_i16(struct ld_agc *a, const float in[LOCAL_DSP_HOP],
     if (hop_rms < a->noise_rms * 1.45f) {
         float n = 0.96f * a->noise_rms + 0.04f * hop_rms;
         if (n < 1e-5f) n = 1e-5f;
-        if (n > 2.5e-3f) n = 2.5e-3f;
+        if (n > 1.5e-3f) n = 1.5e-3f;
         a->noise_rms = n;
-    } else if (hop_rms > a->noise_rms * 1.60f) {
+    } else if (hop_rms > a->noise_rms * 1.65f) {
         float d = a->target_rms / (hop_rms > 1e-6f ? hop_rms : 1e-6f);
         if (d < a->min_gain) d = a->min_gain;
         if (d > a->max_gain) d = a->max_gain;
-        float alpha = (d < a->gain) ? 0.22f : 0.14f;
+        float alpha = (d < a->gain) ? 0.25f : 0.16f;
         a->gain = (1.0f - alpha) * a->gain + alpha * d;
     }
     soft_limit_i16(in, out, LOCAL_DSP_HOP, a->gain);
@@ -594,23 +620,26 @@ static void ld_bf_process_all(struct ld_beamformer *bf,
             }
 #endif
         }
+        /* Speech-band (500-4000 Hz, bins 16..128) DOA energy before IRFFT: immune to rumble. */
+        float band_sum = 0.0f;
+        for (uint32_t k = 16u; k <= 128u; k++) {
+            band_sum += b_re[k] * b_re[k] + b_im[k] * b_im[k];
+        }
+        float e_now = band_sum / 113.0f;
         dtln_irfft512(b_re, b_im, b_time);
 
-        double esum = 0.0;
         for (uint32_t i = 0; i < LOCAL_DSP_HOP; i++) {
             float s = bf->ola_buf[b][i] + b_time[i] * bf->win[i];
             out_beams[b][i] = s;
-            esum += (double)s * (double)s;
             bf->ola_buf[b][i] = b_time[LOCAL_DSP_HOP + i] * bf->win[LOCAL_DSP_HOP + i];
         }
-        float e_now = (float)(esum / (double)LOCAL_DSP_HOP);
-        bf->beam_energy[b] = 0.70f * bf->beam_energy[b] + 0.30f * e_now;
+        bf->beam_energy[b] = 0.65f * bf->beam_energy[b] + 0.35f * e_now;
         if (bf->beam_energy[b] > cand_e) {
             cand_e = bf->beam_energy[b];
             cand = (int)b;
         }
     }
-    if (bf->beam_energy[cand] > bf->beam_energy[bf->best_beam] * 1.12f) {
+    if (bf->beam_energy[cand] > bf->beam_energy[bf->best_beam] * 1.10f) {
         bf->best_beam = cand;
     }
     if (out_best_beam) *out_best_beam = bf->best_beam;
@@ -755,8 +784,11 @@ struct local_dsp_ctx {
     float w_init_re[7][LOCAL_DSP_N_PARTS][LOCAL_DSP_N_BINS];
     float w_init_im[7][LOCAL_DSP_N_PARTS][LOCAL_DSP_N_BINS];
 
-    /* 6-beam beamformer */
+    /* 6-beam beamformer + silent-path 4th-order 180 Hz HPF + smooth beam crossfade */
     struct ld_beamformer bf;
+    struct ld_hpf4 sil_hpf;
+    struct ld_hpf4 wake_hpf[3];
+    int prev_sil_beam;
 
     /* Optional DTLN-aec model & state */
     struct dtln_model *dtln_m;
@@ -801,6 +833,7 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
     ctx->state_active = cfg->wake_mode ? 0 : 1;
     ctx->aec_bypassed = 1;
     ctx->last_beam = -1;
+    ctx->prev_sil_beam = -1;
     ctx->last_barge_hop = -1000;
     ctx->last_pb_log_hop = -100;
     ctx->echo_floor = 80.0f;
@@ -927,6 +960,21 @@ void local_dsp_free(struct local_dsp_ctx *ctx) {
     free(ctx);
 }
 
+static void select_silent_beam(struct local_dsp_ctx *ctx,
+                               const float beams[LOCAL_DSP_NUM_BEAMS][LOCAL_DSP_HOP],
+                               int best_beam, float out[LOCAL_DSP_HOP]) {
+    memcpy(out, beams[best_beam], LOCAL_DSP_HOP * sizeof(float));
+    if (ctx->prev_sil_beam >= 0 && ctx->prev_sil_beam != best_beam) {
+        const float *prev = beams[ctx->prev_sil_beam];
+        const float *curr = beams[best_beam];
+        for (uint32_t i = 0; i < 32u; i++) {
+            float w = (float)i * (1.0f / 32.0f);
+            out[i] = prev[i] * (1.0f - w) + curr[i] * w;
+        }
+    }
+    ctx->prev_sil_beam = best_beam;
+}
+
 static void restore_pbfdaf_if_bad(struct local_dsp_ctx *ctx) {
     for (int c = 0; c < 7; c++) {
         if (!ld_pbfdaf_is_finite(&ctx->aecs[c])) {
@@ -996,7 +1044,11 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
 
         if (ctx->sherpa && ctx->sherpa_beams == 1) {
             int16_t *slot = ctx->wake_preroll[0][ctx->preroll_idx];
-            ld_agc_process_i16(&ctx->active_agc, beams[best_beam], slot);
+            float sel_beam[LOCAL_DSP_HOP];
+            float hp_beam[LOCAL_DSP_HOP];
+            select_silent_beam(ctx, beams, best_beam, sel_beam);
+            ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
+            ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
             out_rms = rms_i16(slot, LOCAL_DSP_HOP);
             if (sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw))) {
                 hit_idx = 0;
@@ -1007,7 +1059,9 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
             for (int wi = 0; wi < 3; wi++) {
                 int b = g_wake_beams[wi];
                 int16_t *slot = ctx->wake_preroll[wi][ctx->preroll_idx];
-                ld_agc_process_i16(&ctx->wake_agcs[wi], beams[b], slot);
+                float hp_beam[LOCAL_DSP_HOP];
+                ld_hpf4_process(&ctx->wake_hpf[wi], beams[b], hp_beam);
+                ld_agc_process_i16(&ctx->wake_agcs[wi], hp_beam, slot);
                 if (b == best_beam || (best_beam != 0 && best_beam != 2 && best_beam != 4 && wi == 0)) {
                     out_rms = rms_i16(slot, LOCAL_DSP_HOP);
                 }
@@ -1067,9 +1121,14 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                 memcpy(mics7[i], filt[i], 7u * sizeof(float));
             }
             ld_bf_process_all(&ctx->bf, mics7, beams, &best_beam, &best_deg);
-            ld_agc_process_i16(&ctx->active_agc, beams[best_beam], pcm_i16);
+            float sel_beam[LOCAL_DSP_HOP];
+            float hp_beam[LOCAL_DSP_HOP];
+            select_silent_beam(ctx, beams, best_beam, sel_beam);
+            ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
+            ld_agc_process_i16(&ctx->active_agc, hp_beam, pcm_i16);
         } else {
             /* Playback active: 7-ch PBFDAF -> 6-beam BF -> DTLN-aec -> +24 dB soft limiter */
+            ctx->prev_sil_beam = -1;
             if (ctx->aec_bypassed) {
                 ctx->aec_bypassed = 0;
                 restore_pbfdaf_if_bad(ctx);

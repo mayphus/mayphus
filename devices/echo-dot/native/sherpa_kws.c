@@ -230,9 +230,9 @@ struct sherpa_kws *sherpa_kws_open(const struct sherpa_kws_config *cfg, char *er
     sc.model_config.num_threads = (cfg->num_threads >= 2) ? 2 : 1;
     sc.model_config.provider = "cpu";
     sc.max_active_paths = 4;
-    sc.num_trailing_blanks = 1;
+    sc.num_trailing_blanks = 2;
     sc.keywords_score = (cfg->keywords_score > 0.0f) ? cfg->keywords_score : 2.6f;
-    sc.keywords_threshold = (cfg->keywords_threshold > 0.0f) ? cfg->keywords_threshold : 0.08f;
+    sc.keywords_threshold = (cfg->keywords_threshold > 0.0f) ? cfg->keywords_threshold : 0.10f;
 
     if (file_readable(cfg->keywords_file)) {
         sc.keywords_file = cfg->keywords_file;
