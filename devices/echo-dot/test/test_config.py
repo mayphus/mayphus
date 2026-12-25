@@ -77,6 +77,12 @@ class EchoDotConfigTest(unittest.TestCase):
         source = server_py.read_text(encoding="utf-8")
         compile(source, str(server_py), "exec")
 
+    def test_export_local_assets_compiles(self) -> None:
+        export_py = ROOT / "pb62-dsp" / "export_local_assets.py"
+        self.assertTrue(export_py.is_file(), f"Missing {export_py}")
+        source = export_py.read_text(encoding="utf-8")
+        compile(source, str(export_py), "exec")
+
 
 if __name__ == "__main__":
     unittest.main()

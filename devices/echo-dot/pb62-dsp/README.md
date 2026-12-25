@@ -6,9 +6,9 @@ Offloads Echo Dot 2's 7-mic beamforming, linear + neural AEC (`DTLN-aec-512`), s
 
 Switch in `/data/local/mayphus/node.env` and restart `/data/local/mayphus/start-mayphus.sh`:
 
-- `alsa` — Local open-source WebRTC AEC3 + RNNoise + microWakeWord
 - `mixer` — Local Amazon `libmixerAPI.so` + `libasp.so` + `libpryon.so` (`"Alexa"` only)
-- `pb62` — Streams raw 9-ch 16 kHz `S24_3LE` (`7 mics + 2 loopback ref`) to `MAYPHUS_DSP_ADDR` (default `192.168.66.170:9125`)
+- `pb62` — Streams raw 9-ch 16 kHz `S24_3LE` (`7 mics + 2 loopback ref`) to `MAYPHUS_DSP_ADDR` (default `192.168.66.170:9125`) running Python + `DTLN-aec-512` + 3-beam Zipformer KWS (experiment/validation tier)
+- `alsa` — Standalone pure-C + ARMv7 NEON port of the 9-ch dual-mode pipeline (`7-ch PBFDAF` + `6-beam BF` + `SpeechAgc` + silent bypass + INT8 `DTLN-aec` + 3-beam `microWakeWord`). Export assets with `export_local_assets.py`.
 
 ## Wire Protocol (`MPH9`)
 

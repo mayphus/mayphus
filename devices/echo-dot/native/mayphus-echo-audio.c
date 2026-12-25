@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "mww.h"
+#include "local_dsp.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -1737,6 +1738,81 @@ static int cmd_remote_dsp(struct tinyalsa_api *api, int wake_mode) {
     return rc;
 }
 
+static int cmd_local_dsp(struct tinyalsa_api *api, int wake_mode,
+                         const char *wake_model, float cutoff, int window) {
+    struct pcm_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.channels = CAPTURE_CHANS;
+    cfg.rate = CAPTURE_RATE;
+    cfg.period_size = CAPTURE_PERIOD;
+    cfg.period_count = CAPTURE_COUNT;
+    cfg.format = find_s24_3le_format(api);
+
+    struct pcm *pcm = api->pcm_open(CARD_DEFAULT, CAPTURE_DEVICE, PCM_IN, &cfg);
+    if (!pcm || !api->pcm_is_ready(pcm)) {
+        fprintf(stderr, "pcm_open local-dsp capture failed: %s\n", pcm ? api->pcm_get_error(pcm) : "null");
+        if (pcm) api->pcm_close(pcm);
+        return 1;
+    }
+    unsigned int frame_bytes = api->pcm_frames_to_bytes(pcm, 1);
+    if (frame_bytes != CAPTURE_CHANS * 3u) {
+        fprintf(stderr, "unexpected frame_bytes=%u (expected %u)\n", frame_bytes, CAPTURE_CHANS * 3u);
+        api->pcm_close(pcm);
+        return 1;
+    }
+
+    struct local_dsp_config dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.wake_mode = wake_mode;
+    dcfg.wake_model = wake_model;
+    dcfg.wake_cutoff = cutoff;
+    dcfg.wake_window = window;
+    dcfg.dtln_path = getenv("MAYPHUS_DTLN_MODEL");
+    dcfg.pbfdaf_w_path = getenv("MAYPHUS_PBFDAF_WEIGHTS");
+    const char *th_env = getenv("MAYPHUS_DTLN_THREADS");
+    dcfg.dtln_threads = (th_env && th_env[0]) ? atoi(th_env) : 1;
+    dcfg.out_fd = STDOUT_FILENO;
+    dcfg.err_fd = STDERR_FILENO;
+
+    struct local_dsp_ctx *ctx = local_dsp_create(&dcfg);
+    if (!ctx) {
+        api->pcm_close(pcm);
+        return 1;
+    }
+
+    size_t in_bytes = (size_t)CAPTURE_PERIOD * frame_bytes;
+    uint8_t *in_buf = malloc(in_bytes);
+    if (!in_buf) {
+        local_dsp_free(ctx);
+        api->pcm_close(pcm);
+        return 1;
+    }
+
+    fprintf(stderr, "local-dsp active (mode=%s, dtln=%s, threads=%d)\n",
+            wake_mode ? "wake-capture" : "capture",
+            (dcfg.dtln_path && dcfg.dtln_path[0]) ? dcfg.dtln_path : "none",
+            dcfg.dtln_threads);
+    fflush(stderr);
+
+    int rc = 0;
+    while (g_running) {
+        if (api->pcm_read(pcm, in_buf, (unsigned int)in_bytes) != 0) {
+            fprintf(stderr, "pcm_read failed: %s\n", api->pcm_get_error(pcm));
+            rc = 1;
+            break;
+        }
+        if (local_dsp_process_hop(ctx, in_buf) != 0) {
+            rc = (g_running ? 1 : 0);
+            break;
+        }
+    }
+
+    free(in_buf);
+    local_dsp_free(ctx);
+    api->pcm_close(pcm);
+    return rc;
+}
+
 static int cmd_probe(struct tinyalsa_api *api) {
     struct pcm_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -2970,8 +3046,9 @@ static void usage(const char *prog) {
             "  %s wake-test <model.tflite> [cutoff] [window]        # test model against S16_LE 16k mono stdin\n"
             "  %s barge-watch <name=path[:cut[:win]]> ...           # watch mono S16_LE 16k stdin for barge keywords\n"
             "  %s mute                                              # disable speaker amp and mute DAC\n"
-            "  %s sync-clock [ntp_host ...]                         # sync UTC clock via SNTP (UDP 123)\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            "  %s sync-clock [ntp_host ...]                         # sync UTC clock via SNTP (UDP 123)\n"
+            "  %s bench-dsp <raw.9ch> <dtln.bin|none> [pbfdaf_w.bin|none] [threads] [out.pcm]\n",
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -2991,6 +3068,16 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "sync-clock") == 0) {
         return cmd_sync_clock(argc, argv);
+    }
+    if (strcmp(argv[1], "bench-dsp") == 0) {
+        if (argc < 4) {
+            usage(argv[0]);
+            return 1;
+        }
+        const char *pw = (argc >= 5) ? argv[4] : NULL;
+        int th = (argc >= 6) ? atoi(argv[5]) : 1;
+        const char *outp = (argc >= 7) ? argv[6] : NULL;
+        return local_dsp_bench(argv[2], argv[3], pw, th, outp);
     }
     if (strcmp(argv[1], "barge-watch") == 0) {
         if (argc < 3) {
@@ -3020,11 +3107,21 @@ int main(int argc, char **argv) {
     }
 
     int is_pb62 = (audio_backend && strcmp(audio_backend, "pb62") == 0);
+    const char *local_dsp_env = getenv("MAYPHUS_LOCAL_DSP");
+    int is_local_dsp = (!is_pb62 && local_dsp_env && strcmp(local_dsp_env, "1") == 0);
     int rc = 1;
     if (is_pb62 && strcmp(argv[1], "wake-capture") == 0) {
         rc = cmd_remote_dsp(&api, 1);
     } else if (is_pb62 && strcmp(argv[1], "capture") == 0) {
         rc = cmd_remote_dsp(&api, 0);
+    } else if (is_local_dsp && strcmp(argv[1], "wake-capture") == 0) {
+        const char *wm = (argc >= 3) ? argv[2] : getenv("MAYPHUS_WAKE_MODEL");
+        float cutoff = (argc >= 4) ? (float)atof(argv[3]) : 0.72f;
+        int window = (argc >= 5) ? atoi(argv[4]) : 5;
+        rc = cmd_local_dsp(&api, 1, wm, cutoff, window);
+    } else if (is_local_dsp && strcmp(argv[1], "capture") == 0) {
+        const char *wm = getenv("MAYPHUS_WAKE_MODEL");
+        rc = cmd_local_dsp(&api, 0, wm, 0.76f, 5);
     } else if (strcmp(argv[1], "capture") == 0) {
         int ch = (argc >= 3) ? atoi(argv[2]) : 6;
         rc = cmd_capture(&api, ch);
