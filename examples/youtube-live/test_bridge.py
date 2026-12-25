@@ -8,6 +8,7 @@ import wave
 
 import audio_feeder
 import bridge
+import overlay_feeder
 
 
 class _FakeHttpResponse:
@@ -495,6 +496,93 @@ class BridgeTests(unittest.TestCase):
         ):
             bridge.run_stdin_loop(proc, {"stop": False})
         mock_send.assert_not_called()
+
+    def test_overlay_feeder_helpers(self) -> None:
+        self.assertEqual(overlay_feeder.format_remaining_mmss(0), "00:00")
+        self.assertEqual(overlay_feeder.format_remaining_mmss(-5000), "00:00")
+        self.assertEqual(overlay_feeder.format_remaining_mmss(59_001), "01:00")
+        self.assertEqual(overlay_feeder.format_remaining_mmss(65_000), "01:05")
+        self.assertEqual(overlay_feeder.format_remaining_mmss(3_661_000), "1:01:01")
+        self.assertEqual(overlay_feeder.parse_hex_color("#34D399"), (52, 211, 153))
+        self.assertEqual(overlay_feeder.parse_hex_color("bad", (1, 2, 3)), (1, 2, 3))
+
+        state = overlay_feeder.SseCardState()
+        card = overlay_feeder.build_fallback_clock_card(1_798_213_680)
+        overlay_feeder.handle_sse_payload(json.dumps(card), state)
+        cur, gen1 = state.snapshot()
+        self.assertIsNotNone(cur)
+        self.assertEqual(gen1, 1)
+        overlay_feeder.handle_sse_payload(json.dumps({"type": "clear_card"}), state)
+        cur2, gen2 = state.snapshot()
+        self.assertIsNone(cur2)
+        self.assertEqual(gen2, 2)
+
+    @unittest.skipIf(overlay_feeder.Image is None, "Pillow (PIL) not installed")
+    def test_overlay_feeder_render_cards(self) -> None:
+        standby = overlay_feeder.build_fallback_clock_card(1_798_213_680)
+        img = overlay_feeder.render_a2ui_card(standby, width=360, height=420, now_ms=1_798_213_680_000)
+        self.assertEqual(img.mode, "RGBA")
+        self.assertEqual(img.size, (360, 420))
+        # Corners outside rounded radius are transparent; center is opaque dark card.
+        self.assertEqual(img.getpixel((0, 0))[3], 0)
+        self.assertGreater(img.getpixel((180, 210))[3], 200)
+        # Top accent bar uses #34D399.
+        r, g, b, a = img.getpixel((180, 2))
+        self.assertGreater(a, 200)
+        self.assertGreater(g, r)
+        self.assertGreater(g, b)
+
+        rich_weather = {
+            "type": "show_card",
+            "kind": "weather",
+            "a2ui": {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "main",
+                    "dataModel": {"accent": "#4E8FD9"},
+                    "components": [
+                        {"id": "eyebrow", "component": "Text", "text": "HANGZHOU", "variant": "caption", "color": "#9CA3AF"},
+                        {"id": "temp", "component": "Text", "text": "18°", "variant": "hero", "color": "#FFFFFF"},
+                        {"id": "sub", "component": "Text", "text": "Light Rain · Feels 17°", "variant": "h2", "color": "#D1D5DB"},
+                        {"id": "m0", "component": "Metric", "value": "82%", "label": "Humidity", "color": "#4E8FD9"},
+                        {"id": "m1", "component": "Metric", "value": "14 km/h", "label": "Wind", "color": "#4E8FD9"},
+                        {"id": "metrics", "component": "Row", "children": ["m0", "m1"], "gap": "sm", "wrap": True},
+                        {"id": "b0", "component": "Badge", "text": "14°–21°", "color": "#4E8FD9"},
+                        {"id": "b1", "component": "Badge", "text": "Rain 70%", "color": "#4E8FD9"},
+                        {"id": "badges", "component": "Row", "children": ["b0", "b1"], "gap": "sm", "wrap": True},
+                        {"id": "p0", "component": "Progress", "label": "Rain Chance", "value": 70, "color": "#4E8FD9"},
+                        {"id": "root", "component": "Column", "children": ["eyebrow", "temp", "sub", "metrics", "badges", "p0"], "gap": "md"},
+                    ],
+                },
+            },
+        }
+        w_img = overlay_feeder.render_a2ui_card(rich_weather, width=360, height=420)
+        self.assertEqual(w_img.size, (360, 420))
+        wr, wg, wb, wa = w_img.getpixel((180, 2))
+        self.assertGreater(wa, 200)
+        self.assertGreater(wb, wr)
+
+        timer_card = {
+            "type": "show_card",
+            "kind": "timer",
+            "countdown": True,
+            "fireAtMs": 1_700_000_125_000,
+            "a2ui": {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "main",
+                    "dataModel": {"accent": "#FF9F0A"},
+                    "components": [
+                        {"id": "headline", "component": "Text", "text": "05:00", "variant": "hero", "color": "#FFFFFF"},
+                        {"id": "label", "component": "Text", "text": "Tea", "variant": "h1", "color": "#E5E7EB"},
+                        {"id": "root", "component": "Column", "children": ["headline", "label"], "gap": "md"},
+                    ],
+                },
+            },
+        }
+        t_img = overlay_feeder.render_a2ui_card(timer_card, width=360, height=420, now_ms=1_700_000_000_000)
+        self.assertEqual(t_img.size, (360, 420))
+        self.assertGreater(t_img.getpixel((180, 2))[0], t_img.getpixel((180, 2))[2])
 
 
 if __name__ == "__main__":

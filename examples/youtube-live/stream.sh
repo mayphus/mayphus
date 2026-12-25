@@ -33,6 +33,12 @@ AUDIO_MODE="${AUDIO_MODE:-camera}"
 TTS_QUEUE_DIR="${TTS_QUEUE_DIR:-/home/mayphus/.mayphus/youtube-live/tts_queue}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AUDIO_FEEDER="${AUDIO_FEEDER:-${SCRIPT_DIR}/audio_feeder.py}"
+OVERLAY_FEEDER="${OVERLAY_FEEDER:-${SCRIPT_DIR}/overlay_feeder.py}"
+MAYPHUS_URL="${MAYPHUS_URL:-http://127.0.0.1:9123}"
+OVERLAY_A2UI="${OVERLAY_A2UI:-1}"
+OVERLAY_A2UI_WIDTH="${OVERLAY_A2UI_WIDTH:-360}"
+OVERLAY_A2UI_HEIGHT="${OVERLAY_A2UI_HEIGHT:-420}"
+OVERLAY_A2UI_FPS="${OVERLAY_A2UI_FPS:-1}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CROP="${VIDEO_CROP:-}"
@@ -124,8 +130,7 @@ COMMON_IN=(
   -i "$RTSP_SOURCE"
 )
 
-VIDEO_OUT=(
-  -vf "$VF_CHAIN"
+VIDEO_ENC=(
   -c:v libx264
   -preset "$VIDEO_PRESET"
   -tune zerolatency
@@ -147,45 +152,93 @@ AUDIO_OUT=(
   -b:a "$AUDIO_BITRATE"
 )
 
-case "$AUDIO_MODE" in
-  tts)
-    mkdir -p "$TTS_QUEUE_DIR"
-    exec /usr/bin/ffmpeg \
-      "${COMMON_IN[@]}" \
-      -thread_queue_size 64 \
-      -f s16le -ar 24000 -ac 1 \
-      -i <(python3 -u "$AUDIO_FEEDER" --queue-dir "$TTS_QUEUE_DIR") \
-      -map 0:v:0 -map 1:a:0 \
-      "${VIDEO_OUT[@]}" \
-      "${AUDIO_OUT[@]}" \
-      -flush_packets 1 \
-      -f flv -flvflags no_duration_filesize \
-      "$TARGET_URL"
-    ;;
-  camera)
-    exec /usr/bin/ffmpeg \
-      "${COMMON_IN[@]}" \
-      -map 0:v:0 -map 0:a:0 \
-      "${VIDEO_OUT[@]}" \
-      -af "aresample=async=1:first_pts=0" \
-      "${AUDIO_OUT[@]}" \
-      -flush_packets 1 \
-      -f flv -flvflags no_duration_filesize \
-      "$TARGET_URL"
-    ;;
-  silent)
-    exec /usr/bin/ffmpeg \
-      "${COMMON_IN[@]}" \
-      -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100" \
-      -map 0:v:0 -map 1:a:0 \
-      "${VIDEO_OUT[@]}" \
-      "${AUDIO_OUT[@]}" \
-      -flush_packets 1 \
-      -f flv -flvflags no_duration_filesize \
-      "$TARGET_URL"
-    ;;
-  *)
-    echo "error: unsupported AUDIO_MODE='$AUDIO_MODE' (expected 'tts', 'camera', or 'silent')" >&2
-    exit 2
-    ;;
-esac
+USE_A2UI=0
+if [[ "$OVERLAY_A2UI" == "1" && -f "$OVERLAY_FEEDER" ]]; then
+  USE_A2UI=1
+fi
+
+run_stream() {
+  local audio_mode="$1"
+  local -a extra_in=()
+  local -a map_args=()
+  local -a filter_args=()
+  local -a af_args=()
+  local a2ui_idx=""
+
+  case "$audio_mode" in
+    tts)
+      mkdir -p "$TTS_QUEUE_DIR"
+      extra_in+=(
+        -thread_queue_size 64
+        -f s16le -ar 24000 -ac 1
+        -i <(python3 -u "$AUDIO_FEEDER" --queue-dir "$TTS_QUEUE_DIR")
+      )
+      a2ui_idx="2"
+      if [[ "$USE_A2UI" == "1" ]]; then
+        map_args=(-map "[vout]" -map 1:a:0)
+      else
+        map_args=(-map 0:v:0 -map 1:a:0)
+      fi
+      ;;
+    camera)
+      a2ui_idx="1"
+      af_args=(-af "aresample=async=1:first_pts=0")
+      if [[ "$USE_A2UI" == "1" ]]; then
+        map_args=(-map "[vout]" -map 0:a:0)
+      else
+        map_args=(-map 0:v:0 -map 0:a:0)
+      fi
+      ;;
+    silent)
+      extra_in+=(
+        -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100"
+      )
+      a2ui_idx="2"
+      if [[ "$USE_A2UI" == "1" ]]; then
+        map_args=(-map "[vout]" -map 1:a:0)
+      else
+        map_args=(-map 0:v:0 -map 1:a:0)
+      fi
+      ;;
+    *)
+      echo "error: unsupported AUDIO_MODE='$audio_mode' (expected 'tts', 'camera', or 'silent')" >&2
+      exit 2
+      ;;
+  esac
+
+  if [[ "$USE_A2UI" == "1" ]]; then
+    local -a feeder_args=(
+      --mayphus-url "$MAYPHUS_URL"
+      --width "$OVERLAY_A2UI_WIDTH"
+      --height "$OVERLAY_A2UI_HEIGHT"
+      --fps "$OVERLAY_A2UI_FPS"
+    )
+    extra_in+=(
+      -thread_queue_size 16
+      -f rawvideo
+      -pix_fmt rgba
+      -s "${OVERLAY_A2UI_WIDTH}x${OVERLAY_A2UI_HEIGHT}"
+      -r "$OVERLAY_A2UI_FPS"
+      -i <(python3 -u "$OVERLAY_FEEDER" "${feeder_args[@]}")
+    )
+    filter_args=(
+      -filter_complex "[0:v]${VF_CHAIN}[base];[base][${a2ui_idx}:v]overlay=x=W-w-20:y=20:shortest=0:eof_action=pass[vout]"
+    )
+  else
+    filter_args=(-vf "$VF_CHAIN")
+  fi
+
+  exec /usr/bin/ffmpeg \
+    "${COMMON_IN[@]}" \
+    "${extra_in[@]}" \
+    "${filter_args[@]}" \
+    "${map_args[@]}" \
+    "${VIDEO_ENC[@]}" \
+    "${af_args[@]}" \
+    "${AUDIO_OUT[@]}" \
+    -flush_packets 1 \
+    -f flv -flvflags no_duration_filesize \
+    "$TARGET_URL"
+}
+
+run_stream "$AUDIO_MODE"
