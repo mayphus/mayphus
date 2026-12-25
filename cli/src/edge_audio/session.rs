@@ -82,7 +82,7 @@ fn spawn_playback_pipeline(
 }
 
 pub(super) const PREBUF_MAX_BYTES: usize = 128_000;
-const BARGE_PREROLL_MAX_BYTES: usize = 14_400; // ~450ms at 16 kHz mono PCM16
+const BARGE_PREROLL_MAX_BYTES: usize = 25_600; // ~800ms at 16 kHz mono PCM16
 pub(super) const PREBUF_LEAD_SILENCE_CHUNKS: usize = 20; // 20 * 40ms (1280 B) = 800ms at 16kHz S16_LE
 pub(super) const PREBUF_LEAD_SILENCE_CHUNK_BYTES: usize = 1280;
 

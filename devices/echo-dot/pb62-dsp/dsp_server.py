@@ -502,7 +502,7 @@ def handle_client(conn: socket.socket, addr, res: DspResources, dump_barge: bool
                             thr = max(550.0, echo_floor * 4.0)
                             if out_rms > thr:
                                 barge_streak += 1
-                                if barge_streak >= 8 and (hops - last_barge_hop) >= 94:
+                                if barge_streak >= 6 and (hops - last_barge_hop) >= 94:
                                     log(f"BARGE_IN voice out_rms={out_rms:.0f} floor={echo_floor:.0f} thr={thr:.0f} ref={ref_dbfs:.1f}dBFS t={hops*0.016:.2f}s")
                                     dump_xray("voice")
                                     send_frame(conn, 0x02, b"BARGE_IN voice")
