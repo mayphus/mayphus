@@ -48,9 +48,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+KWS_ENGINE="${MAYPHUS_KWS:-pryon}"
 cat > "$TMP_ENV" <<EOF
 MAYPHUS_NODE_ID=${DEVICE_NAME}
 MAYPHUS_AUDIO_BACKEND=${AUDIO_BACKEND:-alsa}
+MAYPHUS_KWS=${KWS_ENGINE}
 VOICE_URL=${VOICE_URL}
 PEERS=${PEERS:-}
 MAYPHUS_VOICE_URL=${VOICE_URL}
@@ -108,9 +110,11 @@ sync_dsp_asset "pbfdaf_w.bin" \
   "~/mayphus-audio-lab/local-assets/pbfdaf_w.bin" \
   TMP_PBFW
 
-# Sync optional Sherpa-ONNX English KWS runtime & model (Computer wake word).
+# Sync optional Sherpa-ONNX English KWS runtime & model (skip re-pushing if KWS=pryon and already present).
 SHERPA_LOCAL="$HOME/.mayphus/echo-dot-assets/sherpa"
-if [ -d "$SHERPA_LOCAL/lib" ] && [ -d "$SHERPA_LOCAL/kws-en" ]; then
+if [ "$KWS_ENGINE" = "pryon" ] && dot_adb shell "test -f /data/local/mayphus/sherpa/lib/libsherpa-onnx-c-api.so" 2>/dev/null; then
+  echo "[echo-dot] keeping existing sherpa-onnx KWS assets on device (MAYPHUS_KWS=pryon)"
+elif [ -d "$SHERPA_LOCAL/lib" ] && [ -d "$SHERPA_LOCAL/kws-en" ]; then
   dot_adb shell "mkdir -p /data/local/mayphus/sherpa/lib /data/local/mayphus/sherpa/kws-en"
   dot_adb push "$SHERPA_LOCAL/lib/." /data/local/mayphus/sherpa/lib/ >/dev/null
   dot_adb push "$SHERPA_LOCAL/kws-en/." /data/local/mayphus/sherpa/kws-en/ >/dev/null

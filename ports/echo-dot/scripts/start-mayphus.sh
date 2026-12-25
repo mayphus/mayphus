@@ -334,7 +334,7 @@ setprop service.adb.tcp.port 5555 2>/dev/null || true
 echo "[mayphus] waiting for wlan0 IPv4..."
 WLAN_IP=""
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 45 ]; do
   WLAN_IP=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -n 1)
   if [ -n "$WLAN_IP" ]; then
     break
@@ -344,7 +344,7 @@ while [ "$i" -lt 20 ]; do
     wpa_wlan enable_network all >/dev/null 2>&1 || true
     wpa_wlan reconnect >/dev/null 2>&1 || true
   fi
-  if [ "$i" -eq 8 ]; then
+  if [ "$i" -eq 8 ] || [ "$i" -eq 20 ]; then
     state=$(wpa_wlan status | sed -n 's/^wpa_state=//p' | head -n 1)
     if [ "$state" = "COMPLETED" ]; then
       start dhcpcd-wlan0 >/dev/null 2>&1 || dhcpcd -n wlan0 >/dev/null 2>&1 || dhcpcd wlan0 >/dev/null 2>&1 &
@@ -517,18 +517,33 @@ else
   export MAYPHUS_DTLN_MODEL="${MAYPHUS_DTLN_MODEL:-$BASE/dtln_aec.bin}"
   export MAYPHUS_PBFDAF_WEIGHTS="${MAYPHUS_PBFDAF_WEIGHTS:-$BASE/pbfdaf_w.bin}"
   export MAYPHUS_DTLN_THREADS="${MAYPHUS_DTLN_THREADS:-2}"
-  if [ ! -f "$BASE/sherpa/kws-en/tokens.txt" ] || [ ! -f "$BASE/sherpa/lib/libsherpa-onnx-c-api.so" ]; then
-    echo "[mayphus] ERROR: sherpa-onnx KWS assets missing in $BASE/sherpa" >&2
+  KWS_ENGINE="${MAYPHUS_KWS:-pryon}"
+  export MAYPHUS_KWS="$KWS_ENGINE"
+  if [ "$KWS_ENGINE" = "pryon" ]; then
+    PRYON_MANIFEST="${MAYPHUS_PRYON_MANIFEST:-/system/local/models/keyword/en-US/ALEXA/pryon.manifest}"
+    if [ ! -f /system/lib/libpryon.so ] || [ ! -f "$PRYON_MANIFEST" ]; then
+      echo "[mayphus] ERROR: libpryon.so or manifest missing ($PRYON_MANIFEST)" >&2
+      exit 1
+    fi
+    export LD_LIBRARY_PATH="/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export MAYPHUS_PRYON_MANIFEST="$PRYON_MANIFEST"
+  elif [ "$KWS_ENGINE" = "sherpa" ]; then
+    if [ ! -f "$BASE/sherpa/kws-en/tokens.txt" ] || [ ! -f "$BASE/sherpa/lib/libsherpa-onnx-c-api.so" ]; then
+      echo "[mayphus] ERROR: sherpa-onnx KWS assets missing in $BASE/sherpa" >&2
+      exit 1
+    fi
+    export LD_LIBRARY_PATH="$BASE/sherpa/lib:/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export MAYPHUS_SHERPA_LIB_DIR="${MAYPHUS_SHERPA_LIB_DIR:-$BASE/sherpa/lib}"
+    export MAYPHUS_SHERPA_KWS_DIR="${MAYPHUS_SHERPA_KWS_DIR:-$BASE/sherpa/kws-en}"
+    export MAYPHUS_SHERPA_KEYWORDS_FILE="${MAYPHUS_SHERPA_KEYWORDS_FILE:-$BASE/sherpa/keywords.txt}"
+    export MAYPHUS_SHERPA_KEYWORDS="${MAYPHUS_SHERPA_KEYWORDS:-▁COMP U TER @COMPUTER}"
+    export MAYPHUS_SHERPA_SCORE="${MAYPHUS_SHERPA_SCORE:-2.6}"
+    export MAYPHUS_SHERPA_THR="${MAYPHUS_SHERPA_THR:-0.10}"
+    export MAYPHUS_SHERPA_THREADS="${MAYPHUS_SHERPA_THREADS:-2}"
+  else
+    echo "[mayphus] ERROR: unknown MAYPHUS_KWS='$KWS_ENGINE' (expected pryon or sherpa)" >&2
     exit 1
   fi
-  export LD_LIBRARY_PATH="$BASE/sherpa/lib:/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  export MAYPHUS_SHERPA_LIB_DIR="${MAYPHUS_SHERPA_LIB_DIR:-$BASE/sherpa/lib}"
-  export MAYPHUS_SHERPA_KWS_DIR="${MAYPHUS_SHERPA_KWS_DIR:-$BASE/sherpa/kws-en}"
-  export MAYPHUS_SHERPA_KEYWORDS_FILE="${MAYPHUS_SHERPA_KEYWORDS_FILE:-$BASE/sherpa/keywords.txt}"
-  export MAYPHUS_SHERPA_KEYWORDS="${MAYPHUS_SHERPA_KEYWORDS:-▁COMP U TER @COMPUTER}"
-  export MAYPHUS_SHERPA_SCORE="${MAYPHUS_SHERPA_SCORE:-2.6}"
-  export MAYPHUS_SHERPA_THR="${MAYPHUS_SHERPA_THR:-0.10}"
-  export MAYPHUS_SHERPA_THREADS="${MAYPHUS_SHERPA_THREADS:-2}"
   export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
 fi
 export MAYPHUS_VOICE_URL="${MAYPHUS_VOICE_URL:-${VOICE_URL:-ws://127.0.0.1:9123/voice/stream}}"

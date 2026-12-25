@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "dtln_aec.h"
+#include "pryon_kws.h"
 #include "sherpa_kws.h"
 
 #if defined(__ARM_NEON)
@@ -557,7 +558,8 @@ struct local_dsp_ctx {
     struct dtln_model *dtln_m;
     struct dtln_state *dtln_s;
 
-    /* Single-stream Sherpa-ONNX KWS + 320 ms preroll */
+    /* Wake-word KWS (Pryon or single-stream Sherpa-ONNX) + 320 ms preroll */
+    struct pryon_kws *pryon;
     struct sherpa_kws *sherpa;
     int16_t wake_preroll[LD_PREROLL_HOPS][LOCAL_DSP_HOP];
     uint32_t preroll_idx;
@@ -640,36 +642,61 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
     }
 
     if (cfg->wake_mode) {
-        if (!cfg->sherpa_model_dir || !cfg->sherpa_model_dir[0] ||
-            strcmp(cfg->sherpa_model_dir, "none") == 0) {
-            emit_err_line(ctx, "[local-dsp] error: wake_mode=1 requires MAYPHUS_SHERPA_KWS_DIR\n");
-            local_dsp_free(ctx);
-            return NULL;
-        }
-        struct sherpa_kws_config skcfg;
-        memset(&skcfg, 0, sizeof(skcfg));
-        skcfg.lib_dir = cfg->sherpa_lib_dir;
-        skcfg.model_dir = cfg->sherpa_model_dir;
-        skcfg.keywords_file = cfg->sherpa_keywords_file;
-        skcfg.keywords_buf = cfg->sherpa_keywords_buf;
-        skcfg.keywords_score = cfg->sherpa_score > 0.0f ? cfg->sherpa_score : 2.6f;
-        skcfg.keywords_threshold = cfg->sherpa_thr > 0.0f ? cfg->sherpa_thr : 0.10f;
-        skcfg.num_threads = cfg->sherpa_threads >= 2 ? 2 : 1;
-        skcfg.num_streams = 1;
-        char serr[220];
-        ctx->sherpa = sherpa_kws_open(&skcfg, serr, sizeof(serr));
-        if (!ctx->sherpa) {
+        const char *engine = (cfg->kws_engine && cfg->kws_engine[0]) ? cfg->kws_engine : "sherpa";
+        if (strcmp(engine, "pryon") == 0) {
+            const char *manifest = (cfg->pryon_manifest && cfg->pryon_manifest[0])
+                ? cfg->pryon_manifest
+                : PRYON_DEFAULT_MANIFEST;
+            char perr[220];
+            ctx->pryon = pryon_kws_open(manifest, perr, sizeof(perr));
+            if (!ctx->pryon) {
+                snprintf(msg, sizeof(msg),
+                         "[local-dsp] error: pryon KWS open failed (%s)\n", perr);
+                emit_err_line(ctx, msg);
+                local_dsp_free(ctx);
+                return NULL;
+            }
             snprintf(msg, sizeof(msg),
-                     "[local-dsp] error: sherpa-onnx KWS open failed (%s)\n", serr);
+                     "[local-dsp] pryon KWS ready (manifest=%s)\n", manifest);
+            emit_err_line(ctx, msg);
+        } else if (strcmp(engine, "sherpa") == 0) {
+            if (!cfg->sherpa_model_dir || !cfg->sherpa_model_dir[0] ||
+                strcmp(cfg->sherpa_model_dir, "none") == 0) {
+                emit_err_line(ctx, "[local-dsp] error: wake_mode=1 requires MAYPHUS_SHERPA_KWS_DIR\n");
+                local_dsp_free(ctx);
+                return NULL;
+            }
+            struct sherpa_kws_config skcfg;
+            memset(&skcfg, 0, sizeof(skcfg));
+            skcfg.lib_dir = cfg->sherpa_lib_dir;
+            skcfg.model_dir = cfg->sherpa_model_dir;
+            skcfg.keywords_file = cfg->sherpa_keywords_file;
+            skcfg.keywords_buf = cfg->sherpa_keywords_buf;
+            skcfg.keywords_score = cfg->sherpa_score > 0.0f ? cfg->sherpa_score : 2.6f;
+            skcfg.keywords_threshold = cfg->sherpa_thr > 0.0f ? cfg->sherpa_thr : 0.10f;
+            skcfg.num_threads = cfg->sherpa_threads >= 2 ? 2 : 1;
+            skcfg.num_streams = 1;
+            char serr[220];
+            ctx->sherpa = sherpa_kws_open(&skcfg, serr, sizeof(serr));
+            if (!ctx->sherpa) {
+                snprintf(msg, sizeof(msg),
+                         "[local-dsp] error: sherpa-onnx KWS open failed (%s)\n", serr);
+                emit_err_line(ctx, msg);
+                local_dsp_free(ctx);
+                return NULL;
+            }
+            snprintf(msg, sizeof(msg),
+                     "[local-dsp] sherpa-onnx KWS ready (threads=%d score=%.2f thr=%.2f model=%s)\n",
+                     skcfg.num_threads, skcfg.keywords_score,
+                     skcfg.keywords_threshold, cfg->sherpa_model_dir);
+            emit_err_line(ctx, msg);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "[local-dsp] error: unknown MAYPHUS_KWS='%s' (expected pryon or sherpa)\n", engine);
             emit_err_line(ctx, msg);
             local_dsp_free(ctx);
             return NULL;
         }
-        snprintf(msg, sizeof(msg),
-                 "[local-dsp] sherpa-onnx KWS ready (threads=%d score=%.2f thr=%.2f model=%s)\n",
-                 skcfg.num_threads, skcfg.keywords_score,
-                 skcfg.keywords_threshold, cfg->sherpa_model_dir);
-        emit_err_line(ctx, msg);
     }
 
     return ctx;
@@ -677,6 +704,10 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
 
 void local_dsp_free(struct local_dsp_ctx *ctx) {
     if (!ctx) return;
+    if (ctx->pryon) {
+        pryon_kws_close(ctx->pryon);
+        ctx->pryon = NULL;
+    }
     if (ctx->sherpa) {
         sherpa_kws_close(ctx->sherpa);
         ctx->sherpa = NULL;
@@ -684,6 +715,48 @@ void local_dsp_free(struct local_dsp_ctx *ctx) {
     dtln_state_free(ctx->dtln_s);
     dtln_model_free(ctx->dtln_m);
     free(ctx);
+}
+
+static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, const int16_t pcm_i16[LOCAL_DSP_HOP],
+                               int best_beam, int ref_playing) {
+    int16_t *slot = ctx->wake_preroll[ctx->preroll_idx];
+    if (slot != pcm_i16) {
+        memcpy(slot, pcm_i16, LOCAL_DSP_HOP * sizeof(int16_t));
+    }
+
+    char hit_kw[64];
+    hit_kw[0] = '\0';
+    int woke = 0;
+    if (ctx->pryon) {
+        pryon_kws_set_playback(ctx->pryon, ref_playing);
+        woke = pryon_kws_feed_i16(ctx->pryon, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
+    } else if (ctx->sherpa) {
+        woke = sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
+    }
+
+    ctx->preroll_idx = (ctx->preroll_idx + 1u) % LD_PREROLL_HOPS;
+    if (ctx->preroll_count < LD_PREROLL_HOPS) ctx->preroll_count++;
+
+    if (woke) {
+        char msg[200];
+        const char *fallback_kw = ctx->pryon ? "ALEXA" : "COMPUTER";
+        snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s\n",
+                 best_beam, g_beam_deg[best_beam], hit_kw[0] ? hit_kw : fallback_kw);
+        emit_err_line(ctx, msg);
+
+        uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
+        for (uint32_t h = 0; h < ctx->preroll_count; h++) {
+            const int16_t *p = ctx->wake_preroll[(start + h) % LD_PREROLL_HOPS];
+            if (fd_write_all(ctx->cfg.out_fd, p, LOCAL_DSP_HOP * sizeof(int16_t)) != 0) {
+                return -1;
+            }
+        }
+        ctx->preroll_count = 0;
+        ctx->preroll_idx = 0;
+        ctx->state_active = 1;
+        ctx->last_beam = best_beam;
+    }
+    return 0;
 }
 
 static void select_silent_beam(struct local_dsp_ctx *ctx,
@@ -754,7 +827,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
     char msg[200];
 
     if (!ctx->state_active && !ref_playing) {
-        /* Silent WAIT_WAKE: zero PBFDAF / DTLN-aec CPU, single-stream sherpa-onnx KWS */
+        /* Silent WAIT_WAKE: zero PBFDAF / DTLN-aec CPU, feed selected KWS */
         ctx->aec_bypassed = 1;
         float mics7[LOCAL_DSP_HOP][7];
         for (uint32_t i = 0; i < LOCAL_DSP_HOP; i++) {
@@ -770,29 +843,8 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
         out_rms = rms_i16(slot, LOCAL_DSP_HOP);
 
-        char hit_kw[64];
-        hit_kw[0] = '\0';
-        int woke = sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw));
-
-        ctx->preroll_idx = (ctx->preroll_idx + 1u) % LD_PREROLL_HOPS;
-        if (ctx->preroll_count < LD_PREROLL_HOPS) ctx->preroll_count++;
-
-        if (woke) {
-            snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s\n",
-                     best_beam, g_beam_deg[best_beam], hit_kw[0] ? hit_kw : "COMPUTER");
-            emit_err_line(ctx, msg);
-
-            uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
-            for (uint32_t h = 0; h < ctx->preroll_count; h++) {
-                const int16_t *p = ctx->wake_preroll[(start + h) % LD_PREROLL_HOPS];
-                if (fd_write_all(ctx->cfg.out_fd, p, LOCAL_DSP_HOP * sizeof(int16_t)) != 0) {
-                    return -1;
-                }
-            }
-            ctx->preroll_count = 0;
-            ctx->preroll_idx = 0;
-            ctx->state_active = 1;
-            ctx->last_beam = best_beam;
+        if (local_dsp_feed_wake(ctx, slot, best_beam, 0) != 0) {
+            return -1;
         }
     } else {
         int16_t pcm_i16[LOCAL_DSP_HOP];
@@ -833,7 +885,13 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
 
         out_rms = rms_i16(pcm_i16, LOCAL_DSP_HOP);
 
-        if (ctx->state_active) {
+        if (!ctx->state_active) {
+            if (ctx->pryon) {
+                if (local_dsp_feed_wake(ctx, pcm_i16, best_beam, ref_playing) != 0) {
+                    return -1;
+                }
+            }
+        } else {
             if (fd_write_all(ctx->cfg.out_fd, pcm_i16, sizeof(pcm_i16)) != 0) return -1;
             if (best_beam != ctx->last_beam && out_rms > 250.0f) {
                 ctx->last_beam = best_beam;
@@ -928,6 +986,8 @@ int local_dsp_bench(const char *raw_path, const char *dtln_path,
     cfg.pbfdaf_w_path = pbfdaf_w_path;
     cfg.dtln_threads = threads;
     if (cfg.wake_mode) {
+        cfg.kws_engine = getenv("MAYPHUS_KWS");
+        cfg.pryon_manifest = getenv("MAYPHUS_PRYON_MANIFEST");
         cfg.sherpa_lib_dir = getenv("MAYPHUS_SHERPA_LIB_DIR");
         cfg.sherpa_model_dir = getenv("MAYPHUS_SHERPA_KWS_DIR");
         cfg.sherpa_keywords_file = getenv("MAYPHUS_SHERPA_KEYWORDS_FILE");

@@ -26,7 +26,7 @@ for tool in "$NDK_CC" "$NDK_AR" "$NDK_RANLIB"; do
   fi
 done
 
-echo "[echo-dot/build] compiling mayphus-echo-audio + local DSP + sherpa KWS (armv7a-linux-androideabi24)..."
+echo "[echo-dot/build] compiling mayphus-echo-audio + local DSP + Pryon/sherpa KWS (armv7a-linux-androideabi24)..."
 "$NDK_CC" -O3 -mcpu=cortex-a53 -mfpu=neon-vfpv4 -fno-math-errno -Wall -Wextra -fPIE -pie \
   -I "$ROOT_DIR/native" \
   "$ROOT_DIR/native/mayphus-echo-audio.c" \
@@ -34,6 +34,7 @@ echo "[echo-dot/build] compiling mayphus-echo-audio + local DSP + sherpa KWS (ar
   "$ROOT_DIR/native/mixer_backend.c" \
   "$ROOT_DIR/native/dtln_aec.c" \
   "$ROOT_DIR/native/local_dsp.c" \
+  "$ROOT_DIR/native/pryon_kws.c" \
   "$ROOT_DIR/native/sherpa_kws.c" \
   "$ROOT_DIR/native/ntp.c" \
   -ldl -lm \

@@ -164,6 +164,8 @@ static int cmd_local_dsp(struct tinyalsa_api *api, int wake_mode) {
     struct local_dsp_config dcfg;
     memset(&dcfg, 0, sizeof(dcfg));
     dcfg.wake_mode = wake_mode;
+    dcfg.kws_engine = getenv("MAYPHUS_KWS");
+    dcfg.pryon_manifest = getenv("MAYPHUS_PRYON_MANIFEST");
     dcfg.dtln_path = getenv("MAYPHUS_DTLN_MODEL");
     dcfg.pbfdaf_w_path = getenv("MAYPHUS_PBFDAF_WEIGHTS");
     const char *th_env = getenv("MAYPHUS_DTLN_THREADS");

@@ -18,11 +18,13 @@ extern "C" {
 #define LOCAL_DSP_N_BINS     257u
 
 struct local_dsp_config {
-    int wake_mode;              /* 1 = start in WAIT_WAKE (sherpa-onnx KWS), 0 = start ACTIVE */
+    int wake_mode;              /* 1 = start in WAIT_WAKE (KWS), 0 = start ACTIVE */
+    const char *kws_engine;     /* "pryon" or "sherpa" (default: "sherpa" if unset) */
+    const char *pryon_manifest; /* optional Pryon manifest path */
     const char *dtln_path;      /* path to DTLN v1 .bin, or NULL/"none" to skip */
     const char *pbfdaf_w_path;  /* path to PBFW v1 .bin, or NULL/"none" for zero init */
     int dtln_threads;           /* 1..4 */
-    /* Sherpa-ONNX Zipformer KWS (required when wake_mode=1) */
+    /* Sherpa-ONNX Zipformer KWS (used when wake_mode=1 and kws_engine=sherpa) */
     const char *sherpa_lib_dir;
     const char *sherpa_model_dir;
     const char *sherpa_keywords_file;
