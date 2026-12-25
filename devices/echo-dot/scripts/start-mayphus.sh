@@ -516,6 +516,16 @@ if [ "$AUDIO_BACKEND" = "mixer" ]; then
   rm -f "$BASE/.playing"
   export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
   unset MAYPHUS_BARGE_WATCH_CMD
+elif [ "$AUDIO_BACKEND" = "pb62" ]; then
+  export MAYPHUS_AUDIO_BACKEND="pb62"
+  export MAYPHUS_DSP_ADDR="${MAYPHUS_DSP_ADDR:-192.168.66.170:9125}"
+  export MAYPHUS_RAW_DUPLEX="0"
+  export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-1}"
+  export MAYPHUS_RNNOISE="0"
+  export MAYPHUS_EDGE_NOISE_GATE="${MAYPHUS_EDGE_NOISE_GATE:-0}"
+  export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-150}"
+  export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
+  unset MAYPHUS_BARGE_WATCH_CMD
 else
   export MAYPHUS_ECHO_GUARD_MS="${MAYPHUS_ECHO_GUARD_MS:-700}"
   export MAYPHUS_DUPLEX_AEC="${MAYPHUS_DUPLEX_AEC:-1}"

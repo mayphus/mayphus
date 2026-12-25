@@ -5,7 +5,9 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1494,6 +1496,247 @@ static int cmd_capture(struct tinyalsa_api *api, int ch) {
     return rc;
 }
 
+static int cmd_raw_capture(struct tinyalsa_api *api, int max_secs) {
+    struct pcm_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.channels = CAPTURE_CHANS;
+    cfg.rate = CAPTURE_RATE;
+    cfg.period_size = CAPTURE_PERIOD;
+    cfg.period_count = CAPTURE_COUNT;
+    cfg.format = find_s24_3le_format(api);
+
+    struct pcm *pcm = api->pcm_open(CARD_DEFAULT, CAPTURE_DEVICE, PCM_IN, &cfg);
+    if (!pcm || !api->pcm_is_ready(pcm)) {
+        fprintf(stderr, "pcm_open raw-capture failed: %s\n", pcm ? api->pcm_get_error(pcm) : "null");
+        if (pcm) api->pcm_close(pcm);
+        return 1;
+    }
+
+    unsigned int frame_bytes = api->pcm_frames_to_bytes(pcm, 1);
+    if (frame_bytes != CAPTURE_CHANS * 3u) {
+        fprintf(stderr, "unexpected frame_bytes=%u (expected %u, fmt=%u)\n",
+                frame_bytes, CAPTURE_CHANS * 3u, cfg.format);
+        api->pcm_close(pcm);
+        return 1;
+    }
+
+    size_t in_bytes = (size_t)CAPTURE_PERIOD * frame_bytes;
+    uint8_t *in_buf = malloc(in_bytes);
+    if (!in_buf) {
+        fprintf(stderr, "malloc failed\n");
+        api->pcm_close(pcm);
+        return 1;
+    }
+
+    unsigned long max_frames = (max_secs > 0) ? (unsigned long)max_secs * CAPTURE_RATE : 0ul;
+    unsigned long total_frames = 0ul;
+    int rc = 0;
+
+    while (g_running) {
+        if (api->pcm_read(pcm, in_buf, (unsigned int)in_bytes) != 0) {
+            fprintf(stderr, "pcm_read failed: %s\n", api->pcm_get_error(pcm));
+            rc = 1;
+            break;
+        }
+        if (write_all(STDOUT_FILENO, in_buf, in_bytes) != (ssize_t)in_bytes) {
+            rc = (g_running ? 1 : 0);
+            break;
+        }
+        total_frames += CAPTURE_PERIOD;
+        if (max_frames > 0ul && total_frames >= max_frames) {
+            break;
+        }
+    }
+
+    free(in_buf);
+    api->pcm_close(pcm);
+    return rc;
+}
+
+struct remote_dsp_rx_ctx {
+    int sock;
+    volatile sig_atomic_t alive;
+};
+
+static int read_exact_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len && g_running) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return (got == len) ? 0 : -1;
+}
+
+static void *remote_dsp_rx_thread(void *arg) {
+    struct remote_dsp_rx_ctx *ctx = (struct remote_dsp_rx_ctx *)arg;
+    uint8_t hdr[3];
+    uint8_t payload[65536];
+    while (g_running && ctx->alive) {
+        if (read_exact_fd(ctx->sock, hdr, 3) != 0) break;
+        uint8_t type = hdr[0];
+        uint16_t len = (uint16_t)hdr[1] | ((uint16_t)hdr[2] << 8);
+        if (len > 0 && read_exact_fd(ctx->sock, payload, len) != 0) break;
+        if (type == 0x01 && len > 0) {
+            if (write_all(STDOUT_FILENO, payload, len) != (ssize_t)len) break;
+        } else if (type == 0x02 && len > 0) {
+            (void)write_all(STDERR_FILENO, payload, len);
+            if (payload[len - 1] != '\n') {
+                char nl = '\n';
+                (void)write_all(STDERR_FILENO, &nl, 1);
+            }
+            fflush(stderr);
+        }
+    }
+    ctx->alive = 0;
+    return NULL;
+}
+
+static int connect_dsp_tcp(const char *addr_spec) {
+    char host[128];
+    const char *port_str = "9125";
+    const char *colon = strrchr(addr_spec, ':');
+    if (colon && colon > addr_spec && colon[1] != '\0') {
+        size_t hlen = (size_t)(colon - addr_spec);
+        if (hlen >= sizeof(host)) hlen = sizeof(host) - 1;
+        memcpy(host, addr_spec, hlen);
+        host[hlen] = '\0';
+        port_str = colon + 1;
+    } else {
+        snprintf(host, sizeof(host), "%s", addr_spec);
+    }
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+        fprintf(stderr, "pb62 dsp getaddrinfo failed for %s:%s\n", host, port_str);
+        return -1;
+    }
+
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int crc = connect(fd, res->ai_addr, res->ai_addrlen);
+    if (crc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        freeaddrinfo(res);
+        return -1;
+    }
+    if (crc < 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int prc = poll(&pfd, 1, 5000);
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (prc <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+            close(fd);
+            freeaddrinfo(res);
+            return -1;
+        }
+    }
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+    freeaddrinfo(res);
+    return fd;
+}
+
+static int cmd_remote_dsp(struct tinyalsa_api *api, int wake_mode) {
+    const char *addr = getenv("MAYPHUS_DSP_ADDR");
+    if (!addr || !addr[0]) addr = "192.168.66.170:9125";
+
+    int sock = connect_dsp_tcp(addr);
+    if (sock < 0) {
+        fprintf(stderr, "pb62 dsp connect failed: %s\n", addr);
+        return 1;
+    }
+    uint8_t hello[5] = {'M', 'P', 'H', '9', (uint8_t)(wake_mode ? 1 : 0)};
+    if (write_all(sock, hello, sizeof(hello)) != (ssize_t)sizeof(hello)) {
+        fprintf(stderr, "pb62 dsp handshake failed\n");
+        close(sock);
+        return 1;
+    }
+
+    struct pcm_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.channels = CAPTURE_CHANS;
+    cfg.rate = CAPTURE_RATE;
+    cfg.period_size = CAPTURE_PERIOD;
+    cfg.period_count = CAPTURE_COUNT;
+    cfg.format = find_s24_3le_format(api);
+
+    struct pcm *pcm = api->pcm_open(CARD_DEFAULT, CAPTURE_DEVICE, PCM_IN, &cfg);
+    if (!pcm || !api->pcm_is_ready(pcm)) {
+        fprintf(stderr, "pcm_open pb62 capture failed: %s\n", pcm ? api->pcm_get_error(pcm) : "null");
+        if (pcm) api->pcm_close(pcm);
+        close(sock);
+        return 1;
+    }
+    unsigned int frame_bytes = api->pcm_frames_to_bytes(pcm, 1);
+    if (frame_bytes != CAPTURE_CHANS * 3u) {
+        fprintf(stderr, "unexpected frame_bytes=%u (expected %u)\n", frame_bytes, CAPTURE_CHANS * 3u);
+        api->pcm_close(pcm);
+        close(sock);
+        return 1;
+    }
+    size_t in_bytes = (size_t)CAPTURE_PERIOD * frame_bytes;
+    uint8_t *in_buf = malloc(in_bytes);
+    if (!in_buf) {
+        api->pcm_close(pcm);
+        close(sock);
+        return 1;
+    }
+
+    struct remote_dsp_rx_ctx rx_ctx;
+    rx_ctx.sock = sock;
+    rx_ctx.alive = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, remote_dsp_rx_thread, &rx_ctx) != 0) {
+        free(in_buf);
+        api->pcm_close(pcm);
+        close(sock);
+        return 1;
+    }
+
+    fprintf(stderr, "pb62 dsp connected: %s (mode=%s)\n", addr, wake_mode ? "wake-capture" : "capture");
+    fflush(stderr);
+
+    int rc = 0;
+    while (g_running && rx_ctx.alive) {
+        if (api->pcm_read(pcm, in_buf, (unsigned int)in_bytes) != 0) {
+            fprintf(stderr, "pcm_read failed: %s\n", api->pcm_get_error(pcm));
+            rc = 1;
+            break;
+        }
+        if (write_all(sock, in_buf, in_bytes) != (ssize_t)in_bytes) {
+            rc = (g_running ? 1 : 0);
+            break;
+        }
+    }
+
+    rx_ctx.alive = 0;
+    shutdown(sock, SHUT_RDWR);
+    pthread_join(th, NULL);
+    close(sock);
+    free(in_buf);
+    api->pcm_close(pcm);
+    return rc;
+}
+
 static int cmd_probe(struct tinyalsa_api *api) {
     struct pcm_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -2716,6 +2959,7 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "usage:\n"
             "  %s capture [channel]                                 # 0..8, default 6 -> S16_LE 16k mono stdout\n"
+            "  %s raw-capture [secs]                                # 9ch S24_3LE 16k raw stdout (7 mics + ref)\n"
             "  %s play [vol_pct]                                    # S16_LE 24k mono stdin -> 48k stereo/jack\n"
             "  %s tone <freq_hz> <ms> [vol_pct]                     # play sine chime (defaults 660 150 saved_vol)\n"
             "  %s wav <path.wav> [vol_pct]                          # play PCM16 mono/stereo WAV file\n"
@@ -2727,7 +2971,7 @@ static void usage(const char *prog) {
             "  %s barge-watch <name=path[:cut[:win]]> ...           # watch mono S16_LE 16k stdin for barge keywords\n"
             "  %s mute                                              # disable speaker amp and mute DAC\n"
             "  %s sync-clock [ntp_host ...]                         # sync UTC clock via SNTP (UDP 123)\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -2775,10 +3019,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int is_pb62 = (audio_backend && strcmp(audio_backend, "pb62") == 0);
     int rc = 1;
-    if (strcmp(argv[1], "capture") == 0) {
+    if (is_pb62 && strcmp(argv[1], "wake-capture") == 0) {
+        rc = cmd_remote_dsp(&api, 1);
+    } else if (is_pb62 && strcmp(argv[1], "capture") == 0) {
+        rc = cmd_remote_dsp(&api, 0);
+    } else if (strcmp(argv[1], "capture") == 0) {
         int ch = (argc >= 3) ? atoi(argv[2]) : 6;
         rc = cmd_capture(&api, ch);
+    } else if (strcmp(argv[1], "raw-capture") == 0) {
+        int secs = (argc >= 3) ? atoi(argv[2]) : 0;
+        rc = cmd_raw_capture(&api, secs);
     } else if (strcmp(argv[1], "play") == 0) {
         int vol = (argc >= 3) ? atoi(argv[2]) : -1;
         rc = cmd_play(&api, vol);
