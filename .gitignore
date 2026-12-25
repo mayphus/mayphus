@@ -18,6 +18,7 @@ ports/echo-dot/build/
 ports/echo-dot/.env.local
 ports/esp32/build/
 ports/esp32/.embuild/
+ports/esp32/.env.local
 ports/*/backups/
 *.img
 *.bin

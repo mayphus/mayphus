@@ -60,7 +60,7 @@ cli/                  mayphus-cli (`mayphus` binary, lean CLI & assembly)
 ports/
   android/            Shared JNI core (`jni/`), common Java (`common/`), and 3 APK flavors (`flavors/{appliance,phone,tv}/`)
   echo-dot/           Echo Dot 2 Rust edge bridge (`edge/`), C/NEON DSP & Fire OS scripts
-  esp32/              experimental ESP32-S3 firmware
+  esp32/              generic ESP32-S3 thin client (`/voice/stream` + `/api/display/frame`)
 ops/                  parameterized deploy, backup & HIL scripts (reads gitignored .env.local) & Pi 4 kiosk
 examples/             generic env & systemd templates
 ```

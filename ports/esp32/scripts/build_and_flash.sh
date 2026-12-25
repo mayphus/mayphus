@@ -1,63 +1,119 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ESP32_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_DIR="$(cd "$ESP32_DIR/../.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -f "$ROOT_DIR/.env.local" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/.env.local"
+  set +a
+fi
 
-REMOTE_HOST="${ESP32_BUILD_HOST:-pb62}"
-REMOTE_DIR="${ESP32_REMOTE_DIR:-~/workspace/mayphus-esp32-build}"
-PORT="${ESP32_PORT:-/dev/ttyACM2}"
+ESP_HOST="${ESP_HOST:-local}"
+ESP_PORT="${ESP_PORT:-}"
 FLASH="${FLASH:-1}"
+REMOTE_DIR="${ESP_REMOTE_DIR:-~/workspace/mayphus/ports/esp32}"
 MAX_APP_BYTES=4128768 # 0x3f0000 ota_0 slot limit
 
-echo "Syncing unified repo slice (Cargo.toml, core/, skills/, ui/, ports/esp32/) to $REMOTE_HOST:$REMOTE_DIR..."
-ssh "$REMOTE_HOST" "mkdir -p $REMOTE_DIR/core $REMOTE_DIR/skills $REMOTE_DIR/ui $REMOTE_DIR/ports/esp32"
-rsync -az "$REPO_DIR/Cargo.toml" "$REMOTE_HOST:$REMOTE_DIR/Cargo.toml"
-rsync -az --delete --exclude target "$REPO_DIR/core/" "$REMOTE_HOST:$REMOTE_DIR/core/"
-rsync -az --delete --exclude target "$REPO_DIR/skills/" "$REMOTE_HOST:$REMOTE_DIR/skills/"
-rsync -az --delete --exclude target "$REPO_DIR/ui/" "$REMOTE_HOST:$REMOTE_DIR/ui/"
-rsync -az --delete \
-  --exclude target \
-  --exclude build \
-  --exclude .embuild \
-  --exclude .compat-lib \
-  --exclude logic \
-  "$ESP32_DIR/" "$REMOTE_HOST:$REMOTE_DIR/ports/esp32/"
+run_build_and_flash() {
+  local work_dir="$1"
+  local do_flash="$2"
+  local port="$3"
+  local extra_ld="$4"
 
-echo "Building unified mayphus-esp32 firmware on $REMOTE_HOST..."
-ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "$MAX_APP_BYTES" <<'REMOTE_EOF'
-set -euo pipefail
-REMOTE_DIR="${1/#\~/$HOME}"
-MAX_APP_BYTES="$2"
+  set -euo pipefail
+  work_dir="${work_dir/#\~/$HOME}"
+  [ -f "$HOME/export-esp.sh" ] && source "$HOME/export-esp.sh"
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if [ -n "$extra_ld" ]; then
+    export LD_LIBRARY_PATH="${extra_ld}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  cd "$work_dir"
+  mkdir -p build
+  printf 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="%s/partitions.csv"\n' "$PWD" > build/partitions.defaults
+  export ESP_IDF_SDKCONFIG_DEFAULTS="$PWD/sdkconfig.defaults;$PWD/build/partitions.defaults"
 
-# Preserve compat libs staged in REMOTE_DIR/.compat-lib for IDF v5.3.3 esp-clang on Ubuntu 26.04.
-if [ -d "$REMOTE_DIR/.compat-lib" ]; then
-  export LD_LIBRARY_PATH="$REMOTE_DIR/.compat-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  local cargo_cmd="cargo"
+  if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^esp'; then
+    cargo_cmd="cargo +esp"
+  fi
+  $cargo_cmd build --release
+
+  espflash save-image --chip esp32s3 \
+    target/xtensa-esp32s3-espidf/release/mayphus-esp32 \
+    build/mayphus-esp32.bin
+  local size
+  size="$(wc -c < build/mayphus-esp32.bin | tr -d ' ')"
+  echo "[esp32] app binary size: ${size} bytes (limit ${MAX_APP_BYTES})"
+  test "$size" -le "$MAX_APP_BYTES"
+
+  if [ "$do_flash" = "1" ]; then
+    local port_args=()
+    [ -n "$port" ] && port_args=(--port "$port")
+    echo "[esp32] flashing ota_0 at 0x20000 (preserves NVS/Wi-Fi)${port:+ ($port)}..."
+    espflash write-bin --non-interactive --chip esp32s3 "${port_args[@]}" 0x20000 build/mayphus-esp32.bin
+  fi
+}
+
+if [ "$ESP_HOST" = "local" ] && command -v espflash >/dev/null 2>&1; then
+  echo "[esp32] building locally..."
+  run_build_and_flash "$ROOT_DIR" "$FLASH" "$ESP_PORT" "${ESP_EXTRA_LD_PATH:-}"
+  echo "[esp32] done."
+  exit 0
 fi
+
+if [ "$ESP_HOST" = "local" ]; then
+  echo "[esp32] ERROR: local espflash not found. Install espup/espflash or set ESP_HOST=<ssh-host> (e.g. in ports/esp32/.env.local)." >&2
+  exit 1
+fi
+
+echo "[esp32] syncing ports/esp32/ to ${ESP_HOST}:${REMOTE_DIR}..."
+ssh "$ESP_HOST" "mkdir -p ${REMOTE_DIR}"
+rsync -az --delete \
+  --exclude 'target/' \
+  --exclude 'build/' \
+  --exclude '.embuild/' \
+  --exclude '.env.local' \
+  "$ROOT_DIR/" "${ESP_HOST}:${REMOTE_DIR}/"
+
+echo "[esp32] building${FLASH:+ (FLASH=$FLASH)} on ${ESP_HOST}..."
+ssh "$ESP_HOST" "bash -s -- $(printf '%q ' "$REMOTE_DIR" "$FLASH" "$ESP_PORT" "${ESP_EXTRA_LD_PATH:-}" "$MAX_APP_BYTES")" <<'REMOTE_EOF'
+set -euo pipefail
+work_dir="${1/#\~/$HOME}"
+do_flash="$2"
+port="$3"
+extra_ld="$4"
+max_bytes="$5"
+
+[ -f "$HOME/export-esp.sh" ] && source "$HOME/export-esp.sh"
 export PATH="$HOME/.cargo/bin:$PATH"
-source "$HOME/export-esp.sh"
-cd "$REMOTE_DIR/ports/esp32"
+if [ -n "$extra_ld" ]; then
+  export LD_LIBRARY_PATH="${extra_ld}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+cd "$work_dir"
 mkdir -p build
 printf 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="%s/partitions.csv"\n' "$PWD" > build/partitions.defaults
 export ESP_IDF_SDKCONFIG_DEFAULTS="$PWD/sdkconfig.defaults;$PWD/build/partitions.defaults"
 
-cargo +esp build --release
-espflash save-image --chip esp32s3 target/xtensa-esp32s3-espidf/release/mayphus-esp32 build/mayphus-esp32.bin
-SIZE=$(stat -c%s build/mayphus-esp32.bin)
-echo "App binary size: $SIZE bytes (limit $MAX_APP_BYTES)"
-test "$SIZE" -le "$MAX_APP_BYTES"
+cargo_cmd="cargo"
+if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^esp'; then
+  cargo_cmd="cargo +esp"
+fi
+$cargo_cmd build --release
+
+espflash save-image --chip esp32s3 \
+  target/xtensa-esp32s3-espidf/release/mayphus-esp32 \
+  build/mayphus-esp32.bin
+size="$(wc -c < build/mayphus-esp32.bin | tr -d ' ')"
+echo "[esp32] app binary size: ${size} bytes (limit ${max_bytes})"
+test "$size" -le "$max_bytes"
+
+if [ "$do_flash" = "1" ]; then
+  port_args=()
+  [ -n "$port" ] && port_args=(--port "$port")
+  echo "[esp32] flashing ota_0 at 0x20000 (preserves NVS/Wi-Fi)${port:+ ($port)}..."
+  espflash write-bin --non-interactive --chip esp32s3 "${port_args[@]}" 0x20000 build/mayphus-esp32.bin
+fi
 REMOTE_EOF
 
-if [[ "$FLASH" == "1" ]]; then
-  echo "Flashing ONLY ota_0 at 0x20000 on $REMOTE_HOST:$PORT..."
-  ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "$PORT" <<'FLASH_EOF'
-set -euo pipefail
-REMOTE_DIR="${1/#\~/$HOME}"
-PORT="$2"
-cd "$REMOTE_DIR/ports/esp32"
-/home/mayphus/.espressif/python_env/idf6.0_py3.14_env/bin/esptool \
-  --chip esp32s3 --port "$PORT" --baud 921600 \
-  --after hard-reset write-flash 0x20000 build/mayphus-esp32.bin
-FLASH_EOF
-fi
+echo "[esp32] done."

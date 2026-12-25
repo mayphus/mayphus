@@ -1,15 +1,12 @@
 use crate::board::*;
 use anyhow::Result;
 use esp_idf_sys as sys;
-use mayphus::pipeline::{
-    VadState, VadTracker, FRAME_SAMPLES_20MS, MAX_UTTERANCE_SAMPLES, MIC_SAMPLE_RATE,
-    SPK_SAMPLE_RATE,
-};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const SPK_RATE_HZ: u32 = SPK_SAMPLE_RATE;
-const MIC_RATE_HZ: u32 = MIC_SAMPLE_RATE;
+pub const MIC_RATE_HZ: u32 = 16_000;
+pub const SPK_RATE_HZ: u32 = 24_000;
+pub const MIC_FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
 
 pub struct AudioIo {
     tx: sys::i2s_chan_handle_t,
@@ -106,35 +103,49 @@ impl AudioIo {
         }
     }
 
+    pub fn read_mic_pcm16(&mut self, out: &mut [i16], timeout_ms: u32) -> Result<usize> {
+        self.disable_tx();
+        self.enable_rx()?;
+        let max_n = out.len().min(MIC_FRAME_SAMPLES);
+        let mut raw = [0i32; MIC_FRAME_SAMPLES];
+        let mut bytes_read: usize = 0;
+        let ret = unsafe {
+            sys::i2s_channel_read(
+                self.rx,
+                raw.as_mut_ptr() as *mut _,
+                max_n * 4,
+                &mut bytes_read,
+                timeout_ms,
+            )
+        };
+        if ret == sys::ESP_ERR_TIMEOUT {
+            return Ok(0);
+        }
+        if ret != sys::ESP_OK {
+            anyhow::bail!("i2s read error: {ret}");
+        }
+        let n = (bytes_read / 4).min(max_n);
+        for i in 0..n {
+            out[i] = (raw[i] >> 10).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        Ok(n)
+    }
+
     pub fn sample_mic_level(&mut self, duration_ms: u32) -> Result<(u32, i16)> {
         self.disable_tx();
         self.enable_rx()?;
         let frames = (duration_ms / 20).max(5);
-        let mut raw = [0i32; FRAME_SAMPLES_20MS];
+        let mut frame = [0i16; MIC_FRAME_SAMPLES];
         let mut total_abs: u64 = 0;
         let mut total_n: u64 = 0;
         let mut peak: i16 = 0;
 
         for f in 0..frames + 4 {
-            let mut bytes_read: usize = 0;
-            let ret = unsafe {
-                sys::i2s_channel_read(
-                    self.rx,
-                    raw.as_mut_ptr() as *mut _,
-                    std::mem::size_of_val(&raw),
-                    &mut bytes_read,
-                    100,
-                )
-            };
-            if ret != sys::ESP_OK || bytes_read == 0 {
+            let n = self.read_mic_pcm16(&mut frame, 100)?;
+            if n == 0 || f < 4 {
                 continue;
             }
-            if f < 4 {
-                continue; // discard initial DC settle frames
-            }
-            let n = bytes_read / 4;
-            for &s in &raw[..n] {
-                let v = (s >> 10).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            for &v in &frame[..n] {
                 let a = v.saturating_abs();
                 total_abs += a as u64;
                 total_n += 1;
@@ -152,89 +163,34 @@ impl AudioIo {
         Ok((avg, peak))
     }
 
-    /// Record a single utterance @ 16 kHz mono PCM16 using local energy VAD.
-    /// Returns empty Vec if no speech was detected before timeout.
-    pub fn record_utterance(&mut self, stop_flag: &AtomicBool) -> Result<Vec<i16>> {
-        self.disable_tx();
-        self.enable_rx()?;
-
-        let mut pcm: Vec<i16> = Vec::with_capacity(MIC_RATE_HZ as usize * 4);
-        let mut raw = [0i32; FRAME_SAMPLES_20MS];
-        let mut frame = [0i16; FRAME_SAMPLES_20MS];
-        let mut vad = VadTracker::default();
-        let mut discard = 5u32; // ~100 ms settle
-
-        loop {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let mut bytes_read: usize = 0;
-            let ret = unsafe {
-                sys::i2s_channel_read(
-                    self.rx,
-                    raw.as_mut_ptr() as *mut _,
-                    std::mem::size_of_val(&raw),
-                    &mut bytes_read,
-                    100,
-                )
-            };
-            if ret != sys::ESP_OK || bytes_read < 4 {
-                continue;
-            }
-            if discard > 0 {
-                discard -= 1;
-                continue;
-            }
-            let n = (bytes_read / 4).min(FRAME_SAMPLES_20MS);
-            for i in 0..n {
-                frame[i] = (raw[i] >> 10).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            }
-            let slice = &frame[..n];
-            if pcm.len() + n <= MAX_UTTERANCE_SAMPLES {
-                pcm.extend_from_slice(slice);
-            }
-            match vad.push_frame(slice) {
-                VadState::Continue => {}
-                VadState::SpeechEnded | VadState::MaxLengthReached => break,
-                VadState::NoSpeechTimeout => {
-                    pcm.clear();
-                    break;
-                }
-            }
-        }
-        self.disable_rx();
-        if !vad.speech_started() {
-            pcm.clear();
-        }
-        Ok(pcm)
-    }
-
-    /// Stream 24 kHz mono PCM16 samples to I2S TX. Returns `false` if interrupted by `cancel`.
-    pub fn write_pcm24k<F>(
+    /// Stream little-endian PCM16 24 kHz bytes directly to I2S TX.
+    pub fn write_pcm24k_le<F>(
         &mut self,
-        pcm: &[i16],
+        pcm_le: &[u8],
         cancel: &AtomicBool,
         mut on_level: F,
     ) -> Result<bool>
     where
         F: FnMut(u8),
     {
-        if pcm.is_empty() {
+        if pcm_le.len() < 2 {
             return Ok(true);
         }
         self.disable_rx();
         self.enable_tx()?;
         let mut buf32 = [0i32; 480];
+        let total_samples = pcm_le.len() / 2;
         let mut pos = 0usize;
-        while pos < pcm.len() {
+        while pos < total_samples {
             if cancel.load(Ordering::Relaxed) {
                 self.disable_tx();
                 return Ok(false);
             }
-            let n = (pcm.len() - pos).min(buf32.len());
+            let n = (total_samples - pos).min(buf32.len());
             let mut acc: u64 = 0;
             for i in 0..n {
-                let s = pcm[pos + i];
+                let off = (pos + i) * 2;
+                let s = i16::from_le_bytes([pcm_le[off], pcm_le[off + 1]]);
                 acc += s.unsigned_abs() as u64;
                 // -3 dB headroom matching verified Xingzhi Cube speaker level.
                 let v = ((s as i32) * 23_170) >> 15;
@@ -282,7 +238,7 @@ impl AudioIo {
     pub fn play_chime(&mut self, freq_hz: f32, duration_ms: u32) {
         let total = ((SPK_RATE_HZ as u64) * (duration_ms as u64) / 1000) as usize;
         let fade = (total / 6).max(1);
-        let mut samples = Vec::with_capacity(total);
+        let mut bytes = Vec::with_capacity(total * 2);
         for i in 0..total {
             let env = if i < fade {
                 i as f32 / fade as f32
@@ -292,10 +248,11 @@ impl AudioIo {
                 1.0
             };
             let phase = 2.0 * std::f32::consts::PI * freq_hz * (i as f32) / (SPK_RATE_HZ as f32);
-            samples.push((phase.sin() * env * 6500.0) as i16);
+            let s = (phase.sin() * env * 6500.0) as i16;
+            bytes.extend_from_slice(&s.to_le_bytes());
         }
         let dummy = AtomicBool::new(false);
-        let _ = self.write_pcm24k(&samples, &dummy, |_| {});
+        let _ = self.write_pcm24k_le(&bytes, &dummy, |_| {});
         self.flush_and_stop_tx();
     }
 }

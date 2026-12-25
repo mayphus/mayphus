@@ -18,7 +18,7 @@ This repository doubles as my profile and the **Mayphus** monorepo: one immutabl
 - **Hardware Ports (`ports/`)**
   - `echo-dot/` — Echo Dot 2 (`RS03QR`) standalone pure-C + ARMv7 NEON 7-mic far-field audio (9-ch PBFDAF + 6-beam Delay-and-Sum + 180 Hz HPF + INT8 `DTLN-aec-256` + `sherpa-onnx` Zipformer KWS), plus stock `mixer` reference mode.
   - `android/` — Shared Rust JNI core + 3 lightweight APK flavors (`appliance` headless Xiaomi Mi 8, `phone` non-root app, `tv` Android TV Leanback app) built with `aapt2`/`javac`/`d8` (no Gradle).
-  - `esp32/` — Experimental ESP32-S3 voice cube firmware (shelved pending Realtime API migration).
+  - `esp32/` — Generic ESP32-S3 voice/display thin client connecting to any Mayphus server URL (`ws://`/`wss://`) for Gemini Live voice + backend-rendered 240×240 RGB565 cards.
 
 ## Quickstart
 

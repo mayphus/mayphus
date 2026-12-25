@@ -1,22 +1,19 @@
 use crate::board::*;
-use crate::font::{glyph_5x7, to_renderable};
 use anyhow::Result;
 use esp_idf_sys as sys;
-use mayphus_ui::a2ui::{extract_card_summary, A2uiCardSummary};
-use mayphus_skills::timers::format_remaining;
-use mayphus::types::truncate_chars_slice as truncate_chars;
-use serde_json::Value;
 use std::ptr;
 
 const BAND_ROWS: i32 = 16;
-const IND_BAND_Y0: i32 = 204;
-const IND_BAND_Y1: i32 = 232;
-const IND_BAR_Y: i32 = 216;
+const IND_BAND_Y0: i32 = 212;
+const IND_BAND_Y1: i32 = 236;
+const IND_BAR_Y: i32 = 222;
+pub const FRAME_RGB565_BYTES: usize = (LCD_WIDTH * LCD_HEIGHT * 2) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorState {
     Setup,
     Idle,
+    Connecting,
     Listen,
     Think,
     Speak(u8),
@@ -24,18 +21,11 @@ pub enum IndicatorState {
     Error,
 }
 
-struct ActiveCard {
-    summary: A2uiCardSummary,
-    expires_at_ms: Option<i64>,
-    last_countdown_sec: i64,
-}
-
 pub struct Display {
     panel: sys::esp_lcd_panel_handle_t,
     buf: Vec<u16>,
     last_state: Option<IndicatorState>,
-    active_card: Option<ActiveCard>,
-    card_rendered: bool,
+    has_card: bool,
     screen_dirty: bool,
 }
 
@@ -137,8 +127,7 @@ impl Display {
                 panel,
                 buf: vec![0u16; (LCD_WIDTH * BAND_ROWS) as usize],
                 last_state: None,
-                active_card: None,
-                card_rendered: false,
+                has_card: false,
                 screen_dirty: true,
             };
             disp.set_state(IndicatorState::Setup);
@@ -147,101 +136,28 @@ impl Display {
         }
     }
 
-    pub fn set_state(&mut self, state: IndicatorState) {
-        let qstate = match state {
-            IndicatorState::Speak(lv) => IndicatorState::Speak((lv / 16) * 16),
-            other => other,
-        };
-        if self.active_card.is_some() && matches!(qstate, IndicatorState::Idle) {
-            return; // keep active A2UI card visible until ttl expires or cleared
-        }
-        if self.active_card.is_some() && matches!(qstate, IndicatorState::Listen | IndicatorState::Muted)
-        {
-            self.active_card = None;
-            self.card_rendered = false;
-            self.screen_dirty = true;
-            self.last_state = None;
-        }
-        if self.last_state == Some(qstate) && !self.card_rendered && !self.screen_dirty {
-            return;
-        }
-        let full_clear = self.screen_dirty
-            || self.card_rendered
-            || matches!(self.last_state, Some(IndicatorState::Setup))
-            || matches!(qstate, IndicatorState::Setup);
-        self.last_state = Some(qstate);
-        self.card_rendered = false;
-        self.screen_dirty = false;
-        self.render_indicator(qstate, full_clear);
+    pub fn has_card(&self) -> bool {
+        self.has_card
     }
 
-    pub fn show_a2ui_card(&mut self, card: &Value, now_ms: i64) -> Option<String> {
-        let summary = extract_card_summary(card)?;
-        let kind = summary.kind.clone();
-        let expires_at_ms = if summary.ttl_secs > 0 {
-            Some(now_ms.saturating_add((summary.ttl_secs as i64) * 1000))
-        } else {
-            None
-        };
-        let sec = summary
-            .fire_at_ms
-            .map(|f| (f - now_ms).max(0) / 1000)
-            .unwrap_or(-1);
-        self.active_card = Some(ActiveCard {
-            summary,
-            expires_at_ms,
-            last_countdown_sec: sec,
-        });
-        self.render_card(now_ms);
-        Some(kind)
-    }
-
-    pub fn clear_card(&mut self, fallback: IndicatorState) {
-        if self.active_card.take().is_some() {
-            self.card_rendered = false;
-            self.screen_dirty = true;
-            self.last_state = None;
-            self.set_state(fallback);
+    /// Blit a full 240x240 big-endian RGB565 frame rendered by the Mayphus backend.
+    pub fn draw_rgb565_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
+        if rgb565_be.len() != FRAME_RGB565_BYTES {
+            anyhow::bail!(
+                "invalid RGB565 frame size: got {}, expected {}",
+                rgb565_be.len(),
+                FRAME_RGB565_BYTES
+            );
         }
-    }
-
-    pub fn active_card_kind(&self) -> Option<&str> {
-        self.active_card.as_ref().map(|c| c.summary.kind.as_str())
-    }
-
-    pub fn tick(&mut self, now_ms: i64, fallback: IndicatorState) {
-        let mut expired = false;
-        let mut redraw = false;
-        if let Some(card) = &mut self.active_card {
-            if let Some(exp) = card.expires_at_ms {
-                if now_ms >= exp {
-                    expired = true;
-                }
+        let mut row = 0;
+        while row < LCD_HEIGHT {
+            let rows = (LCD_HEIGHT - row).min(BAND_ROWS);
+            let px_count = (rows * LCD_WIDTH) as usize;
+            let byte_off = (row * LCD_WIDTH * 2) as usize;
+            let slice = &rgb565_be[byte_off..byte_off + px_count * 2];
+            for (dst, pair) in self.buf[..px_count].iter_mut().zip(slice.chunks_exact(2)) {
+                *dst = u16::from_ne_bytes([pair[0], pair[1]]);
             }
-            if !expired && card.summary.countdown {
-                if let Some(fire) = card.summary.fire_at_ms {
-                    let sec = (fire - now_ms).max(0) / 1000;
-                    if sec != card.last_countdown_sec {
-                        card.last_countdown_sec = sec;
-                        redraw = true;
-                    }
-                }
-            }
-        }
-        if expired {
-            self.clear_card(fallback);
-        } else if redraw {
-            self.render_card(now_ms);
-        }
-    }
-
-    fn flush_band(&mut self, y0: i32, y1: i32, pixels: &[u16]) {
-        let mut row = y0;
-        while row < y1 {
-            let rows = (y1 - row).min(BAND_ROWS);
-            let src_start = ((row - y0) * LCD_WIDTH) as usize;
-            let len = (rows * LCD_WIDTH) as usize;
-            self.buf[..len].copy_from_slice(&pixels[src_start..src_start + len]);
             unsafe {
                 let _ = sys::esp_lcd_panel_draw_bitmap(
                     self.panel,
@@ -254,6 +170,40 @@ impl Display {
             }
             row += rows;
         }
+        self.has_card = true;
+        self.screen_dirty = false;
+        self.last_state = None;
+        Ok(())
+    }
+
+    pub fn clear_card(&mut self, fallback: IndicatorState) {
+        if self.has_card {
+            self.has_card = false;
+            self.screen_dirty = true;
+            self.last_state = None;
+        }
+        self.set_state(fallback);
+    }
+
+    pub fn set_state(&mut self, state: IndicatorState) {
+        let qstate = match state {
+            IndicatorState::Speak(lv) => IndicatorState::Speak((lv / 16) * 16),
+            other => other,
+        };
+        if self.has_card && matches!(qstate, IndicatorState::Idle) {
+            return;
+        }
+        if self.last_state == Some(qstate) && !self.screen_dirty {
+            return;
+        }
+        let full_clear = self.screen_dirty || (self.has_card && matches!(qstate, IndicatorState::Setup | IndicatorState::Muted));
+        if full_clear {
+            self.has_card = false;
+            self.clear_full_black();
+        }
+        self.last_state = Some(qstate);
+        self.screen_dirty = false;
+        self.render_indicator(qstate);
     }
 
     fn clear_full_black(&mut self) {
@@ -275,33 +225,11 @@ impl Display {
         }
     }
 
-    /// Minimal quiet-default indicator: pure black when Idle, thin status bar when active.
-    fn render_indicator(&mut self, state: IndicatorState, full_clear: bool) {
-        if full_clear {
-            self.clear_full_black();
-        }
-        if state == IndicatorState::Idle {
-            if !full_clear {
-                let band_h = IND_BAND_Y1 - IND_BAND_Y0;
-                let black = vec![0u16; (LCD_WIDTH * band_h) as usize];
-                self.flush_band(IND_BAND_Y0, IND_BAND_Y1, &black);
-            }
-            return;
-        }
-
-        if state == IndicatorState::Setup {
-            let mut fb = vec![0u16; (LCD_WIDTH * LCD_HEIGHT) as usize];
-            let gray = rgb565_be(0x6b, 0x72, 0x80);
-            draw_text(&mut fb, (LCD_WIDTH - 5 * 12) / 2, 112, "SETUP", 2, gray);
-            fill_rect(&mut fb, (LCD_WIDTH - 60) / 2, IND_BAR_Y, 60, 4, gray);
-            self.flush_band(0, LCD_HEIGHT, &fb);
-            return;
-        }
-
+    fn render_indicator(&mut self, state: IndicatorState) {
         let band_h = IND_BAND_Y1 - IND_BAND_Y0;
         let mut band = vec![0u16; (LCD_WIDTH * band_h) as usize];
         let local_bar_y = IND_BAR_Y - IND_BAND_Y0;
-        let draw_band_rect = |buf: &mut [u16], x: i32, y: i32, w: i32, h: i32, color: u16| {
+        let draw_rect = |buf: &mut [u16], x: i32, y: i32, w: i32, h: i32, color: u16| {
             let x0 = x.max(0);
             let y0 = y.max(0);
             let x1 = (x + w).min(LCD_WIDTH);
@@ -315,182 +243,58 @@ impl Display {
         };
 
         match state {
+            IndicatorState::Idle => {}
+            IndicatorState::Setup => {
+                let c = rgb565_be(0x6b, 0x72, 0x80);
+                draw_rect(&mut band, (LCD_WIDTH - 48) / 2, local_bar_y, 48, 4, c);
+            }
+            IndicatorState::Connecting => {
+                let c = rgb565_be(0xf5, 0x9e, 0x0b);
+                draw_rect(&mut band, (LCD_WIDTH - 40) / 2, local_bar_y, 40, 4, c);
+            }
             IndicatorState::Listen => {
                 let c = rgb565_be(0x38, 0xbd, 0xf8);
-                draw_band_rect(&mut band, (LCD_WIDTH - 110) / 2, local_bar_y, 110, 6, c);
-                draw_band_rect(&mut band, (LCD_WIDTH - 6) / 2, local_bar_y - 10, 6, 6, c);
+                draw_rect(&mut band, (LCD_WIDTH - 120) / 2, local_bar_y, 120, 6, c);
+                draw_rect(&mut band, (LCD_WIDTH - 6) / 2, local_bar_y - 10, 6, 6, c);
             }
             IndicatorState::Think => {
                 let c = rgb565_be(0xf5, 0x9e, 0x0b);
-                draw_band_rect(&mut band, (LCD_WIDTH - 72) / 2, local_bar_y, 72, 6, c);
+                draw_rect(&mut band, (LCD_WIDTH - 76) / 2, local_bar_y, 76, 6, c);
             }
             IndicatorState::Speak(lv) => {
                 let c = rgb565_be(0xff, 0xff, 0xff);
                 let w = 36 + ((lv as i32) * 164) / 255;
-                draw_band_rect(&mut band, (LCD_WIDTH - w) / 2, local_bar_y, w, 6, c);
+                draw_rect(&mut band, (LCD_WIDTH - w) / 2, local_bar_y, w, 6, c);
             }
             IndicatorState::Muted => {
                 let c = rgb565_be(0xb9, 0x1c, 0x1c);
-                draw_band_rect(&mut band, (LCD_WIDTH - 28) / 2, local_bar_y, 28, 4, c);
+                draw_rect(&mut band, (LCD_WIDTH - 32) / 2, local_bar_y, 32, 4, c);
             }
             IndicatorState::Error => {
                 let c = rgb565_be(0xef, 0x44, 0x44);
-                draw_band_rect(&mut band, (LCD_WIDTH - 96) / 2, local_bar_y, 96, 6, c);
-            }
-            IndicatorState::Idle | IndicatorState::Setup => {}
-        }
-        self.flush_band(IND_BAND_Y0, IND_BAND_Y1, &band);
-    }
-
-    fn render_card(&mut self, now_ms: i64) {
-        let Some(card) = &self.active_card else {
-            return;
-        };
-        let s = &card.summary;
-        let (ar, ag, ab) = s.primary_color_rgb;
-        let accent = rgb565_be(ar, ag, ab);
-        let white = rgb565_be(255, 255, 255);
-        let light = rgb565_be(210, 214, 220);
-        let muted = rgb565_be(145, 152, 162);
-        let badge_bg = rgb565_be(ar / 4, ag / 4, ab / 4);
-        let bg = rgb565_be(0, 0, 0);
-
-        let hero_text = if s.countdown {
-            if let Some(fire) = s.fire_at_ms {
-                format_remaining(fire - now_ms)
-            } else {
-                s.hero.clone().unwrap_or_default()
-            }
-        } else {
-            s.hero.clone().unwrap_or_default()
-        };
-        let hero_clean = to_renderable(&hero_text);
-        let heading = s.heading.as_deref().map(to_renderable).unwrap_or_default();
-        let subtitle = s.subtitle.as_deref().map(to_renderable).unwrap_or_default();
-        let body = s.body.as_deref().map(to_renderable).unwrap_or_default();
-        let badges: Vec<String> = s
-            .badges
-            .iter()
-            .take(4)
-            .map(|b| to_renderable(b))
-            .filter(|b| !b.is_empty())
-            .collect();
-        let kind_label = s.kind.to_ascii_uppercase();
-
-        let mut fb = vec![bg; (LCD_WIDTH * LCD_HEIGHT) as usize];
-
-        fill_rect(&mut fb, 0, 0, LCD_WIDTH, 6, accent);
-        draw_text(&mut fb, 16, 18, &kind_label, 2, accent);
-
-        let mut y = 52;
-        if !hero_clean.is_empty() {
-            draw_text(&mut fb, 16, y, &hero_clean, 5, white);
-            y += 50;
-        }
-        if !heading.is_empty() {
-            let line = truncate_chars(&heading, 17);
-            draw_text(&mut fb, 16, y, line, 2, white);
-            y += 24;
-        }
-        if !subtitle.is_empty() {
-            let lines = wrap_chars(&subtitle, 17, 2);
-            for l in lines {
-                draw_text(&mut fb, 16, y, &l, 2, light);
-                y += 20;
-            }
-            y += 4;
-        }
-        if !body.is_empty() && y < 175 {
-            let lines = wrap_chars(&body, 34, 3);
-            for l in lines {
-                draw_text(&mut fb, 16, y, &l, 1, muted);
-                y += 12;
-            }
-            y += 4;
-        }
-        if !badges.is_empty() {
-            let mut bx = 16;
-            let mut by = y.max(168).min(212);
-            for b in &badges {
-                let bw = (b.chars().count() as i32) * 6 + 10;
-                if bx + bw > LCD_WIDTH - 12 && bx > 16 {
-                    bx = 16;
-                    by += 20;
-                }
-                if by + 16 > LCD_HEIGHT - 6 {
-                    break;
-                }
-                fill_rect(&mut fb, bx, by, bw, 15, badge_bg);
-                draw_text(&mut fb, bx + 5, by + 4, b, 1, white);
-                bx += bw + 6;
+                draw_rect(&mut band, (LCD_WIDTH - 96) / 2, local_bar_y, 96, 6, c);
             }
         }
 
-        self.flush_band(0, LCD_HEIGHT, &fb);
-        self.card_rendered = true;
-    }
-}
-
-fn fill_rect(fb: &mut [u16], x: i32, y: i32, w: i32, h: i32, color: u16) {
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(LCD_WIDTH);
-    let y1 = (y + h).min(LCD_HEIGHT);
-    for py in y0..y1 {
-        let row = (py * LCD_WIDTH) as usize;
-        for px in x0..x1 {
-            fb[row + px as usize] = color;
+        let mut row = IND_BAND_Y0;
+        while row < IND_BAND_Y1 {
+            let rows = (IND_BAND_Y1 - row).min(BAND_ROWS);
+            let src_start = ((row - IND_BAND_Y0) * LCD_WIDTH) as usize;
+            let len = (rows * LCD_WIDTH) as usize;
+            self.buf[..len].copy_from_slice(&band[src_start..src_start + len]);
+            unsafe {
+                let _ = sys::esp_lcd_panel_draw_bitmap(
+                    self.panel,
+                    0,
+                    row,
+                    LCD_WIDTH,
+                    row + rows,
+                    self.buf.as_ptr() as *const _,
+                );
+            }
+            row += rows;
         }
     }
-}
-
-fn draw_text(fb: &mut [u16], mut x: i32, y: i32, text: &str, scale: i32, color: u16) {
-    for ch in text.chars() {
-        if x + 5 * scale > LCD_WIDTH - 4 {
-            break;
-        }
-        let cols = glyph_5x7(ch);
-        for (cx, bits) in cols.iter().enumerate() {
-            for cy in 0..7 {
-                if (bits & (1 << cy)) != 0 {
-                    fill_rect(
-                        fb,
-                        x + (cx as i32) * scale,
-                        y + cy * scale,
-                        scale,
-                        scale,
-                        color,
-                    );
-                }
-            }
-        }
-        x += 6 * scale;
-    }
-}
-
-fn wrap_chars(s: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    for word in s.split_whitespace() {
-        let wlen = word.chars().count();
-        let clen = cur.chars().count();
-        if clen == 0 {
-            cur.push_str(truncate_chars(word, max_cols));
-        } else if clen + 1 + wlen <= max_cols {
-            cur.push(' ');
-            cur.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut cur));
-            if lines.len() >= max_lines {
-                return lines;
-            }
-            cur.push_str(truncate_chars(word, max_cols));
-        }
-    }
-    if !cur.is_empty() && lines.len() < max_lines {
-        lines.push(cur);
-    }
-    lines
 }
 
 #[inline]

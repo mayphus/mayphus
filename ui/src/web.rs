@@ -1,6 +1,6 @@
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -22,8 +22,9 @@ pub fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(handle_index))
         .route("/display", get(handle_display))
-        // SSE authenticates via Bearer header or `?token=` query parameter for browser EventSource.
+        // SSE/frame endpoints authenticate via Bearer header or `?token=` query param.
         .route("/api/display/events", get(handle_display_events))
+        .route("/api/display/frame", get(handle_display_frame))
 }
 
 pub fn protected_routes() -> Router<AppState> {
@@ -43,6 +44,14 @@ pub async fn handle_display() -> Html<&'static str> {
 
 #[derive(Deserialize)]
 pub struct DisplayEventsQuery {
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DisplayFrameQuery {
+    pub w: Option<u32>,
+    pub h: Option<u32>,
+    pub fmt: Option<String>,
     pub token: Option<String>,
 }
 
@@ -117,6 +126,69 @@ pub async fn handle_display_events(
     Sse::new(s)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
         .into_response()
+}
+
+pub async fn handle_display_frame(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DisplayFrameQuery>,
+) -> Response {
+    if !is_authorized_with_query(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    let Some(card) = state.display.active_card() else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let w = q.w.unwrap_or(240).clamp(64, 480);
+    let h = q.h.unwrap_or(240).clamp(64, 480);
+    let want_png = q
+        .fmt
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    let gen = state.display.generation();
+    let now_ms = mayphus::types::now_unix_ms();
+
+    let rendered = tokio::task::spawn_blocking(move || {
+        let (img, meta) = crate::frame::render_card_rgba(&card, w, h, now_ms)?;
+        let bytes = if want_png {
+            crate::frame::rgba_to_png(&img).ok()?
+        } else {
+            crate::frame::rgba_to_rgb565_be(&img)
+        };
+        Some((bytes, meta))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((bytes, meta)) = rendered else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "frame render failed" })),
+        )
+            .into_response();
+    };
+
+    let content_type = if want_png {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    };
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Mayphus-Generation", gen.to_string())
+        .header("X-Mayphus-Ttl-Secs", meta.ttl_secs.to_string())
+        .header("X-Mayphus-Countdown", if meta.countdown { "1" } else { "0" })
+        .header("X-Mayphus-Card-Kind", meta.kind);
+    if let Ok(built) = resp.body(axum::body::Body::from(bytes)) {
+        built
+    } else {
+        resp = Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR);
+        resp.body(axum::body::Body::empty()).unwrap()
+    }
 }
 
 pub async fn handle_display_push(
@@ -395,6 +467,55 @@ mod tests {
             .unwrap();
         assert_eq!(sse_auth.status(), StatusCode::OK);
         drop(sse_auth);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_frame_returns_204_when_empty_and_rgb565_when_active() {
+        let (state, dir) = test_state("frame", "tok");
+        let display = state.display.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mayphus::http::build_router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let unauth = client
+            .get(format!("{base}/api/display/frame"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let empty = client
+            .get(format!("{base}/api/display/frame?token=tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::NO_CONTENT);
+
+        let card = crate::a2ui::build_notice_surface("notice", "Hi", "你好 ESP32", "Ready", "#3B82F6", 20);
+        display.show_card(card);
+
+        let ok = client
+            .get(format!("{base}/api/display/frame?w=240&h=240&fmt=rgb565&token=tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get("x-mayphus-card-kind")
+                .and_then(|v| v.to_str().ok()),
+            Some("notice")
+        );
+        let bytes = ok.bytes().await.unwrap();
+        assert_eq!(bytes.len(), 240 * 240 * 2);
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

@@ -6,6 +6,8 @@ pub mod director;
 #[cfg(feature = "server")]
 pub mod visuals;
 #[cfg(feature = "web")]
+pub mod frame;
+#[cfg(feature = "web")]
 pub mod web;
 
 #[cfg(feature = "server")]
