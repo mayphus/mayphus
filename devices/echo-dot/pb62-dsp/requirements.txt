@@ -1,0 +1,6 @@
+numpy
+scipy
+soundfile
+onnxruntime
+sherpa-onnx
+ai-edge-litert
