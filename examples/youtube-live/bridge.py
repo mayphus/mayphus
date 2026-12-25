@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_MAYPHUS_URL = "http://127.0.0.1:9123"
-DEFAULT_ALLOWED_DEVICES = "desk lamp, ESP32 screen, Echo Dot, Xiaomi 8 display"
+DEFAULT_ALLOWED_DEVICES = "desk lamp, ESP32 screen, Echo Dot, Android phone"
 DEFAULT_OPENAI_BASE_URL = "https://api.deepinfra.com/v1/openai"
 DEFAULT_OPENAI_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
@@ -32,6 +32,44 @@ YT_PATH_ID_RE = re.compile(r"^/(?:live|embed|shorts)/([A-Za-z0-9_-]{11})(?:/|$)"
 URL_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
 WHITESPACE_RE = re.compile(r"\s+")
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9-]+)(?![A-Za-z0-9_-])[:,]?")
+
+DEVICE_MENTION_ALIASES: dict[str, tuple[str, str]] = {
+    "echo": ("echo-dot", "@echo"),
+    "dot": ("echo-dot", "@echo"),
+    "echodot": ("echo-dot", "@echo"),
+    "echo-dot": ("echo-dot", "@echo"),
+    "android": ("mi8", "@android"),
+    "mi8": ("mi8", "@android"),
+    "phone": ("mi8", "@android"),
+    "xiaomi": ("mi8", "@android"),
+    "esp32": ("esp32-cube", "@esp32"),
+    "cube": ("esp32-cube", "@esp32"),
+    "esp32-cube": ("esp32-cube", "@esp32"),
+}
+
+
+def extract_device_mention(raw: str) -> tuple[str | None, str | None, str]:
+    """Extract a leading or inline @device mention and return (node_id, tag, remainder)."""
+    text = raw or ""
+    for match in MENTION_RE.finditer(text):
+        alias = match.group(1).lower()
+        target = DEVICE_MENTION_ALIASES.get(alias)
+        if target is not None:
+            node_id, tag = target
+            remainder = text[: match.start()] + " " + text[match.end() :]
+            cleaned = WHITESPACE_RE.sub(" ", remainder).strip()
+            return node_id, tag, cleaned
+    return None, None, WHITESPACE_RE.sub(" ", text).strip()
+
+
+def resolve_speak_target(mentioned_node: str | None, default_node: str) -> str | None:
+    """Route TTS replies to the mentioned device, suppressing speech for screen-only @esp32."""
+    if mentioned_node == "esp32-cube":
+        return None
+    if mentioned_node in {"echo-dot", "mi8"}:
+        return mentioned_node
+    return default_node
 
 
 class YouTubeApiError(RuntimeError):
@@ -76,6 +114,12 @@ class BridgeConfig:
     dry_run: bool
     llm: LlmFilterConfig
     overlay_status_file: str = ""
+    overlay_reply_file: str = ""
+    speak_replies: bool = False
+    speak_node_id: str = "echo-dot"
+    speak_max_chars: int = 180
+    speak_quiet_hours: str = ""
+    tts_queue_dir: str = ""
 
 
 def extract_video_id(raw: str) -> str:
@@ -173,7 +217,8 @@ def build_filter_prompt(allowed_devices: str) -> str:
         '{"allow": true|false, "task": "<clean natural-language task>", "reason": "<short reason>"}\n\n'
         "ALLOW when the message is a safe, harmless natural-language request to:\n"
         "- Control or interact with the allowed devices (e.g., desk lamp on/off/color/brightness, "
-        "show cards/art/weather/timers on the ESP32 or Xiaomi 8 display, benign interactions).\n"
+        "speaking/telling jokes/LEDs on @echo / Echo Dot, cards/speaking on @android / Android phone, "
+        "cards/weather/timers on @esp32 / ESP32 Cube).\n"
         "- Ask a fun, harmless question or simple check directed at the assistant.\n\n"
         "REJECT when the message is:\n"
         "- Casual chat chatter not directed at the system (e.g., 'hi', 'lol', 'first', viewer-to-viewer talk).\n"
@@ -537,6 +582,108 @@ def send_to_mayphus(
     return ok, reply, str(error) if error is not None else None
 
 
+_QUIET_HOURS_RE = re.compile(r"^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$")
+
+
+def is_in_quiet_hours(spec: str, now_mins: int | None = None) -> bool:
+    """Return True if local time falls within an HH:MM-HH:MM window (supports overnight wrap)."""
+    raw = (spec or "").strip()
+    if not raw:
+        return False
+    match = _QUIET_HOURS_RE.match(raw)
+    if not match:
+        return False
+    sh, sm, eh, em = (int(g) for g in match.groups())
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return False
+    start = sh * 60 + sm
+    end = eh * 60 + em
+    if start == end:
+        return False
+    if now_mins is None:
+        lt = time.localtime()
+        now_mins = lt.tm_hour * 60 + lt.tm_min
+    if start < end:
+        return start <= now_mins < end
+    return now_mins >= start or now_mins < end
+
+
+def speak_via_mayphus(
+    mayphus_url: str,
+    admin_token: str,
+    text: str,
+    node_id: str = "echo-dot",
+    max_chars: int = 180,
+    timeout_secs: float = 20.0,
+) -> tuple[bool, str | None]:
+    """Invoke speaker_speak via POST /api/tools/call on the target Mayphus node."""
+    spoken = _truncate_line(WHITESPACE_RE.sub(" ", (text or "").strip()), max_chars)
+    if not spoken:
+        return False, "empty"
+    url = f"{mayphus_url.rstrip('/')}/api/tools/call"
+    headers: dict[str, str] = {}
+    if admin_token:
+        headers["Authorization"] = f"Bearer {admin_token}"
+    payload: dict[str, Any] = {"tool": "speaker_speak", "args": {"text": spoken}}
+    target = (node_id or "").strip()
+    if target:
+        payload["nodeId"] = target
+    try:
+        data = _post_json(url, payload, headers=headers, timeout_secs=timeout_secs)
+    except urllib.error.HTTPError as err:
+        return False, f"http_{err.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        return False, f"network_error: {err}"
+    except json.JSONDecodeError:
+        return False, "invalid_response_json"
+
+    ok = bool(data.get("ok"))
+    error = data.get("error")
+    return ok, str(error) if error is not None else None
+
+
+def synthesize_tts_to_queue(
+    mayphus_url: str,
+    admin_token: str,
+    text: str,
+    queue_dir: str,
+    max_chars: int = 180,
+    timeout_secs: float = 20.0,
+) -> tuple[bool, str | None]:
+    """Fetch 24 kHz TTS WAV from POST /api/voice/tts and atomically spool it for stream.sh."""
+    spoken = _truncate_line(WHITESPACE_RE.sub(" ", (text or "").strip()), max_chars)
+    if not spoken:
+        return False, "empty"
+    url = f"{mayphus_url.rstrip('/')}/api/voice/tts"
+    headers = {"Content-Type": "application/json"}
+    if admin_token:
+        headers["Authorization"] = f"Bearer {admin_token}"
+    body = json.dumps({"text": spoken}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+            wav_bytes = resp.read()
+    except urllib.error.HTTPError as err:
+        return False, f"http_{err.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        return False, f"network_error: {err}"
+
+    if len(wav_bytes) <= 44 or not wav_bytes.startswith(b"RIFF"):
+        return False, "invalid_wav"
+
+    ts_ms = int(time.time() * 1000)
+    tmp_path = os.path.join(queue_dir, f".{ts_ms}.wav.tmp")
+    dst_path = os.path.join(queue_dir, f"{ts_ms}.wav")
+    try:
+        os.makedirs(queue_dir, exist_ok=True)
+        with open(tmp_path, "wb") as fh:
+            fh.write(wav_bytes)
+        os.replace(tmp_path, dst_path)
+    except OSError as err:
+        return False, f"queue_write_error: {err}"
+    return True, None
+
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -581,17 +728,31 @@ def sanitize_overlay_text(text: str) -> str:
     return WHITESPACE_RE.sub(" ", ascii_only).strip()
 
 
-def write_overlay_status(path: str, text: str, max_chars: int = 120) -> None:
-    """Atomically write single-line ASCII status text for ffmpeg drawtext reload=1."""
-    clean = sanitize_overlay_text(text)
-    if len(clean) > max_chars:
-        clean = clean[: max(0, max_chars - 3)].rstrip() + "..."
+def _truncate_line(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def format_overlay_status(author: str, task: str, reply: str = "", max_line_chars: int = 95) -> str:
+    """Format up to two clean ASCII lines for the bottom-left stream overlay."""
+    line1 = _truncate_line(sanitize_overlay_text(f"Chat ({author}): {task}"), max_line_chars)
+    clean_reply = sanitize_overlay_text(reply)
+    if not clean_reply:
+        return line1
+    line2 = _truncate_line(f"AI: {clean_reply}", max_line_chars)
+    return f"{line1}\n{line2}"
+
+
+def write_overlay_status(path: str, text: str, max_chars: int = 88) -> None:
+    """Atomically write single-line ASCII text with NO trailing newline for ffmpeg drawtext."""
+    output = _truncate_line(sanitize_overlay_text(text), max_chars)
     parent = os.path.dirname(os.path.abspath(path))
     tmp_path = os.path.join(parent, f".{os.path.basename(path)}.tmp")
     try:
         os.makedirs(parent, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(clean)
+            fh.write(output)
         os.replace(tmp_path, path)
     except OSError as err:
         log(f"overlay_error: {err}")
@@ -604,6 +765,7 @@ def build_config(args: argparse.Namespace) -> BridgeConfig:
     admin_token = (os.environ.get("MAYPHUS_ADMIN_TOKEN") or "").strip()
     allowed_devices = (os.environ.get("ALLOWED_DEVICES") or DEFAULT_ALLOWED_DEVICES).strip()
     overlay_status_file = (os.environ.get("OVERLAY_STATUS_FILE") or "").strip()
+    overlay_reply_file = (os.environ.get("OVERLAY_REPLY_FILE") or "").strip()
     dry_run = bool(args.dry_run) or parse_bool_env(os.environ.get("DRY_RUN"))
     llm = resolve_llm_config()
     return BridgeConfig(
@@ -624,6 +786,12 @@ def build_config(args: argparse.Namespace) -> BridgeConfig:
         dry_run=dry_run,
         llm=llm,
         overlay_status_file=overlay_status_file,
+        overlay_reply_file=overlay_reply_file,
+        speak_replies=parse_bool_env(os.environ.get("SPEAK_REPLIES")),
+        speak_node_id=(os.environ.get("SPEAK_NODE_ID") or "echo-dot").strip(),
+        speak_max_chars=parse_int_env("SPEAK_MAX_CHARS", 180),
+        speak_quiet_hours=(os.environ.get("SPEAK_QUIET_HOURS") or "").strip(),
+        tts_queue_dir=(os.environ.get("TTS_QUEUE_DIR") or "").strip(),
     )
 
 
@@ -644,34 +812,85 @@ class MessageProcessor:
             log(f"skip ({rate_reason}) {author}: {cleaned!r}")
             return
 
+        mentioned_node, mention_tag, body_text = extract_device_mention(cleaned)
+        if not body_text:
+            log(f"skip (empty) {author}: {raw_message!r}")
+            return
+
         self.last_message = cleaned
+        filter_input = f"{mention_tag} {body_text}" if mention_tag else body_text
         decision = llm_filter_message(
             self.cfg.llm,
             self.cfg.allowed_devices,
             author,
-            cleaned,
+            filter_input,
             timeout_secs=self.cfg.filter_timeout_secs,
         )
         if not decision.allow:
             log(f"block ({decision.reason}) {author}: {cleaned!r}")
             return
 
+        agent_task = (
+            f"{decision.task} (target device: {mentioned_node})"
+            if mentioned_node
+            else decision.task
+        )
         if self.cfg.dry_run:
-            log(f"dry-run allow ({decision.reason}) {author} -> task={decision.task!r}")
+            label = f"{author} -> {mention_tag}" if mention_tag else author
+            log(f"dry-run allow ({decision.reason}) {label} -> task={agent_task!r}")
             return
 
         ok, reply, error = send_to_mayphus(
             self.cfg.mayphus_url,
             self.cfg.admin_token,
-            decision.task,
+            agent_task,
             timeout_secs=self.cfg.agent_timeout_secs,
         )
         if ok:
-            log(f"sent {author} -> task={decision.task!r} | reply={reply!r}")
+            status_prefix = f"Chat ({author} -> {mention_tag})" if mention_tag else f"Chat ({author})"
+            log(f"sent {status_prefix} -> task={agent_task!r} | reply={reply!r}")
             if self.cfg.overlay_status_file:
-                write_overlay_status(self.cfg.overlay_status_file, f"Chat ({author}): {decision.task}")
+                write_overlay_status(
+                    self.cfg.overlay_status_file,
+                    f"{status_prefix}: {decision.task}",
+                )
+            if self.cfg.overlay_reply_file:
+                reply_line = f"AI: {reply}" if reply else ""
+                write_overlay_status(self.cfg.overlay_reply_file, reply_line)
+            if self.cfg.tts_queue_dir and reply:
+                stream_target = resolve_speak_target(mentioned_node, self.cfg.speak_node_id or "echo-dot")
+                if stream_target is not None:
+                    q_ok, q_err = synthesize_tts_to_queue(
+                        self.cfg.mayphus_url,
+                        self.cfg.admin_token,
+                        reply,
+                        self.cfg.tts_queue_dir,
+                        max_chars=self.cfg.speak_max_chars,
+                    )
+                    if q_ok:
+                        log(f"stream_tts queued ({stream_target}) {author}")
+                    else:
+                        log(f"stream_tts_error ({stream_target}) {author}: {q_err}")
+            if self.cfg.speak_replies and reply:
+                speak_target = resolve_speak_target(mentioned_node, self.cfg.speak_node_id)
+                if not speak_target:
+                    log(f"speak skipped (screen_only {mention_tag or mentioned_node}) {author}")
+                elif is_in_quiet_hours(self.cfg.speak_quiet_hours):
+                    log(f"speak skipped (quiet_hours) {author}")
+                else:
+                    s_ok, s_err = speak_via_mayphus(
+                        self.cfg.mayphus_url,
+                        self.cfg.admin_token,
+                        reply,
+                        node_id=speak_target,
+                        max_chars=self.cfg.speak_max_chars,
+                    )
+                    if s_ok:
+                        log(f"spoke ({speak_target}) {author}")
+                    else:
+                        log(f"speak_error ({speak_target}) {author}: {s_err}")
         else:
-            log(f"agent_error {author} -> task={decision.task!r} | error={error}")
+            log(f"agent_error {author} -> task={agent_task!r} | error={error}")
 
 
 def _sleep_interruptible(seconds: float, stop_flag: dict[str, bool]) -> None:
@@ -824,10 +1043,12 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
+    speak_label = cfg.speak_node_id or "auto" if cfg.speak_replies else "off"
     log(
         f"starting bridge: mayphus={cfg.mayphus_url} filter={cfg.llm.provider}/{cfg.llm.model} "
         f"poll={cfg.poll_active_secs:.0f}s/{cfg.poll_idle_secs:.0f}s "
-        f"cooldown={cfg.global_cooldown_secs:.0f}s/{cfg.user_cooldown_secs:.0f}s dry_run={cfg.dry_run}"
+        f"cooldown={cfg.global_cooldown_secs:.0f}s/{cfg.user_cooldown_secs:.0f}s "
+        f"speak={speak_label} dry_run={cfg.dry_run}"
     )
     processor = MessageProcessor(cfg)
 

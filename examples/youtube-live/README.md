@@ -2,7 +2,7 @@
 
 Minimal standalone Python bridge (zero third-party packages) that reads YouTube live chat via the official **YouTube Data API v3**, runs an LLM safety/relevance filter (strict JSON, fails closed), and forwards approved natural-language requests to Mayphus `POST /api/agent`.
 
-Replies are **not** spoken aloud (never calls `/api/voice/tts`).
+Replies are **silent by default**; set `SPEAK_REPLIES=1` (e.g. with `SPEAK_NODE_ID=echo-dot` and optional `SPEAK_QUIET_HOURS=23:00-06:00`) to speak short replies through a Mayphus speaker via `POST /api/tools/call` (`speaker_speak`).
 
 ## Quick Local Test (`--stdin --dry-run`)
 

@@ -216,17 +216,28 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                     if !valid {
                         return Err("a2ui v1.0 createSurface with components array required".into());
                     }
+                    let is_standby = args.get("kind").and_then(Value::as_str) == Some("standby");
                     let sticky = args.get("sticky").and_then(Value::as_bool) == Some(true);
                     let ttl_secs = args
                         .get("ttlSecs")
                         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
                         .unwrap_or(30)
                         .clamp(3, 3600);
+                    #[cfg(feature = "media")]
+                    if is_standby && is_video_playing().await {
+                        return Ok(json!({
+                            "shown": false,
+                            "skipped": "media_playing",
+                            "visible": false
+                        }));
+                    }
                     display.show_card(args);
                     let card_gen = display.generation();
                     let subscribers = display.subscriber_count();
                     #[cfg(feature = "media")]
-                    let (media_yielded, video_covering) = {
+                    let (media_yielded, video_covering) = if is_standby {
+                        (false, is_video_playing().await)
+                    } else {
                         let yielded = yield_media_for_card(card_gen).await;
                         if yielded && !sticky {
                             let disp_bg = display.clone();
@@ -244,7 +255,7 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                     };
                     #[cfg(not(feature = "media"))]
                     let (media_yielded, video_covering) = {
-                        let _ = (sticky, ttl_secs, card_gen);
+                        let _ = (is_standby, sticky, ttl_secs, card_gen);
                         (false, false)
                     };
                     Ok(json!({

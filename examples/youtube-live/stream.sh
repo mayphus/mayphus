@@ -30,15 +30,25 @@ RTSP_SOURCE="${RTSP_SOURCE:-rtsp://127.0.0.1:8554/tplink}"
 YOUTUBE_RTMP_URL="${YOUTUBE_RTMP_URL:-rtmp://a.rtmp.youtube.com/live2}"
 YOUTUBE_STREAM_KEY="${YOUTUBE_STREAM_KEY:-}"
 AUDIO_MODE="${AUDIO_MODE:-camera}"
-VIDEO_BITRATE="${VIDEO_BITRATE:-3000k}"
-VIDEO_MAXRATE="${VIDEO_MAXRATE:-3500k}"
-VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-6000k}"
-OVERLAY_FONT="${OVERLAY_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc}"
+TTS_QUEUE_DIR="${TTS_QUEUE_DIR:-/home/mayphus/.mayphus/youtube-live/tts_queue}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AUDIO_FEEDER="${AUDIO_FEEDER:-${SCRIPT_DIR}/audio_feeder.py}"
+VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
+VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
+VIDEO_CROP="${VIDEO_CROP:-}"
+VIDEO_FPS="${VIDEO_FPS:-15}"
+VIDEO_GOP="${VIDEO_GOP:-30}"
+VIDEO_BITRATE="${VIDEO_BITRATE:-1200k}"
+VIDEO_MAXRATE="${VIDEO_MAXRATE:-1400k}"
+VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-1200k}"
+AUDIO_BITRATE="${AUDIO_BITRATE:-64k}"
+OVERLAY_FONT="${OVERLAY_FONT:-/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf}"
 if [[ ! -f "$OVERLAY_FONT" ]]; then
-  OVERLAY_FONT="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+  OVERLAY_FONT="/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
 fi
 OVERLAY_HEADER_FILE="${OVERLAY_HEADER_FILE:-}"
 OVERLAY_STATUS_FILE="${OVERLAY_STATUS_FILE:-}"
+OVERLAY_REPLY_FILE="${OVERLAY_REPLY_FILE:-}"
 
 if [[ -z "$YOUTUBE_STREAM_KEY" ]]; then
   echo "error: YOUTUBE_STREAM_KEY is required" >&2
@@ -47,13 +57,52 @@ fi
 
 TARGET_URL="${YOUTUBE_RTMP_URL%/}/${YOUTUBE_STREAM_KEY}"
 
-VF_CHAIN="scale=1920:1080"
-if [[ -f "$OVERLAY_FONT" ]]; then
-  if [[ -n "$OVERLAY_HEADER_FILE" && -f "$OVERLAY_HEADER_FILE" ]]; then
-    VF_CHAIN+=",drawtext=fontfile=${OVERLAY_FONT}:textfile=${OVERLAY_HEADER_FILE}:reload=1:x=36:y=32:fontsize=30:fontcolor=white:line_spacing=10:box=1:boxcolor=black@0.58:boxborderw=16"
+if [[ -n "$VIDEO_CROP" ]]; then
+  if [[ "$VIDEO_CROP" == "${VIDEO_WIDTH}:${VIDEO_HEIGHT}:"* ]]; then
+    VF_CHAIN="crop=${VIDEO_CROP}"
+  else
+    VF_CHAIN="crop=${VIDEO_CROP},scale=${VIDEO_WIDTH}:${VIDEO_HEIGHT}:flags=lanczos"
   fi
-  if [[ -n "$OVERLAY_STATUS_FILE" && -f "$OVERLAY_STATUS_FILE" ]]; then
-    VF_CHAIN+=",drawtext=fontfile=${OVERLAY_FONT}:textfile=${OVERLAY_STATUS_FILE}:reload=1:x=36:y=h-th-32:fontsize=26:fontcolor=0xA7F3D0:line_spacing=8:box=1:boxcolor=black@0.58:boxborderw=14"
+else
+  VF_CHAIN="scale=${VIDEO_WIDTH}:${VIDEO_HEIGHT}:flags=lanczos"
+fi
+if [[ -f "$OVERLAY_FONT" ]]; then
+  # FFmpeg 8.0 drawtext renders '\n' inside textfile= as .notdef tofu boxes,
+  # so split multi-line overlays into separate newline-free single-line files.
+  if [[ -n "$OVERLAY_HEADER_FILE" && -f "$OVERLAY_HEADER_FILE" ]]; then
+    HDR_LINES=()
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+      clean_line="${raw_line%$'\r'}"
+      if [[ -n "${clean_line// /}" ]]; then
+        HDR_LINES+=("$clean_line")
+      fi
+    done < "$OVERLAY_HEADER_FILE"
+    HDR_COUNT=${#HDR_LINES[@]}
+    if [[ $HDR_COUNT -gt 0 ]]; then
+      BOX_H=$((18 + HDR_COUNT * 27))
+      VF_CHAIN+=",drawbox=x=14:y=14:w=810:h=${BOX_H}:color=black@0.60:t=fill"
+      for i in "${!HDR_LINES[@]}"; do
+        LINE_FILE="${OVERLAY_HEADER_FILE}.line$((i + 1))"
+        printf '%s' "${HDR_LINES[$i]}" > "$LINE_FILE"
+        if [[ $i -eq 0 ]]; then
+          FS=18
+          FC="white"
+          Y_POS=24
+        else
+          FS=17
+          FC="0xE5E7EB"
+          Y_POS=$((25 + i * 27))
+        fi
+        VF_CHAIN+=",drawtext=fontfile=${OVERLAY_FONT}:textfile=${LINE_FILE}:reload=1:expansion=none:x=26:y=${Y_POS}:fontsize=${FS}:fontcolor=${FC}"
+      done
+    fi
+  fi
+  if [[ -n "$OVERLAY_STATUS_FILE" && -f "$OVERLAY_STATUS_FILE" && -n "$OVERLAY_REPLY_FILE" && -f "$OVERLAY_REPLY_FILE" ]]; then
+    VF_CHAIN+=",drawbox=x=14:y=ih-78:w=1080:h=64:color=black@0.60:t=fill"
+    VF_CHAIN+=",drawtext=fontfile=${OVERLAY_FONT}:textfile=${OVERLAY_STATUS_FILE}:reload=1:expansion=none:x=26:y=h-66:fontsize=17:fontcolor=0xA7F3D0"
+    VF_CHAIN+=",drawtext=fontfile=${OVERLAY_FONT}:textfile=${OVERLAY_REPLY_FILE}:reload=1:expansion=none:x=26:y=h-39:fontsize=17:fontcolor=white"
+  elif [[ -n "$OVERLAY_STATUS_FILE" && -f "$OVERLAY_STATUS_FILE" ]]; then
+    VF_CHAIN+=",drawtext=fontfile=${OVERLAY_FONT}:textfile=${OVERLAY_STATUS_FILE}:reload=1:expansion=none:x=24:y=h-th-22:fontsize=18:fontcolor=0xA7F3D0:box=1:boxcolor=black@0.58:boxborderw=10"
   fi
 fi
 
@@ -62,7 +111,9 @@ COMMON_IN=(
   -loglevel warning
   -stats
   -stats_period 10
-  -fflags +genpts+discardcorrupt
+  -fflags +nobuffer+genpts+discardcorrupt
+  -flags low_delay
+  -max_delay 500000
   -rtsp_transport tcp
   -timeout 15000000
   -i "$RTSP_SOURCE"
@@ -71,15 +122,16 @@ COMMON_IN=(
 VIDEO_OUT=(
   -vf "$VF_CHAIN"
   -c:v libx264
-  -preset veryfast
+  -preset superfast
+  -tune zerolatency
   -pix_fmt yuv420p
   -threads 4
   -b:v "$VIDEO_BITRATE"
   -maxrate "$VIDEO_MAXRATE"
   -bufsize "$VIDEO_BUFSIZE"
-  -r 30
-  -g 60
-  -keyint_min 60
+  -r "$VIDEO_FPS"
+  -g "$VIDEO_GOP"
+  -keyint_min "$VIDEO_GOP"
   -sc_threshold 0
 )
 
@@ -87,10 +139,24 @@ AUDIO_OUT=(
   -c:a aac
   -ar 44100
   -ac 2
-  -b:a 128k
+  -b:a "$AUDIO_BITRATE"
 )
 
 case "$AUDIO_MODE" in
+  tts)
+    mkdir -p "$TTS_QUEUE_DIR"
+    exec /usr/bin/ffmpeg \
+      "${COMMON_IN[@]}" \
+      -thread_queue_size 64 \
+      -f s16le -ar 24000 -ac 1 \
+      -i <(python3 -u "$AUDIO_FEEDER" --queue-dir "$TTS_QUEUE_DIR") \
+      -map 0:v:0 -map 1:a:0 \
+      "${VIDEO_OUT[@]}" \
+      "${AUDIO_OUT[@]}" \
+      -flush_packets 1 \
+      -f flv -flvflags no_duration_filesize \
+      "$TARGET_URL"
+    ;;
   camera)
     exec /usr/bin/ffmpeg \
       "${COMMON_IN[@]}" \
@@ -98,6 +164,7 @@ case "$AUDIO_MODE" in
       "${VIDEO_OUT[@]}" \
       -af "aresample=async=1:first_pts=0" \
       "${AUDIO_OUT[@]}" \
+      -flush_packets 1 \
       -f flv -flvflags no_duration_filesize \
       "$TARGET_URL"
     ;;
@@ -108,11 +175,12 @@ case "$AUDIO_MODE" in
       -map 0:v:0 -map 1:a:0 \
       "${VIDEO_OUT[@]}" \
       "${AUDIO_OUT[@]}" \
+      -flush_packets 1 \
       -f flv -flvflags no_duration_filesize \
       "$TARGET_URL"
     ;;
   *)
-    echo "error: unsupported AUDIO_MODE='$AUDIO_MODE' (expected 'camera' or 'silent')" >&2
+    echo "error: unsupported AUDIO_MODE='$AUDIO_MODE' (expected 'tts', 'camera', or 'silent')" >&2
     exit 2
     ;;
 esac

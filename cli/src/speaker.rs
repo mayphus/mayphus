@@ -21,14 +21,30 @@ pub async fn play_tts_locally_with_client(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut child = if cfg!(target_os = "macos") {
-        tokio::process::Command::new("afplay").arg(&tmp).spawn()
+    let tmp_path = tmp.to_string_lossy().to_string();
+    let audio_bin = std::env::var("MAYPHUS_AUDIO_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let spawn_res = if let Some(bin) = audio_bin {
+        tokio::process::Command::new(bin)
+            .args(["wav", &tmp_path])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        tokio::process::Command::new("afplay").arg(&tmp_path).spawn()
     } else {
         tokio::process::Command::new("aplay")
-            .args(["-q", &tmp.to_string_lossy()])
+            .args(["-q", &tmp_path])
             .spawn()
-    }
-    .map_err(|e| e.to_string())?;
+    };
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.to_string());
+        }
+    };
 
     let child_id = child.id();
     *ACTIVE_AUDIO_PID.lock().await = child_id;

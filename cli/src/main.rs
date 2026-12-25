@@ -197,7 +197,7 @@ async fn main() {
         skills: mayphus_skills::default_skills(),
         extra_public_routes: vec![],
         extra_protected_routes: vec![mayphus_voice::routes()],
-        on_start: vec![],
+        on_start: vec![mayphus_ui::standby_hook()],
     };
     #[cfg(feature = "mcp")]
     mayphus_mcp::attach(&mut opts).await;

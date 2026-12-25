@@ -115,6 +115,9 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
             .expect("tokio runtime");
 
         let mut cfg = NodeConfig::from_env();
+        if !cfg.features.iter().any(|f| f == "display") {
+            cfg.features.push("display".into());
+        }
         let clean_node_id = node_id.trim();
         cfg.node_id = if clean_node_id.is_empty() {
             "android".into()

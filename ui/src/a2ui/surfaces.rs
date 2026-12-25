@@ -541,3 +541,93 @@ pub fn build_notice_surface(
     })
 }
 
+pub fn build_standby_surface(
+    unix_secs: i64,
+    tz_offset_secs: i64,
+    weather: Option<&Value>,
+) -> Value {
+    const DOW: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_year, m, d, hour, min, dow_idx) =
+        mayphus::config::civil_date_time(unix_secs, tz_offset_secs);
+    let dow = DOW[dow_idx.min(6)];
+    let mon = MON[(m.saturating_sub(1) as usize).min(11)];
+    let clock = format!("{hour:02}:{min:02}");
+    let date_label = format!("{dow}, {mon} {d}");
+
+    let city_eyebrow = weather
+        .and_then(|w| w.get("location").and_then(Value::as_str))
+        .and_then(|loc| loc.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "MAYPHUS".into());
+
+    let weather_line = weather.and_then(|w| {
+        let temp = w.get("temperature_c").and_then(Value::as_f64);
+        let cond = w
+            .get("condition")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (temp, cond) {
+            (Some(t), Some(c)) => Some(format!("{}°C · {c}", t.round() as i64)),
+            (Some(t), None) => Some(format!("{}°C", t.round() as i64)),
+            (None, Some(c)) => Some(c.to_string()),
+            (None, None) => None,
+        }
+    });
+
+    let mut components = vec![
+        comp_text("eyebrow", &city_eyebrow, "caption", Some("#34D399")),
+        comp_text("clock", &clock, "hero", Some("#FFFFFF")),
+        comp_text("date", &date_label, "h2", Some("#D1D5DB")),
+    ];
+    let mut root_children = vec!["eyebrow", "clock", "date"];
+    if let Some(ref line) = weather_line {
+        components.push(comp_text("weather", line, "body", Some("#9CA3AF")));
+        root_children.push("weather");
+    }
+    components.push(comp_column("root", root_children, "sm"));
+
+    json!({
+        "type": "show_card",
+        "kind": "standby",
+        "sticky": true,
+        "ttlSecs": 0,
+        "a2ui": a2ui_surface("#34D399", "root", components)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_standby_surface_with_clock_date_and_weather() {
+        // 2026-12-25 15:48:00 UTC -> 2026-12-25 23:48 UTC+8 (Fri, Dec 25)
+        let weather = json!({
+            "location": "Hangzhou, China",
+            "temperature_c": 3.4,
+            "condition": "Overcast"
+        });
+        let card = build_standby_surface(1_798_213_680, 28_800, Some(&weather));
+        assert_eq!(card["type"], "show_card");
+        assert_eq!(card["kind"], "standby");
+        assert_eq!(card["sticky"], true);
+        assert_eq!(card["a2ui"]["version"], "1.0");
+        let comps = a2ui_components(&card).expect("components");
+        assert!(comps.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "HANGZHOU"));
+        assert!(comps.iter().any(|c| c["id"] == "clock" && c["text"] == "23:48"));
+        assert!(comps.iter().any(|c| c["id"] == "date" && c["text"] == "Fri, Dec 25"));
+        assert!(comps.iter().any(|c| c["id"] == "weather" && c["text"] == "3°C · Overcast"));
+
+        let no_w = build_standby_surface(1_798_213_680, 28_800, None);
+        let comps_nw = a2ui_components(&no_w).expect("components");
+        assert!(comps_nw.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "MAYPHUS"));
+        assert!(!comps_nw.iter().any(|c| c["id"] == "weather"));
+    }
+}
+

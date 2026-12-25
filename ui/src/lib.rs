@@ -4,6 +4,8 @@ pub mod actions;
 #[cfg(feature = "server")]
 pub mod director;
 #[cfg(feature = "server")]
+pub mod standby;
+#[cfg(feature = "server")]
 pub mod visuals;
 #[cfg(feature = "web")]
 pub mod web;
@@ -207,10 +209,16 @@ mod hooks {
     pub fn hooks() -> Arc<dyn UiHooks> {
         Arc::new(DefaultUi)
     }
+
+    pub fn standby_hook() -> mayphus::NodeStartHook {
+        Box::new(|state| {
+            crate::standby::spawn_standby_loop(state);
+        })
+    }
 }
 
 #[cfg(feature = "server")]
-pub use hooks::{hooks, DefaultUi};
+pub use hooks::{hooks, standby_hook, DefaultUi};
 
 #[cfg(all(test, feature = "server"))]
 mod tests {

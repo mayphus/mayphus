@@ -4,7 +4,9 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
+import audio_feeder
 import bridge
 
 
@@ -278,7 +280,19 @@ class BridgeTests(unittest.TestCase):
             status_path = os.path.join(tmpdir, "overlay_status.txt")
             bridge.write_overlay_status(status_path, "Chat (alice):\n  turn lamp blue")
             with open(status_path, "r", encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), "Chat (alice): turn lamp blue")
+                content = fh.read()
+            self.assertEqual(content, "Chat (alice): turn lamp blue")
+            self.assertNotIn("\n", content)
+
+            formatted = bridge.format_overlay_status(
+                "alice",
+                "Show New York weather",
+                "New York is 3C overcast, high 14C \U0001f327\ufe0f",
+            )
+            self.assertEqual(
+                formatted,
+                "Chat (alice): Show New York weather\nAI: New York is 3C overcast, high 14C",
+            )
 
             bridge.write_overlay_status(
                 status_path,
@@ -289,11 +303,169 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(sanitized, 'Chat (bob): "set lamp" | cool - ...')
             self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in sanitized))
 
-            bridge.write_overlay_status(status_path, "x" * 200, max_chars=20)
+            bridge.write_overlay_status(status_path, "x" * 200 + "\n" + "y" * 200, max_chars=20)
             with open(status_path, "r", encoding="utf-8") as fh:
-                content = fh.read()
-            self.assertLessEqual(len(content), 20)
-            self.assertTrue(content.endswith("..."))
+                truncated = fh.read()
+            self.assertNotIn("\n", truncated)
+            self.assertLessEqual(len(truncated), 20)
+            self.assertTrue(truncated.endswith("..."))
+
+    def test_extract_device_mention_and_speak_target(self) -> None:
+        self.assertEqual(
+            bridge.extract_device_mention("@echo tell a joke"),
+            ("echo-dot", "@echo", "tell a joke"),
+        )
+        self.assertEqual(
+            bridge.extract_device_mention("@DOT: say hi"),
+            ("echo-dot", "@echo", "say hi"),
+        )
+        self.assertEqual(
+            bridge.extract_device_mention("@android show weather"),
+            ("mi8", "@android", "show weather"),
+        )
+        self.assertEqual(
+            bridge.extract_device_mention("@xiaomi, show weather"),
+            ("mi8", "@android", "show weather"),
+        )
+        self.assertEqual(
+            bridge.extract_device_mention("set a 2 min timer @cube"),
+            ("esp32-cube", "@esp32", "set a 2 min timer"),
+        )
+        self.assertEqual(
+            bridge.extract_device_mention("@echo"),
+            ("echo-dot", "@echo", ""),
+        )
+        self.assertEqual(
+            bridge.extract_device_mention("hello @alice turn on lamp"),
+            (None, None, "hello @alice turn on lamp"),
+        )
+
+        self.assertEqual(bridge.resolve_speak_target("echo-dot", "mi8"), "echo-dot")
+        self.assertEqual(bridge.resolve_speak_target("mi8", "echo-dot"), "mi8")
+        self.assertIsNone(bridge.resolve_speak_target("esp32-cube", "echo-dot"))
+        self.assertEqual(bridge.resolve_speak_target(None, "echo-dot"), "echo-dot")
+
+    def test_is_in_quiet_hours(self) -> None:
+        self.assertFalse(bridge.is_in_quiet_hours("", now_mins=10))
+        self.assertFalse(bridge.is_in_quiet_hours("invalid", now_mins=10))
+        # Overnight wrap: 23:00-06:00
+        self.assertTrue(bridge.is_in_quiet_hours("23:00-06:00", now_mins=23 * 60 + 15))
+        self.assertTrue(bridge.is_in_quiet_hours("23:00-06:00", now_mins=5 * 60 + 59))
+        self.assertFalse(bridge.is_in_quiet_hours("23:00-06:00", now_mins=6 * 60))
+        self.assertFalse(bridge.is_in_quiet_hours("23:00-06:00", now_mins=12 * 60))
+        # Daytime window: 09:00-17:00
+        self.assertTrue(bridge.is_in_quiet_hours("09:00-17:00", now_mins=9 * 60))
+        self.assertFalse(bridge.is_in_quiet_hours("09:00-17:00", now_mins=18 * 60))
+
+    def test_speak_via_mayphus_posts_tool_call_and_truncates(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["auth"] = req.get_header("Authorization")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return _FakeHttpResponse({"ok": True})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            ok, err = bridge.speak_via_mayphus(
+                "http://127.0.0.1:9123/",
+                "tok-xyz",
+                "a" * 50,
+                node_id="echo-dot",
+                max_chars=20,
+                timeout_secs=15.0,
+            )
+
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(captured["url"], "http://127.0.0.1:9123/api/tools/call")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["auth"], "Bearer tok-xyz")
+        self.assertEqual(captured["body"]["tool"], "speaker_speak")
+        self.assertEqual(captured["body"]["nodeId"], "echo-dot")
+        spoken = captured["body"]["args"]["text"]
+        self.assertLessEqual(len(spoken), 20)
+        self.assertTrue(spoken.endswith("..."))
+        self.assertEqual(captured["timeout"], 15.0)
+
+    def test_audio_feeder_read_wav_pcm_mono(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 24 kHz mono passthrough
+            p_mono = os.path.join(tmpdir, "mono24.wav")
+            samples = (b"\x10\x00" + b"\x20\x00") * 10
+            with wave.open(p_mono, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(samples)
+            self.assertEqual(audio_feeder.read_wav_pcm_mono(p_mono, 24000), samples)
+
+            # Stereo downmix to mono
+            p_stereo = os.path.join(tmpdir, "stereo24.wav")
+            with wave.open(p_stereo, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(b"\x10\x00\x30\x00" * 5)
+            down = audio_feeder.read_wav_pcm_mono(p_stereo, 24000)
+            self.assertEqual(down, b"\x20\x00" * 5)
+
+            # 16 kHz -> 24 kHz resample (1.5x sample count)
+            p_16 = os.path.join(tmpdir, "mono16.wav")
+            with wave.open(p_16, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * 160)
+            res = audio_feeder.read_wav_pcm_mono(p_16, 24000)
+            self.assertEqual(len(res), 240 * 2)
+
+    def test_synthesize_tts_to_queue_writes_wav_atomically(self) -> None:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * 100)
+        wav_bytes = buf.getvalue()
+
+        class _FakeRawResp:
+            def read(self) -> bytes:
+                return wav_bytes
+
+            def __enter__(self) -> "_FakeRawResp":
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeRawResp()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                ok, err = bridge.synthesize_tts_to_queue(
+                    "http://127.0.0.1:9123/",
+                    "tok-tts",
+                    "Hello from stream TTS",
+                    tmpdir,
+                )
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(captured["url"], "http://127.0.0.1:9123/api/voice/tts")
+            self.assertEqual(captured["auth"], "Bearer tok-tts")
+            self.assertEqual(captured["body"], {"text": "Hello from stream TTS"})
+            files = os.listdir(tmpdir)
+            self.assertEqual(len(files), 1)
+            self.assertTrue(files[0].endswith(".wav"))
+            self.assertFalse(files[0].startswith("."))
 
     def test_stdin_dry_run_smoke(self) -> None:
         cfg = bridge.BridgeConfig(
