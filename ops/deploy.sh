@@ -20,8 +20,8 @@ HUB_HEALTH_URL="${HUB_HEALTH_URL:-http://127.0.0.1:9123/health}"
 echo "=== 1. Run Rust & Device Tests ==="
 cargo test --workspace --exclude mayphus-android
 cargo test -p mayphus --all-features
-(cd devices/android && python3 -m unittest discover -s test -p "test_*.py")
-(cd devices/echo-dot && python3 -m unittest discover -s test -p "test_*.py")
+(cd ports/android && python3 -m unittest discover -s test -p "test_*.py")
+(cd ports/echo-dot && python3 -m unittest discover -s test -p "test_*.py")
 
 echo "=== 2. Sync & Rebuild ${HUB_HOST} mayphus-cli ==="
 ssh "$HUB_HOST" "

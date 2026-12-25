@@ -3,7 +3,8 @@ mod messages;
 mod timers;
 
 pub use memory::{
-    memory_recall_score, memory_recall_score_tiered, normalize_memory_tier, MemoryRecord,
+    filter_memories_by_query, memory_recall_score, memory_recall_score_tiered,
+    normalize_memory_tier, score_and_sort_memories, scored_to_json, MemoryRecord, ScoredMemory,
     MEMORY_PRUNE_MIN_SCORE, MEMORY_VOICE_MIN_SCORE,
 };
 pub use messages::{MessageSyncRecord, ThreadMessage, CONTEXT_WINDOW_MS};

@@ -1,18 +1,11 @@
 mod cli;
-#[cfg(feature = "edge")]
-mod edge_audio;
 mod init;
 mod inspect;
-#[cfg(feature = "edge")]
-mod led;
-mod mcp_server;
-#[cfg(feature = "media")]
-mod media;
-#[cfg(feature = "eval-memory")]
-mod memory_eval;
 mod speaker;
 mod status;
 mod tools;
+#[cfg(feature = "eval-memory")]
+mod memory_eval;
 
 use mayphus::{
     config::NodeConfig,
@@ -94,8 +87,39 @@ async fn main() {
             }
             return;
         }
+        #[cfg(feature = "mcp")]
         Some("mcp") => {
-            if let Err(err) = mcp_server::run_mcp_server_cli(&args[1..]).await {
+            let mcp_usage = "Usage:\n  mayphus mcp [--url URL]";
+            let (rest, url) = match cli::extract_url_flags(&args[1..], mcp_usage) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("mayphus mcp error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Some(arg) = rest.first() {
+                match arg.as_str() {
+                    "--help" | "-h" => {
+                        println!("{mcp_usage}");
+                        return;
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("mayphus mcp error: unknown flag: {other}\n{mcp_usage}");
+                        std::process::exit(1);
+                    }
+                    other => {
+                        eprintln!("mayphus mcp error: unexpected argument: {other}\n{mcp_usage}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let res = async {
+                let client = cli::CliClient::resolve(url.as_deref(), 90)?;
+                let hub = mayphus_mcp::server::HubClient::new(client.base_url, client.token, 90)?;
+                mayphus_mcp::server::run_stdio_server(&hub).await
+            }
+            .await;
+            if let Err(err) = res {
                 eprintln!("mayphus mcp error: {err}");
                 std::process::exit(1);
             }
@@ -148,7 +172,7 @@ async fn main() {
             let local_addr = config.listen_addr.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                edge_audio::watch_edge_io(&local_addr).await;
+                mayphus_edge::edge_audio::watch_edge_io(&local_addr).await;
             });
         }
 

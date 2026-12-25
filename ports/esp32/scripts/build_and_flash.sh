@@ -11,17 +11,19 @@ PORT="${ESP32_PORT:-/dev/ttyACM2}"
 FLASH="${FLASH:-1}"
 MAX_APP_BYTES=4128768 # 0x3f0000 ota_0 slot limit
 
-echo "Syncing unified repo slice (Cargo.toml, core/, devices/esp32/) to $REMOTE_HOST:$REMOTE_DIR..."
-ssh "$REMOTE_HOST" "mkdir -p $REMOTE_DIR/core $REMOTE_DIR/devices/esp32"
+echo "Syncing unified repo slice (Cargo.toml, core/, skills/, ui/, ports/esp32/) to $REMOTE_HOST:$REMOTE_DIR..."
+ssh "$REMOTE_HOST" "mkdir -p $REMOTE_DIR/core $REMOTE_DIR/skills $REMOTE_DIR/ui $REMOTE_DIR/ports/esp32"
 rsync -az "$REPO_DIR/Cargo.toml" "$REMOTE_HOST:$REMOTE_DIR/Cargo.toml"
 rsync -az --delete --exclude target "$REPO_DIR/core/" "$REMOTE_HOST:$REMOTE_DIR/core/"
+rsync -az --delete --exclude target "$REPO_DIR/skills/" "$REMOTE_HOST:$REMOTE_DIR/skills/"
+rsync -az --delete --exclude target "$REPO_DIR/ui/" "$REMOTE_HOST:$REMOTE_DIR/ui/"
 rsync -az --delete \
   --exclude target \
   --exclude build \
   --exclude .embuild \
   --exclude .compat-lib \
   --exclude logic \
-  "$ESP32_DIR/" "$REMOTE_HOST:$REMOTE_DIR/devices/esp32/"
+  "$ESP32_DIR/" "$REMOTE_HOST:$REMOTE_DIR/ports/esp32/"
 
 echo "Building unified mayphus-esp32 firmware on $REMOTE_HOST..."
 ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "$MAX_APP_BYTES" <<'REMOTE_EOF'
@@ -35,7 +37,7 @@ if [ -d "$REMOTE_DIR/.compat-lib" ]; then
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
 source "$HOME/export-esp.sh"
-cd "$REMOTE_DIR/devices/esp32"
+cd "$REMOTE_DIR/ports/esp32"
 mkdir -p build
 printf 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="%s/partitions.csv"\n' "$PWD" > build/partitions.defaults
 export ESP_IDF_SDKCONFIG_DEFAULTS="$PWD/sdkconfig.defaults;$PWD/build/partitions.defaults"
@@ -53,7 +55,7 @@ if [[ "$FLASH" == "1" ]]; then
 set -euo pipefail
 REMOTE_DIR="${1/#\~/$HOME}"
 PORT="$2"
-cd "$REMOTE_DIR/devices/esp32"
+cd "$REMOTE_DIR/ports/esp32"
 /home/mayphus/.espressif/python_env/idf6.0_py3.14_env/bin/esptool \
   --chip esp32s3 --port "$PORT" --baud 921600 \
   --after hard-reset write-flash 0x20000 build/mayphus-esp32.bin

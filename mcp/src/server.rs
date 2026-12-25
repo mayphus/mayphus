@@ -1,40 +1,83 @@
-use crate::cli::{extract_url_flags, now_ms, CliClient};
-use crate::inspect::{filter_memories_by_query, score_and_sort_memories, scored_to_json};
+use mayphus::store::{filter_memories_by_query, score_and_sort_memories, scored_to_json, normalize_memory_tier, MemoryRecord};
+use mayphus::types::now_unix_ms;
 use mayphus_ui::a2ui::{build_dynamic_surface, build_picture_surface};
-use mayphus::store::{normalize_memory_tier, MemoryRecord};
 use serde_json::{json, Map, Value};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-const MCP_USAGE: &str = "\
-Usage:
-  mayphus mcp [--url URL]";
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
-const MCP_HTTP_TIMEOUT_SECS: u64 = 90;
 
-pub async fn run_mcp_server_cli(args: &[String]) -> Result<(), String> {
-    let (rest, url) = extract_url_flags(args, MCP_USAGE)?;
-    if let Some(arg) = rest.first() {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                println!("{MCP_USAGE}");
-                return Ok(());
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag: {other}\n{MCP_USAGE}"));
-            }
-            other => {
-                return Err(format!("unexpected argument: {other}\n{MCP_USAGE}"));
-            }
+pub struct HubClient {
+    pub http: reqwest::Client,
+    pub base_url: String,
+    pub token: String,
+}
+
+impl HubClient {
+    pub fn new(base_url: String, token: String, timeout_secs: u64) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
+        Ok(Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.token.is_empty() {
+            req
+        } else {
+            req.bearer_auth(&self.token)
         }
     }
 
-    let client = CliClient::resolve(url.as_deref(), MCP_HTTP_TIMEOUT_SECS)?;
-    run_stdio_loop(&client).await
+    pub async fn get_json(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{path}", self.base_url);
+        let res = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| format!("GET {url} failed: {e}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(format!("GET {url} HTTP {status}"));
+        }
+        res.json()
+            .await
+            .map_err(|e| format!("invalid {path} JSON: {e}"))
+    }
+
+    pub async fn post_json(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.apply_auth(self.http.post(&url));
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let detail = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                .unwrap_or(text);
+            return Err(format!("POST {url} HTTP {status}: {detail}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| format!("invalid {path} JSON: {e}"))
+    }
 }
 
-async fn run_stdio_loop(client: &CliClient) -> Result<(), String> {
+pub async fn run_stdio_server(client: &HubClient) -> Result<(), String> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -96,7 +139,7 @@ fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
     DEFAULT_PROTOCOL_VERSION
 }
 
-pub(crate) async fn handle_rpc_line(client: &CliClient, line: &str) -> Option<Value> {
+pub async fn handle_rpc_line(client: &HubClient, line: &str) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => return Some(jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}"))),
@@ -349,7 +392,7 @@ fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 async fn dispatch_tool(
-    client: &CliClient,
+    client: &HubClient,
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
@@ -376,7 +419,7 @@ async fn dispatch_tool(
                         .map_err(|e| format!("invalid memory records JSON: {e}"))?
                         .unwrap_or_default();
                     let total = records.len();
-                    let mut scored = score_and_sort_memories(&records, now_ms());
+                    let mut scored = score_and_sort_memories(&records, now_unix_ms());
                     if !show_all {
                         scored.retain(|m| !m.fading);
                     }
@@ -398,7 +441,7 @@ async fn dispatch_tool(
                         .map_err(|e| format!("invalid memory records JSON: {e}"))?
                         .unwrap_or_default();
                     let scored = filter_memories_by_query(
-                        score_and_sort_memories(&records, now_ms()),
+                        score_and_sort_memories(&records, now_unix_ms()),
                         query,
                     );
                     Ok(json!({
@@ -572,22 +615,14 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
-    use std::time::Duration;
     use tokio::net::TcpListener;
 
-    fn dummy_client(base_url: &str) -> CliClient {
-        CliClient {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap(),
-            base_url: base_url.to_string(),
-            token: String::new(),
-        }
+    fn dummy_client(base_url: &str) -> HubClient {
+        HubClient::new(base_url.to_string(), String::new(), 5).unwrap()
     }
 
     async fn spawn_mock_hub() -> String {
-        let now = now_ms();
+        let now = now_unix_ms();
         let app = Router::new()
             .route(
                 "/health",
@@ -782,7 +817,7 @@ mod tests {
         assert_eq!(unknown_t["result"]["isError"], true);
     }
 
-    async fn call_tool(client: &CliClient, name: &str, args: Value) -> (bool, Value) {
+    async fn call_tool(client: &HubClient, name: &str, args: Value) -> (bool, Value) {
         let req = json!({
             "jsonrpc": "2.0",
             "id": 10,

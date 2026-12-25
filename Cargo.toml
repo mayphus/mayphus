@@ -6,8 +6,10 @@ members = [
   "voice",
   "ui",
   "mcp",
+  "media",
   "cli",
-  "devices/android/jni",
+  "ports/android/jni",
+  "ports/echo-dot/edge",
 ]
 
 [workspace.package]

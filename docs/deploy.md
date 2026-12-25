@@ -29,7 +29,7 @@ make deploy-all       # deploy hub, pi4, android, and USB-attached echo-dot (ski
 ## Security & Local Overrides
 
 - Always set `MAYPHUS_ADMIN_TOKEN` whenever exposing any Mayphus node beyond a trusted LAN (REST/WS routes require Bearer auth when configured; SSE accepts `?token=` for `EventSource`).
-- Keep personal LAN IPs, API keys, and tokens out of Git: use gitignored `devices/*/.env.local`, `~/.mayphus/node.env`, and `~/.mayphus/auth.json` (mode `0600`), and keep your companion ops repo private.
+- Keep personal LAN IPs, API keys, and tokens out of Git: use gitignored `.env.local`, `ports/*/.env.local`, `~/.mayphus/node.env`, and `~/.mayphus/auth.json` (mode `0600`).
 
 ## CLI Commands
 

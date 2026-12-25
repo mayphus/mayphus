@@ -12,9 +12,10 @@ This repository doubles as my profile and the **Mayphus** monorepo: one immutabl
 - **Skills (`skills/`, `mayphus-skills`)** — Built-in pluggable skills (`timers`, `weather`) compiled with or without `server`.
 - **Voice (`voice/`, `mayphus-voice`)** — Realtime duplex voice (Gemini Live & Qwen Realtime), barge-in, media ducking, and cached server TTS.
 - **UI (`ui/`, `mayphus-ui`)** — Dual-channel `#000000` A2UI v0.8 surfaces, Visual Director, photo cache, and embedded web display/setup UI (feature-gated so headless speakers skip web assets).
-- **MCP (`mcp/`, `mayphus-mcp`)** — External stdio & HTTP/SSE MCP client with schema normalization (optional on `cli`, omitted on headless `echo-dot` and Android).
-- **CLI & Node Daemon (`cli/`, `mayphus-cli`)** — `mayphus` binary (`serve`, `ask`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) with `web-ui` + `mcp` (default) and optional `media`, `edge`, and `eval-memory` features.
-- **Edge Devices (`devices/`)**
+- **MCP (`mcp/`, `mayphus-mcp`)** — Symmetric stdio & HTTP/SSE MCP client (`client.rs`) + stdio MCP server (`server.rs`, `mayphus mcp`).
+- **Media (`media/`, `mayphus-media`)** — `mpv` playback, library indexing, progress resume, HDMI CEC, and unified UI Stage yield/auto-resume.
+- **CLI (`cli/`, `mayphus-cli`)** — Lean `mayphus` binary (`serve`, `ask`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) assembling crates by feature.
+- **Hardware Ports (`ports/`)**
   - `echo-dot/` — Echo Dot 2 (`RS03QR`) standalone pure-C + ARMv7 NEON 7-mic far-field audio (9-ch PBFDAF + 6-beam Delay-and-Sum + 180 Hz HPF + INT8 `DTLN-aec-256` + `sherpa-onnx` Zipformer KWS), plus stock `mixer` reference mode.
   - `android/` — Headless Xiaomi Mi 8 (`dipper`) JNI core + Java APK (voice, camera, telephony/SMS state integration, black HOME launcher).
   - `esp32/` — Experimental ESP32-S3 voice cube firmware (shelved pending Realtime API migration).
@@ -27,7 +28,7 @@ set -a && . ~/.mayphus/node.env && set +a
 cargo run -p mayphus-cli           # run node daemon (or `mayphus mcp` for stdio MCP)
 ```
 
-[Architecture](docs/architecture.md) · [Devices](docs/devices.md) · [Deploy & Security](docs/deploy.md) · [License](LICENSE)
+[Architecture](docs/architecture.md) · [Ports](docs/ports.md) · [Deploy & Security](docs/deploy.md) · [License](LICENSE)
 
 ## Acknowledgments
 

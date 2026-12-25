@@ -2,7 +2,7 @@ mod library;
 
 pub use library::*;
 
-use mayphus::node::now_unix_ms;
+use mayphus::types::now_unix_ms;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

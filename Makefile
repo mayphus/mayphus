@@ -21,9 +21,11 @@ test:
 	@cargo test -p mayphus-voice
 	@cargo test -p mayphus-ui --all-features
 	@cargo test -p mayphus-mcp
+	@cargo test -p mayphus-media
+	@cargo test -p mayphus-edge
 	@cargo test -p mayphus-cli --features media,edge
-	@cd devices/android && python3 -m unittest discover -s test -p "test_*.py"
-	@cd devices/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
+	@cd ports/android && python3 -m unittest discover -s test -p "test_*.py"
+	@cd ports/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
 
 hil:
 	@MAYPHUS_REPO_DIR="$(CURDIR)" python3 ops/hil_verify.py $(HIL_ARGS)
@@ -48,16 +50,16 @@ deploy:
 	@bash ops/deploy.sh
 
 deploy-android:
-	@cd devices/android && make deploy
+	@cd ports/android && make deploy
 
 deploy-pi4:
 	@bash ops/deploy-pi4.sh
 
 deploy-echo-dot:
-	@cd devices/echo-dot && make deploy
+	@cd ports/echo-dot && make deploy
 
 deploy-esp32:
-	@bash devices/esp32/scripts/build_and_flash.sh
+	@bash ports/esp32/scripts/build_and_flash.sh
 
 deploy-all: deploy deploy-pi4 deploy-android
 	@if adb devices 2>/dev/null | grep -q "device$$"; then $(MAKE) deploy-echo-dot; else echo "[deploy-all] echo-dot USB not attached; skipping deploy-echo-dot"; fi

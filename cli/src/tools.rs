@@ -1,7 +1,7 @@
 #[cfg(feature = "edge")]
-use crate::led::{set_led, write_led_ring_frame};
+use mayphus_edge::led::{set_led, write_led_ring_frame};
 #[cfg(feature = "media")]
-use crate::media::{
+use mayphus_media::{
     clear_yielded_media, has_yielded_media, hdmi_cec_power, is_video_playing, list_media_library,
     mpv_control, mpv_status, play_media_target, play_next_media, restore_yielded_media,
     stop_local_media, yield_media_for_card,
@@ -199,7 +199,7 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                         "play_pause" | "pause" | "resume" | "mute" | "volume_up"
                         | "volume_down" => {
                             if matches!(action, "resume" | "play_pause")
-                                && (has_yielded_media().await || !crate::media::is_media_playing().await)
+                                && (has_yielded_media().await || !mayphus_media::is_media_playing().await)
                             {
                                 display.clear_card();
                             }

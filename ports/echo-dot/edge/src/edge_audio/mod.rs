@@ -342,7 +342,7 @@ fn spawn_volume_watcher(
     });
 }
 
-pub(crate) async fn watch_edge_io(listen_addr: &str) {
+pub async fn watch_edge_io(listen_addr: &str) {
     init_led();
     let current_led = Arc::new(Mutex::new("idle".to_string()));
     let overlay_seq = Arc::new(AtomicU8::new(0));

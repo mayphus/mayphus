@@ -12,15 +12,15 @@ path = "src/main.rs"
 default = ["web-ui", "mcp"]
 web-ui = ["mayphus-ui/web"]
 mcp = ["dep:mayphus-mcp"]
-media = []
-edge = []
+media = ["dep:mayphus-media"]
+edge = ["dep:mayphus-edge"]
 eval-memory = []
 
 [dependencies]
-axum = { workspace = true }
-futures-util = { workspace = true }
 mayphus = { path = "../core" }
+mayphus-edge = { path = "../ports/echo-dot/edge", optional = true }
 mayphus-mcp = { path = "../mcp", optional = true }
+mayphus-media = { path = "../media", optional = true }
 mayphus-skills = { path = "../skills" }
 mayphus-ui = { path = "../ui", default-features = false, features = ["server"] }
 mayphus-voice = { path = "../voice" }
@@ -28,6 +28,5 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

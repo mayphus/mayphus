@@ -39,26 +39,27 @@ ui/                   mayphus-ui (A2UI, Visual Director & web display)
   src/web.rs          embedded #000000 /display, SSE & /api/a2ui/action (feature `web`)
   assets/             web_ui.html, display_ui.html
 
-mcp/                  mayphus-mcp (external MCP client, optional on cli)
-  src/lib.rs          McpManager, stdio & HTTP/SSE transports, /api/mcp/config & attach()
+mcp/                  mayphus-mcp (symmetric MCP client & server)
+  src/client.rs       McpManager, stdio & HTTP/SSE transports, /api/mcp/config & attach()
+  src/server.rs       HubClient & stdio JSON-RPC server (`mayphus mcp`)
 
-cli/                  mayphus-cli (`mayphus` binary)
+media/                mayphus-media (optional `media` feature on cli)
+  src/lib.rs          mpv playback, IPC, HDMI CEC & Stage yield/auto-resume
+  src/library.rs      local library scan, natural sorting & progress resume
+
+cli/                  mayphus-cli (`mayphus` binary, lean CLI & assembly)
   src/main.rs         CLI dispatch & node daemon entry
   src/cli.rs          shared config/env loader & HTTP client
   src/inspect.rs      `ask`, `memory`, `timers` subcommands
   src/status.rs       `status`, `nodes`, `doctor` subcommands
-  src/mcp_server.rs   standard stdio MCP server (`mayphus mcp`)
   src/tools.rs        node I/O tools (speaker, media, display, edge LED)
   src/speaker.rs      local TTS playback & stop
-  src/media/          mpv playback, progress resume & HDMI CEC (feature `media`)
-  src/edge_audio/     VAD, wake capture & barge-in (feature `edge`)
-  src/led.rs          LED ring animations (feature `edge`)
   src/init.rs         interactive ~/.mayphus/ setup wizard
   src/memory_eval.rs  20-case golden memory synthesis eval (feature `eval-memory`)
 
-devices/
+ports/
   android/            Mi 8 JNI core + headless Java APK + native helper
-  echo-dot/           Echo Dot 2 pure-C/NEON 9-ch PBFDAF + DTLN-aec-256 + sherpa-onnx KWS + Fire OS scripts
+  echo-dot/           Echo Dot 2 Rust edge bridge (`edge/`), C/NEON DSP & Fire OS scripts
   esp32/              experimental ESP32-S3 firmware
 ops/                  parameterized deploy, backup & HIL scripts (reads gitignored .env.local) & Pi 4 kiosk
 examples/             generic env & systemd templates

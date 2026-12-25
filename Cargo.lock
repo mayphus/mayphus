@@ -745,10 +745,10 @@ dependencies = [
 name = "mayphus-cli"
 version = "0.1.0"
 dependencies = [
- "axum",
- "futures-util",
  "mayphus",
+ "mayphus-edge",
  "mayphus-mcp",
+ "mayphus-media",
  "mayphus-skills",
  "mayphus-ui",
  "mayphus-voice",
@@ -756,9 +756,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mayphus-edge"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]
@@ -767,7 +777,19 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "mayphus",
+ "mayphus-ui",
  "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mayphus-media"
+version = "0.1.0"
+dependencies = [
+ "mayphus",
  "serde",
  "serde_json",
  "tokio",

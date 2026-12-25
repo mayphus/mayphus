@@ -21,12 +21,14 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
   - `a2ui/` (`mod.rs`, `surfaces.rs`) — Portable A2UI v0.8 component builders, weather/picture/dynamic/timer/notice surfaces, SVG sanitization, and `extract_card_summary` (compiles with `--no-default-features`).
   - `actions.rs` / `director.rs` / `visuals.rs` (`server` feature) — UI action dispatcher, dual-channel async Visual Director (early `tts_start` launch via fast Flash-Lite JSON), real photo fetcher/cache, and `DefaultUi` (`mayphus_ui::hooks()`).
   - `web.rs` + `assets/` (`web` feature, omitted on headless `echo-dot`) — Embedded `#000000` `/display` canvas, setup UI, SSE display events, and `/api/display/*` + `/api/a2ui/action` routes.
-- `mcp/` (`mayphus-mcp`) — External MCP client depending one-way on `mayphus`:
-  - `lib.rs` (`McpManager`, `/api/mcp/config`, `attach(&mut NodeRunOptions)`) — stdio + HTTP/SSE MCP transports and pending-server retry (optional feature on `cli`, omitted on headless `echo-dot` and Android).
-- `cli/` (`mayphus-cli`, `mayphus` binary) — Uniform CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) and local speaker playback (`speaker.rs`). Features: `web-ui` + `mcp` (default), `media`, `edge`, `eval-memory`.
-- `devices/android/` — `jni/` (`mayphus-android` → `libmayphus_android.so`, `arm64-v8a` JNI with rolling `{data_dir}/core.log` and optional `copilot` feature) + `org.mayphus.node` headless Java APK (`AudioEngine.java` + `MayphusVoiceService.java` + `BlackHomeActivity.java`) + `native/mayphus-hw.c`.
-- `devices/echo-dot/` — ARMv7 cross-build (`--no-default-features --features edge`), `native/mayphus-echo-audio.c` + `native/audio_out.c` + `native/local_dsp.c` + `native/dtln_aec.c` + `native/sherpa_kws.c` (9-ch PBFDAF + 6-beam BF + SpeechAgc + NEON INT8 `DTLN-aec-256` + `sherpa-onnx` KWS), `native/mixer_backend.c` (stock reference), `native/ntp.c`, and Fire OS runtime scripts.
-- `devices/esp32/` — Shelved experimental ESP32-S3 firmware (planned migration from synchronous STT→LLM→TTS to Realtime voice API such as Qwen/Doubao).
+- `mcp/` (`mayphus-mcp`) — Symmetric MCP client & server depending one-way on `mayphus` (plus `mayphus-ui` without `server` for `mayphus_display`):
+  - `client.rs` (`McpManager`, `/api/mcp/config`, `attach(&mut NodeRunOptions)`) — stdio + HTTP/SSE MCP transports and pending-server retry (optional feature on `cli`, omitted on headless `echo-dot` and Android).
+  - `server.rs` (`HubClient`, `run_stdio_server`) — standard stdio JSON-RPC MCP server backing `mayphus mcp`.
+- `media/` (`mayphus-media`) — Reusable `mpv` media playback, library scanning, progress resume, HDMI CEC, and unified UI Stage yield/auto-resume (depends only on `mayphus` with `default-features = false`; optional `media` feature on `cli`).
+- `cli/` (`mayphus-cli`, `mayphus` binary) — Lean CLI/daemon (`ask`, `status`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) and local speaker playback (`speaker.rs`). Features: `web-ui` + `mcp` (default), `media`, `edge`, `eval-memory`.
+- `ports/android/` — `jni/` (`mayphus-android` → `libmayphus_android.so`, `arm64-v8a` JNI with rolling `{data_dir}/core.log` and optional `copilot` feature) + `org.mayphus.node` headless Java APK (`AudioEngine.java` + `MayphusVoiceService.java` + `BlackHomeActivity.java`) + `native/mayphus-hw.c`.
+- `ports/echo-dot/` — `edge/` (`mayphus-edge`, Rust audio/evdev/LED-ring bridge for `cli --features edge`), ARMv7 cross-build (`--no-default-features --features edge`), `native/mayphus-echo-audio.c` + `native/audio_out.c` + `native/local_dsp.c` + `native/dtln_aec.c` + `native/sherpa_kws.c` (9-ch PBFDAF + 6-beam BF + SpeechAgc + NEON INT8 `DTLN-aec-256` + `sherpa-onnx` KWS), `native/mixer_backend.c` (stock reference), `native/ntp.c`, and Fire OS runtime scripts.
+- `ports/esp32/` — Shelved experimental ESP32-S3 firmware (planned migration from synchronous STT→LLM→TTS to Realtime voice API such as Qwen/Doubao).
 
 ## Verification & Deploy
 - `make build` — builds `mayphus-core` and `mayphus-cli`.

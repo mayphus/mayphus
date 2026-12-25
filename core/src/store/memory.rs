@@ -895,3 +895,78 @@ pub(super) fn prune_decayed_memories_conn(conn: &Connection) -> Result<usize, St
     }
     Ok(pruned)
 }
+
+pub struct ScoredMemory<'a> {
+    pub rec: &'a MemoryRecord,
+    pub score: f64,
+    pub seen_ms: i64,
+    pub fading: bool,
+}
+
+pub fn score_and_sort_memories(records: &[MemoryRecord], now_ms: i64) -> Vec<ScoredMemory<'_>> {
+    let mut scored: Vec<ScoredMemory<'_>> = records
+        .iter()
+        .map(|rec| {
+            let seen_ms = if rec.last_seen_ms > 0 {
+                rec.last_seen_ms
+            } else {
+                rec.created_at_ms
+            };
+            let score = memory_recall_score_tiered(
+                &rec.tier,
+                &rec.source,
+                rec.hits,
+                rec.strength,
+                seen_ms,
+                now_ms,
+            );
+            ScoredMemory {
+                rec,
+                score,
+                seen_ms,
+                fading: score < MEMORY_VOICE_MIN_SCORE,
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.seen_ms.cmp(&a.seen_ms))
+    });
+    scored
+}
+
+pub fn filter_memories_by_query<'a>(
+    scored: Vec<ScoredMemory<'a>>,
+    query: &str,
+) -> Vec<ScoredMemory<'a>> {
+    let tokens: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return scored;
+    }
+    scored
+        .into_iter()
+        .filter(|m| {
+            let hay = format!("{} {}", m.rec.note, m.rec.source).to_lowercase();
+            tokens.iter().all(|tok| hay.contains(tok))
+        })
+        .collect()
+}
+
+pub fn scored_to_json(items: &[ScoredMemory<'_>]) -> Vec<serde_json::Value> {
+    items
+        .iter()
+        .map(|m| {
+            let mut val = serde_json::to_value(m.rec).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("score".into(), serde_json::json!(m.score));
+                obj.insert("fading".into(), serde_json::json!(m.fading));
+            }
+            val
+        })
+        .collect()
+}
