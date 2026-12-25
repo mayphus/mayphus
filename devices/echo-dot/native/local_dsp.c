@@ -11,6 +11,7 @@
 
 #include "dtln_aec.h"
 #include "mww.h"
+#include "sherpa_kws.h"
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -764,6 +765,8 @@ struct local_dsp_ctx {
     /* 3-beam WAIT_WAKE AGCs, KWS, preroll */
     struct ld_agc wake_agcs[3];
     struct ld_mww wake_mww[3];
+    struct sherpa_kws *sherpa;
+    int sherpa_beams; /* 1 or 3 */
     int16_t wake_preroll[3][LD_PREROLL_HOPS][LOCAL_DSP_HOP];
     uint32_t preroll_idx;
     uint32_t preroll_count;
@@ -848,33 +851,64 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
         }
     }
 
-    if (cfg->wake_model && cfg->wake_model[0] && access(cfg->wake_model, R_OK) == 0) {
-        size_t mlen = 0;
-        uint8_t *mbuf = ld_read_file(cfg->wake_model, &mlen);
-        if (mbuf) {
-            int ok_wake = 1;
-            for (int i = 0; i < 3; i++) {
-                if (ld_mww_open_mem(&ctx->wake_mww[i], mbuf, mlen,
-                                    cfg->wake_cutoff, cfg->wake_window) != 0) {
-                    ok_wake = 0;
-                    break;
-                }
-            }
-            /* Reuse a 4th lightweight microWakeWord instance for wake-barge-in during playback. */
-            float barge_cut = cfg->wake_cutoff + 0.04f;
-            if (barge_cut > 0.92f) barge_cut = 0.92f;
-            (void)ld_mww_open_mem(&ctx->barge_mww, mbuf, mlen, barge_cut, cfg->wake_window);
-            free(mbuf);
+    if (cfg->sherpa_model_dir && cfg->sherpa_model_dir[0] &&
+        strcmp(cfg->sherpa_model_dir, "none") != 0) {
+        struct sherpa_kws_config skcfg;
+        memset(&skcfg, 0, sizeof(skcfg));
+        skcfg.lib_dir = cfg->sherpa_lib_dir;
+        skcfg.model_dir = cfg->sherpa_model_dir;
+        skcfg.keywords_file = cfg->sherpa_keywords_file;
+        skcfg.keywords_buf = cfg->sherpa_keywords_buf;
+        skcfg.keywords_score = cfg->sherpa_score > 0.0f ? cfg->sherpa_score : 2.0f;
+        skcfg.keywords_threshold = cfg->sherpa_thr > 0.0f ? cfg->sherpa_thr : 0.15f;
+        skcfg.num_threads = cfg->sherpa_threads >= 2 ? 2 : 1;
+        skcfg.num_streams = (cfg->sherpa_beams == 1) ? 1 : 3;
+        char serr[220];
+        ctx->sherpa = sherpa_kws_open(&skcfg, serr, sizeof(serr));
+        if (ctx->sherpa) {
+            ctx->sherpa_beams = skcfg.num_streams;
             snprintf(msg, sizeof(msg),
-                     "[local-dsp] 3-beam microWakeWord %s (model=%s cutoff=%.2f window=%d)\n",
-                     ok_wake ? "ready" : "partial-fail", cfg->wake_model,
-                     cfg->wake_cutoff, cfg->wake_window);
+                     "[local-dsp] sherpa-onnx KWS ready (beams=%d threads=%d score=%.2f thr=%.2f model=%s)\n",
+                     ctx->sherpa_beams, skcfg.num_threads, skcfg.keywords_score,
+                     skcfg.keywords_threshold, cfg->sherpa_model_dir);
+            emit_err_line(ctx, msg);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "[local-dsp] warning: sherpa-onnx KWS unavailable (%s); falling back to microWakeWord\n",
+                     serr);
             emit_err_line(ctx, msg);
         }
-    } else if (cfg->wake_mode) {
-        snprintf(msg, sizeof(msg), "[local-dsp] warning: wake_mode=1 but wake model missing: %s\n",
-                 cfg->wake_model ? cfg->wake_model : "(null)");
-        emit_err_line(ctx, msg);
+    }
+
+    if (!ctx->sherpa) {
+        if (cfg->wake_model && cfg->wake_model[0] && access(cfg->wake_model, R_OK) == 0) {
+            size_t mlen = 0;
+            uint8_t *mbuf = ld_read_file(cfg->wake_model, &mlen);
+            if (mbuf) {
+                int ok_wake = 1;
+                for (int i = 0; i < 3; i++) {
+                    if (ld_mww_open_mem(&ctx->wake_mww[i], mbuf, mlen,
+                                        cfg->wake_cutoff, cfg->wake_window) != 0) {
+                        ok_wake = 0;
+                        break;
+                    }
+                }
+                /* Reuse a 4th lightweight microWakeWord instance for wake-barge-in during playback. */
+                float barge_cut = cfg->wake_cutoff + 0.04f;
+                if (barge_cut > 0.92f) barge_cut = 0.92f;
+                (void)ld_mww_open_mem(&ctx->barge_mww, mbuf, mlen, barge_cut, cfg->wake_window);
+                free(mbuf);
+                snprintf(msg, sizeof(msg),
+                         "[local-dsp] 3-beam microWakeWord %s (model=%s cutoff=%.2f window=%d)\n",
+                         ok_wake ? "ready" : "partial-fail", cfg->wake_model,
+                         cfg->wake_cutoff, cfg->wake_window);
+                emit_err_line(ctx, msg);
+            }
+        } else if (cfg->wake_mode) {
+            snprintf(msg, sizeof(msg), "[local-dsp] warning: wake_mode=1 but wake model missing: %s\n",
+                     cfg->wake_model ? cfg->wake_model : "(null)");
+            emit_err_line(ctx, msg);
+        }
     }
 
     return ctx;
@@ -882,6 +916,10 @@ struct local_dsp_ctx *local_dsp_create(const struct local_dsp_config *cfg) {
 
 void local_dsp_free(struct local_dsp_ctx *ctx) {
     if (!ctx) return;
+    if (ctx->sherpa) {
+        sherpa_kws_close(ctx->sherpa);
+        ctx->sherpa = NULL;
+    }
     for (int i = 0; i < 3; i++) ld_mww_close(&ctx->wake_mww[i]);
     ld_mww_close(&ctx->barge_mww);
     dtln_state_free(ctx->dtln_s);
@@ -951,19 +989,42 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         ld_bf_process_all(&ctx->bf, mics7, beams, &best_beam, &best_deg);
 
         int hit_idx = -1;
+        int hit_beam = 0;
         int hit_mean = -1;
-        for (int wi = 0; wi < 3; wi++) {
-            int b = g_wake_beams[wi];
-            int16_t *slot = ctx->wake_preroll[wi][ctx->preroll_idx];
-            ld_agc_process_i16(&ctx->wake_agcs[wi], beams[b], slot);
-            if (b == best_beam || (best_beam != 0 && best_beam != 2 && best_beam != 4 && wi == 0)) {
-                out_rms = rms_i16(slot, LOCAL_DSP_HOP);
+        char hit_kw[64];
+        hit_kw[0] = '\0';
+
+        if (ctx->sherpa && ctx->sherpa_beams == 1) {
+            int16_t *slot = ctx->wake_preroll[0][ctx->preroll_idx];
+            ld_agc_process_i16(&ctx->active_agc, beams[best_beam], slot);
+            out_rms = rms_i16(slot, LOCAL_DSP_HOP);
+            if (sherpa_kws_feed_i16(ctx->sherpa, 0, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw))) {
+                hit_idx = 0;
+                hit_beam = best_beam;
+                hit_mean = 250;
             }
-            if (ctx->wake_mww[wi].active) {
-                int m = ld_mww_feed(&ctx->wake_mww[wi], slot, LOCAL_DSP_HOP);
-                if (m >= 0 && hit_idx < 0) {
-                    hit_idx = wi;
-                    hit_mean = m;
+        } else {
+            for (int wi = 0; wi < 3; wi++) {
+                int b = g_wake_beams[wi];
+                int16_t *slot = ctx->wake_preroll[wi][ctx->preroll_idx];
+                ld_agc_process_i16(&ctx->wake_agcs[wi], beams[b], slot);
+                if (b == best_beam || (best_beam != 0 && best_beam != 2 && best_beam != 4 && wi == 0)) {
+                    out_rms = rms_i16(slot, LOCAL_DSP_HOP);
+                }
+                if (ctx->sherpa) {
+                    if (hit_idx < 0 &&
+                        sherpa_kws_feed_i16(ctx->sherpa, wi, slot, LOCAL_DSP_HOP, hit_kw, sizeof(hit_kw))) {
+                        hit_idx = wi;
+                        hit_beam = b;
+                        hit_mean = 250;
+                    }
+                } else if (ctx->wake_mww[wi].active) {
+                    int m = ld_mww_feed(&ctx->wake_mww[wi], slot, LOCAL_DSP_HOP);
+                    if (m >= 0 && hit_idx < 0) {
+                        hit_idx = wi;
+                        hit_beam = b;
+                        hit_mean = m;
+                    }
                 }
             }
         }
@@ -971,11 +1032,17 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         if (ctx->preroll_count < LD_PREROLL_HOPS) ctx->preroll_count++;
 
         if (hit_idx >= 0) {
-            int hit_beam = g_wake_beams[hit_idx];
-            ctx->active_agc.gain = ctx->wake_agcs[hit_idx].gain;
-            ctx->active_agc.noise_rms = ctx->wake_agcs[hit_idx].noise_rms;
-            snprintf(msg, sizeof(msg), "WAKE %d beam=%d deg=%d\n",
-                     hit_mean, hit_beam, g_beam_deg[hit_beam]);
+            if (!(ctx->sherpa && ctx->sherpa_beams == 1)) {
+                ctx->active_agc.gain = ctx->wake_agcs[hit_idx].gain;
+                ctx->active_agc.noise_rms = ctx->wake_agcs[hit_idx].noise_rms;
+            }
+            if (hit_kw[0]) {
+                snprintf(msg, sizeof(msg), "WAKE %d beam=%d deg=%d kw=%s\n",
+                         hit_mean, hit_beam, g_beam_deg[hit_beam], hit_kw);
+            } else {
+                snprintf(msg, sizeof(msg), "WAKE %d beam=%d deg=%d\n",
+                         hit_mean, hit_beam, g_beam_deg[hit_beam]);
+            }
             emit_err_line(ctx, msg);
 
             uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
@@ -1133,10 +1200,25 @@ int local_dsp_bench(const char *raw_path, const char *dtln_path,
 
     struct local_dsp_config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.wake_mode = 0; /* force ACTIVE so playback frames run full PBFDAF+BF+DTLN */
+    const char *bw_env = getenv("MAYPHUS_BENCH_WAKE");
+    cfg.wake_mode = (bw_env && strcmp(bw_env, "1") == 0) ? 1 : 0;
     cfg.dtln_path = dtln_path;
     cfg.pbfdaf_w_path = pbfdaf_w_path;
     cfg.dtln_threads = threads;
+    if (cfg.wake_mode) {
+        cfg.sherpa_lib_dir = getenv("MAYPHUS_SHERPA_LIB_DIR");
+        cfg.sherpa_model_dir = getenv("MAYPHUS_SHERPA_KWS_DIR");
+        cfg.sherpa_keywords_file = getenv("MAYPHUS_SHERPA_KEYWORDS_FILE");
+        cfg.sherpa_keywords_buf = getenv("MAYPHUS_SHERPA_KEYWORDS");
+        const char *sc = getenv("MAYPHUS_SHERPA_SCORE");
+        const char *th = getenv("MAYPHUS_SHERPA_THR");
+        const char *st = getenv("MAYPHUS_SHERPA_THREADS");
+        const char *sb = getenv("MAYPHUS_SHERPA_BEAMS");
+        cfg.sherpa_score = (sc && sc[0]) ? (float)atof(sc) : 2.0f;
+        cfg.sherpa_thr = (th && th[0]) ? (float)atof(th) : 0.15f;
+        cfg.sherpa_threads = (st && st[0]) ? atoi(st) : 1;
+        cfg.sherpa_beams = (sb && sb[0]) ? atoi(sb) : 3;
+    }
     cfg.out_fd = fout ? fileno(fout) : -1;
     cfg.err_fd = STDERR_FILENO;
 

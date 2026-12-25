@@ -280,7 +280,7 @@ class DspResources:
         en_dir = os.path.join(model_dir, "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")
         en_kw = os.path.join(model_dir, "live_kw_en.txt")
         with open(en_kw, "w") as f:
-            f.write("▁A LE X A @ALEXA\n")
+            f.write("▁COMP U TER @COMPUTER\n")
 
         self.kws_en = sherpa_onnx.KeywordSpotter(
             tokens=os.path.join(en_dir, "tokens.txt"),

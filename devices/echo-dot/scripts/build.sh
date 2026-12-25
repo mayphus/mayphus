@@ -34,6 +34,7 @@ echo "[echo-dot/build] compiling mayphus-echo-audio + local DSP + microWakeWord 
   "$ROOT_DIR/native/mixer_backend.c" \
   "$ROOT_DIR/native/dtln_aec.c" \
   "$ROOT_DIR/native/local_dsp.c" \
+  "$ROOT_DIR/native/sherpa_kws.c" \
   "$ROOT_DIR/native/ntp.c" \
   "$ROOT_DIR/native/mww/mww_features.c" \
   "$ROOT_DIR/native/mww/mww_model.c" \

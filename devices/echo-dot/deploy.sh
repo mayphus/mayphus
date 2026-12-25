@@ -112,6 +112,37 @@ sync_dsp_asset "pbfdaf_w.bin" \
   "~/mayphus-audio-lab/local-assets/pbfdaf_w.bin" \
   TMP_PBFW
 
+# Sync optional Sherpa-ONNX English KWS runtime & model (Computer wake word).
+SHERPA_LOCAL="$HOME/.mayphus/echo-dot-assets/sherpa"
+if [ -d "$SHERPA_LOCAL/lib" ] && [ -d "$SHERPA_LOCAL/kws-en" ]; then
+  dot_adb shell "mkdir -p /data/local/mayphus/sherpa/lib /data/local/mayphus/sherpa/kws-en"
+  dot_adb push "$SHERPA_LOCAL/lib/." /data/local/mayphus/sherpa/lib/ >/dev/null
+  dot_adb push "$SHERPA_LOCAL/kws-en/." /data/local/mayphus/sherpa/kws-en/ >/dev/null
+  [ -f "$SHERPA_LOCAL/keywords.txt" ] && dot_adb push "$SHERPA_LOCAL/keywords.txt" /data/local/mayphus/sherpa/keywords.txt >/dev/null
+  echo "[echo-dot] synced sherpa-onnx KWS from $SHERPA_LOCAL"
+elif ssh -o ConnectTimeout=2 "${HUB_HOST:-pb62}" 'test -f ~/mayphus-audio-lab/sherpa-android/android-std/jniLibs/armeabi-v7a/libsherpa-onnx-c-api.so' 2>/dev/null; then
+  dot_adb shell "mkdir -p /data/local/mayphus/sherpa/lib /data/local/mayphus/sherpa/kws-en"
+  SHERPA_TMP="$(mktemp -d "${TMPDIR:-/tmp}/echo-dot-sherpa.XXXXXX")"
+  mkdir -p "$SHERPA_TMP/lib" "$SHERPA_TMP/kws-en"
+  scp -q "${HUB_HOST:-pb62}:~/mayphus-audio-lab/sherpa-android/android-std/jniLibs/armeabi-v7a/libonnxruntime.so" "$SHERPA_TMP/lib/"
+  scp -q "${HUB_HOST:-pb62}:~/mayphus-audio-lab/sherpa-android/android-std/jniLibs/armeabi-v7a/libsherpa-onnx-c-api.so" "$SHERPA_TMP/lib/"
+  NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Library/Android/sdk}/ndk/27.0.12077973}"
+  HOST_TAG="darwin-x86_64"
+  [ -d "$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG" ] || HOST_TAG="linux-x86_64"
+  if [ -x "$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/armv7a-linux-androideabi24-clang" ]; then
+    "$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/armv7a-linux-androideabi24-clang" -shared -nostdlib -Wl,-soname,libandroid.so -x c /dev/null -o "$SHERPA_TMP/lib/libandroid.so"
+  fi
+  for f in encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx tokens.txt; do
+    scp -q "${HUB_HOST:-pb62}:~/mayphus-audio-lab/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/$f" "$SHERPA_TMP/kws-en/"
+  done
+  printf '%s\n' '▁COMP U TER @COMPUTER' > "$SHERPA_TMP/keywords.txt"
+  dot_adb push "$SHERPA_TMP/lib/." /data/local/mayphus/sherpa/lib/ >/dev/null
+  dot_adb push "$SHERPA_TMP/kws-en/." /data/local/mayphus/sherpa/kws-en/ >/dev/null
+  dot_adb push "$SHERPA_TMP/keywords.txt" /data/local/mayphus/sherpa/keywords.txt >/dev/null
+  rm -rf "$SHERPA_TMP"
+  echo "[echo-dot] synced sherpa-onnx KWS from ${HUB_HOST:-pb62}"
+fi
+
 # Sync auth.json (Gemini / DeepInfra keys) for standalone mode.
 if [ -f "$HOME/.mayphus/auth.json" ]; then
   dot_adb push "$HOME/.mayphus/auth.json" /data/local/mayphus/data/auth.json >/dev/null

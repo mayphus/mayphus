@@ -550,6 +550,19 @@ static int cmd_local_dsp(struct tinyalsa_api *api, int wake_mode,
     dcfg.pbfdaf_w_path = getenv("MAYPHUS_PBFDAF_WEIGHTS");
     const char *th_env = getenv("MAYPHUS_DTLN_THREADS");
     dcfg.dtln_threads = (th_env && th_env[0]) ? atoi(th_env) : 1;
+    dcfg.sherpa_lib_dir = getenv("MAYPHUS_SHERPA_LIB_DIR");
+    dcfg.sherpa_model_dir = getenv("MAYPHUS_SHERPA_KWS_DIR");
+    dcfg.sherpa_keywords_file = getenv("MAYPHUS_SHERPA_KEYWORDS_FILE");
+    const char *kw_env = getenv("MAYPHUS_SHERPA_KEYWORDS");
+    dcfg.sherpa_keywords_buf = (kw_env && kw_env[0]) ? kw_env : "▁COMP U TER @COMPUTER\n";
+    const char *sk_score = getenv("MAYPHUS_SHERPA_SCORE");
+    const char *sk_thr = getenv("MAYPHUS_SHERPA_THR");
+    const char *sk_th = getenv("MAYPHUS_SHERPA_THREADS");
+    const char *sk_beams = getenv("MAYPHUS_SHERPA_BEAMS");
+    dcfg.sherpa_score = (sk_score && sk_score[0]) ? (float)atof(sk_score) : 2.0f;
+    dcfg.sherpa_thr = (sk_thr && sk_thr[0]) ? (float)atof(sk_thr) : 0.15f;
+    dcfg.sherpa_threads = (sk_th && sk_th[0]) ? atoi(sk_th) : 1;
+    dcfg.sherpa_beams = (sk_beams && sk_beams[0]) ? atoi(sk_beams) : 3;
     dcfg.out_fd = STDOUT_FILENO;
     dcfg.err_fd = STDERR_FILENO;
 

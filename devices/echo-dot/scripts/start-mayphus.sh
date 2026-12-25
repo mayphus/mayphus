@@ -530,11 +530,24 @@ else
   export MAYPHUS_DTLN_MODEL="${MAYPHUS_DTLN_MODEL:-$BASE/dtln_aec.bin}"
   export MAYPHUS_PBFDAF_WEIGHTS="${MAYPHUS_PBFDAF_WEIGHTS:-$BASE/pbfdaf_w.bin}"
   export MAYPHUS_DTLN_THREADS="${MAYPHUS_DTLN_THREADS:-2}"
-  export MAYPHUS_WAKE_MODEL="$WAKE_MODEL"
-  export MAYPHUS_WAKE_CUTOFF="${MAYPHUS_WAKE_CUTOFF:-0.72}"
-  export MAYPHUS_WAKE_WINDOW="${MAYPHUS_WAKE_WINDOW:-5}"
-  if [ -f "$WAKE_MODEL" ]; then
-    export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture $WAKE_MODEL $MAYPHUS_WAKE_CUTOFF $MAYPHUS_WAKE_WINDOW}"
+  if [ -f "$BASE/sherpa/kws-en/tokens.txt" ] && [ -f "$BASE/sherpa/lib/libsherpa-onnx-c-api.so" ]; then
+    export LD_LIBRARY_PATH="$BASE/sherpa/lib:/system/lib:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export MAYPHUS_SHERPA_LIB_DIR="${MAYPHUS_SHERPA_LIB_DIR:-$BASE/sherpa/lib}"
+    export MAYPHUS_SHERPA_KWS_DIR="${MAYPHUS_SHERPA_KWS_DIR:-$BASE/sherpa/kws-en}"
+    export MAYPHUS_SHERPA_KEYWORDS_FILE="${MAYPHUS_SHERPA_KEYWORDS_FILE:-$BASE/sherpa/keywords.txt}"
+    export MAYPHUS_SHERPA_KEYWORDS="${MAYPHUS_SHERPA_KEYWORDS:-▁COMP U TER @COMPUTER}"
+    export MAYPHUS_SHERPA_SCORE="${MAYPHUS_SHERPA_SCORE:-2.4}"
+    export MAYPHUS_SHERPA_THR="${MAYPHUS_SHERPA_THR:-0.10}"
+    export MAYPHUS_SHERPA_THREADS="${MAYPHUS_SHERPA_THREADS:-2}"
+    export MAYPHUS_SHERPA_BEAMS="${MAYPHUS_SHERPA_BEAMS:-1}"
+    export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture}"
+  else
+    export MAYPHUS_WAKE_MODEL="$WAKE_MODEL"
+    export MAYPHUS_WAKE_CUTOFF="${MAYPHUS_WAKE_CUTOFF:-0.72}"
+    export MAYPHUS_WAKE_WINDOW="${MAYPHUS_WAKE_WINDOW:-5}"
+    if [ -f "$WAKE_MODEL" ]; then
+      export MAYPHUS_WAKE_CMD="${MAYPHUS_WAKE_CMD:-$BASE/mayphus-echo-audio wake-capture $WAKE_MODEL $MAYPHUS_WAKE_CUTOFF $MAYPHUS_WAKE_WINDOW}"
+    fi
   fi
   unset MAYPHUS_BARGE_WATCH_CMD
 fi
