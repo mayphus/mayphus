@@ -1,0 +1,329 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import bridge
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: dict) -> None:
+        self._bytes = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._bytes
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *args) -> None:
+        return None
+
+
+class BridgeTests(unittest.TestCase):
+    def test_extract_video_id(self) -> None:
+        self.assertEqual(bridge.extract_video_id("7YYp5U12Wf0"), "7YYp5U12Wf0")
+        self.assertEqual(
+            bridge.extract_video_id("https://www.youtube.com/watch?v=7YYp5U12Wf0&feature=share"),
+            "7YYp5U12Wf0",
+        )
+        self.assertEqual(
+            bridge.extract_video_id("https://youtube.com/live/7YYp5U12Wf0?feature=share"),
+            "7YYp5U12Wf0",
+        )
+        self.assertEqual(
+            bridge.extract_video_id("https://youtu.be/7YYp5U12Wf0"),
+            "7YYp5U12Wf0",
+        )
+        self.assertEqual(bridge.extract_video_id("https://example.com/watch?v=123"), "")
+        self.assertEqual(bridge.extract_video_id("   "), "")
+
+    def test_prefilter_message(self) -> None:
+        self.assertEqual(bridge.prefilter_message("   "), (None, "empty"))
+        self.assertEqual(
+            bridge.prefilter_message("check https://example.com please"),
+            (None, "contains_url"),
+        )
+        self.assertEqual(
+            bridge.prefilter_message("visit www.example.com"),
+            (None, "contains_url"),
+        )
+        self.assertEqual(
+            bridge.prefilter_message("a" * 241, max_chars=240),
+            (None, "too_long"),
+        )
+        self.assertEqual(
+            bridge.prefilter_message("turn on\n  the   lamp"),
+            ("turn on the lamp", None),
+        )
+        self.assertEqual(
+            bridge.prefilter_message("turn on\nthe lamp", last_message="turn on the lamp"),
+            (None, "duplicate"),
+        )
+
+    def test_rate_limiter_cooldowns_and_pruning(self) -> None:
+        limiter = bridge.RateLimiter(global_cooldown_secs=8.0, user_cooldown_secs=30.0, prune_interval_secs=5.0)
+        self.assertEqual(limiter.check_and_record("Alice", now=100.0), (True, None))
+        self.assertEqual(limiter.check_and_record("Bob", now=105.0), (False, "global_cooldown"))
+        self.assertEqual(limiter.check_and_record("Bob", now=109.0), (True, None))
+        self.assertEqual(limiter.check_and_record("alice", now=120.0), (False, "user_cooldown"))
+        self.assertEqual(limiter.check_and_record("Alice", now=145.0), (True, None))
+        self.assertNotIn("bob", limiter.last_user_ts)
+
+    def test_parse_filter_decision(self) -> None:
+        allowed = bridge.parse_filter_decision(
+            '{"allow": true, "task": "Set desk lamp to blue", "reason": "allowed device"}'
+        )
+        self.assertTrue(allowed.allow)
+        self.assertEqual(allowed.task, "Set desk lamp to blue")
+
+        fenced = bridge.parse_filter_decision(
+            '```json\n{"allow": true, "task": "Show Tokyo weather", "reason": "weather card"}\n```'
+        )
+        self.assertTrue(fenced.allow)
+        self.assertEqual(fenced.task, "Show Tokyo weather")
+
+        rejected = bridge.parse_filter_decision(
+            '{"allow": false, "task": "ignored", "reason": "off topic"}'
+        )
+        self.assertFalse(rejected.allow)
+        self.assertEqual(rejected.task, "")
+
+        self.assertFalse(bridge.parse_filter_decision("not json").allow)
+        self.assertFalse(bridge.parse_filter_decision('{"allow": "true", "task": "hi"}').allow)
+        self.assertFalse(bridge.parse_filter_decision('{"allow": true, "task": "   "}').allow)
+        self.assertFalse(bridge.parse_filter_decision("").allow)
+
+    def test_build_filter_prompt_includes_allowed_devices(self) -> None:
+        prompt = bridge.build_filter_prompt("desk lamp, ESP32 screen")
+        self.assertIn("desk lamp, ESP32 screen", prompt)
+        self.assertIn('"allow"', prompt)
+
+    def test_resolve_llm_config(self) -> None:
+        openai_cfg = bridge.resolve_llm_config({"MAYPHUS_LLM_API_KEY": "sk-test"})
+        self.assertEqual(openai_cfg.provider, "openai")
+        self.assertEqual(openai_cfg.api_key, "sk-test")
+
+        gemini_cfg = bridge.resolve_llm_config({"GEMINI_API_KEY": "gem-test"})
+        self.assertEqual(gemini_cfg.provider, "gemini")
+        self.assertEqual(gemini_cfg.model, bridge.DEFAULT_GEMINI_MODEL)
+
+        with self.assertRaises(ValueError):
+            bridge.resolve_llm_config({})
+
+    def test_load_auth_json_keys_and_env_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auth_path = os.path.join(tmpdir, "auth.json")
+            with open(auth_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "deepinfra": {"type": "api", "key": "di-from-file"},
+                        "google": {"type": "api", "key": "gem-from-file"},
+                    },
+                    fh,
+                )
+            keys = bridge.load_auth_json_keys(tmpdir)
+            self.assertEqual(keys, {"openai_key": "di-from-file", "gemini_key": "gem-from-file"})
+
+            cfg_fallback = bridge.resolve_llm_config({}, auth_keys=keys)
+            self.assertEqual(cfg_fallback.provider, "openai")
+            self.assertEqual(cfg_fallback.api_key, "di-from-file")
+
+            cfg_override = bridge.resolve_llm_config(
+                {"FILTER_LLM_API_KEY": "sk-from-env"},
+                auth_keys=keys,
+            )
+            self.assertEqual(cfg_override.provider, "openai")
+            self.assertEqual(cfg_override.api_key, "sk-from-env")
+
+            cfg_gem = bridge.resolve_llm_config(
+                {"FILTER_LLM_PROVIDER": "gemini"},
+                auth_keys=keys,
+            )
+            self.assertEqual(cfg_gem.provider, "gemini")
+            self.assertEqual(cfg_gem.api_key, "gem-from-file")
+
+            self.assertEqual(bridge.load_auth_json_keys(os.path.join(tmpdir, "missing")), {})
+
+    def test_fetch_live_chat_id_and_page(self) -> None:
+        urls = []
+
+        def fake_urlopen(req, timeout=0):
+            urls.append(req.full_url)
+            if "/videos?" in req.full_url:
+                return _FakeHttpResponse(
+                    {"items": [{"liveStreamingDetails": {"activeLiveChatId": "CHAT123"}}]}
+                )
+            return _FakeHttpResponse(
+                {
+                    "nextPageToken": "TOK2",
+                    "pollingIntervalMillis": 7500,
+                    "items": [
+                        {
+                            "snippet": {
+                                "type": "textMessageEvent",
+                                "displayMessage": "turn lamp blue",
+                                "publishedAt": "2026-12-25T14:30:00Z",
+                            },
+                            "authorDetails": {"displayName": "Alice"},
+                        }
+                    ],
+                }
+            )
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            chat_id = bridge.fetch_live_chat_id("7YYp5U12Wf0", "yt-key")
+            items, next_token, poll_secs = bridge.fetch_live_chat_page(chat_id, "yt-key", page_token="TOK1")
+
+        self.assertEqual(chat_id, "CHAT123")
+        self.assertEqual(next_token, "TOK2")
+        self.assertEqual(poll_secs, 7.5)
+        self.assertEqual(len(items), 1)
+        self.assertIn("pageToken=TOK1", urls[1])
+        self.assertIn("key=yt-key", urls[0])
+
+    def test_extract_chat_item(self) -> None:
+        msg = {
+            "snippet": {
+                "type": "textMessageEvent",
+                "displayMessage": "show weather",
+                "publishedAt": "2026-12-25T14:30:00Z",
+            },
+            "authorDetails": {"displayName": "Bob"},
+        }
+        parsed = bridge.extract_chat_item(msg)
+        self.assertIsNotNone(parsed)
+        author, text, epoch = parsed
+        self.assertEqual(author, "Bob")
+        self.assertEqual(text, "show weather")
+        self.assertIsInstance(epoch, float)
+
+        non_text = {"snippet": {"type": "superStickerEvent", "displayMessage": ""}}
+        self.assertIsNone(bridge.extract_chat_item(non_text))
+
+    def test_compute_poll_delay(self) -> None:
+        self.assertEqual(bridge.compute_poll_delay(4.0, 100.0, 150.0, 10.0, 45.0, 120.0), 10.0)
+        self.assertEqual(bridge.compute_poll_delay(12.0, 100.0, 150.0, 10.0, 45.0, 120.0), 12.0)
+        self.assertEqual(bridge.compute_poll_delay(5.0, 100.0, 300.0, 10.0, 45.0, 120.0), 45.0)
+
+    def test_effective_stale_secs(self) -> None:
+        self.assertEqual(bridge.effective_stale_secs(15.0, 45.0), 75.0)
+        self.assertEqual(bridge.effective_stale_secs(120.0, 45.0), 120.0)
+        self.assertEqual(bridge.effective_stale_secs(0.0, 45.0), 0.0)
+
+    def test_send_to_mayphus_posts_agent_with_bearer_and_no_tts(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["auth"] = req.get_header("Authorization")
+            captured["content_type"] = req.get_header("Content-type")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return _FakeHttpResponse({"ok": True, "reply": "Lamp set to blue."})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen) as mock_open:
+            ok, reply, error = bridge.send_to_mayphus(
+                "http://127.0.0.1:9123/",
+                "tok-123",
+                "Set the desk lamp to blue",
+                timeout_secs=25.0,
+            )
+
+        self.assertEqual(mock_open.call_count, 1)
+        self.assertTrue(ok)
+        self.assertEqual(reply, "Lamp set to blue.")
+        self.assertIsNone(error)
+        self.assertEqual(captured["url"], "http://127.0.0.1:9123/api/agent")
+        self.assertNotIn("tts", captured["url"])
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["auth"], "Bearer tok-123")
+        self.assertEqual(captured["content_type"], "application/json")
+        self.assertEqual(captured["body"], {"task": "Set the desk lamp to blue"})
+        self.assertEqual(captured["timeout"], 25.0)
+
+    def test_llm_filter_message_fails_closed_on_gemini_block(self) -> None:
+        cfg = bridge.LlmFilterConfig("gemini", "gem-key", "", "gemini-2.5-flash-lite")
+        with patch("urllib.request.urlopen", return_value=_FakeHttpResponse({"candidates": []})):
+            decision = bridge.llm_filter_message(cfg, "desk lamp", "alice", "bad prompt")
+        self.assertFalse(decision.allow)
+        self.assertEqual(decision.reason, "gemini_no_candidates")
+
+    def test_load_env_file_does_not_override_existing_env(self) -> None:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tmp:
+            tmp.write(
+                "\n# comment line\n"
+                "TEST_YT_LIVE_NEW=hello\n"
+                'TEST_YT_LIVE_QUOTED="quoted value"\n'
+                "TEST_YT_LIVE_EXISTING=from_file\n"
+                "INVALID_LINE\n"
+            )
+            env_path = tmp.name
+        try:
+            with patch.dict(os.environ, {"TEST_YT_LIVE_EXISTING": "from_shell"}, clear=False):
+                os.environ.pop("TEST_YT_LIVE_NEW", None)
+                os.environ.pop("TEST_YT_LIVE_QUOTED", None)
+                bridge.load_env_file(env_path)
+                self.assertEqual(os.environ.get("TEST_YT_LIVE_NEW"), "hello")
+                self.assertEqual(os.environ.get("TEST_YT_LIVE_QUOTED"), "quoted value")
+                self.assertEqual(os.environ.get("TEST_YT_LIVE_EXISTING"), "from_shell")
+        finally:
+            os.unlink(env_path)
+
+    def test_write_overlay_status_atomic_and_truncates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            status_path = os.path.join(tmpdir, "overlay_status.txt")
+            bridge.write_overlay_status(status_path, "Chat (alice):\n  turn lamp blue")
+            with open(status_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "Chat (alice): turn lamp blue")
+
+            bridge.write_overlay_status(
+                status_path,
+                "Chat (bob): \u201cset lamp\u201d \u2022 cool \u2014 \U0001f4a1\u2026",
+            )
+            with open(status_path, "r", encoding="utf-8") as fh:
+                sanitized = fh.read()
+            self.assertEqual(sanitized, 'Chat (bob): "set lamp" | cool - ...')
+            self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in sanitized))
+
+            bridge.write_overlay_status(status_path, "x" * 200, max_chars=20)
+            with open(status_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertLessEqual(len(content), 20)
+            self.assertTrue(content.endswith("..."))
+
+    def test_stdin_dry_run_smoke(self) -> None:
+        cfg = bridge.BridgeConfig(
+            youtube_url="",
+            youtube_api_key="",
+            mayphus_url="http://127.0.0.1:9123",
+            admin_token="",
+            allowed_devices="desk lamp",
+            global_cooldown_secs=0.0,
+            user_cooldown_secs=0.0,
+            max_msg_chars=240,
+            agent_timeout_secs=5.0,
+            filter_timeout_secs=5.0,
+            stale_secs=15.0,
+            poll_active_secs=10.0,
+            poll_idle_secs=45.0,
+            poll_active_window_secs=120.0,
+            dry_run=True,
+            llm=bridge.LlmFilterConfig("openai", "sk-test", "https://example.com", "m"),
+        )
+        proc = bridge.MessageProcessor(cfg)
+        allow_resp = bridge.FilterDecision(True, "Turn on desk lamp", "ok")
+        with (
+            patch("bridge.llm_filter_message", return_value=allow_resp),
+            patch("bridge.send_to_mayphus") as mock_send,
+            patch("sys.stdin", io.StringIO("alice: turn on desk lamp\n")),
+        ):
+            bridge.run_stdin_loop(proc, {"stop": False})
+        mock_send.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
