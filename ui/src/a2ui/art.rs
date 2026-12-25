@@ -147,6 +147,28 @@ fn render_baymax_eyes() -> Vec<u8> {
     rgb
 }
 
+/// Self-contained atan2 approximation (avoids linking GLIBC_2.43 `atan2f` when cross-compiling).
+#[inline]
+fn approx_atan2(y: f32, x: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let ax = x.abs();
+    let ay = y.abs();
+    let a = ax.min(ay) / ax.max(ay).max(1e-6);
+    let s = a * a;
+    let mut r = ((-0.046_496_475 * s + 0.159_314_22) * s - 0.327_622_77) * s * a + a;
+    if ay > ax {
+        r = 1.570_796_4 - r;
+    }
+    if x < 0.0 {
+        r = pi - r;
+    }
+    if y < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
 fn render_shaniu_holo() -> Vec<u8> {
     let mut rgb = vec![0u8; ART_W * ART_H * 3];
     let cx = (ART_W as f32) * 0.5;
@@ -166,7 +188,7 @@ fn render_shaniu_holo() -> Vec<u8> {
             }
             // Radial ticks on outer band
             if (26.5..=29.5).contains(&d) {
-                let ang = dy.atan2(dx).abs();
+                let ang = approx_atan2(dy, dx).abs();
                 let sector = (ang * 6.0 / std::f32::consts::PI).fract();
                 if !(0.12..=0.88).contains(&sector) {
                     glow = glow.max(0.55);
@@ -235,7 +257,7 @@ fn render_jarvis_hud() -> Vec<u8> {
             let dx = x as f32 - cx + 0.5;
             let dy = y as f32 - cy + 0.5;
             let d = (dx * dx + dy * dy).sqrt();
-            let ang = dy.atan2(dx) + std::f32::consts::PI; // 0..2pi
+            let ang = approx_atan2(dy, dx) + std::f32::consts::PI; // 0..2pi
             let mut intensity = 0.0f32;
             // Outer arc-reactor segmented ring
             if (22.0..=30.5).contains(&d) {
