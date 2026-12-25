@@ -11,12 +11,16 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
 - **Delivery visibility:** Reports `subscribers`, `mediaPlaying`, and `visible` back to `/api/display/card` so callers know whether a card is actually on screen or covered by fullscreen video.
 - **Deployment:** `make deploy-pi4`.
 
-## Handheld (`ports/android/` — Xiaomi Mi 8)
-- **Role:** Embedded Rust JNI core (`libmayphus_android.so`, `arm64-v8a`) paired with a headless Java APK (`org.mayphus.node`): `AudioEngine.java`, `MayphusVoiceService.java`, `BlackHomeActivity.java`, `CameraCaptureHelper.java` (`camera_look`), `TelephonyHelper.java`, and `SmsReceiver.java` (call-state gating & local SMS inbox).
-- **Logging:** Rolling Rust core log at `/data/user/0/org.mayphus.node/files/core.log` (512 KB startup cap).
+## Android (`ports/android/` — `appliance`, `phone`, `tv`)
+- **Shared core:** One embedded Rust JNI core (`jni/`, `libmayphus_android.so`, `arm64-v8a`) and one common Java/WebView layer (`common/`), built via fast `aapt2 + javac + d8 + apksigner` (no Gradle).
+- **Three APK flavors** (wired at compile time via per-flavor `FlavorBridge.java`, zero reflection):
+  - `appliance` (default, `org.mayphus.node`, `build/mayphus-appliance.apk` + `build/mayphus-node.apk`) — Headless Xiaomi Mi 8 (`dipper`): `BlackHomeActivity` (`HOME`), `BootReceiver`, `SmsReceiver`, `TelephonyHelper`, `CameraCaptureHelper` (`camera_look`), `mayphus-hw.c`, and package/settings convergence under `flavors/appliance/config/`.
+  - `phone` (`org.mayphus.app`, `build/mayphus-phone.apk`) — Normal non-root Android phone app: standard `LAUNCHER` (no `HOME`, no telephony/SMS/camera/location permissions), full-screen `#000000` `/display?mode=touch` stage, minimal voice pill, and built-in Settings dialog.
+  - `tv` (`org.mayphus.tv`, `build/mayphus-tv.apk`) — Non-root Android TV app: `LEANBACK_LAUNCHER` + `LAUNCHER`, `tv_banner`, `touchscreen required="false"`, `/display?mode=tv` stage, `FLAG_KEEP_SCREEN_ON`, and D-pad/remote controls (`OK`/`Enter`/`PlayPause`/`Search` toggle voice, `Menu`/`Settings`/`Info` open setup, `Back` dismisses active card or exits).
+- **Logging:** Rolling Rust core log at `{files_dir}/core.log` (512 KB startup cap).
 - **Optional `copilot` feature:** Driving copilot (`ports/android/jni/src/copilot.rs`) is gated behind Cargo feature `copilot` (default off). When disabled, `NativeCore.isCopilotEnabled()` returns `false` and `LocationCopilotHelper` stays completely off to avoid idle GPS battery drain.
 - **Local overrides:** Put real device/hub LAN IPs in gitignored `ports/android/.env.local`. `ports/android/scripts/adb.sh` automatically falls back to `ADB_HOST=pb62` when local Wi-Fi ADB is blocked.
-- **Deployment:** `make deploy-android`.
+- **Build & deploy:** `make -C ports/android build-all` builds all 3 APKs; `make deploy-android` deploys `appliance` to Mi 8; `make -C ports/android install-phone` / `install-tv` installs the non-root flavors via `adb install -r`.
 
 ## Speaker (`ports/echo-dot/` — Echo Dot 2 `RS03QR`)
 - **Role:** Standalone far-field speaker/mic node (Amazon daemons disabled) running ARMv7 `mayphus-cli` compiled with `--no-default-features --features edge` (pulling in `ports/echo-dot/edge/`, `mayphus-edge`) plus pure-C + ARMv7 NEON audio (`native/mayphus-echo-audio.c`, `native/audio_out.c`, `native/local_dsp.c`, `native/dtln_aec.c`, `native/sherpa_kws.c`, `native/ntp.c`): 9-ch PBFDAF, 6-beam Delay-and-Sum beamformer, silent-path 180 Hz 4th-order HPF + speech-band DOA, INT8 `DTLN-aec-256`, and `sherpa-onnx` Zipformer KWS (with `native/mixer_backend.c` kept as a stock `mixer` reference tier).

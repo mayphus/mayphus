@@ -2,6 +2,34 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FLAVOR="${FLAVOR:-appliance}"
+
+if [ "$FLAVOR" = "phone" ] || [ "$FLAVOR" = "tv" ]; then
+  if [ "$FLAVOR" = "phone" ]; then
+    LAUNCH_COMPONENT="org.mayphus.app/org.mayphus.node.PhoneMainActivity"
+  else
+    LAUNCH_COMPONENT="org.mayphus.tv/org.mayphus.node.TvMainActivity"
+  fi
+  echo "[android][$FLAVOR] running preflight config tests..."
+  (cd "$ROOT_DIR" && python3 -m unittest discover -s test -p "test_*.py")
+  echo "[android][$FLAVOR] building mayphus-${FLAVOR}.apk..."
+  FLAVOR="$FLAVOR" bash "$ROOT_DIR/scripts/build.sh"
+  ADB_ARGS=()
+  if [ -n "${ADB_SERIAL:-}" ]; then
+    ADB_ARGS+=(-s "$ADB_SERIAL")
+  fi
+  echo "[android][$FLAVOR] installing APK without root or debloat..."
+  adb "${ADB_ARGS[@]}" install -r "$ROOT_DIR/build/mayphus-${FLAVOR}.apk"
+  adb "${ADB_ARGS[@]}" shell am start -n "$LAUNCH_COMPONENT" >/dev/null
+  echo "[android][$FLAVOR] installed and launched $LAUNCH_COMPONENT"
+  exit 0
+fi
+
+if [ "$FLAVOR" != "appliance" ]; then
+  echo "[android] ERROR: unknown FLAVOR='$FLAVOR' (expected: appliance | phone | tv)" >&2
+  exit 1
+fi
+
 # shellcheck source=scripts/adb.sh
 source "$ROOT_DIR/scripts/adb.sh"
 
@@ -11,7 +39,7 @@ echo "[android] running preflight config tests..."
 (cd "$ROOT_DIR" && python3 -m unittest discover -s test -p "test_*.py")
 
 echo "[android] building mayphus-hw and mayphus-node.apk..."
-bash "$ROOT_DIR/scripts/build.sh"
+FLAVOR=appliance bash "$ROOT_DIR/scripts/build.sh"
 
 echo "[android] connecting to ${DEVICE_NAME} (${DEVICE_SERIAL} via ${ADB_HOST:-local})..."
 ensure_adb_root
@@ -38,10 +66,10 @@ def read_list(path: pathlib.Path) -> list[str]:
             out.append(line)
     return out
 
-uninstall_pkgs = read_list(root / "config/packages.uninstall")
-disable_pkgs = read_list(root / "config/packages.disable")
-keep_pkgs = read_list(root / "config/packages.keep")
-settings = [line.split(None, 2) for line in read_list(root / "config/settings.conf")]
+uninstall_pkgs = read_list(root / "flavors/appliance/config/packages.uninstall")
+disable_pkgs = read_list(root / "flavors/appliance/config/packages.disable")
+keep_pkgs = read_list(root / "flavors/appliance/config/packages.keep")
+settings = [line.split(None, 2) for line in read_list(root / "flavors/appliance/config/settings.conf")]
 
 print("set -e")
 print('installed_all=$(pm list packages | cut -d: -f2)')

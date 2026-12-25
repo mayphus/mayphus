@@ -11,12 +11,9 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
-import android.telephony.TelephonyManager;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -30,7 +27,6 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -39,6 +35,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class MayphusVoiceService extends Service {
+    public static final String ACTION_STAGE_EMPTY = "org.mayphus.node.STAGE_EMPTY";
+    public static final String ACTION_VOICE_STATE = "org.mayphus.node.VOICE_STATE";
+    public static final String EXTRA_STATE = "state";
+
     private static final String TAG = "MayphusNode";
     private static final String CHANNEL_ID = "mayphus_headless";
     private static final int NOTIF_ID = 1001;
@@ -50,21 +50,20 @@ public final class MayphusVoiceService extends Service {
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
     private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
+    private final FlavorBridge flavor = new FlavorBridge();
     private AudioEngine audio;
 
     private volatile boolean running = false;
     private volatile boolean localCoreStarted = false;
-    private volatile String baseUrl = "http://127.0.0.1:9123";
+    private volatile String baseUrl = ConfigStore.DEFAULT_BASE_URL;
     private volatile String token = "";
-    private volatile String nodeId = "mi8";
+    private volatile String nodeId = FlavorBridge.defaultNodeId();
     private volatile String geminiApiKey = "";
     private volatile String amapKey = "";
     private volatile String currentLedState = "idle";
 
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock screenWakeLock;
-    private LocationCopilotHelper locationHelper;
-    private TelephonyHelper telephonyHelper;
     private volatile boolean phoneCallActive = false;
     private ServerSocket tcpServer;
     private SimpleWebSocket meshWs;
@@ -79,7 +78,7 @@ public final class MayphusVoiceService extends Service {
             new android.content.BroadcastReceiver() {
                 @Override
                 public void onReceive(android.content.Context context, Intent intent) {
-                    if (intent == null || !BlackHomeActivity.ACTION_STAGE_EMPTY.equals(intent.getAction())) {
+                    if (intent == null || !ACTION_STAGE_EMPTY.equals(intent.getAction())) {
                         return;
                     }
                     releaseScreenWakeLock();
@@ -95,14 +94,18 @@ public final class MayphusVoiceService extends Service {
         createNotificationChannel();
         startAsForeground(false);
 
-        PowerManager pm = getSystemService(PowerManager.class);
-        if (pm != null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mayphus:headless");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
+        if (FlavorBridge.keepIdleWakeLock()) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mayphus:headless");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
         }
 
-        startTcpButtonListener();
+        if (FlavorBridge.isAppliance()) {
+            startTcpButtonListener();
+        }
         startHeartbeatLoop();
         startVoiceWatchdogLoop();
         try {
@@ -119,25 +122,21 @@ public final class MayphusVoiceService extends Service {
             localCoreStarted = false;
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
-        if (localCoreStarted && NativeCore.isCopilotEnabled()) {
-            locationHelper = new LocationCopilotHelper(
-                    this,
-                    card -> dispatchShowCard(card, true),
-                    cue -> executor.execute(() -> speakTts(cue)),
-                    () -> localCoreStarted);
-            locationHelper.start();
-        } else {
-            locationHelper = null;
-            Log.i(TAG, "LocationCopilotHelper disabled (copilot feature off)");
-        }
+        flavor.start(
+                this,
+                localCoreStarted,
+                card -> dispatchShowCard(card, true),
+                cue -> executor.execute(() -> speakTts(cue)),
+                () -> localCoreStarted,
+                this::handlePhoneCallState);
         audio = new AudioEngine(this, executor, 70);
-        telephonyHelper = new TelephonyHelper(this, this::handlePhoneCallState);
-        telephonyHelper.start();
         registerStageEmptyReceiver();
-        audio.applySpeakerVolume(audio.getTargetVolumePct(), true);
+        if (FlavorBridge.forceInitialVolume()) {
+            audio.applySpeakerVolume(audio.getTargetVolumePct(), true);
+        }
         connectMesh();
         sendLed("idle");
-        Log.i(TAG, "Headless service started (nodeId=" + nodeId + " baseUrl=" + baseUrl + ")");
+        Log.i(TAG, "Service started (flavor=" + FlavorBridge.displayName() + " nodeId=" + nodeId + " baseUrl=" + baseUrl + ")");
     }
 
     @Override
@@ -146,6 +145,8 @@ public final class MayphusVoiceService extends Service {
             String action = intent.getStringExtra("action");
             if ("toggle_voice".equals(action)) {
                 executor.execute(this::toggleVoiceSession);
+            } else if ("broadcast_state".equals(action)) {
+                broadcastVoiceState(currentLedState);
             } else if ("led".equals(action)) {
                 String state = intent.getStringExtra("state");
                 if (state != null && !state.isEmpty()) sendLed(state);
@@ -177,14 +178,7 @@ public final class MayphusVoiceService extends Service {
             } catch (Throwable ignored) {
             }
         }
-        if (locationHelper != null) {
-            locationHelper.stop();
-            locationHelper = null;
-        }
-        if (telephonyHelper != null) {
-            telephonyHelper.stop();
-            telephonyHelper = null;
-        }
+        flavor.stop();
         releaseScreenWakeLock();
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
@@ -202,16 +196,18 @@ public final class MayphusVoiceService extends Service {
     private void startAsForeground(boolean withMic) {
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Mayphus")
-                .setContentText("Headless node active")
+                .setContentText(FlavorBridge.notificationText())
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
                 .build();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-            if (withMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (withMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            if (FlavorBridge.allowCameraFgs()
+                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                     && checkSelfPermission(android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
             }
@@ -230,7 +226,7 @@ public final class MayphusVoiceService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "Mayphus Headless", NotificationManager.IMPORTANCE_MIN);
+                    CHANNEL_ID, "Mayphus", NotificationManager.IMPORTANCE_MIN);
             ch.setShowBadge(false);
             ch.setSound(null, null);
             nm.createNotificationChannel(ch);
@@ -238,40 +234,31 @@ public final class MayphusVoiceService extends Service {
     }
 
     private void syncLocationModeWithTrip() {
-        if (locationHelper != null) {
-            locationHelper.syncModeWithTrip();
-        }
+        flavor.syncLocationModeWithTrip();
     }
 
     private void loadConfig() {
-        File[] candidates = new File[] {
-                new File(getFilesDir(), "config.properties"),
-                new File(createDeviceProtectedStorageContext().getFilesDir(), "config.properties")
-        };
-        for (File f : candidates) {
-            if (!f.isFile()) continue;
-            try (FileInputStream fis = new FileInputStream(f)) {
-                Properties props = new Properties();
-                props.load(fis);
-                String u = props.getProperty("BASE_URL");
-                String t = props.getProperty("TOKEN");
-                String n = props.getProperty("NODE_ID");
-                String k = props.getProperty("GEMINI_API_KEY");
-                String a = props.getProperty("AMAP_KEY");
-                if (u != null && !u.trim().isEmpty()) baseUrl = u.trim().replaceAll("/+$", "");
-                if (t != null && !t.trim().isEmpty()) token = t.trim();
-                if (n != null && !n.trim().isEmpty()) nodeId = n.trim();
-                if (k != null && !k.trim().isEmpty()) geminiApiKey = k.trim();
-                if (a != null && !a.trim().isEmpty()) amapKey = a.trim();
-                return;
-            } catch (Throwable err) {
-                Log.w(TAG, "Failed reading config " + f + ": " + err.getMessage());
-            }
-        }
+        ConfigStore cfg = ConfigStore.load(this, FlavorBridge.defaultNodeId());
+        baseUrl = cfg.baseUrl;
+        token = cfg.token;
+        nodeId = cfg.nodeId;
+        geminiApiKey = cfg.geminiApiKey;
+        amapKey = cfg.amapKey;
+    }
+
+    private void broadcastVoiceState(String state) {
+        Intent b = new Intent(ACTION_VOICE_STATE);
+        b.setPackage(getPackageName());
+        b.putExtra(EXTRA_STATE, state);
+        sendBroadcast(b);
     }
 
     private void sendLed(String state) {
         currentLedState = state;
+        broadcastVoiceState(state);
+        if (!FlavorBridge.isAppliance()) {
+            return;
+        }
         executor.execute(() -> {
             try (DatagramSocket ds = new DatagramSocket()) {
                 byte[] data = state.getBytes(StandardCharsets.UTF_8);
@@ -446,17 +433,9 @@ public final class MayphusVoiceService extends Service {
             caps.put("mic");
             caps.put("speaker");
             caps.put("display");
-            caps.put("led");
             caps.put("android");
-            caps.put("phone");
-            caps.put("sms");
 
             JSONArray tools = new JSONArray();
-            tools.put(makeTool(
-                    "led_set",
-                    "Set hardware white breath LED state (idle | connecting | listening | thinking | speaking | alert | error | pulse).",
-                    new String[]{"state"},
-                    new JSONObject().put("state", new JSONObject().put("type", "string"))));
             tools.put(makeTool(
                     "speaker_speak",
                     "Speak a phrase aloud through this node's speaker.",
@@ -464,7 +443,7 @@ public final class MayphusVoiceService extends Service {
                     new JSONObject().put("text", new JSONObject().put("type", "string"))));
             tools.put(makeTool(
                     "device_status",
-                    "Report headless device status (battery, voice session state, LED state, volume).",
+                    "Report device status (battery, voice session state, volume).",
                     new String[]{},
                     new JSONObject()));
             tools.put(makeTool(
@@ -486,30 +465,14 @@ public final class MayphusVoiceService extends Service {
                     "Dismiss any active card on this node's screen and return to pure black.",
                     new String[]{},
                     new JSONObject()));
-            tools.put(makeTool(
-                    "phone_call",
-                    "Place a cellular phone call on Mi 8 to a phone number or contact name.",
-                    new String[]{"to"},
-                    new JSONObject().put("to", new JSONObject().put("type", "string"))));
-            tools.put(makeTool(
-                    "sms_send",
-                    "Send an SMS text message from Mi 8 to a phone number or contact name.",
-                    new String[]{"to", "text"},
-                    new JSONObject()
-                            .put("to", new JSONObject().put("type", "string"))
-                            .put("text", new JSONObject().put("type", "string"))));
-            tools.put(makeTool(
-                    "sms_list",
-                    "Read recent SMS messages and verification codes received on Mi 8.",
-                    new String[]{},
-                    new JSONObject().put("limit", new JSONObject().put("type", "number"))));
+            flavor.appendCapabilitiesAndTools(caps, tools);
 
             String regNodeId = localCoreStarted ? (nodeId + "-hw") : nodeId;
             JSONObject reg = new JSONObject();
             reg.put("type", "node.register");
             reg.put("nodeId", regNodeId);
-            reg.put("displayName", "Mi 8");
-            reg.put("kind", "android");
+            reg.put("displayName", FlavorBridge.displayName());
+            reg.put("kind", FlavorBridge.nodeKind());
             reg.put("features", caps);
             reg.put("capabilities", caps);
             reg.put("tools", tools);
@@ -519,7 +482,7 @@ public final class MayphusVoiceService extends Service {
         }
     }
 
-    private static JSONObject makeTool(
+    static JSONObject makeTool(
             String name, String desc, String[] reqFields, JSONObject props) throws Exception {
         JSONObject params = new JSONObject();
         params.put("type", "object");
@@ -559,11 +522,7 @@ public final class MayphusVoiceService extends Service {
             boolean ok = true;
             String output;
             try {
-                if ("led_set".equals(toolName)) {
-                    String state = args.optString("state", "idle").trim();
-                    sendLed(state);
-                    output = "LED set to " + state;
-                } else if ("speaker_speak".equals(toolName)) {
+                if ("speaker_speak".equals(toolName)) {
                     String text = args.optString("text", "").trim();
                     if (phoneCallActive) {
                         ok = false;
@@ -600,36 +559,15 @@ public final class MayphusVoiceService extends Service {
                 } else if ("display_clear_card".equals(toolName)) {
                     dispatchClearCard(!localCoreStarted);
                     output = "Cleared card on " + nodeId;
-                } else if ("phone_call".equals(toolName)) {
-                    String to = args.optString("to", "").trim();
-                    if (telephonyHelper == null) {
-                        ok = false;
-                        output = "Telephony unavailable";
-                    } else {
-                        String number = telephonyHelper.placeCall(to);
-                        output = "Calling " + number;
-                    }
-                } else if ("sms_send".equals(toolName)) {
-                    String to = args.optString("to", "").trim();
-                    String text = args.optString("text", "").trim();
-                    if (telephonyHelper == null) {
-                        ok = false;
-                        output = "Telephony unavailable";
-                    } else {
-                        String number = telephonyHelper.sendSms(to, text);
-                        output = "Sent SMS to " + number;
-                    }
-                } else if ("sms_list".equals(toolName)) {
-                    int limit = args.optInt("limit", 10);
-                    JSONArray messages = telephonyHelper != null
-                            ? telephonyHelper.readRecentSms(limit)
-                            : new JSONArray();
-                    JSONObject res = new JSONObject();
-                    res.put("messages", messages);
-                    output = res.toString();
                 } else {
-                    ok = false;
-                    output = "Unknown tool: " + toolName;
+                    String[] outcome = flavor.handleToolCall(toolName, args, this::sendLed);
+                    if (outcome != null) {
+                        ok = "ok".equals(outcome[0]);
+                        output = outcome[1];
+                    } else {
+                        ok = false;
+                        output = "Unknown tool: " + toolName;
+                    }
                 }
             } catch (Throwable err) {
                 ok = false;
@@ -709,16 +647,12 @@ public final class MayphusVoiceService extends Service {
         }
     }
 
-    private void handlePhoneCallState(int state, boolean active) {
+    private void handlePhoneCallState(boolean active, boolean ringing) {
         phoneCallActive = active;
-        Log.i(TAG, "Phone call state changed: state=" + state + " active=" + active);
+        Log.i(TAG, "Phone call state changed: active=" + active + " ringing=" + ringing);
         if (active) {
             stopVoiceSession();
-            if (state == TelephonyManager.CALL_STATE_RINGING) {
-                sendLed("alert");
-            } else {
-                sendLed("idle");
-            }
+            sendLed(ringing ? "alert" : "idle");
         } else if (voiceWs == null) {
             sendLed("idle");
         }
@@ -774,9 +708,7 @@ public final class MayphusVoiceService extends Service {
         final String cleanBody = body == null ? "" : body.trim();
         final long ts = timestampMs > 0L ? timestampMs : System.currentTimeMillis();
         executor.execute(() -> {
-            if (telephonyHelper != null) {
-                telephonyHelper.recordIncomingSms(cleanSender, cleanBody, ts);
-            }
+            flavor.recordIncomingSms(cleanSender, cleanBody, ts);
             if (!phoneCallActive) {
                 if (voiceWs == null) {
                     sendLed("pulse");
@@ -854,7 +786,7 @@ public final class MayphusVoiceService extends Service {
         voiceLastActivityMs = System.currentTimeMillis();
         audio.setTtsSampleRate(24000);
         audio.clearPrebufAndNotReady();
-        if (locationHelper != null) locationHelper.refreshSingleLocation();
+        flavor.refreshSingleLocation();
 
         try {
             URI uri = !geminiApiKey.isEmpty()
@@ -874,7 +806,7 @@ public final class MayphusVoiceService extends Service {
                         start.put("ttsSampleRate", 24000);
                         start.put("vad", true);
                         start.put("ambient", false);
-                        if (CameraCaptureHelper.hasCameraCapability(MayphusVoiceService.this)) {
+                        if (FlavorBridge.hasCameraCapability(MayphusVoiceService.this)) {
                             JSONArray caps = new JSONArray();
                             caps.put("camera");
                             start.put("capabilities", caps);
@@ -977,7 +909,7 @@ public final class MayphusVoiceService extends Service {
             } else if ("capture_image".equals(type)) {
                 final String reqId = frame.optString("id", "");
                 final String facing = frame.optString("facing", "back");
-                executor.submit(() -> CameraCaptureHelper.captureAndSendImage(
+                executor.submit(() -> FlavorBridge.captureAndSendImage(
                         MayphusVoiceService.this, voiceWs, reqId, facing));
             } else if ("error".equals(type)) {
                 sendLed("error");
@@ -1001,29 +933,31 @@ public final class MayphusVoiceService extends Service {
     @SuppressWarnings("deprecation")
     private void dispatchShowCard(JSONObject card, boolean pushToLocalDisplay) {
         try {
-            boolean sticky = card.optBoolean("sticky", false);
-            int ttlSecs = sticky ? 0 : Math.max(3, Math.min(120, card.optInt("ttlSecs", 20)));
-            PowerManager pm = getSystemService(PowerManager.class);
-            if (pm != null) {
-                synchronized (screenWlLock) {
-                    if (screenWakeLock == null) {
-                        screenWakeLock = pm.newWakeLock(
-                                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                                "mayphus:card");
-                        screenWakeLock.setReferenceCounted(false);
-                    } else if (screenWakeLock.isHeld()) {
-                        try {
-                            screenWakeLock.release();
-                        } catch (Throwable ignored) {
+            if (FlavorBridge.wakeActivityOnCard()) {
+                boolean sticky = card.optBoolean("sticky", false);
+                int ttlSecs = sticky ? 0 : Math.max(3, Math.min(120, card.optInt("ttlSecs", 20)));
+                PowerManager pm = getSystemService(PowerManager.class);
+                if (pm != null) {
+                    synchronized (screenWlLock) {
+                        if (screenWakeLock == null) {
+                            screenWakeLock = pm.newWakeLock(
+                                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                                    "mayphus:card");
+                            screenWakeLock.setReferenceCounted(false);
+                        } else if (screenWakeLock.isHeld()) {
+                            try {
+                                screenWakeLock.release();
+                            } catch (Throwable ignored) {
+                            }
                         }
+                        screenWakeLock.acquire(sticky ? 30 * 60 * 1000L : ttlSecs * 1000L);
                     }
-                    screenWakeLock.acquire(sticky ? 30 * 60 * 1000L : ttlSecs * 1000L);
                 }
+                Intent act = FlavorBridge.createMainActivityIntent(this);
+                act.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                startActivity(act);
             }
             Log.i(TAG, "dispatchShowCard: pushLocal=" + pushToLocalDisplay);
-            Intent act = new Intent(this, BlackHomeActivity.class);
-            act.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            startActivity(act);
 
             if (pushToLocalDisplay) {
                 postLocalDisplay("/api/display/card?local=1", card);
@@ -1035,7 +969,7 @@ public final class MayphusVoiceService extends Service {
 
     private void registerStageEmptyReceiver() {
         android.content.IntentFilter filter =
-                new android.content.IntentFilter(BlackHomeActivity.ACTION_STAGE_EMPTY);
+                new android.content.IntentFilter(ACTION_STAGE_EMPTY);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(stageEmptyReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
         } else {

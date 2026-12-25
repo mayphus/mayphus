@@ -17,7 +17,7 @@ This repository doubles as my profile and the **Mayphus** monorepo: one immutabl
 - **CLI (`cli/`, `mayphus-cli`)** — Lean `mayphus` binary (`serve`, `ask`, `memory`, `timers`, `nodes`, `doctor`, `init`, `mcp`) assembling crates by feature.
 - **Hardware Ports (`ports/`)**
   - `echo-dot/` — Echo Dot 2 (`RS03QR`) standalone pure-C + ARMv7 NEON 7-mic far-field audio (9-ch PBFDAF + 6-beam Delay-and-Sum + 180 Hz HPF + INT8 `DTLN-aec-256` + `sherpa-onnx` Zipformer KWS), plus stock `mixer` reference mode.
-  - `android/` — Headless Xiaomi Mi 8 (`dipper`) JNI core + Java APK (voice, camera, telephony/SMS state integration, black HOME launcher).
+  - `android/` — Shared Rust JNI core + 3 lightweight APK flavors (`appliance` headless Xiaomi Mi 8, `phone` non-root app, `tv` Android TV Leanback app) built with `aapt2`/`javac`/`d8` (no Gradle).
   - `esp32/` — Experimental ESP32-S3 voice cube firmware (shelved pending Realtime API migration).
 
 ## Quickstart

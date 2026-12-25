@@ -1,0 +1,178 @@
+package org.mayphus.node;
+
+import android.content.Context;
+import android.content.Intent;
+import android.telephony.TelephonyManager;
+import android.util.Log;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Appliance (Xiaomi Mi 8 headless) flavor hooks. */
+final class FlavorBridge {
+    private static final String TAG = "MayphusNode";
+
+    private LocationCopilotHelper locationHelper;
+    private TelephonyHelper telephonyHelper;
+
+    static boolean isAppliance() {
+        return true;
+    }
+
+    static String defaultNodeId() {
+        return "mi8";
+    }
+
+    static String displayName() {
+        return "Mi 8";
+    }
+
+    static String nodeKind() {
+        return "android";
+    }
+
+    static String notificationText() {
+        return "Headless node active";
+    }
+
+    static boolean keepIdleWakeLock() {
+        return true;
+    }
+
+    static boolean forceInitialVolume() {
+        return true;
+    }
+
+    static boolean allowCameraFgs() {
+        return true;
+    }
+
+    static boolean wakeActivityOnCard() {
+        return true;
+    }
+
+    static Intent createMainActivityIntent(Context ctx) {
+        return new Intent(ctx, BlackHomeActivity.class);
+    }
+
+    static boolean hasCameraCapability(Context ctx) {
+        return CameraCaptureHelper.hasCameraCapability(ctx);
+    }
+
+    static void captureAndSendImage(Context ctx, SimpleWebSocket ws, String reqId, String facing) {
+        CameraCaptureHelper.captureAndSendImage(ctx, ws, reqId, facing);
+    }
+
+    void start(
+            Context ctx,
+            boolean localCoreStarted,
+            Consumer<JSONObject> onCard,
+            Consumer<String> onCue,
+            BooleanSupplier isCoreReady,
+            BiConsumer<Boolean, Boolean> onCallState) {
+        if (localCoreStarted && NativeCore.isCopilotEnabled()) {
+            locationHelper = new LocationCopilotHelper(ctx, onCard, onCue, isCoreReady);
+            locationHelper.start();
+        } else {
+            locationHelper = null;
+            Log.i(TAG, "LocationCopilotHelper disabled (copilot feature off)");
+        }
+        telephonyHelper = new TelephonyHelper(
+                ctx,
+                (state, active) -> onCallState.accept(active, state == TelephonyManager.CALL_STATE_RINGING));
+        telephonyHelper.start();
+    }
+
+    void stop() {
+        if (locationHelper != null) {
+            locationHelper.stop();
+            locationHelper = null;
+        }
+        if (telephonyHelper != null) {
+            telephonyHelper.stop();
+            telephonyHelper = null;
+        }
+    }
+
+    void syncLocationModeWithTrip() {
+        if (locationHelper != null) {
+            locationHelper.syncModeWithTrip();
+        }
+    }
+
+    void refreshSingleLocation() {
+        if (locationHelper != null) {
+            locationHelper.refreshSingleLocation();
+        }
+    }
+
+    void recordIncomingSms(String sender, String body, long timestampMs) {
+        if (telephonyHelper != null) {
+            telephonyHelper.recordIncomingSms(sender, body, timestampMs);
+        }
+    }
+
+    void appendCapabilitiesAndTools(JSONArray caps, JSONArray tools) throws Exception {
+        caps.put("led");
+        caps.put("phone");
+        caps.put("sms");
+
+        tools.put(MayphusVoiceService.makeTool(
+                "led_set",
+                "Set hardware white breath LED state (idle | connecting | listening | thinking | speaking | alert | error | pulse).",
+                new String[]{"state"},
+                new JSONObject().put("state", new JSONObject().put("type", "string"))));
+        tools.put(MayphusVoiceService.makeTool(
+                "phone_call",
+                "Place a cellular phone call on Mi 8 to a phone number or contact name.",
+                new String[]{"to"},
+                new JSONObject().put("to", new JSONObject().put("type", "string"))));
+        tools.put(MayphusVoiceService.makeTool(
+                "sms_send",
+                "Send an SMS text message from Mi 8 to a phone number or contact name.",
+                new String[]{"to", "text"},
+                new JSONObject()
+                        .put("to", new JSONObject().put("type", "string"))
+                        .put("text", new JSONObject().put("type", "string"))));
+        tools.put(MayphusVoiceService.makeTool(
+                "sms_list",
+                "Read recent SMS messages and verification codes received on Mi 8.",
+                new String[]{},
+                new JSONObject().put("limit", new JSONObject().put("type", "number"))));
+    }
+
+    String[] handleToolCall(String toolName, JSONObject args, Consumer<String> sendLed) throws Exception {
+        if ("led_set".equals(toolName)) {
+            String state = args.optString("state", "idle").trim();
+            sendLed.accept(state);
+            return new String[]{"ok", "LED set to " + state};
+        }
+        if ("phone_call".equals(toolName)) {
+            String to = args.optString("to", "").trim();
+            if (telephonyHelper == null) {
+                return new String[]{"err", "Telephony unavailable"};
+            }
+            return new String[]{"ok", "Calling " + telephonyHelper.placeCall(to)};
+        }
+        if ("sms_send".equals(toolName)) {
+            String to = args.optString("to", "").trim();
+            String text = args.optString("text", "").trim();
+            if (telephonyHelper == null) {
+                return new String[]{"err", "Telephony unavailable"};
+            }
+            return new String[]{"ok", "Sent SMS to " + telephonyHelper.sendSms(to, text)};
+        }
+        if ("sms_list".equals(toolName)) {
+            int limit = args.optInt("limit", 10);
+            JSONArray messages = telephonyHelper != null
+                    ? telephonyHelper.readRecentSms(limit)
+                    : new JSONArray();
+            JSONObject res = new JSONObject();
+            res.put("messages", messages);
+            return new String[]{"ok", res.toString()};
+        }
+        return null;
+    }
+}

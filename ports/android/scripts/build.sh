@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FLAVOR="${FLAVOR:-appliance}"
 SDK_DIR="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$SDK_DIR/build-tools/35.0.0}"
 PLATFORM_JAR="${ANDROID_PLATFORM_JAR:-$SDK_DIR/platforms/android-35/android.jar}"
@@ -11,14 +12,21 @@ RUST_DIR="$ROOT_DIR/../.."
 RUST_SO="$RUST_DIR/target/aarch64-linux-android/release/libmayphus_android.so"
 
 BUILD_DIR="$ROOT_DIR/build"
-APP_DIR="$ROOT_DIR/app"
-OBJ_DIR="$BUILD_DIR/obj"
-GEN_DIR="$BUILD_DIR/gen"
-RES_DIR="$BUILD_DIR/res"
-DEX_DIR="$BUILD_DIR/dex"
+COMMON_DIR="$ROOT_DIR/common"
 KEYSTORE="$BUILD_DIR/debug.keystore"
 
-mkdir -p "$BUILD_DIR" "$OBJ_DIR" "$GEN_DIR" "$RES_DIR" "$DEX_DIR"
+case "$FLAVOR" in
+  appliance) FLAVORS=("appliance") ;;
+  phone)     FLAVORS=("phone") ;;
+  tv)        FLAVORS=("tv") ;;
+  all)       FLAVORS=("appliance" "phone" "tv") ;;
+  *)
+    echo "[android/build] ERROR: unknown FLAVOR='$FLAVOR' (expected: appliance | phone | tv | all)" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "$BUILD_DIR"
 
 for tool in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR" "$NDK_CC"; do
   if [ ! -e "$tool" ]; then
@@ -27,9 +35,6 @@ for tool in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" "$BUI
   fi
 done
 
-echo "[android/build] compiling native mayphus-hw..."
-"$NDK_CC" -O2 -Wall -Wextra -pthread -lm "$ROOT_DIR/native/mayphus-hw.c" -o "$BUILD_DIR/mayphus-hw"
-
 echo "[android/build] compiling Rust libmayphus_android.so (arm64-v8a)..."
 (cd "$RUST_DIR" && \
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_CC" \
@@ -37,39 +42,80 @@ echo "[android/build] compiling Rust libmayphus_android.so (arm64-v8a)..."
   AR_aarch64_linux_android="$NDK_AR" \
   cargo build -p mayphus-android --target aarch64-linux-android --release)
 
-echo "[android/build] compiling resources with aapt2..."
-rm -rf "$RES_DIR" "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR"
-mkdir -p "$RES_DIR" "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR"
-cp "$RUST_DIR/ui/assets/display_ui.html" "$APP_DIR/res/raw/display.html"
+if [ ! -f "$KEYSTORE" ]; then
+  keytool -genkeypair -v \
+    -keystore "$KEYSTORE" \
+    -alias mayphus \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass mayphus -keypass mayphus \
+    -dname "CN=Mayphus,O=Mayphus,C=CN" >/dev/null 2>&1
+fi
 
-"$BUILD_TOOLS/aapt2" compile --dir "$APP_DIR/res" -o "$RES_DIR/res.zip"
-"$BUILD_TOOLS/aapt2" link \
-  -o "$BUILD_DIR/unaligned.apk" \
-  -I "$PLATFORM_JAR" \
-  --manifest "$APP_DIR/AndroidManifest.xml" \
-  --java "$GEN_DIR" \
-  --min-sdk-version 28 \
-  --target-sdk-version 35 \
-  "$RES_DIR/res.zip"
+build_apk() {
+  local flavor="$1"
+  local flavor_dir="$ROOT_DIR/flavors/$flavor"
+  local work_dir="$BUILD_DIR/work/$flavor"
+  local res_dir="$work_dir/res"
+  local raw_stage="$work_dir/raw_stage"
+  local gen_dir="$work_dir/gen"
+  local obj_dir="$work_dir/obj"
+  local dex_dir="$work_dir/dex"
+  local out_apk="$BUILD_DIR/mayphus-${flavor}.apk"
 
-echo "[android/build] compiling Java sources..."
-mapfile_srcs=()
-while IFS= read -r -d '' f; do
-  mapfile_srcs+=("$f")
-done < <(find "$APP_DIR/src" "$GEN_DIR" -name '*.java' -print0)
+  if [ ! -f "$flavor_dir/AndroidManifest.xml" ]; then
+    echo "[android/build] ERROR: missing manifest for flavor '$flavor': $flavor_dir/AndroidManifest.xml" >&2
+    exit 1
+  fi
 
-javac --release 17 -cp "$PLATFORM_JAR" -d "$OBJ_DIR" "${mapfile_srcs[@]}"
+  if [ "$flavor" = "appliance" ]; then
+    echo "[android/build] compiling native mayphus-hw..."
+    "$NDK_CC" -O2 -Wall -Wextra -pthread -lm "$flavor_dir/native/mayphus-hw.c" -o "$BUILD_DIR/mayphus-hw"
+  fi
 
-echo "[android/build] dexing with d8..."
-mapfile_cls=()
-while IFS= read -r -d '' f; do
-  mapfile_cls+=("$f")
-done < <(find "$OBJ_DIR" -name '*.class' -print0)
+  echo "[android/build][$flavor] compiling resources with aapt2..."
+  rm -rf "$work_dir"
+  mkdir -p "$res_dir" "$raw_stage/raw" "$gen_dir" "$obj_dir" "$dex_dir"
+  cp "$RUST_DIR/ui/assets/display_ui.html" "$raw_stage/raw/display.html"
 
-"$BUILD_TOOLS/d8" --min-api 28 --lib "$PLATFORM_JAR" --output "$DEX_DIR" "${mapfile_cls[@]}"
+  local res_zips=()
+  "$BUILD_TOOLS/aapt2" compile --dir "$COMMON_DIR/res" -o "$res_dir/common.zip"
+  res_zips+=("$res_dir/common.zip")
 
-echo "[android/build] packaging & signing APK..."
-python3 - "$BUILD_DIR/unaligned.apk" "$DEX_DIR/classes.dex" "$RUST_SO" "$BUILD_DIR/with-dex.apk" <<'PY'
+  "$BUILD_TOOLS/aapt2" compile --dir "$raw_stage" -o "$res_dir/raw.zip"
+  res_zips+=("$res_dir/raw.zip")
+
+  if [ -d "$flavor_dir/res" ]; then
+    "$BUILD_TOOLS/aapt2" compile --dir "$flavor_dir/res" -o "$res_dir/flavor.zip"
+    res_zips+=("$res_dir/flavor.zip")
+  fi
+
+  "$BUILD_TOOLS/aapt2" link \
+    -o "$work_dir/unaligned.apk" \
+    -I "$PLATFORM_JAR" \
+    --manifest "$flavor_dir/AndroidManifest.xml" \
+    --java "$gen_dir" \
+    --min-sdk-version 28 \
+    --target-sdk-version 35 \
+    "${res_zips[@]}"
+
+  echo "[android/build][$flavor] compiling Java sources..."
+  local srcs=()
+  while IFS= read -r -d '' f; do
+    srcs+=("$f")
+  done < <(find "$COMMON_DIR/src" "$flavor_dir/src" "$gen_dir" -name '*.java' -print0)
+
+  javac --release 17 -cp "$PLATFORM_JAR" -d "$obj_dir" "${srcs[@]}"
+
+  echo "[android/build][$flavor] dexing with d8..."
+  local cls=()
+  while IFS= read -r -d '' f; do
+    cls+=("$f")
+  done < <(find "$obj_dir" -name '*.class' -print0)
+
+  "$BUILD_TOOLS/d8" --min-api 28 --lib "$PLATFORM_JAR" --output "$dex_dir" "${cls[@]}"
+
+  echo "[android/build][$flavor] packaging & signing APK..."
+  python3 - "$work_dir/unaligned.apk" "$dex_dir/classes.dex" "$RUST_SO" "$work_dir/with-dex.apk" <<'PY'
 import shutil
 import sys
 import zipfile
@@ -81,24 +127,27 @@ with zipfile.ZipFile(out_apk, "a", compression=zipfile.ZIP_DEFLATED) as zf:
     zf.write(so_path, "lib/arm64-v8a/libmayphus_android.so")
 PY
 
-"$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/with-dex.apk" "$BUILD_DIR/aligned.apk"
+  "$BUILD_TOOLS/zipalign" -f 4 "$work_dir/with-dex.apk" "$work_dir/aligned.apk"
 
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -alias mayphus \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass mayphus -keypass mayphus \
-    -dname "CN=Mayphus,O=Mayphus,C=CN" >/dev/null 2>&1
-fi
+  "$BUILD_TOOLS/apksigner" sign \
+    --ks "$KEYSTORE" \
+    --ks-key-alias mayphus \
+    --ks-pass pass:mayphus \
+    --key-pass pass:mayphus \
+    --out "$out_apk" \
+    "$work_dir/aligned.apk"
 
-"$BUILD_TOOLS/apksigner" sign \
-  --ks "$KEYSTORE" \
-  --ks-key-alias mayphus \
-  --ks-pass pass:mayphus \
-  --key-pass pass:mayphus \
-  --out "$BUILD_DIR/mayphus-node.apk" \
-  "$BUILD_DIR/aligned.apk"
+  "$BUILD_TOOLS/apksigner" verify "$out_apk"
+  rm -f "$work_dir/unaligned.apk" "$work_dir/with-dex.apk" "$work_dir/aligned.apk" "${out_apk}.idsig"
 
-rm -f "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/with-dex.apk" "$BUILD_DIR/aligned.apk" "$BUILD_DIR/mayphus-node.apk.idsig"
-echo "[android/build] built $BUILD_DIR/mayphus-hw and $BUILD_DIR/mayphus-node.apk"
+  if [ "$flavor" = "appliance" ]; then
+    cp -f "$out_apk" "$BUILD_DIR/mayphus-node.apk"
+    echo "[android/build][$flavor] built $BUILD_DIR/mayphus-hw, $out_apk, and $BUILD_DIR/mayphus-node.apk"
+  else
+    echo "[android/build][$flavor] built $out_apk"
+  fi
+}
+
+for fl in "${FLAVORS[@]}"; do
+  build_apk "$fl"
+done

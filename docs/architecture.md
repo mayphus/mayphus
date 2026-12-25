@@ -58,7 +58,7 @@ cli/                  mayphus-cli (`mayphus` binary, lean CLI & assembly)
   src/memory_eval.rs  20-case golden memory synthesis eval (feature `eval-memory`)
 
 ports/
-  android/            Mi 8 JNI core + headless Java APK + native helper
+  android/            Shared JNI core (`jni/`), common Java (`common/`), and 3 APK flavors (`flavors/{appliance,phone,tv}/`)
   echo-dot/           Echo Dot 2 Rust edge bridge (`edge/`), C/NEON DSP & Fire OS scripts
   esp32/              experimental ESP32-S3 firmware
 ops/                  parameterized deploy, backup & HIL scripts (reads gitignored .env.local) & Pi 4 kiosk

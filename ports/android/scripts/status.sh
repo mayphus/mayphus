@@ -26,7 +26,7 @@ def read_list(path: pathlib.Path) -> list[str]:
             out.append(line)
     return out
 
-settings = [line.split(None, 2) for line in read_list(root / "config/settings.conf")]
+settings = [line.split(None, 2) for line in read_list(root / "flavors/appliance/config/settings.conf")]
 
 print(r'''echo "__META__codename=$(getprop ro.product.device | tr -d '\r\n')"
 echo "__META__model=$(getprop ro.product.model | tr -d '\r\n')"
@@ -155,10 +155,10 @@ for dline in dpm_lines:
         meta["device_owner"] = dline.strip()
         break
 
-keep_pkgs = read_list(root / "config/packages.keep")
-disable_pkgs = read_list(root / "config/packages.disable")
-uninstall_pkgs = read_list(root / "config/packages.uninstall")
-desired_settings = [line.split(None, 2) for line in read_list(root / "config/settings.conf")]
+keep_pkgs = read_list(root / "flavors/appliance/config/packages.keep")
+disable_pkgs = read_list(root / "flavors/appliance/config/packages.disable")
+uninstall_pkgs = read_list(root / "flavors/appliance/config/packages.uninstall")
+desired_settings = [line.split(None, 2) for line in read_list(root / "flavors/appliance/config/settings.conf")]
 
 drift = []
 

@@ -13,4 +13,4 @@ source "$ROOT_DIR/scripts/adb.sh"
 
 ensure_adb_root
 adb_cmd shell pm enable "$PKG"
-echo "[android] re-enabled $PKG. Remove it from config/packages.disable if you want this change to persist across make deploy."
+echo "[android] re-enabled $PKG. Remove it from flavors/appliance/config/packages.disable if you want this change to persist across make deploy."

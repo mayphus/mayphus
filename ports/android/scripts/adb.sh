@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 load_device_env() {
-  local env_file="$ROOT_DIR/config/device.env"
+  local env_file="$ROOT_DIR/flavors/appliance/config/device.env"
   local pre_name="${DEVICE_NAME-}"
   local pre_codename="${DEVICE_CODENAME-}"
   local pre_serial="${DEVICE_SERIAL-}"
