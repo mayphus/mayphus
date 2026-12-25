@@ -13,8 +13,14 @@ __pycache__/
 .cache/
 target/
 devices/android/build/
+devices/android/.env.local
 devices/echo-dot/build/
 devices/echo-dot/.env.local
 devices/esp32/build/
 devices/esp32/.embuild/
+devices/*/backups/
+*.img
+*.bin
+*.raw
+*.wav
 .cloudflare/

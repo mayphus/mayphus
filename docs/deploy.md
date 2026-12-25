@@ -12,7 +12,7 @@ cargo run -p mayphus-cli           # run node daemon (or `mayphus mcp` for stdio
 
 ```sh
 make build            # build mayphus-core and mayphus-cli
-make check            # clippy (-D warnings) + --no-default-features + --features echo-dsp checks
+make check            # clippy (-D warnings) + --no-default-features + --features edge checks
 make test             # core, cli (media,edge), Android config, and Echo Dot config tests
 make install          # build release `mayphus`, codesign on macOS, symlink to ~/.local/bin/mayphus
 make hil              # physical Hardware-in-the-Loop verification (HIL_ARGS="--no-acoustic" for quiet mode)
@@ -25,6 +25,11 @@ make deploy-all       # deploy pb62, pi4, mi8, and USB-attached echo-dot (skips 
 ```
 
 > Private host configs, systemd units, backups, and the HIL verification runner live in the companion `mayphus-home` repository (`MAYPHUS_HOME`, default `../mayphus-home`).
+
+## Security & Local Overrides
+
+- Always set `MAYPHUS_ADMIN_TOKEN` whenever exposing any Mayphus node beyond a trusted LAN (REST/WS routes require Bearer auth when configured; SSE accepts `?token=` for `EventSource`).
+- Keep personal LAN IPs, API keys, and tokens out of Git: use gitignored `devices/*/.env.local`, `~/.mayphus/node.env`, and `~/.mayphus/auth.json` (mode `0600`), and keep your companion ops repo private.
 
 ## CLI Commands
 

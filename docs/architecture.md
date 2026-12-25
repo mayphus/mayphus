@@ -8,7 +8,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo built around a single
 core/                 mayphus-core (shared peer core)
   src/agent/          mod.rs, tools.rs, consolidation.rs
   src/llm/            mod.rs (OpenAI-compatible + Gemini), gemini_live.rs, memory.rs
-  src/voice/          mod.rs (TurnState, barge-in), session.rs, duck.rs, tools.rs
+  src/voice/          mod.rs, turn.rs, events.rs, session.rs, duck.rs, tools.rs
   src/display/        mod.rs, director.rs, visuals.rs
   src/a2ui/           mod.rs, surfaces.rs, actions.rs
   src/mesh/           mod.rs, routing.rs, sync.rs
@@ -31,14 +31,13 @@ cli/                  mayphus-cli (`mayphus` binary)
   src/speaker.rs      local TTS playback & stop
   src/media/          mpv playback, progress resume & HDMI CEC (feature `media`)
   src/edge_audio/     VAD, wake capture & barge-in (feature `edge`)
-  src/echo_dsp.rs     WebRTC AEC3 + RNNoise DSP (feature `echo-dsp`)
   src/led.rs          LED ring animations (feature `edge`)
   src/init.rs         interactive ~/.mayphus/ setup wizard
   src/memory_eval.rs  20-case golden memory synthesis eval (feature `eval-memory`)
 
 devices/
   android/            Mi 8 JNI core + headless Java APK + native helper
-  echo-dot/           Echo Dot 2 ARMv7 C ALSA/AEC/wake-word + Fire OS scripts
+  echo-dot/           Echo Dot 2 pure-C/NEON 9-ch PBFDAF + DTLN-aec-256 + sherpa-onnx KWS + Fire OS scripts
   esp32/              experimental ESP32-S3 firmware
 examples/             generic env & systemd templates
 ```

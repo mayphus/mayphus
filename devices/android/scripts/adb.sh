@@ -17,6 +17,10 @@ load_device_env() {
     # shellcheck disable=SC1090
     source "$env_file"
   fi
+  if [ -f "$ROOT_DIR/.env.local" ]; then
+    # shellcheck disable=SC1091
+    source "$ROOT_DIR/.env.local"
+  fi
 
   [ -n "$pre_name" ] && DEVICE_NAME="$pre_name" || true
   [ -n "$pre_codename" ] && DEVICE_CODENAME="$pre_codename" || true

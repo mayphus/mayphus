@@ -104,7 +104,7 @@ echo "[android] installing org.mayphus.node APK..."
 adb_install_apk "$ROOT_DIR/build/mayphus-node.apk"
 
 echo "[android] configuring permissions, black HOME, and enrollment..."
-CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-${PEERS:-http://192.168.66.170:9123}}"
+CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-${PEERS:-http://127.0.0.1:9123}}"
 EXISTING_TOKEN="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^TOKEN=//p' | tr -d '\r\n')"
 EXISTING_AMAP_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^AMAP_KEY=//p' | tr -d '\r\n')"
 AMAP_VAL="${MAYPHUS_AMAP_KEY:-${AMAP_KEY:-$EXISTING_AMAP_KEY}}"
