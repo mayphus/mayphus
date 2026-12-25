@@ -4,7 +4,7 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
 
 ## Hub (`pb62`)
 - **Role:** Always-on mesh hub running `mayphus` (`voice,memory,mesh`), Home Assistant / MCP integrations, sleep-time memory consolidation, and LWW state sync.
-- **Deployment:** `make deploy` (via companion ops repo `mayphus-home`).
+- **Deployment:** `make deploy`.
 
 ## TV Display & Media (`pi4`)
 - **Role:** HDMI `#000000` A2UI kiosk canvas (`mayphus-kiosk.service`), fullscreen `mpv` playback with resume/next-episode tracking, HDMI CEC power control, and local speaker output (`display,media,speaker,voice,memory,mesh`).

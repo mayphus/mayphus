@@ -11,20 +11,20 @@ cargo run -p mayphus-cli           # run node daemon (or `mayphus mcp` for stdio
 ## Make Targets
 
 ```sh
-make build            # build mayphus-core and mayphus-cli
+make build            # build workspace crates (excluding mayphus-android)
 make check            # clippy (-D warnings) + --no-default-features + --features edge checks
-make test             # core, cli (media,edge), Android config, and Echo Dot config tests
+make test             # workspace crates, Android config, and Echo Dot config tests
 make install          # build release `mayphus`, codesign on macOS, symlink to ~/.local/bin/mayphus
 make hil              # physical Hardware-in-the-Loop verification (HIL_ARGS="--no-acoustic" for quiet mode)
-make deploy           # deploy hub node (pb62)
-make deploy-pi4       # cross-compile & deploy Pi 4 HDMI display/media node
+make deploy           # deploy hub node (reads HUB_HOST from gitignored .env.local)
+make deploy-pi4       # cross-compile & deploy Pi 4 HDMI display/media node (reads BUILD_HOST/PI_HOST from .env.local)
 make deploy-android   # build libmayphus_android.so + APK and deploy to Mi 8 (auto ADB_HOST=pb62 fallback)
 make deploy-echo-dot  # cross-compile ARMv7 mayphus-cli + mayphus-echo-audio and deploy via USB
 make deploy-esp32     # cross-compile & flash ESP32-S3 cube (FLASH=0 to build only)
-make deploy-all       # deploy pb62, pi4, mi8, and USB-attached echo-dot (skips echo-dot if unplugged)
+make deploy-all       # deploy hub, pi4, android, and USB-attached echo-dot (skips echo-dot if unplugged)
 ```
 
-> Private host configs, systemd units, backups, and the HIL verification runner live in the companion `mayphus-home` repository (`MAYPHUS_HOME`, default `../mayphus-home`).
+> Copy [`ops/deploy.env.example`](../ops/deploy.env.example) to gitignored `.env.local` in the repo root to configure `make deploy`, `make deploy-pi4`, backups (`ops/backup-state.sh`, `ops/offbox-backup.sh`), and `make hil`.
 
 ## Security & Local Overrides
 

@@ -60,6 +60,7 @@ devices/
   android/            Mi 8 JNI core + headless Java APK + native helper
   echo-dot/           Echo Dot 2 pure-C/NEON 9-ch PBFDAF + DTLN-aec-256 + sherpa-onnx KWS + Fire OS scripts
   esp32/              experimental ESP32-S3 firmware
+ops/                  parameterized deploy, backup & HIL scripts (reads gitignored .env.local) & Pi 4 kiosk
 examples/             generic env & systemd templates
 ```
 

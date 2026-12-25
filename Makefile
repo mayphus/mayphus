@@ -1,6 +1,5 @@
 .PHONY: build check test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32 deploy-all hil
 
-MAYPHUS_HOME ?= ../mayphus-home
 PREFIX ?= $(HOME)/.local
 
 build:
@@ -27,8 +26,7 @@ test:
 	@cd devices/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
 
 hil:
-	@test -f "$(MAYPHUS_HOME)/ops/hil_verify.py" || { echo "ERROR: $(MAYPHUS_HOME)/ops/hil_verify.py not found (set MAYPHUS_HOME)"; exit 1; }
-	@MAYPHUS_REPO_DIR="$(CURDIR)" python3 "$(MAYPHUS_HOME)/ops/hil_verify.py" $(HIL_ARGS)
+	@MAYPHUS_REPO_DIR="$(CURDIR)" python3 ops/hil_verify.py $(HIL_ARGS)
 
 status:
 	@cargo run -q -p mayphus-cli -- status $(STATUS_URL)
@@ -47,15 +45,13 @@ install:
 	@echo "installed $(PREFIX)/bin/mayphus -> $(CURDIR)/target/release/mayphus"
 
 deploy:
-	@test -f "$(MAYPHUS_HOME)/ops/deploy.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy.sh not found (set MAYPHUS_HOME)"; exit 1; }
-	@MAYPHUS_REPO_DIR="$(CURDIR)" bash "$(MAYPHUS_HOME)/ops/deploy.sh"
+	@bash ops/deploy.sh
 
 deploy-android:
 	@cd devices/android && make deploy
 
 deploy-pi4:
-	@test -f "$(MAYPHUS_HOME)/ops/deploy-pi4.sh" || { echo "ERROR: $(MAYPHUS_HOME)/ops/deploy-pi4.sh not found (set MAYPHUS_HOME)"; exit 1; }
-	@MAYPHUS_REPO_DIR="$(CURDIR)" bash "$(MAYPHUS_HOME)/ops/deploy-pi4.sh"
+	@bash ops/deploy-pi4.sh
 
 deploy-echo-dot:
 	@cd devices/echo-dot && make deploy

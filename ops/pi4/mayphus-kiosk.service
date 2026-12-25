@@ -1,0 +1,31 @@
+[Unit]
+Description=Mayphus OS Unified Wayland Display (cage + Chromium /display?mode=tv)
+After=network-online.target seatd.service sound.target mayphus.service
+Wants=network-online.target seatd.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=mayphus
+Group=mayphus
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+Environment=MAYPHUS_SCREEN_URL=http://127.0.0.1:9130
+EnvironmentFile=-/etc/mayphus-os/env
+ExecStartPre=-/usr/bin/pkill -9 -f '/usr/lib/chromium/chromium.*mayphus-kiosk-profile'
+ExecStart=/usr/bin/cage -s -- /usr/local/bin/mayphus-kiosk-launch.sh
+ExecStopPost=-/usr/bin/pkill -9 -f '/usr/lib/chromium/chromium.*mayphus-kiosk-profile'
+KillMode=control-group
+Restart=always
+RestartSec=2
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target
