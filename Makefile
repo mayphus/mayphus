@@ -10,7 +10,7 @@ check:
 	@cargo clippy --workspace --exclude mayphus-android --all-targets -- -D warnings
 	@cargo clippy -p mayphus-cli --features media,edge --all-targets -- -D warnings
 	@cargo check -p mayphus-core --no-default-features
-	@cargo check -p mayphus-cli --no-default-features --features echo-dsp
+	@cargo check -p mayphus-cli --no-default-features --features edge
 
 test:
 	@cargo test -p mayphus-core --all-features

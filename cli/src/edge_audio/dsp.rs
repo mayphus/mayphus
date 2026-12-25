@@ -183,15 +183,3 @@ pub(super) fn duplex_aec_enabled() -> bool {
         "1" | "true" | "yes"
     )
 }
-
-#[cfg(feature = "echo-dsp")]
-pub(super) fn raw_duplex_enabled() -> bool {
-    matches!(
-        std::env::var("MAYPHUS_RAW_DUPLEX")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    )
-}

@@ -1,5 +1,3 @@
-#[cfg(feature = "echo-dsp")]
-use super::dsp::raw_duplex_enabled;
 use super::dsp::{
     duplex_aec_enabled, echo_guard_duration, edge_noise_gate_enabled, is_speech_rms,
     parse_barge_in_line, pcm16_rms, should_barge_in_on_post_turn_transcript,
@@ -129,7 +127,6 @@ pub(super) async fn run_edge_voice_session(
     let rec_out = rec.as_mut().and_then(|c| c.stdout.take());
     let doa_err_clone = doa_beam.clone();
     let (barge_tx, mut barge_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let barge_tx_rec = barge_tx.clone();
     let rec_err_task = tokio::spawn(async move {
         let Some(mut lines) = rec_err_lines else { return };
         while let Ok(Some(line)) = lines.next_line().await {
@@ -149,73 +146,6 @@ pub(super) async fn run_edge_voice_session(
     let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let rec_task = tokio::spawn(async move {
         let Some(mut r) = rec_out else { return };
-        #[cfg(feature = "echo-dsp")]
-        if raw_duplex_enabled() {
-            let mut dsp = crate::echo_dsp::EchoDsp::from_env();
-            let barge_watch_cmd = std::env::var("MAYPHUS_BARGE_WATCH_CMD")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            struct BargeChildGuard(Option<tokio::process::Child>);
-            impl Drop for BargeChildGuard {
-                fn drop(&mut self) {
-                    if let Some(mut c) = self.0.take() {
-                        let _ = c.start_kill();
-                    }
-                }
-            }
-            let mut bw_guard = BargeChildGuard(None);
-            let mut bw_stdin: Option<tokio::process::ChildStdin> = None;
-            let mut bw_tried = false;
-            let mut buf = [0u8; 2048];
-            loop {
-                match r.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(sz) => {
-                        let out = dsp.process_stereo_bytes(&buf[..sz]);
-                        if out.local_barge {
-                            let _ = barge_tx_rec.send("voice".into());
-                        }
-                        if out.ref_active && !out.pcm_mono.is_empty() {
-                            if !bw_tried {
-                                bw_tried = true;
-                                if let Some(ref cmd) = barge_watch_cmd {
-                                    if let Some(mut c) = spawn_cmd_line_ex(cmd, true, true, false) {
-                                        bw_stdin = c.stdin.take();
-                                        if let Some(stdout) = c.stdout.take() {
-                                            let btx = barge_tx_rec.clone();
-                                            tokio::spawn(async move {
-                                                let mut lines = BufReader::new(stdout).lines();
-                                                while let Ok(Some(line)) = lines.next_line().await {
-                                                    if let Some(kind) = parse_barge_in_line(&line) {
-                                                        let _ = btx.send(kind);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        bw_guard.0 = Some(c);
-                                    }
-                                }
-                            }
-                            if let Some(ref mut sin) = bw_stdin {
-                                if sin.write_all(&out.pcm_mono).await.is_err() {
-                                    bw_stdin = None;
-                                }
-                            }
-                        }
-                        if !out.pcm_mono.is_empty() && rec_tx.send(out.pcm_mono).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            drop(bw_stdin);
-            if let Some(mut c) = bw_guard.0.take() {
-                let _ = c.kill().await;
-            }
-            return;
-        }
-        let _ = barge_tx_rec;
         let mut buf = [0u8; 1280];
         loop {
             match r.read(&mut buf).await {
@@ -442,9 +372,15 @@ pub(super) async fn run_edge_voice_session(
                             }
                             let rms = pcm16_rms(&pcm);
                             let speech = is_speech_rms(rms, &mut noise_floor_rms);
-                            if speech {
+                            let local_activity = if noise_gate_on {
+                                speech
+                            } else {
+                                speech && (rms as f32) >= (noise_floor_rms * 3.5).max(1600.0)
+                            };
+                            if local_activity {
                                 speech_streak = speech_streak.saturating_add(1);
-                                if speech_streak >= 8 {
+                                let needed = if noise_gate_on { 8 } else { 12 };
+                                if speech_streak >= needed {
                                     last_activity = now;
                                 }
                             } else {

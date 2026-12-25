@@ -26,6 +26,8 @@ TMP_ENV="$(mktemp "${TMPDIR:-/tmp}/echo-dot-node.env.XXXXXX")"
 TMP_AUTH=""
 TMP_SECRETS=""
 TMP_SCM=""
+TMP_DTLN=""
+TMP_PBFW=""
 cleanup() {
   rm -f "$TMP_ENV"
   if [ -n "$TMP_AUTH" ]; then
@@ -37,11 +39,18 @@ cleanup() {
   if [ -n "$TMP_SCM" ]; then
     rm -f "$TMP_SCM"
   fi
+  if [ -n "$TMP_DTLN" ]; then
+    rm -f "$TMP_DTLN"
+  fi
+  if [ -n "$TMP_PBFW" ]; then
+    rm -f "$TMP_PBFW"
+  fi
 }
 trap cleanup EXIT
 
 cat > "$TMP_ENV" <<EOF
 MAYPHUS_NODE_ID=${DEVICE_NAME}
+MAYPHUS_AUDIO_BACKEND=${AUDIO_BACKEND:-alsa}
 VOICE_URL=${VOICE_URL}
 PEERS=${PEERS:-}
 MAYPHUS_VOICE_URL=${VOICE_URL}
@@ -62,6 +71,46 @@ fi
 dot_adb push "$ROOT_DIR/scripts/start-mayphus.sh" /data/local/mayphus/start-mayphus.sh >/dev/null
 dot_adb push "$ROOT_DIR/config/services.disable" /data/local/mayphus/services.disable >/dev/null
 dot_adb push "$TMP_ENV" /data/local/mayphus/node.env >/dev/null
+
+# Sync local DSP binary assets (INT8 DTLN-aec-256 + pre-warmed PBFDAF weights).
+sync_dsp_asset() {
+  local dest_name="$1"
+  local local_a="$2"
+  local local_b="$3"
+  local remote_path="$4"
+  local out_var="$5"
+  if [ -f "$local_a" ]; then
+    dot_adb push "$local_a" "/data/local/mayphus/$dest_name" >/dev/null
+    dot_adb shell "chmod 644 /data/local/mayphus/$dest_name"
+    echo "[echo-dot] synced $dest_name from $local_a"
+  elif [ -f "$local_b" ]; then
+    dot_adb push "$local_b" "/data/local/mayphus/$dest_name" >/dev/null
+    dot_adb shell "chmod 644 /data/local/mayphus/$dest_name"
+    echo "[echo-dot] synced $dest_name from $local_b"
+  else
+    local tf
+    tf="$(mktemp "${TMPDIR:-/tmp}/echo-dot-${dest_name}.XXXXXX")"
+    if scp -q -o ConnectTimeout=3 "${HUB_HOST:-pb62}:$remote_path" "$tf" 2>/dev/null; then
+      dot_adb push "$tf" "/data/local/mayphus/$dest_name" >/dev/null
+      dot_adb shell "chmod 644 /data/local/mayphus/$dest_name"
+      eval "$out_var=\"\$tf\""
+      echo "[echo-dot] synced $dest_name from ${HUB_HOST:-pb62}:$remote_path"
+    else
+      rm -f "$tf"
+      echo "[echo-dot] WARNING: $dest_name not found locally or on ${HUB_HOST:-pb62}:$remote_path"
+    fi
+  fi
+}
+sync_dsp_asset "dtln_aec.bin" \
+  "$ROOT_DIR/build/assets/dtln_aec.bin" \
+  "$HOME/.mayphus/echo-dot-assets/dtln_aec_256.bin" \
+  "~/mayphus-audio-lab/local-assets/dtln_aec_256.bin" \
+  TMP_DTLN
+sync_dsp_asset "pbfdaf_w.bin" \
+  "$ROOT_DIR/build/assets/pbfdaf_w.bin" \
+  "$HOME/.mayphus/echo-dot-assets/pbfdaf_w.bin" \
+  "~/mayphus-audio-lab/local-assets/pbfdaf_w.bin" \
+  TMP_PBFW
 
 # Sync auth.json (Gemini / DeepInfra keys) for standalone mode.
 if [ -f "$HOME/.mayphus/auth.json" ]; then

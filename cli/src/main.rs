@@ -1,8 +1,6 @@
 mod cli;
 #[cfg(feature = "edge")]
 mod edge_audio;
-#[cfg(feature = "echo-dsp")]
-mod echo_dsp;
 mod init;
 mod inspect;
 #[cfg(feature = "edge")]

@@ -1062,7 +1062,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                     ctx->barge_streak = 0;
                 } else if (ctx->ref_active_hops > 22) {
                     float thr = ctx->echo_floor * 4.0f;
-                    if (thr < 380.0f) thr = 380.0f;
+                    if (thr < 300.0f) thr = 300.0f;
                     if (out_rms > thr) {
                         ctx->barge_streak++;
                         if (ctx->barge_streak >= 6 && ((int64_t)ctx->hops - ctx->last_barge_hop) >= 94) {
@@ -1076,10 +1076,13 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                         }
                     } else {
                         ctx->barge_streak = 0;
-                        float ef = 0.97f * ctx->echo_floor + 0.03f * out_rms;
-                        if (ef < 40.0f) ef = 40.0f;
-                        if (ef > 250.0f) ef = 250.0f;
-                        ctx->echo_floor = ef;
+                        if (out_rms < ctx->echo_floor) {
+                            ctx->echo_floor = 0.94f * ctx->echo_floor + 0.06f * out_rms;
+                        } else if (out_rms < 140.0f) {
+                            ctx->echo_floor = 0.995f * ctx->echo_floor + 0.005f * out_rms;
+                        }
+                        if (ctx->echo_floor < 35.0f) ctx->echo_floor = 35.0f;
+                        if (ctx->echo_floor > 120.0f) ctx->echo_floor = 120.0f;
                     }
                 }
             } else {
