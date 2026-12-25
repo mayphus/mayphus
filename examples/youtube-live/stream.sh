@@ -38,9 +38,11 @@ VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CROP="${VIDEO_CROP:-}"
 VIDEO_FPS="${VIDEO_FPS:-15}"
 VIDEO_GOP="${VIDEO_GOP:-30}"
-VIDEO_BITRATE="${VIDEO_BITRATE:-1200k}"
-VIDEO_MAXRATE="${VIDEO_MAXRATE:-1400k}"
-VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-1200k}"
+VIDEO_PRESET="${VIDEO_PRESET:-veryfast}"
+VIDEO_SHARPEN="${VIDEO_SHARPEN:-3:3:0.35}"
+VIDEO_BITRATE="${VIDEO_BITRATE:-1600k}"
+VIDEO_MAXRATE="${VIDEO_MAXRATE:-1900k}"
+VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-1600k}"
 AUDIO_BITRATE="${AUDIO_BITRATE:-64k}"
 OVERLAY_FONT="${OVERLAY_FONT:-/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf}"
 if [[ ! -f "$OVERLAY_FONT" ]]; then
@@ -65,6 +67,9 @@ if [[ -n "$VIDEO_CROP" ]]; then
   fi
 else
   VF_CHAIN="scale=${VIDEO_WIDTH}:${VIDEO_HEIGHT}:flags=lanczos"
+fi
+if [[ -n "$VIDEO_SHARPEN" ]]; then
+  VF_CHAIN+=",unsharp=${VIDEO_SHARPEN}"
 fi
 if [[ -f "$OVERLAY_FONT" ]]; then
   # FFmpeg 8.0 drawtext renders '\n' inside textfile= as .notdef tofu boxes,
@@ -122,7 +127,7 @@ COMMON_IN=(
 VIDEO_OUT=(
   -vf "$VF_CHAIN"
   -c:v libx264
-  -preset superfast
+  -preset "$VIDEO_PRESET"
   -tune zerolatency
   -pix_fmt yuv420p
   -threads 4
