@@ -276,7 +276,7 @@ impl NodeStore {
         )
         .map_err(|e| e.to_string())?;
         drop(conn);
-        let _ = self.persona_tx.send(next);
+        self.persona_tx.send_replace(next);
         Ok(true)
     }
 
@@ -817,12 +817,22 @@ mod tests {
             assert!(!store.set_active_persona(stale).unwrap());
             assert_eq!(store.active_persona().id, "tars");
             assert!(!rx.has_changed().unwrap());
+
+            // Must also update in-memory state when zero watch receivers are attached.
+            drop(rx);
+            let no_rx = crate::persona::ActivePersona {
+                id: "hal9000".into(),
+                params: std::collections::BTreeMap::new(),
+                updated_at_ms: 300,
+            };
+            assert!(store.set_active_persona(no_rx).unwrap());
+            assert_eq!(store.active_persona().id, "hal9000");
+            assert_eq!(store.active_persona().updated_at_ms, 300);
         }
         let reopened = NodeStore::open(&dir).expect("reopen store");
         let persisted = reopened.active_persona();
-        assert_eq!(persisted.id, "tars");
-        assert_eq!(persisted.params.get("humor").map(String::as_str), Some("85"));
-        assert_eq!(persisted.updated_at_ms, 200);
+        assert_eq!(persisted.id, "hal9000");
+        assert_eq!(persisted.updated_at_ms, 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
