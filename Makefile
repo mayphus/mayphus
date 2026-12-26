@@ -1,4 +1,4 @@
-.PHONY: build check test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-esp32 deploy-all hil
+.PHONY: build check test status install deploy deploy-android deploy-pi4 deploy-echo-dot deploy-nexus-6p deploy-esp32 deploy-all hil
 
 PREFIX ?= $(HOME)/.local
 
@@ -26,6 +26,7 @@ test:
 	@cargo test -p mayphus-cli --features media,edge
 	@cd ports/android && python3 -m unittest discover -s test -p "test_*.py"
 	@cd ports/echo-dot && python3 -m unittest discover -s test -p "test_*.py"
+	@cd ports/nexus-6p && python3 -m unittest discover -s test -p "test_*.py"
 
 hil:
 	@MAYPHUS_REPO_DIR="$(CURDIR)" python3 ops/hil_verify.py $(HIL_ARGS)
@@ -57,6 +58,9 @@ deploy-pi4:
 
 deploy-echo-dot:
 	@cd ports/echo-dot && make deploy
+
+deploy-nexus-6p:
+	@cd ports/nexus-6p && make deploy
 
 deploy-esp32:
 	@bash ports/esp32/scripts/build_and_flash.sh
