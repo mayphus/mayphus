@@ -1,27 +1,27 @@
+pub use crate::display::{
+    forward_display_sync, pick_display_peers_from_map, spawn_display_forward, DisplayHandle,
+};
+pub use crate::http::auth::{
+    constant_time_eq, extract_bearer, is_authorized, is_authorized_with_query,
+    unauthorized_response,
+};
 pub use crate::http::build_router;
 pub use crate::mesh::run_peer_connectors;
+pub use crate::types::now_unix_ms;
 
 use crate::config::{civil_date_time, tz_offset_secs, NodeConfig};
 use crate::prompt::{check_output_gate, GateDecision};
 use crate::store::NodeStore;
-use axum::{
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::AtomicBool, Arc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio_tungstenite::tungstenite::Message as TgMessage;
 use tracing::warn;
 
@@ -30,103 +30,6 @@ pub type ToolExecutor = Arc<
         + Send
         + Sync,
 >;
-
-type CachedDisplayCard = Option<(Value, Option<std::time::Instant>)>;
-
-#[derive(Clone)]
-pub struct DisplayHandle {
-    tx: broadcast::Sender<Value>,
-    latest: Arc<std::sync::RwLock<CachedDisplayCard>>,
-    generation: Arc<AtomicU64>,
-}
-
-impl DisplayHandle {
-    pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(32);
-        Self {
-            tx,
-            latest: Arc::new(std::sync::RwLock::new(None)),
-            generation: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    pub fn from_sender(tx: broadcast::Sender<Value>) -> Self {
-        Self {
-            tx,
-            latest: Arc::new(std::sync::RwLock::new(None)),
-            generation: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    pub fn bump_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-    }
-
-    pub fn sender(&self) -> broadcast::Sender<Value> {
-        self.tx.clone()
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
-        self.tx.subscribe()
-    }
-
-    pub fn subscriber_count(&self) -> usize {
-        self.tx.receiver_count()
-    }
-
-    pub fn show_card(&self, mut card: Value) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(obj) = card.as_object_mut() {
-            obj.entry("type".to_string())
-                .or_insert_with(|| json!("show_card"));
-        }
-        let sticky = card.get("sticky").and_then(Value::as_bool) == Some(true);
-        let expiry = if sticky {
-            None
-        } else {
-            let ttl_secs = card
-                .get("ttlSecs")
-                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
-                .unwrap_or(30)
-                .clamp(3, 3600);
-            Some(std::time::Instant::now() + Duration::from_secs(ttl_secs))
-        };
-        if let Ok(mut guard) = self.latest.write() {
-            *guard = Some((card.clone(), expiry));
-        }
-        let _ = self.tx.send(card);
-    }
-
-    pub fn clear_card(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut guard) = self.latest.write() {
-            *guard = None;
-        }
-        let _ = self.tx.send(json!({ "type": "clear_card" }));
-    }
-
-    pub fn active_card(&self) -> Option<Value> {
-        let mut guard = self.latest.write().ok()?;
-        let (card, expiry) = guard.as_ref()?;
-        if let Some(exp) = expiry {
-            if std::time::Instant::now() >= *exp {
-                *guard = None;
-                return None;
-            }
-        }
-        Some(card.clone())
-    }
-}
-
-impl Default for DisplayHandle {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,6 +134,24 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn new(config: NodeConfig, store: Arc<NodeStore>) -> Self {
+        Self {
+            config,
+            store,
+            http: crate::build_http_client(),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            pending_calls: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
+            local_tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+            tool_executor: None,
+            display: DisplayHandle::new(),
+            ui: Arc::new(NoopUiHooks),
+            skills: Vec::new(),
+            shutdown_rx: tokio::sync::watch::channel(false).1,
+        }
+    }
+
     pub fn local_tools_snapshot(&self) -> Vec<Value> {
         self.local_tools
             .read()
@@ -312,7 +233,9 @@ impl AppState {
         timeout: Option<Duration>,
     ) -> Value {
         let target = target_node.map(str::trim).filter(|s| !s.is_empty());
-        let try_local = target.map(|n| n == self.config.node_id).unwrap_or_else(|| self.has_local_tool(tool));
+        let try_local = target
+            .map(|n| n == self.config.node_id)
+            .unwrap_or_else(|| self.has_local_tool(tool));
         if try_local {
             if let Some(ref exec) = self.tool_executor {
                 return match exec(tool.to_string(), args.clone()).await {
@@ -396,7 +319,9 @@ impl AppState {
                     format!("unknown persona '{q}' (available: {})", ids.join(", "))
                 })?,
             None => crate::persona::resolve_persona(&catalog, &cur.id)
-                .or_else(|| crate::persona::resolve_persona(&catalog, crate::persona::DEFAULT_PERSONA_ID))
+                .or_else(|| {
+                    crate::persona::resolve_persona(&catalog, crate::persona::DEFAULT_PERSONA_ID)
+                })
                 .cloned()
                 .unwrap_or_else(|| crate::persona::builtin_personas().remove(0)),
         };
@@ -442,16 +367,9 @@ pub fn spawn_persona_led_feedback(state: AppState, led_rgb: Option<String>) {
         }
         {
             let peers = state.peers.read().await;
-            for (id, meta) in peers.iter() {
-                let has_led = meta
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|t| t.get("name").and_then(Value::as_str) == Some("led_set"))
-                    });
-                if has_led && !owners.contains(id) {
-                    owners.push(id.clone());
+            for id in crate::mesh::find_peers_with_tool(&peers, "led_set") {
+                if !owners.contains(&id) {
+                    owners.push(id);
                 }
             }
         }
@@ -480,157 +398,6 @@ pub fn spawn_persona_led_feedback(state: AppState, led_rgb: Option<String>) {
     });
 }
 
-pub fn pick_display_peers_from_map(
-    peers: &HashMap<String, Value>,
-    preferred: Option<&str>,
-) -> Vec<String> {
-    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
-        if peers.contains_key(pref) {
-            return vec![pref.to_string()];
-        }
-    }
-    let mut display_peers: Vec<String> = peers
-        .iter()
-        .filter(|(_, meta)| {
-            meta.get("features")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().any(|f| f.as_str() == Some("display")))
-                .unwrap_or(false)
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    display_peers.sort();
-    display_peers
-}
-
-pub fn spawn_display_forward(state: &AppState, tool: &'static str, args: Value) {
-    if tool == "display_clear_card" {
-        state.display.clear_card();
-    } else {
-        state.display.show_card(args.clone());
-    }
-    let state = state.clone();
-    tokio::spawn(async move {
-        let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
-        let owners = {
-            let peers = state.peers.read().await;
-            pick_display_peers_from_map(&peers, preferred.as_deref())
-        };
-        if owners.is_empty() {
-            return;
-        }
-        let futs = owners.into_iter().map(|owner| {
-            let st = state.clone();
-            let args_c = args.clone();
-            async move {
-                let res = crate::mesh::call_peer_tool(&st, &owner, tool, &args_c).await;
-                if res.get("ok").and_then(Value::as_bool) != Some(true) {
-                    warn!("display forward {tool} -> {owner} failed: {res}");
-                }
-            }
-        });
-        futures_util::future::join_all(futs).await;
-    });
-}
-
-pub async fn forward_display_sync(state: &AppState, tool: &'static str, args: Value) -> Value {
-    if tool == "display_clear_card" {
-        state.display.clear_card();
-    } else {
-        state.display.show_card(args.clone());
-    }
-    let local_subscribers = state.display.subscriber_count();
-    let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
-    let owners = {
-        let peers = state.peers.read().await;
-        pick_display_peers_from_map(&peers, preferred.as_deref())
-    };
-
-    let futs = owners.into_iter().map(|owner| {
-        let st = state.clone();
-        let args_c = args.clone();
-        async move {
-            let res = crate::mesh::call_peer_tool(&st, &owner, tool, &args_c).await;
-            let peer_ok = res.get("ok").and_then(Value::as_bool) == Some(true);
-            let inner = res.get("result");
-            let subscribers = inner.and_then(|r| r.get("subscribers")).and_then(Value::as_u64);
-            let media_playing = inner
-                .and_then(|r| r.get("mediaPlaying"))
-                .and_then(Value::as_bool);
-            let visible = inner
-                .and_then(|r| r.get("visible"))
-                .and_then(Value::as_bool)
-                .unwrap_or(peer_ok);
-            let err_msg = res
-                .get("error")
-                .and_then(Value::as_str)
-                .map(String::from);
-
-            let mut target_warnings = Vec::new();
-            if !peer_ok {
-                let reason = err_msg.clone().unwrap_or_else(|| "unknown error".into());
-                warn!("display forward {tool} -> {owner} failed: {reason}");
-                target_warnings.push(format!("{owner}: {reason}"));
-            } else {
-                if subscribers == Some(0) {
-                    target_warnings.push(format!(
-                        "{owner}: no active display canvas subscribed to /api/display/events"
-                    ));
-                }
-                if media_playing == Some(true) && !visible {
-                    target_warnings.push(format!(
-                        "{owner}: media is currently playing fullscreen and may cover the card"
-                    ));
-                }
-            }
-
-            let mut entry = json!({
-                "nodeId": owner,
-                "ok": peer_ok,
-                "visible": visible,
-            });
-            if let Some(s) = subscribers {
-                entry["subscribers"] = json!(s);
-            }
-            if let Some(mp) = media_playing {
-                entry["mediaPlaying"] = json!(mp);
-            }
-            if let Some(e) = err_msg {
-                entry["error"] = json!(e);
-            }
-            (entry, peer_ok, visible, target_warnings)
-        }
-    });
-
-    let results = futures_util::future::join_all(futs).await;
-    let mut targets = Vec::with_capacity(results.len());
-    let mut warnings = Vec::new();
-    let mut any_peer_ok = false;
-    let mut any_peer_visible = false;
-    for (entry, peer_ok, peer_visible, mut tw) in results {
-        any_peer_ok |= peer_ok;
-        any_peer_visible |= peer_visible;
-        targets.push(entry);
-        warnings.append(&mut tw);
-    }
-
-    let delivered = local_subscribers > 0 || any_peer_ok;
-    let visible = local_subscribers > 0 || any_peer_visible;
-    let mut report = json!({
-        "ok": delivered,
-        "visible": visible,
-        "localSubscribers": local_subscribers,
-        "targets": targets,
-        "warnings": warnings,
-    });
-    if !delivered {
-        report["error"] = json!("no active display subscribers or reachable display peers");
-    }
-    report
-}
-
-pub use crate::types::now_unix_ms;
-
 pub fn local_hhmm_mins(tz_offset_secs: i64) -> u16 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -650,46 +417,6 @@ pub async fn check_node_gate(state: &AppState, organ: &str, urgency: &str) -> Ga
     )
 }
 
-pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let max_len = ab.len().max(bb.len());
-    let mut diff: u8 = if ab.len() == bb.len() { 0 } else { 1 };
-    for i in 0..max_len {
-        let x = ab.get(i).copied().unwrap_or(0);
-        let y = bb.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-pub fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    if state.config.admin_token.is_empty() {
-        return true;
-    }
-    let Some(tok) = extract_bearer(headers) else {
-        return false;
-    };
-    constant_time_eq(tok, &state.config.admin_token) || state.store.verify_token(tok).is_some()
-}
-
-pub fn unauthorized_response() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({ "ok": false, "error": "unauthorized" })),
-    )
-        .into_response()
-}
-
 pub fn ws_msg_to_json(msg: &TgMessage) -> Option<Value> {
     match msg {
         TgMessage::Text(txt) => serde_json::from_str::<Value>(txt).ok(),
@@ -698,86 +425,5 @@ pub fn ws_msg_to_json(msg: &TgMessage) -> Option<Value> {
             serde_json::from_str::<Value>(txt).ok()
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auth_respects_admin_and_device_tokens() {
-        let dir = std::env::temp_dir().join(format!("mayphus-auth-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Arc::new(NodeStore::open(&dir).expect("store"));
-        let dev_tok = store.enroll_device("mi8", "Mi 8", "android").expect("enroll");
-        let mut cfg = NodeConfig::from_env();
-        cfg.data_dir = dir.clone();
-        cfg.admin_token = String::new();
-
-        let state = AppState {
-            config: cfg.clone(),
-            store: store.clone(),
-            http: reqwest::Client::new(),
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
-            tool_executor: None,
-            display: DisplayHandle::new(),
-            ui: Arc::new(NoopUiHooks),
-            skills: vec![],
-            shutdown_rx: tokio::sync::watch::channel(false).1,
-        };
-        let empty = HeaderMap::new();
-        assert!(is_authorized(&state, &empty));
-
-        let mut locked = state.clone();
-        locked.config.admin_token = "secret-admin".into();
-        assert!(!is_authorized(&locked, &empty));
-
-        let mut bad = HeaderMap::new();
-        bad.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
-        assert!(!is_authorized(&locked, &bad));
-
-        let mut admin = HeaderMap::new();
-        admin.insert(header::AUTHORIZATION, "Bearer secret-admin".parse().unwrap());
-        assert!(is_authorized(&locked, &admin));
-
-        let mut dev = HeaderMap::new();
-        dev.insert(header::AUTHORIZATION, format!("Bearer {dev_tok}").parse().unwrap());
-        assert!(is_authorized(&locked, &dev));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn picks_all_display_peers_or_preferred_override() {
-        let mut peers = HashMap::new();
-        peers.insert(
-            "pi4".into(),
-            json!({ "features": ["display", "media", "speaker"] }),
-        );
-        peers.insert(
-            "mi8".into(),
-            json!({ "features": ["display", "voice"] }),
-        );
-        peers.insert(
-            "echo-dot".into(),
-            json!({ "features": ["voice", "speaker"] }),
-        );
-        assert_eq!(
-            pick_display_peers_from_map(&peers, None),
-            vec!["mi8".to_string(), "pi4".to_string()]
-        );
-        assert_eq!(
-            pick_display_peers_from_map(&peers, Some("pi4")),
-            vec!["pi4".to_string()]
-        );
-        assert_eq!(
-            pick_display_peers_from_map(&peers, Some("offline")),
-            vec!["mi8".to_string(), "pi4".to_string()]
-        );
     }
 }

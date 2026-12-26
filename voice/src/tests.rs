@@ -101,23 +101,9 @@ async fn default_voice_toolset_stays_lean() {
             })
         })
         .collect();
-    let state = AppState {
-        config: cfg,
-        store,
-        http: reqwest::Client::new(),
-        peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        diagnostics: Arc::new(tokio::sync::RwLock::new(
-            mayphus::node::NodeDiagnostics::default(),
-        )),
-        local_tools: Arc::new(std::sync::RwLock::new(local_mcp)),
-        tool_executor: None,
-        display: mayphus::node::DisplayHandle::new(),
-        ui: Arc::new(mayphus::node::NoopUiHooks),
-        skills: mayphus_skills::default_skills(),
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
+    let mut state = AppState::new(cfg, store);
+    state.local_tools = Arc::new(std::sync::RwLock::new(local_mcp));
+    state.skills = mayphus_skills::default_skills();
     let mut pi_tools = vec![
         json!({ "name": "media_play", "description": "Play", "parameters": {} }),
         json!({ "name": "media_control", "description": "Control", "parameters": {} }),
@@ -198,23 +184,9 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
             "parameters": {}
         })))
         .collect();
-    let state = AppState {
-        config: cfg,
-        store,
-        http: reqwest::Client::new(),
-        peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        diagnostics: Arc::new(tokio::sync::RwLock::new(
-            mayphus::node::NodeDiagnostics::default(),
-        )),
-        local_tools: Arc::new(std::sync::RwLock::new(local_mcp)),
-        tool_executor: None,
-        display: mayphus::node::DisplayHandle::new(),
-        ui: Arc::new(mayphus::node::NoopUiHooks),
-        skills: mayphus_skills::default_skills(),
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
+    let mut state = AppState::new(cfg, store);
+    state.local_tools = Arc::new(std::sync::RwLock::new(local_mcp));
+    state.skills = mayphus_skills::default_skills();
     let (decls, _) = build_live_tools(&state, false).await;
     let mcp_names: Vec<&str> = decls
         .iter()
@@ -304,23 +276,8 @@ async fn qwen_voice_toolset_includes_web_search_and_stays_lean() {
     cfg.voice_provider = "qwen".into();
     cfg.dashscope_api_key = "test-dashscope-key".into();
     cfg.llm_api_key = "test-dashscope-key".into();
-    let state = AppState {
-        config: cfg,
-        store,
-        http: reqwest::Client::new(),
-        peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        peer_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_calls: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        diagnostics: Arc::new(tokio::sync::RwLock::new(
-            mayphus::node::NodeDiagnostics::default(),
-        )),
-        local_tools: Arc::new(std::sync::RwLock::new(Vec::new())),
-        tool_executor: None,
-        display: mayphus::node::DisplayHandle::new(),
-        ui: Arc::new(mayphus::node::NoopUiHooks),
-        skills: mayphus_skills::default_skills(),
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
+    let mut state = AppState::new(cfg, store);
+    state.skills = mayphus_skills::default_skills();
     let (decls, _) = build_live_tools(&state, false).await;
     let names: Vec<&str> = decls
         .iter()

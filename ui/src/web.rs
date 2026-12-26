@@ -10,7 +10,7 @@ use axum::{
 };
 use futures_util::stream;
 use mayphus::node::{
-    constant_time_eq, extract_bearer, forward_display_sync, spawn_display_forward,
+    forward_display_sync, is_authorized_with_query, spawn_display_forward,
     unauthorized_response, AppState,
 };
 use serde::Deserialize;
@@ -56,22 +56,6 @@ pub struct A2uiActionRequest {
     pub name: String,
     #[serde(default)]
     pub context: Value,
-}
-
-fn is_authorized_with_query(
-    state: &AppState,
-    headers: &HeaderMap,
-    query_token: Option<&str>,
-) -> bool {
-    if state.config.admin_token.is_empty() {
-        return true;
-    }
-    let tok = extract_bearer(headers)
-        .or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()));
-    let Some(tok) = tok else {
-        return false;
-    };
-    constant_time_eq(tok, &state.config.admin_token) || state.store.verify_token(tok).is_some()
 }
 
 pub async fn handle_display_events(
@@ -196,7 +180,6 @@ pub async fn handle_a2ui_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mayphus::node::{DisplayHandle, NodeDiagnostics};
     use std::fs;
 
     fn test_state(tag: &str, admin_token: &str) -> (AppState, std::path::PathBuf) {
@@ -206,25 +189,8 @@ mod tests {
         let mut cfg = mayphus::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
         cfg.admin_token = admin_token.to_string();
-        let state = AppState {
-            config: cfg,
-            store,
-            http: reqwest::Client::new(),
-            peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            pending_calls: std::sync::Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(NodeDiagnostics::default())),
-            local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
-            tool_executor: None,
-            display: DisplayHandle::new(),
-            ui: crate::hooks(),
-            skills: vec![],
-            shutdown_rx: tokio::sync::watch::channel(false).1,
-        };
+        let mut state = AppState::new(cfg, store);
+        state.ui = crate::hooks();
         (state, dir)
     }
 

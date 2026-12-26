@@ -233,12 +233,15 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
         }),
         json!({
             "name": "persona",
-            "description": "Switch or tune the system-wide shared AI persona across all devices (default, shaniu/傻妞, hal9000/HAL 9000, jarvis, her/Samantha, tars, glados, moss/550W, baymax/大白), or list/inspect roles. Also tunes role parameters like TARS humor/honesty or Shaniu mode/mood.",
+            "description": format!(
+                "Switch or tune the system-wide shared AI persona across all devices ({}), or list/inspect roles. Also tunes role parameters like TARS humor/honesty or Shaniu mode/mood.",
+                crate::persona::persona_ids_summary()
+            ),
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "action": { "type": "STRING", "description": "One of: set, get, list, tune" },
-                    "role": { "type": "STRING", "description": "Role id or alias, e.g. default, shaniu, hal9000, jarvis, her, tars, glados, moss, baymax, 傻妞, 大白" },
+                    "role": { "type": "STRING", "description": "Role id or alias (e.g. default, shaniu, 傻妞, hal9000, tars, baymax, 大白)" },
                     "params": {
                         "type": "OBJECT",
                         "description": "Optional role parameters to update (e.g. {\"humor\":\"75\",\"honesty\":\"90\"} or {\"mode\":\"手机模式\",\"mood\":\"酷\"})"

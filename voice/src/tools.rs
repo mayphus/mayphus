@@ -1,6 +1,8 @@
-use mayphus::agent::{builtin_agent_tool_decls, execute_core_tool, run_agent_turn};
+use mayphus::agent::{
+    builtin_agent_tool_decls, collect_mesh_tools, collect_peer_tool_owners, execute_core_tool,
+    run_agent_turn, MeshToolFilter,
+};
 use mayphus::node::AppState;
-use mayphus::types::normalize_tool_schema;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -31,22 +33,11 @@ pub fn voice_mode_directive(mode: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-fn voice_dev_tools_enabled() -> bool {
-    matches!(
-        std::env::var("MAYPHUS_VOICE_DEV_TOOLS")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    )
-}
-
 pub(super) async fn build_live_tools(
     state: &AppState,
     has_camera: bool,
 ) -> (Vec<Value>, HashMap<String, String>) {
-    let dev_tools = voice_dev_tools_enabled();
+    let dev_tools = state.config.voice_dev_tools;
     let mut decls = vec![
         json!({
             "name": "end_session",
@@ -82,79 +73,27 @@ pub(super) async fn build_live_tools(
     }
 
     let delegate_enabled = state.config.text_llm_config().is_configured();
-    const MAX_DIRECT_MCP_TOOLS: usize = 3;
-    let mut direct_mcp_count = 0usize;
-    let mut mcp_count = 0usize;
-
     let mut seen: HashSet<String> = decls
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    for t in state.local_tools_snapshot().iter() {
-        let Some(name) = t.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let is_voice_hidden = t.get("voice").and_then(Value::as_bool) == Some(false);
-        let is_dev_tool = t.get("dev").and_then(Value::as_bool) == Some(true);
-        if is_voice_hidden && !(dev_tools && is_dev_tool) {
-            continue;
-        }
-        let is_direct_mcp = name.starts_with("mcp_")
-            && t.get("directVoice").and_then(Value::as_bool) == Some(true)
-            && direct_mcp_count < MAX_DIRECT_MCP_TOOLS;
-        if name.starts_with("mcp_") && delegate_enabled && !is_direct_mcp {
-            mcp_count += 1;
-            continue;
-        }
-        if !seen.insert(name.to_string()) {
-            continue;
-        }
-        if is_direct_mcp {
-            direct_mcp_count += 1;
-        }
-        let desc = t.get("description").and_then(Value::as_str).unwrap_or(name);
-        let schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
-        decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
-    }
-
-    let tool_owners = mayphus::agent::collect_peer_tool_owners(state).await;
-    let peers = state.peers.read().await;
-    let mut peer_ids: Vec<&String> = peers.keys().collect();
-    peer_ids.sort();
-    for id in peer_ids {
-        let Some(tools) = peers.get(id).and_then(|m| m.get("tools")).and_then(Value::as_array) else {
-            continue;
-        };
-        for t in tools {
-            let Some(name) = t.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let is_voice_hidden = t.get("voice").and_then(Value::as_bool) == Some(false);
-            let is_dev_tool = t.get("dev").and_then(Value::as_bool) == Some(true);
-            if is_voice_hidden && !(dev_tools && is_dev_tool) {
-                continue;
-            }
-            let is_direct_mcp = name.starts_with("mcp_")
-                && t.get("directVoice").and_then(Value::as_bool) == Some(true)
-                && direct_mcp_count < MAX_DIRECT_MCP_TOOLS;
-            if name.starts_with("mcp_") && delegate_enabled && !is_direct_mcp {
-                mcp_count += 1;
-                continue;
-            }
-            if !seen.insert(name.to_string()) {
-                continue;
-            }
-            if is_direct_mcp {
-                direct_mcp_count += 1;
-            }
-            let desc = t.get("description").and_then(Value::as_str).unwrap_or(name);
-            let schema =
-                normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
-            decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
-        }
-    }
-    drop(peers);
+    let collected = collect_mesh_tools(
+        state,
+        &mut seen,
+        &MeshToolFilter {
+            dev_tools,
+            include_mcp: !delegate_enabled,
+            max_direct_voice_mcp: 3,
+            max_desc_chars: None,
+            inject_target_node: false,
+            exclude_names: &[],
+        },
+    )
+    .await;
+    let mcp_count = collected.skipped_mcp_count;
+    decls.extend(collected.decls);
+    let tool_owners = collect_peer_tool_owners(state).await;
 
     if delegate_enabled && seen.insert("delegate".to_string()) {
         let desc = if mcp_count > 0 {

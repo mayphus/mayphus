@@ -1,7 +1,11 @@
 #[cfg(feature = "server")]
 pub mod agent;
 pub mod audio;
+#[cfg(feature = "server")]
+pub mod client;
 pub mod config;
+#[cfg(feature = "server")]
+pub mod display;
 #[cfg(feature = "server")]
 pub mod http;
 #[cfg(feature = "server")]
@@ -24,15 +28,13 @@ mod server_run {
     use crate::config::NodeConfig;
     use crate::http::build_router_with_routes;
     use crate::node::{
-        run_peer_connectors, AppState, DisplayHandle, NodeDiagnostics, NoopUiHooks, Skill,
-        ToolExecutor, UiHooks,
+        run_peer_connectors, AppState, DisplayHandle, NoopUiHooks, Skill, ToolExecutor, UiHooks,
     };
     use crate::store::NodeStore;
     use crate::agent;
     use axum::Router;
     use serde_json::Value;
-    use std::{collections::HashMap, sync::Arc, time::Duration};
-    use tokio::sync::RwLock;
+    use std::{sync::Arc, time::Duration};
     use tracing::info;
 
     pub type NodeStartHook = Box<dyn FnOnce(AppState) + Send>;
@@ -80,30 +82,6 @@ mod server_run {
         run_node_with_options(NodeRunOptions::new(config)).await
     }
 
-    pub async fn run_node_with_tools(
-        config: NodeConfig,
-        local_tools: Vec<Value>,
-        tool_executor: Option<ToolExecutor>,
-    ) -> Result<(), String> {
-        let mut opts = NodeRunOptions::new(config);
-        opts.local_tools = local_tools;
-        opts.tool_executor = tool_executor;
-        run_node_with_options(opts).await
-    }
-
-    pub async fn run_node_with_display(
-        config: NodeConfig,
-        local_tools: Vec<Value>,
-        tool_executor: Option<ToolExecutor>,
-        display: Option<DisplayHandle>,
-    ) -> Result<(), String> {
-        let mut opts = NodeRunOptions::new(config);
-        opts.local_tools = local_tools;
-        opts.tool_executor = tool_executor;
-        opts.display = display;
-        run_node_with_options(opts).await
-    }
-
     pub async fn run_node_with_options(opts: NodeRunOptions) -> Result<(), String> {
         let NodeRunOptions {
             config,
@@ -117,26 +95,17 @@ mod server_run {
             on_start,
         } = opts;
         let store = Arc::new(NodeStore::open(&config.data_dir)?);
-        let http = build_http_client();
         let display = display.unwrap_or_default();
         let ui = ui.unwrap_or_else(|| Arc::new(NoopUiHooks));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let shutdown_store = store.clone();
-        let state = AppState {
-            config: config.clone(),
-            store,
-            http,
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(std::sync::RwLock::new(local_tools)),
-            tool_executor,
-            display,
-            ui,
-            skills,
-            shutdown_rx,
-        };
+        let mut state = AppState::new(config.clone(), store);
+        state.local_tools = Arc::new(std::sync::RwLock::new(local_tools));
+        state.tool_executor = tool_executor;
+        state.display = display;
+        state.ui = ui;
+        state.skills = skills;
+        state.shutdown_rx = shutdown_rx;
 
         let keep_msgs = 1000usize;
         if let Err(err) = state.store.maintenance(keep_msgs) {

@@ -4,7 +4,7 @@ use axum::{routing::post, Json, Router};
 use mayphus::{
     agent::{execute_core_tool, run_agent_turn},
     config::NodeConfig,
-    node::{AppState, DisplayHandle, NodeDiagnostics},
+    node::AppState,
     store::NodeStore,
 };
 use serde_json::{json, Value};
@@ -15,7 +15,6 @@ use std::{
         Arc,
     },
 };
-use tokio::sync::RwLock;
 
 #[tokio::test]
 async fn agent_turn_can_emit_dynamic_ui_card() {
@@ -87,21 +86,8 @@ async fn agent_turn_can_emit_dynamic_ui_card() {
     cfg.gemini_api_key.clear();
     cfg.peers.clear();
 
-    let state = AppState {
-        config: cfg,
-        store,
-        http: reqwest::Client::new(),
-        peers: Arc::new(RwLock::new(HashMap::new())),
-        peer_senders: Arc::new(RwLock::new(HashMap::new())),
-        pending_calls: Arc::new(RwLock::new(HashMap::new())),
-        diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-        local_tools: Arc::new(std::sync::RwLock::new(vec![])),
-        tool_executor: None,
-        display: DisplayHandle::new(),
-        ui: mayphus_ui::hooks(),
-        skills: vec![],
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
+    let mut state = AppState::new(cfg, store);
+    state.ui = mayphus_ui::hooks();
 
     let res = run_agent_turn(&state, "Show living room status").await;
     srv.abort();
@@ -132,21 +118,8 @@ async fn ui_show_image_only_uses_centered_picture_surface() {
     let mut cfg = NodeConfig::from_env();
     cfg.data_dir = dir.clone();
     cfg.peers.clear();
-    let state = AppState {
-        config: cfg,
-        store,
-        http: reqwest::Client::new(),
-        peers: Arc::new(RwLock::new(HashMap::new())),
-        peer_senders: Arc::new(RwLock::new(HashMap::new())),
-        pending_calls: Arc::new(RwLock::new(HashMap::new())),
-        diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-        local_tools: Arc::new(std::sync::RwLock::new(vec![])),
-        tool_executor: None,
-        display: DisplayHandle::new(),
-        ui: mayphus_ui::hooks(),
-        skills: vec![],
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
+    let mut state = AppState::new(cfg, store);
+    state.ui = mayphus_ui::hooks();
     let res = execute_core_tool(
         &state,
         &HashMap::new(),

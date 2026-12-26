@@ -28,10 +28,41 @@ pub fn tool_capability(tool_name: &str) -> Option<&'static str> {
     }
 }
 
+pub fn peer_has_feature(meta: &Value, feature: &str) -> bool {
+    meta.get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some(feature)))
+}
+
+pub fn peer_has_tool(meta: &Value, tool_name: &str) -> bool {
+    meta.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(tool_name)))
+}
+
+pub fn find_peers_with_feature(peers: &HashMap<String, Value>, feature: &str) -> Vec<String> {
+    let mut ids: Vec<String> = peers
+        .iter()
+        .filter(|(_, meta)| peer_has_feature(meta, feature))
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+pub fn find_peers_with_tool(peers: &HashMap<String, Value>, tool_name: &str) -> Vec<String> {
+    let mut ids: Vec<String> = peers
+        .iter()
+        .filter(|(_, meta)| peer_has_tool(meta, tool_name))
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
 pub async fn find_tool_owner(state: &AppState, tool_name: &str) -> Option<String> {
-    let display_env = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
     let peers = state.peers.read().await;
-    find_tool_owner_in_map(&peers, tool_name, display_env.as_deref())
+    find_tool_owner_in_map(&peers, tool_name, state.config.display_peer.as_deref())
 }
 
 pub(crate) fn find_tool_owner_in_map(

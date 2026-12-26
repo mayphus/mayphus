@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../../../ops/adb-common.sh
+source "$ROOT_DIR/../../ops/adb-common.sh"
 
 load_device_env() {
   local env_file="$ROOT_DIR/flavors/appliance/config/device.env"
@@ -36,21 +38,11 @@ load_device_env() {
     if [ -z "${ADB_HOST:-}" ] || [ "$ADB_HOST" = "local" ]; then
       devs="$(adb devices 2>/dev/null || true)"
       if ! printf '%s\n' "$devs" | grep -q "^${DEVICE_SERIAL}[[:space:]]"; then
-        adb connect "$DEVICE_WIFI_ADDR" >/dev/null 2>&1 || true
-        devs="$(adb devices 2>/dev/null || true)"
-        if printf '%s\n' "$devs" | grep -q "^${DEVICE_WIFI_ADDR}[[:space:]]*device"; then
-          DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
-        else
-          # macOS Local Network privacy can block local adb; fall back automatically via pb62.
-          pb_devs="$(ssh pb62 "adb connect $(printf '%q' "$DEVICE_WIFI_ADDR") >/dev/null 2>&1 || true; adb devices 2>/dev/null" 2>/dev/null || true)"
-          if printf '%s\n' "$pb_devs" | grep -q "^${DEVICE_WIFI_ADDR}[[:space:]]*device"; then
-            echo "[android] local Wi-Fi ADB unreachable; falling back to ADB_HOST=pb62" >&2
-            ADB_HOST="pb62"
-            DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
-          else
-            DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
-          fi
+        local resolved_host=""
+        if resolved_host="$(mayphus_adb_try_wifi_or_hub "$DEVICE_WIFI_ADDR" "${HUB_HOST:-pb62}" "android")"; then
+          ADB_HOST="$resolved_host"
         fi
+        DEVICE_SERIAL="$DEVICE_WIFI_ADDR"
       fi
     else
       devs="$(ssh "$ADB_HOST" 'adb devices 2>/dev/null' || true)"
@@ -64,24 +56,12 @@ load_device_env() {
 
 adb_cmd() {
   load_device_env
-  if [ -z "${ADB_HOST:-}" ] || [ "$ADB_HOST" = "local" ]; then
-    adb -s "$DEVICE_SERIAL" "$@"
-  else
-    local remote_cmd
-    remote_cmd=$(printf '%q ' adb -s "$DEVICE_SERIAL" "$@")
-    ssh "$ADB_HOST" "$remote_cmd"
-  fi
+  mayphus_adb_exec "${ADB_HOST:-}" "$DEVICE_SERIAL" "$@"
 }
 
 adb_shell_stdin() {
   load_device_env
-  if [ -z "${ADB_HOST:-}" ] || [ "$ADB_HOST" = "local" ]; then
-    adb -s "$DEVICE_SERIAL" shell sh -s
-  else
-    local remote_cmd
-    remote_cmd=$(printf '%q ' adb -s "$DEVICE_SERIAL" shell sh -s)
-    ssh "$ADB_HOST" "$remote_cmd"
-  fi
+  mayphus_adb_shell_stdin "${ADB_HOST:-}" "$DEVICE_SERIAL"
 }
 
 ensure_adb_root() {
@@ -90,30 +70,15 @@ ensure_adb_root() {
 }
 
 adb_push() {
-  local local_file="$1"
-  local remote_dest="$2"
   load_device_env
-  if [ -z "${ADB_HOST:-}" ] || [ "$ADB_HOST" = "local" ]; then
-    adb -s "$DEVICE_SERIAL" push "$local_file" "$remote_dest" >/dev/null
-  else
-    local stage="/tmp/mayphus-android-$$-$(basename "$local_file")"
-    scp -q "$local_file" "${ADB_HOST}:${stage}"
-    ssh "$ADB_HOST" "adb -s $(printf '%q' "$DEVICE_SERIAL") push $(printf '%q' "$stage") $(printf '%q' "$remote_dest") >/dev/null && rm -f $(printf '%q' "$stage")"
-  fi
+  mayphus_adb_push "${ADB_HOST:-}" "$DEVICE_SERIAL" "mayphus-android" "$1" "$2"
 }
 
 adb_install_apk() {
-  local local_apk="$1"
   load_device_env
-  if [ -z "${ADB_HOST:-}" ] || [ "$ADB_HOST" = "local" ]; then
-    adb -s "$DEVICE_SERIAL" install -r -g "$local_apk"
-  else
-    local stage="/tmp/mayphus-android-$$-$(basename "$local_apk")"
-    scp -q "$local_apk" "${ADB_HOST}:${stage}"
-    ssh "$ADB_HOST" "adb -s $(printf '%q' "$DEVICE_SERIAL") install -r -g $(printf '%q' "$stage") && rm -f $(printf '%q' "$stage")"
-  fi
+  mayphus_adb_install_apk "${ADB_HOST:-}" "$DEVICE_SERIAL" "mayphus-android" "$1"
 }
 
 read_list() {
-  sed 's/#.*$//' "$1" | awk 'NF { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0); if (length($0) > 0) print $0 }'
+  mayphus_read_list "$1"
 }

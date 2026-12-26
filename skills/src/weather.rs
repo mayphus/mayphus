@@ -379,27 +379,7 @@ mod tests {
         let store = std::sync::Arc::new(mayphus::store::NodeStore::open(&dir).expect("store"));
         let mut cfg = mayphus::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
-        let state = mayphus::node::AppState {
-            config: cfg,
-            store,
-            http: reqwest::Client::new(),
-            peers: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            peer_senders: std::sync::Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            pending_calls: std::sync::Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            diagnostics: std::sync::Arc::new(tokio::sync::RwLock::new(
-                mayphus::node::NodeDiagnostics::default(),
-            )),
-            local_tools: std::sync::Arc::new(std::sync::RwLock::new(vec![])),
-            tool_executor: None,
-            display: mayphus::node::DisplayHandle::new(),
-            ui: std::sync::Arc::new(mayphus::node::NoopUiHooks),
-            skills: vec![],
-            shutdown_rx: tokio::sync::watch::channel(false).1,
-        };
+        let state = mayphus::node::AppState::new(cfg, store);
         let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res["ok"], false);

@@ -13,7 +13,38 @@ pub const DEFAULT_DASHSCOPE_LLM_BASE_URL: &str = "https://dashscope.aliyuncs.com
 pub const DEFAULT_DASHSCOPE_LLM_MODEL: &str = "qwen-flash";
 pub const DEFAULT_LLM_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 pub const DEFAULT_LLM_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+pub const DEFAULT_DISPLAY_MODE: &str = "smart";
 pub const DEFAULT_VOLUME: u8 = 70;
+
+pub fn env_opt(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn parse_env_bool(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+pub fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => parse_env_bool(&raw, default),
+        Err(_) => default,
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_display_mode() -> String {
+    DEFAULT_DISPLAY_MODE.to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
@@ -36,6 +67,20 @@ pub struct NodeConfig {
     pub voice: String,
     pub volume: u8,
     pub admin_token: String,
+    #[serde(default)]
+    pub display_peer: Option<String>,
+    #[serde(default)]
+    pub automation_leader: bool,
+    #[serde(default = "default_true")]
+    pub standby_display: bool,
+    #[serde(default)]
+    pub weather_city: Option<String>,
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
+    #[serde(default)]
+    pub voice_dev_tools: bool,
+    #[serde(default = "default_true")]
+    pub duck_media: bool,
 }
 
 impl NodeConfig {
@@ -175,6 +220,15 @@ impl NodeConfig {
             voice,
             volume,
             admin_token,
+            display_peer: env_opt("MAYPHUS_DISPLAY_PEER"),
+            automation_leader: env_bool("MAYPHUS_AUTOMATION_LEADER", false),
+            standby_display: env_bool("MAYPHUS_STANDBY_DISPLAY", true),
+            weather_city: env_opt("MAYPHUS_WEATHER_CITY"),
+            display_mode: env_opt("MAYPHUS_DISPLAY_MODE")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(default_display_mode),
+            voice_dev_tools: env_bool("MAYPHUS_VOICE_DEV_TOOLS", false),
+            duck_media: env_bool("MAYPHUS_DUCK_MEDIA", true),
         }
     }
 

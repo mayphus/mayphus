@@ -1,6 +1,13 @@
+mod cec;
 mod library;
+mod stage;
 
+pub use cec::hdmi_cec_power;
 pub use library::*;
+pub use stage::{clear_yielded_media, has_yielded_media, restore_yielded_media, yield_media_for_card};
+use stage::YIELDED_MEDIA;
+#[cfg(test)]
+use stage::YieldedMedia;
 
 use mayphus::types::now_unix_ms;
 use serde_json::{json, Value};
@@ -17,80 +24,9 @@ static ACTIVE_MEDIA_PATH: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_COLLECTION: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_POS: Mutex<(f64, f64)> = Mutex::const_new((0.0, 0.0));
 
-#[derive(Debug, Clone, PartialEq)]
-struct YieldedMedia {
-    url: String,
-    title: Option<String>,
-    collection_key: Option<String>,
-    start_sec: f64,
-    card_generation: u64,
-}
-
-static YIELDED_MEDIA: Mutex<Option<YieldedMedia>> = Mutex::const_new(None);
-
 pub async fn is_video_playing() -> bool {
     ACTIVE_MEDIA_PID.lock().await.is_some()
         && *ACTIVE_MEDIA_KIND.lock().await == Some("video")
-}
-
-pub async fn has_yielded_media() -> bool {
-    YIELDED_MEDIA.lock().await.is_some()
-}
-
-pub async fn clear_yielded_media() {
-    *YIELDED_MEDIA.lock().await = None;
-}
-
-pub async fn yield_media_for_card(card_generation: u64) -> bool {
-    if is_video_playing().await {
-        snapshot_active_media_progress(false).await;
-        let url = ACTIVE_MEDIA_PATH.lock().await.clone();
-        let title = ACTIVE_MEDIA_TITLE.lock().await.clone();
-        let collection_key = ACTIVE_MEDIA_COLLECTION.lock().await.clone();
-        let start_sec = ACTIVE_MEDIA_POS.lock().await.0;
-        stop_mpv_process_only().await;
-        if let Some(url) = url {
-            *YIELDED_MEDIA.lock().await = Some(YieldedMedia {
-                url,
-                title,
-                collection_key,
-                start_sec,
-                card_generation,
-            });
-            tracing::info!("stage: yielded video for card gen={card_generation} at {start_sec:.1}s");
-            return true;
-        }
-        return false;
-    }
-    let mut yielded = YIELDED_MEDIA.lock().await;
-    if let Some(ref mut y) = *yielded {
-        y.card_generation = card_generation;
-        return true;
-    }
-    false
-}
-
-pub async fn restore_yielded_media(expected_generation: Option<u64>) -> Result<Option<Value>, String> {
-    let taken = {
-        let mut yielded = YIELDED_MEDIA.lock().await;
-        match yielded.as_ref() {
-            Some(y) if expected_generation.is_none_or(|g| y.card_generation == g) => yielded.take(),
-            _ => None,
-        }
-    };
-    let Some(y) = taken else {
-        return Ok(None);
-    };
-    play_media_url_full(&y.url, y.title.as_deref(), y.collection_key.clone(), y.start_sec).await?;
-    let title = y.title.unwrap_or_else(|| y.url.clone());
-    tracing::info!("stage: restored yielded video '{title}' at {:.1}s", y.start_sec);
-    Ok(Some(json!({
-        "ok": true,
-        "resumed": true,
-        "playing": y.url,
-        "title": title,
-        "resumedFromSec": y.start_sec,
-    })))
 }
 
 pub async fn is_media_playing() -> bool {
@@ -162,27 +98,6 @@ async fn snapshot_active_media_progress(force_completed: bool) {
         let t = title.unwrap_or_else(|| p.clone());
         record_media_progress(&p, &t, col.as_deref(), kind, pos, dur, force_completed);
     }
-}
-
-pub async fn hdmi_cec_power(on: bool) -> Result<Value, String> {
-    #[cfg(target_os = "linux")]
-    if std::path::Path::new("/dev/cec0").exists() {
-        let flag = if on { "--image-view-on" } else { "--standby" };
-        let status = tokio::process::Command::new("cec-ctl")
-            .args(["-d", "/dev/cec0", "--to", "0", flag])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .map_err(|e| format!("cec-ctl failed: {e}"))?;
-        return Ok(json!({
-            "ok": status.success(),
-            "power": if on { "on" } else { "off" },
-            "cec": status.success()
-        }));
-    }
-    let _ = on;
-    Err("CEC device /dev/cec0 not available".into())
 }
 
 async fn try_switch_running_mpv(

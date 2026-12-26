@@ -18,16 +18,10 @@ pub fn partition_standby_peers(
     let mut clear_peers = Vec::new();
 
     for (id, meta) in peers {
-        let features = meta.get("features").and_then(Value::as_array);
-        let has_feature = |name: &str| {
-            features
-                .map(|arr| arr.iter().any(|f| f.as_str() == Some(name)))
-                .unwrap_or(false)
-        };
-        if !has_feature("display") {
+        if !mayphus::mesh::peer_has_feature(meta, "display") {
             continue;
         }
-        if quiet_hours && has_feature("media") {
+        if quiet_hours && mayphus::mesh::peer_has_feature(meta, "media") {
             clear_peers.push(id.clone());
         } else {
             show_peers.push(id.clone());
@@ -40,15 +34,7 @@ pub fn partition_standby_peers(
 }
 
 pub fn spawn_standby_loop(state: AppState) {
-    let is_leader = std::env::var("MAYPHUS_AUTOMATION_LEADER")
-        .ok()
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
-    let enabled = std::env::var("MAYPHUS_STANDBY_DISPLAY")
-        .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true);
-    if !is_leader || !enabled {
+    if !state.config.automation_leader || !state.config.standby_display {
         return;
     }
 
@@ -59,10 +45,7 @@ pub fn spawn_standby_loop(state: AppState) {
             _ = shutdown_rx.changed() => return,
         }
 
-        let city = std::env::var("MAYPHUS_WEATHER_CITY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let city = state.config.weather_city.clone();
 
         info!(
             "standby display loop active (city={:?}, tv_quiet=23:00-06:00)",

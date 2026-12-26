@@ -16,23 +16,7 @@ pub fn a2ui_components(card: &Value) -> Option<&Vec<Value>> {
         .and_then(Value::as_array)
 }
 
-/// Compact platform-agnostic view extracted from any Mayphus A2UI v1.0 `show_card` surface.
-/// Used by small displays (e.g. ESP32-S3 240x240 TFT, OLED, e-ink) without duplicating card schemas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct A2uiCardSummary {
-    pub kind: String,
-    pub primary_color_rgb: (u8, u8, u8),
-    pub hero: Option<String>,
-    pub heading: Option<String>,
-    pub subtitle: Option<String>,
-    pub body: Option<String>,
-    pub badges: Vec<String>,
-    pub ttl_secs: u64,
-    pub fire_at_ms: Option<i64>,
-    pub countdown: bool,
-    pub fired: bool,
-}
-
+/// Parse a `#RRGGBB` or `RRGGBB` hex string into RGB bytes.
 pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let s = hex.trim().trim_start_matches('#');
     if s.len() != 6 {
@@ -44,118 +28,7 @@ pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
-pub fn extract_card_summary(card: &Value) -> Option<A2uiCardSummary> {
-    if card.get("type").and_then(Value::as_str) != Some("show_card") {
-        return None;
-    }
-    let a2ui = card.get("a2ui")?;
-    let kind = card
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("notice")
-        .to_string();
-    let primary_color_rgb = a2ui
-        .pointer("/createSurface/dataModel/accent")
-        .and_then(Value::as_str)
-        .and_then(parse_hex_rgb)
-        .unwrap_or((255, 255, 255));
-    let ttl_secs = card.get("ttlSecs").and_then(Value::as_u64).unwrap_or(20);
-    let fire_at_ms = card.get("fireAtMs").and_then(Value::as_i64);
-    let countdown = card.get("countdown").and_then(Value::as_bool).unwrap_or(false);
-    let fired = card.get("fired").and_then(Value::as_bool).unwrap_or(false);
-
-    let mut hero = None;
-    let mut heading = None;
-    let mut subtitle = None;
-    let mut body = None;
-    let mut badges = Vec::new();
-    let mut list_summaries = Vec::new();
-
-    if let Some(comps) = a2ui_components(card) {
-        for c in comps {
-            match c.get("component").and_then(Value::as_str).unwrap_or("") {
-                "Text" => {
-                    let text = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                    if text.is_empty() {
-                        continue;
-                    }
-                    match c.get("variant").and_then(Value::as_str).unwrap_or("body") {
-                        "hero" if hero.is_none() => hero = Some(text.to_string()),
-                        "h1" if heading.is_none() => heading = Some(text.to_string()),
-                        "h2" | "caption" if subtitle.is_none() => subtitle = Some(text.to_string()),
-                        _ if body.is_none() => body = Some(text.to_string()),
-                        _ => {}
-                    }
-                }
-                "Metric" => {
-                    let val = c.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                    let lbl = c.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                    if !val.is_empty() {
-                        if hero.is_none() {
-                            hero = Some(val.to_string());
-                            if subtitle.is_none() && !lbl.is_empty() {
-                                subtitle = Some(lbl.to_string());
-                            }
-                        }
-                        if !lbl.is_empty() {
-                            badges.push(format!("{lbl} {val}"));
-                        } else {
-                            badges.push(val.to_string());
-                        }
-                    }
-                }
-                "ListItem" => {
-                    let title = c.get("title").and_then(Value::as_str).unwrap_or("").trim();
-                    if !title.is_empty() && list_summaries.len() < 3 {
-                        let trailing = c.get("trailing").and_then(Value::as_str).unwrap_or("").trim();
-                        let badge = c.get("badge").and_then(Value::as_str).unwrap_or("").trim();
-                        if !trailing.is_empty() {
-                            list_summaries.push(format!("{title}: {trailing}"));
-                        } else if !badge.is_empty() {
-                            list_summaries.push(format!("{title} [{badge}]"));
-                        } else {
-                            list_summaries.push(title.to_string());
-                        }
-                    }
-                }
-                "Progress" => {
-                    let lbl = c.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                    let val = c.get("value").and_then(Value::as_u64).unwrap_or(0).min(100);
-                    if !lbl.is_empty() {
-                        badges.push(format!("{lbl} {val}%"));
-                    }
-                }
-                "Badge" => {
-                    let text = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                    if !text.is_empty() {
-                        badges.push(text.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if body.is_none() && !list_summaries.is_empty() {
-        body = Some(list_summaries.join(" · "));
-    }
-
-    Some(A2uiCardSummary {
-        kind,
-        primary_color_rgb,
-        hero,
-        heading,
-        subtitle,
-        body,
-        badges,
-        ttl_secs,
-        fire_at_ms,
-        countdown,
-        fired,
-    })
-}
-
-pub(super) fn a2ui_surface(primary_color: &str, _root_id: &str, components: Vec<Value>) -> Value {
+pub fn a2ui_surface(primary_color: &str, _root_id: &str, components: Vec<Value>) -> Value {
     json!({
         "version": A2UI_VERSION,
         "createSurface": {
@@ -528,14 +401,6 @@ mod tests {
         assert!(!comps
             .iter()
             .any(|c| c["component"] == "Button" && c["action"]["name"] == "shell_exec"));
-
-        let sum = extract_card_summary(&card).expect("summary");
-        assert_eq!(sum.hero.as_deref(), Some("23°C"));
-        assert_eq!(sum.heading.as_deref(), Some("Living Room"));
-        assert_eq!(sum.body.as_deref(), Some("Desk Lamp: On · Air Purifier: Auto"));
-        assert!(sum.badges.iter().any(|b| b == "Temp 23°C"));
-        assert!(sum.badges.iter().any(|b| b == "Battery 82%"));
-        assert!(sum.badges.iter().any(|b| b == "Quiet Mode"));
     }
 
     #[test]
@@ -565,10 +430,6 @@ mod tests {
         assert_eq!(pic["picture"]["loading"], false);
         assert_eq!(pic["picture"]["title"], "Cat");
         assert_eq!(pic["picture"]["subtitle"], "猫");
-        let sum = extract_card_summary(&pic).expect("picture summary");
-        assert_eq!(sum.kind, "picture");
-        assert_eq!(sum.heading.as_deref(), Some("Cat"));
-        assert_eq!(sum.subtitle.as_deref(), Some("猫"));
 
         let wx = build_weather_surface(&json!({
             "ok": true,

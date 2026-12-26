@@ -209,11 +209,7 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                     }
                 }
                 "display_show_card" => {
-                    let valid = args
-                        .pointer("/a2ui/createSurface/components")
-                        .and_then(Value::as_array)
-                        .is_some();
-                    if !valid {
+                    if mayphus_ui::a2ui::a2ui_components(&args).is_none() {
                         return Err("a2ui v1.0 createSurface with components array required".into());
                     }
                     let is_standby = args.get("kind").and_then(Value::as_str) == Some("standby");

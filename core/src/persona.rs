@@ -207,6 +207,69 @@ pub fn effective_voice(spec: &PersonaSpec, uses_qwen: bool, default_voice: &str)
     }
 }
 
+pub fn parse_param_patch<'a, I>(raw: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
+{
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let val_str = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        out.insert(k.clone(), val_str);
+    }
+    out
+}
+
+pub fn persona_active_json(
+    spec: &PersonaSpec,
+    active: &ActivePersona,
+    uses_qwen: bool,
+    default_voice: &str,
+) -> serde_json::Value {
+    let voice = effective_voice(spec, uses_qwen, default_voice);
+    let eff_params = effective_params(spec, active);
+    serde_json::json!({
+        "id": spec.id,
+        "name": spec.name,
+        "voice": voice,
+        "accent": spec.accent,
+        "params": eff_params,
+        "updatedAtMs": active.updated_at_ms,
+    })
+}
+
+pub fn persona_catalog_json(
+    catalog: &[PersonaSpec],
+    uses_qwen: bool,
+    default_voice: &str,
+) -> Vec<serde_json::Value> {
+    catalog
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "aliases": p.aliases,
+                "accent": p.accent,
+                "voice": effective_voice(p, uses_qwen, default_voice),
+                "defaultParams": p.default_params,
+            })
+        })
+        .collect()
+}
+
+pub fn persona_ids_summary() -> String {
+    load_persona_catalog()
+        .into_iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn render_persona_prompt_block(spec: &PersonaSpec, active: &ActivePersona) -> String {
     if spec.id == DEFAULT_PERSONA_ID || spec.prompt.trim().is_empty() {
         return String::new();

@@ -1,8 +1,7 @@
 mod cli;
+mod cmd;
 mod init;
-mod inspect;
 mod speaker;
-mod status;
 mod tools;
 #[cfg(feature = "eval-memory")]
 mod memory_eval;
@@ -47,49 +46,49 @@ async fn main() {
             return;
         }
         Some("ask") => {
-            if let Err(err) = inspect::run_ask_cli(&args[1..]).await {
+            if let Err(err) = cmd::ask::run_ask_cli(&args[1..]).await {
                 eprintln!("mayphus ask error: {err}");
                 std::process::exit(1);
             }
             return;
         }
         Some("status") => {
-            if let Err(err) = status::run_status_cli(&args[1..]).await {
+            if let Err(err) = cmd::status::run_status_cli(&args[1..]).await {
                 eprintln!("mayphus status error: {err}");
                 std::process::exit(1);
             }
             return;
         }
         Some("memory") => {
-            if let Err(err) = inspect::run_memory_cli(&args[1..]).await {
+            if let Err(err) = cmd::memory::run_memory_cli(&args[1..]).await {
                 eprintln!("mayphus memory error: {err}");
                 std::process::exit(1);
             }
             return;
         }
         Some("timers") => {
-            if let Err(err) = inspect::run_timers_cli(&args[1..]).await {
+            if let Err(err) = cmd::timers::run_timers_cli(&args[1..]).await {
                 eprintln!("mayphus timers error: {err}");
                 std::process::exit(1);
             }
             return;
         }
         Some("persona") => {
-            if let Err(err) = inspect::run_persona_cli(&args[1..]).await {
+            if let Err(err) = cmd::persona::run_persona_cli(&args[1..]).await {
                 eprintln!("mayphus persona error: {err}");
                 std::process::exit(1);
             }
             return;
         }
         Some("nodes") => {
-            if let Err(err) = status::run_nodes_cli(&args[1..]).await {
+            if let Err(err) = cmd::status::run_nodes_cli(&args[1..]).await {
                 eprintln!("mayphus nodes error: {err}");
                 std::process::exit(1);
             }
             return;
         }
         Some("doctor") => {
-            if let Err(err) = status::run_doctor_cli(&args[1..]).await {
+            if let Err(err) = cmd::status::run_doctor_cli(&args[1..]).await {
                 eprintln!("mayphus doctor error: {err}");
                 std::process::exit(1);
             }
@@ -123,8 +122,7 @@ async fn main() {
             }
             let res = async {
                 let client = cli::CliClient::resolve(url.as_deref(), 90)?;
-                let hub = mayphus_mcp::server::HubClient::new(client.base_url, client.token, 90)?;
-                mayphus_mcp::server::run_stdio_server(&hub).await
+                mayphus_mcp::server::run_stdio_server(&client).await
             }
             .await;
             if let Err(err) = res {
@@ -135,7 +133,7 @@ async fn main() {
         }
         #[cfg(feature = "eval-memory")]
         Some("eval-memory") => {
-            if let Err(err) = inspect::run_eval_memory_cli(&args[1..]).await {
+            if let Err(err) = cmd::memory::run_eval_memory_cli(&args[1..]).await {
                 eprintln!("mayphus eval-memory error: {err}");
                 std::process::exit(1);
             }

@@ -240,18 +240,15 @@ pub fn spawn_visual_director_with_flag(
     emitted: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
-        let mode = std::env::var("MAYPHUS_DISPLAY_MODE")
-            .unwrap_or_else(|_| "smart".into())
-            .trim()
-            .to_ascii_lowercase();
+        let mode = state.config.display_mode.as_str();
         if mode == "off" || mode == "explicit" {
             return;
         }
         let has_local_display = state.display.subscriber_count() > 0;
         let has_peer_display = {
             let peers = state.peers.read().await;
-            let preferred = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
-            !mayphus::node::pick_display_peers_from_map(&peers, preferred.as_deref()).is_empty()
+            !mayphus::node::pick_display_peers_from_map(&peers, state.config.display_peer.as_deref())
+                .is_empty()
         };
         if !has_local_display && !has_peer_display {
             return;

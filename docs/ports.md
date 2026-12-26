@@ -29,7 +29,7 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
 
 ## Voice Cube (`ports/esp32/` — ESP32-S3)
 - **Role:** Generic thin client for ESP32-S3 (Xingzhi Cube 1.54" 240×240 ST7789, 16 MB Flash / 8 MB PSRAM) with zero coupling to server crates or `pb62`. Connects to any configured `server_url` (`http://`/`https://` → `ws://`/`wss://`) for standard `/voice/stream` (Gemini Live) and `/mesh/ws` (`display_show_card`/`display_clear_card`).
-- **Display:** Fetches backend-rendered 240×240 big-endian RGB565 frames from `GET /api/display/frame?w=240&h=240&fmt=rgb565` (CJK/Latin typography, photos, SVGs, live countdowns) and blits straight to ST7789 over 40 MHz SPI DMA.
+- **Display:** Renders A2UI v1.0 `show_card` surfaces natively on-device (`ports/esp32/src/a2ui.rs`) at 240×240 RGB565 with embedded CJK+Latin typography, JPEG/PNG decoding, and local countdowns, then blits straight to ST7789 over 40 MHz SPI DMA.
 - **Audio & buttons:** Half-duplex single-mic guard (pauses RX during TTS; PTT starts/interrupts voice; MUTE cancels/mutes).
 - **Build & flash:** `make deploy-esp32` (runs locally if `espflash` is installed, or set `ESP_HOST=<ssh-host>` and `ESP_PORT=/dev/ttyACM2` in gitignored `ports/esp32/.env.local`; `FLASH=0` to build only).
 

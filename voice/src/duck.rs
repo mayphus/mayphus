@@ -4,13 +4,6 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-fn media_duck_enabled() -> bool {
-    match std::env::var("MAYPHUS_DUCK_MEDIA") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
-}
-
 pub fn should_suppress_media_duck_restore_tool(name: &str, args: &Value) -> bool {
     match name {
         "media_play" | "speaker_calm" => true,
@@ -85,7 +78,7 @@ impl MediaDuckGuard {
 
     pub(super) fn start(state: AppState) -> Self {
         let suppress_media = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if !media_duck_enabled() {
+        if !state.config.duck_media {
             return Self {
                 task: None,
                 state: None,

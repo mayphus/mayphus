@@ -342,18 +342,6 @@ impl LocalTimerStore {
 }
 
 #[cfg(feature = "server")]
-fn is_leader_node() -> bool {
-    matches!(
-        std::env::var("MAYPHUS_AUTOMATION_LEADER")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    )
-}
-
-#[cfg(feature = "server")]
 pub fn spawn_timer_scheduler(state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -376,7 +364,7 @@ pub fn spawn_timer_scheduler(state: AppState) {
                     let owner_online = peers.contains_key(&rec.node_id);
                     let no_peers = peers.is_empty();
                     drop(peers);
-                    !owner_online && (is_leader_node() || no_peers)
+                    !owner_online && (state.config.automation_leader || no_peers)
                 };
                 if !should_fire {
                     continue;

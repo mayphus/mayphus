@@ -1,8 +1,6 @@
 pub(crate) use mayphus::node::now_unix_ms as now_ms;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub(crate) fn default_data_dir() -> PathBuf {
     std::env::var("MAYPHUS_DATA_DIR")
@@ -174,10 +172,13 @@ pub(crate) fn format_age(ts_ms: Option<i64>, now_ms: i64) -> String {
     }
 }
 
-pub(crate) struct CliClient {
-    pub(crate) http: reqwest::Client,
-    pub(crate) base_url: String,
-    pub(crate) token: String,
+pub(crate) struct CliClient(pub(crate) mayphus::client::NodeClient);
+
+impl std::ops::Deref for CliClient {
+    type Target = mayphus::client::NodeClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl CliClient {
@@ -186,63 +187,6 @@ impl CliClient {
         let file_env = load_node_env_fallbacks(&data_dir);
         let token = env_or_fallback("MAYPHUS_ADMIN_TOKEN", &file_env).unwrap_or_default();
         let base_url = resolve_status_url(arg_url, &file_env);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()
-            .map_err(|e| format!("http client: {e}"))?;
-        Ok(Self {
-            http,
-            base_url,
-            token,
-        })
-    }
-
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.token.is_empty() {
-            req
-        } else {
-            req.bearer_auth(&self.token)
-        }
-    }
-
-    pub(crate) async fn get_json(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base_url);
-        let res = self
-            .apply_auth(self.http.get(&url))
-            .send()
-            .await
-            .map_err(|e| format!("GET {url} failed: {e}"))?;
-        let status = res.status();
-        if !status.is_success() {
-            return Err(format!("GET {url} HTTP {status}"));
-        }
-        res.json()
-            .await
-            .map_err(|e| format!("invalid {path} JSON: {e}"))
-    }
-
-    pub(crate) async fn post_json(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base_url);
-        let mut req = self.apply_auth(self.http.post(&url));
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| format!("POST {url} failed: {e}"))?;
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                .unwrap_or(text);
-            return Err(format!("POST {url} HTTP {status}: {detail}"));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).map_err(|e| format!("invalid {path} JSON: {e}"))
+        mayphus::client::NodeClient::new(base_url, token, timeout_secs).map(Self)
     }
 }

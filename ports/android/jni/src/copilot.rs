@@ -656,15 +656,7 @@ fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) ->
         "kind": "nav",
         "sticky": active,
         "ttlSecs": if active { 0 } else { 10 },
-        "a2ui": {
-            "version": "1.0",
-            "createSurface": {
-                "surfaceId": "main",
-                "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-                "dataModel": { "accent": accent },
-                "components": components
-            }
-        }
+        "a2ui": mayphus_ui::a2ui::a2ui_surface(accent, "root", components)
     })
 }
 

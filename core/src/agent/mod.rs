@@ -362,12 +362,10 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use crate::config::NodeConfig;
-    use crate::node::NodeDiagnostics;
     use crate::store::NodeStore;
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn agent_turn_runs_parallel_tools_and_recovers() {
@@ -456,21 +454,7 @@ mod tests {
         cfg.gemini_api_key.clear();
         cfg.peers.clear();
 
-        let state = AppState {
-            config: cfg,
-            store,
-            http: reqwest::Client::new(),
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(std::sync::RwLock::new(vec![])),
-            tool_executor: None,
-            display: crate::node::DisplayHandle::new(),
-            ui: Arc::new(crate::node::NoopUiHooks),
-            skills: vec![],
-            shutdown_rx: tokio::sync::watch::channel(false).1,
-        };
+        let state = AppState::new(cfg, store);
 
         let res = run_agent_turn(&state, "What tea do I drink and how is the weather?").await;
         srv.abort();
@@ -516,25 +500,13 @@ mod tests {
                 Ok(json!({ "ranOn": "local-node", "tool": name, "hasTarget": args.get("targetNode").is_some() }))
             })
         });
-        let state = AppState {
-            config: cfg,
-            store,
-            http: reqwest::Client::new(),
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(std::sync::RwLock::new(vec![json!({
-                "name": "speaker_speak",
-                "description": "Speak text",
-                "parameters": { "text": { "type": "string" } }
-            })])),
-            tool_executor: Some(local_exec),
-            display: crate::node::DisplayHandle::new(),
-            ui: Arc::new(crate::node::NoopUiHooks),
-            skills: vec![],
-            shutdown_rx: tokio::sync::watch::channel(false).1,
-        };
+        let mut state = AppState::new(cfg, store);
+        state.local_tools = Arc::new(std::sync::RwLock::new(vec![json!({
+            "name": "speaker_speak",
+            "description": "Speak text",
+            "parameters": { "text": { "type": "string" } }
+        })]));
+        state.tool_executor = Some(local_exec);
         let owners = HashMap::new();
 
         // Tier 2: local-first
@@ -648,25 +620,13 @@ mod tests {
         cfg.gemini_api_key.clear();
         cfg.peers.clear();
 
-        let state = AppState {
-            config: cfg,
-            store,
-            http: reqwest::Client::new(),
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            peer_senders: Arc::new(RwLock::new(HashMap::new())),
-            pending_calls: Arc::new(RwLock::new(HashMap::new())),
-            diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
-            local_tools: Arc::new(std::sync::RwLock::new(vec![json!({
-                "name": "speaker_speak",
-                "description": "Speak text",
-                "parameters": { "text": { "type": "string" } }
-            })])),
-            tool_executor: Some(local_exec),
-            display: crate::node::DisplayHandle::new(),
-            ui: Arc::new(crate::node::NoopUiHooks),
-            skills: vec![],
-            shutdown_rx: tokio::sync::watch::channel(false).1,
-        };
+        let mut state = AppState::new(cfg, store);
+        state.local_tools = Arc::new(std::sync::RwLock::new(vec![json!({
+            "name": "speaker_speak",
+            "description": "Speak text",
+            "parameters": { "text": { "type": "string" } }
+        })]));
+        state.tool_executor = Some(local_exec);
 
         let res = run_agent_turn(&state, "Say hello").await;
         srv.abort();

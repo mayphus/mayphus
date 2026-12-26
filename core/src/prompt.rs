@@ -44,7 +44,7 @@ pub fn check_output_gate(
         return GateDecision {
             allowed: false,
             reason: Some("phone_call_active".into()),
-            redirect: Some("ui_mosaic".into()),
+            redirect: Some("display".into()),
         };
     }
     if organ == "speaker"
@@ -54,7 +54,7 @@ pub fn check_output_gate(
         return GateDecision {
             allowed: false,
             reason: Some("quiet_hours".into()),
-            redirect: Some("ui_mosaic".into()),
+            redirect: Some("display".into()),
         };
     }
     GateDecision {
@@ -105,7 +105,10 @@ pub fn build_voice_tool_guidance_with_caps(
         parts.push("Use `voice_mode` to switch speaking mood/style.".into());
     }
     if has("persona") {
-        parts.push("Use `persona` to switch the shared system role across all devices (default, shaniu, hal9000, jarvis, her, tars, glados, moss, baymax) or tune role parameters (e.g. TARS humor/honesty, Shaniu mode/mood).".into());
+        let ids = crate::persona::persona_ids_summary();
+        parts.push(format!(
+            "Use `persona` to switch the shared system role across all devices ({ids}) or tune role parameters (e.g. TARS humor/honesty, Shaniu mode/mood)."
+        ));
     }
     if has("camera_look") {
         parts.push("Use `camera_look` to inspect what the device camera sees.".into());
@@ -233,7 +236,7 @@ mod tests {
             GateDecision {
                 allowed: false,
                 reason: Some("phone_call_active".into()),
-                redirect: Some("ui_mosaic".into()),
+                redirect: Some("display".into()),
             }
         );
         // Quiet hours wrap midnight (23:00 -> 06:00).

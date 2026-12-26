@@ -2,80 +2,12 @@ use mayphus::store::{filter_memories_by_query, score_and_sort_memories, scored_t
 use mayphus::types::now_unix_ms;
 use mayphus_ui::a2ui::{build_dynamic_surface, build_picture_surface};
 use serde_json::{json, Map, Value};
-use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
-pub struct HubClient {
-    pub http: reqwest::Client,
-    pub base_url: String,
-    pub token: String,
-}
-
-impl HubClient {
-    pub fn new(base_url: String, token: String, timeout_secs: u64) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()
-            .map_err(|e| format!("http client: {e}"))?;
-        Ok(Self {
-            http,
-            base_url: base_url.trim_end_matches('/').to_string(),
-            token,
-        })
-    }
-
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.token.is_empty() {
-            req
-        } else {
-            req.bearer_auth(&self.token)
-        }
-    }
-
-    pub async fn get_json(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base_url);
-        let res = self
-            .apply_auth(self.http.get(&url))
-            .send()
-            .await
-            .map_err(|e| format!("GET {url} failed: {e}"))?;
-        let status = res.status();
-        if !status.is_success() {
-            return Err(format!("GET {url} HTTP {status}"));
-        }
-        res.json()
-            .await
-            .map_err(|e| format!("invalid {path} JSON: {e}"))
-    }
-
-    pub async fn post_json(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base_url);
-        let mut req = self.apply_auth(self.http.post(&url));
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| format!("POST {url} failed: {e}"))?;
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                .unwrap_or(text);
-            return Err(format!("POST {url} HTTP {status}: {detail}"));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).map_err(|e| format!("invalid {path} JSON: {e}"))
-    }
-}
+pub type HubClient = mayphus::client::NodeClient;
 
 pub async fn run_stdio_server(client: &HubClient) -> Result<(), String> {
     let stdin = tokio::io::stdin();
@@ -360,6 +292,33 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mayphus_persona",
+            "description": "List, inspect, switch, tune, or reset the shared fleet-wide Mayphus AI persona across all devices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "set", "tune", "reset"],
+                        "description": "Persona operation to perform."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Persona id or alias when switching (required for 'set')."
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Optional role parameter overrides (e.g. {\"humor\":\"40\"})."
+                    },
+                    "reset": {
+                        "type": "boolean",
+                        "description": "Reset role parameters to defaults."
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
             "name": "mayphus_tool_call",
             "description": "Directly invoke a specific tool on the Mayphus mesh (e.g. Home Assistant mcp_* tools, weather, media_play), optionally targeting a specific node_id.",
             "inputSchema": {
@@ -587,6 +546,38 @@ async fn dispatch_tool(
                 "nodes": nodes_res?
             }))
         }
+        "mayphus_persona" => {
+            let action = opt_str(args, "action")
+                .ok_or_else(|| "mayphus_persona requires 'action'".to_string())?;
+            match action {
+                "list" | "get" => client.get_json("/api/persona").await,
+                "set" | "tune" | "reset" => {
+                    let mut payload = Map::new();
+                    if action == "reset" {
+                        payload.insert("role".into(), json!("default"));
+                        payload.insert("reset".into(), json!(true));
+                    } else if let Some(role) = opt_str(args, "role") {
+                        payload.insert("role".into(), json!(role));
+                    } else if action == "set" {
+                        return Err("mayphus_persona set requires 'role'".to_string());
+                    }
+                    if let Some(params) = args.get("params").filter(|v| v.is_object()) {
+                        payload.insert("params".into(), params.clone());
+                    } else if action == "tune" && args.get("reset").and_then(Value::as_bool) != Some(true) {
+                        return Err("mayphus_persona tune requires 'params' object".to_string());
+                    }
+                    if args.get("reset").and_then(Value::as_bool) == Some(true) {
+                        payload.insert("reset".into(), json!(true));
+                    }
+                    client
+                        .post_json("/api/persona", Some(&Value::Object(payload)))
+                        .await
+                }
+                other => Err(format!(
+                    "unknown mayphus_persona action '{other}' (expected list|get|set|tune|reset)"
+                )),
+            }
+        }
         "mayphus_tool_call" => {
             let tool = opt_str(args, "tool")
                 .ok_or_else(|| "mayphus_tool_call requires a non-empty 'tool' string".to_string())?;
@@ -710,11 +701,29 @@ mod tests {
             .route(
                 "/api/display/card",
                 post(|Json(body): Json<Value>| async move {
-                    let has_components = body
-                        .pointer("/a2ui/createSurface/components")
-                        .and_then(Value::as_array)
-                        .is_some();
+                    let has_components = mayphus_ui::a2ui::a2ui_components(&body).is_some();
                     Json(json!({ "ok": has_components, "kind": body["kind"] }))
+                }),
+            )
+            .route(
+                "/api/persona",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "active": { "id": "default", "name": "Mayphus", "voice": "Charon", "params": {} },
+                        "personas": [{ "id": "default" }, { "id": "tars" }]
+                    }))
+                })
+                .post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "changed": true,
+                        "active": {
+                            "id": body.get("role").and_then(Value::as_str).unwrap_or("default"),
+                            "params": body.get("params").cloned().unwrap_or_else(|| json!({})),
+                            "reset": body.get("reset").and_then(Value::as_bool).unwrap_or(false)
+                        }
+                    }))
                 }),
             )
             .route(
@@ -779,7 +788,7 @@ mod tests {
             .unwrap();
         assert_eq!(ping["result"], json!({}));
 
-        // Tools list has 6 valid tools
+        // Tools list has 7 valid tools
         let list = handle_rpc_line(
             &client,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
@@ -787,7 +796,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(t["name"].as_str().unwrap().starts_with("mayphus_"));
@@ -952,6 +961,28 @@ mod tests {
             call_tool(&client, "mayphus_display", json!({ "action": "clear" })).await;
         assert!(!is_err);
         assert_eq!(d_clr["cleared"], true);
+
+        // mayphus_persona
+        let (is_err, p_list) =
+            call_tool(&client, "mayphus_persona", json!({ "action": "list" })).await;
+        assert!(!is_err);
+        assert_eq!(p_list["active"]["id"], "default");
+
+        let (is_err, p_set) = call_tool(
+            &client,
+            "mayphus_persona",
+            json!({ "action": "set", "role": "tars", "params": { "humor": "40" } }),
+        )
+        .await;
+        assert!(!is_err);
+        assert_eq!(p_set["active"]["id"], "tars");
+        assert_eq!(p_set["active"]["params"]["humor"], "40");
+
+        let (is_err, p_reset) =
+            call_tool(&client, "mayphus_persona", json!({ "action": "reset" })).await;
+        assert!(!is_err);
+        assert_eq!(p_reset["active"]["id"], "default");
+        assert_eq!(p_reset["active"]["reset"], true);
 
         // mayphus_tool_call
         let (is_err, tc) = call_tool(

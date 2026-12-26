@@ -10,7 +10,6 @@ use crate::types::truncate_chars_ellipsis;
 const MAX_DESC_CHARS: usize = 220;
 
 pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, String> {
-    let display_env = std::env::var("MAYPHUS_DISPLAY_PEER").ok();
     let peers = state.peers.read().await;
     let mut tool_names = HashSet::new();
     for meta in peers.values() {
@@ -25,7 +24,7 @@ pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, Strin
     let mut owners = HashMap::new();
     for name in tool_names {
         if let Some(owner) =
-            crate::mesh::find_tool_owner_in_map(&peers, &name, display_env.as_deref())
+            crate::mesh::find_tool_owner_in_map(&peers, &name, state.config.display_peer.as_deref())
         {
             owners.insert(name, owner);
         }
@@ -33,104 +32,139 @@ pub async fn collect_peer_tool_owners(state: &AppState) -> HashMap<String, Strin
     owners
 }
 
-pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
-    let allowed = |n: &str| {
-        !matches!(n, "delegate" | "end_session" | "voice_mode" | "camera_look")
-    };
+pub struct MeshToolFilter<'a> {
+    pub dev_tools: bool,
+    pub include_mcp: bool,
+    pub max_direct_voice_mcp: usize,
+    pub max_desc_chars: Option<usize>,
+    pub inject_target_node: bool,
+    pub exclude_names: &'a [&'a str],
+}
+
+pub struct CollectedMeshTools {
+    pub decls: Vec<Value>,
+    pub skipped_mcp_count: usize,
+}
+
+/// Collect deduplicated local and sorted-peer tool declarations using a unified filter policy.
+pub async fn collect_mesh_tools(
+    state: &AppState,
+    initial_seen: &mut HashSet<String>,
+    filter: &MeshToolFilter<'_>,
+) -> CollectedMeshTools {
     let local_tools = state.local_tools_snapshot();
-    let mut tool_node_counts: HashMap<String, usize> = HashMap::new();
-    for t in local_tools.iter() {
-        if let Some(name) = t.get("name").and_then(Value::as_str) {
-            *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
-        }
-    }
     let peers = state.peers.read().await;
     let mut peer_ids: Vec<&String> = peers.keys().collect();
     peer_ids.sort();
-    for id in &peer_ids {
-        let mut seen_on_peer = HashSet::new();
-        if let Some(tools) = peers.get(*id).and_then(|m| m.get("tools")).and_then(Value::as_array) {
-            for t in tools {
-                if let Some(name) = t.get("name").and_then(Value::as_str) {
-                    if seen_on_peer.insert(name) {
-                        *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
+
+    let mut tool_node_counts: HashMap<String, usize> = HashMap::new();
+    if filter.inject_target_node {
+        for t in local_tools.iter() {
+            if let Some(name) = t.get("name").and_then(Value::as_str) {
+                *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+        for id in &peer_ids {
+            let mut seen_on_peer = HashSet::new();
+            if let Some(tools) = peers.get(*id).and_then(|m| m.get("tools")).and_then(Value::as_array) {
+                for t in tools {
+                    if let Some(name) = t.get("name").and_then(Value::as_str) {
+                        if seen_on_peer.insert(name) {
+                            *tool_node_counts.entry(name.to_string()).or_insert(0) += 1;
+                        }
                     }
                 }
             }
         }
     }
 
-    let maybe_add_target_node = |name: &str, mut schema: Value| -> Value {
-        if tool_node_counts.get(name).copied().unwrap_or(0) >= 2 {
-            if let Some(obj) = schema.as_object_mut() {
-                let props = obj.entry("properties".to_string()).or_insert_with(|| json!({}));
-                if let Some(props_obj) = props.as_object_mut() {
-                    props_obj.entry("targetNode".to_string()).or_insert_with(|| {
-                        json!({
-                            "type": "STRING",
-                            "description": "Optional target nodeId when multiple devices support this tool."
-                        })
-                    });
-                }
-            }
-        }
-        schema
-    };
-
-    let mut seen = HashSet::new();
     let mut decls = Vec::new();
+    let mut direct_mcp_count = 0usize;
+    let mut skipped_mcp_count = 0usize;
 
-    for t in local_tools.iter() {
-        let Some(name) = t.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if t.get("voice").and_then(Value::as_bool) == Some(false) || !allowed(name) {
-            continue;
-        }
-        if !seen.insert(name.to_string()) {
-            continue;
-        }
-        let desc = truncate_chars_ellipsis(
-            t.get("description").and_then(Value::as_str).unwrap_or(name),
-            MAX_DESC_CHARS,
-        );
-        let schema = maybe_add_target_node(
-            name,
-            normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({}))),
-        );
-        decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
-    }
-
-    for id in peer_ids {
-        let Some(tools) = peers.get(id).and_then(|m| m.get("tools")).and_then(Value::as_array) else {
-            continue;
-        };
+    let mut visit = |tools: &[Value]| {
         for t in tools {
             let Some(name) = t.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if t.get("voice").and_then(Value::as_bool) == Some(false) || !allowed(name) {
+            if filter.exclude_names.contains(&name) {
                 continue;
             }
-            if !seen.insert(name.to_string()) {
+            let is_voice_hidden = t.get("voice").and_then(Value::as_bool) == Some(false);
+            let is_dev_tool = t.get("dev").and_then(Value::as_bool) == Some(true);
+            if is_voice_hidden && !(filter.dev_tools && is_dev_tool) {
                 continue;
             }
-            let desc = truncate_chars_ellipsis(
-                t.get("description").and_then(Value::as_str).unwrap_or(name),
-                MAX_DESC_CHARS,
-            );
-            let schema = maybe_add_target_node(
-                name,
-                normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({}))),
-            );
+            let is_direct_mcp = name.starts_with("mcp_")
+                && t.get("directVoice").and_then(Value::as_bool) == Some(true)
+                && direct_mcp_count < filter.max_direct_voice_mcp;
+            if name.starts_with("mcp_") && !filter.include_mcp && !is_direct_mcp {
+                skipped_mcp_count += 1;
+                continue;
+            }
+            if !initial_seen.insert(name.to_string()) {
+                continue;
+            }
+            if is_direct_mcp {
+                direct_mcp_count += 1;
+            }
+            let raw_desc = t.get("description").and_then(Value::as_str).unwrap_or(name);
+            let desc = match filter.max_desc_chars {
+                Some(limit) => truncate_chars_ellipsis(raw_desc, limit),
+                None => raw_desc.to_string(),
+            };
+            let mut schema = normalize_tool_schema(t.get("parameters").cloned().unwrap_or_else(|| json!({})));
+            if filter.inject_target_node && tool_node_counts.get(name).copied().unwrap_or(0) >= 2 {
+                if let Some(obj) = schema.as_object_mut() {
+                    let props = obj.entry("properties".to_string()).or_insert_with(|| json!({}));
+                    if let Some(props_obj) = props.as_object_mut() {
+                        props_obj.entry("targetNode".to_string()).or_insert_with(|| {
+                            json!({
+                                "type": "STRING",
+                                "description": "Optional target nodeId when multiple devices support this tool."
+                            })
+                        });
+                    }
+                }
+            }
             decls.push(json!({ "name": name, "description": desc, "parameters": schema }));
         }
+    };
+
+    visit(&local_tools);
+    for id in peer_ids {
+        if let Some(tools) = peers.get(id).and_then(|m| m.get("tools")).and_then(Value::as_array) {
+            visit(tools);
+        }
     }
-    drop(peers);
+
+    CollectedMeshTools {
+        decls,
+        skipped_mcp_count,
+    }
+}
+
+pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
+    const EXCLUDED: &[&str] = &["delegate", "end_session", "voice_mode", "camera_look"];
+    let mut seen = HashSet::new();
+    let collected = collect_mesh_tools(
+        state,
+        &mut seen,
+        &MeshToolFilter {
+            dev_tools: false,
+            include_mcp: true,
+            max_direct_voice_mcp: 0,
+            max_desc_chars: Some(MAX_DESC_CHARS),
+            inject_target_node: true,
+            exclude_names: EXCLUDED,
+        },
+    )
+    .await;
+    let mut decls = collected.decls;
 
     for t in builtin_agent_tool_decls() {
         if let Some(name) = t.get("name").and_then(Value::as_str) {
-            if allowed(name) && seen.insert(name.to_string()) {
+            if !EXCLUDED.contains(&name) && seen.insert(name.to_string()) {
                 decls.push(t);
             }
         }
@@ -139,7 +173,7 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
     for skill in &state.skills {
         for t in skill.tool_decls() {
             if let Some(name) = t.get("name").and_then(Value::as_str) {
-                if allowed(name) && seen.insert(name.to_string()) {
+                if !EXCLUDED.contains(&name) && seen.insert(name.to_string()) {
                     decls.push(t);
                 }
             }
@@ -238,18 +272,11 @@ pub async fn execute_core_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let mut param_map = std::collections::BTreeMap::new();
-            if let Some(obj) = args.get("params").and_then(Value::as_object) {
-                for (k, v) in obj {
-                    let val_str = match v {
-                        Value::String(s) => s.clone(),
-                        Value::Number(n) => n.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        _ => continue,
-                    };
-                    param_map.insert(k.clone(), val_str);
-                }
-            }
+            let param_map = args
+                .get("params")
+                .and_then(Value::as_object)
+                .map(crate::persona::parse_param_patch)
+                .unwrap_or_default();
             let raw_action = args
                 .get("action")
                 .and_then(Value::as_str)
@@ -261,55 +288,23 @@ pub async fn execute_core_tool(
                 None if !param_map.is_empty() => "tune",
                 None => "get",
             };
-            let format_persona = |spec: &crate::persona::PersonaSpec,
-                                  active: &crate::persona::ActivePersona| {
-                let voice = crate::persona::effective_voice(
-                    spec,
-                    state.config.uses_qwen_voice(),
-                    &state.config.voice,
-                );
-                let eff_params = crate::persona::effective_params(spec, active);
-                json!({
-                    "id": spec.id,
-                    "name": spec.name,
-                    "voice": voice,
-                    "accent": spec.accent,
-                    "params": eff_params,
-                    "updatedAtMs": active.updated_at_ms,
-                })
-            };
+            let uses_qwen = state.config.uses_qwen_voice();
+            let default_voice = &state.config.voice;
             match action {
                 "list" => {
                     let catalog = state.persona_catalog();
                     let (spec, active) = state.active_persona();
-                    let list: Vec<Value> = catalog
-                        .iter()
-                        .map(|p| {
-                            json!({
-                                "id": p.id,
-                                "name": p.name,
-                                "aliases": p.aliases,
-                                "accent": p.accent,
-                                "voice": crate::persona::effective_voice(
-                                    p,
-                                    state.config.uses_qwen_voice(),
-                                    &state.config.voice
-                                ),
-                                "defaultParams": p.default_params,
-                            })
-                        })
-                        .collect();
                     json!({
                         "ok": true,
-                        "active": format_persona(&spec, &active),
-                        "personas": list,
+                        "active": crate::persona::persona_active_json(&spec, &active, uses_qwen, default_voice),
+                        "personas": crate::persona::persona_catalog_json(&catalog, uses_qwen, default_voice),
                     })
                 }
                 "get" | "status" => {
                     let (spec, active) = state.active_persona();
                     json!({
                         "ok": true,
-                        "persona": format_persona(&spec, &active),
+                        "persona": crate::persona::persona_active_json(&spec, &active, uses_qwen, default_voice),
                     })
                 }
                 "set" | "switch" | "tune" | "reset" => {
@@ -335,7 +330,7 @@ pub async fn execute_core_tool(
                             json!({
                                 "ok": true,
                                 "changed": changed,
-                                "persona": format_persona(&spec, &active),
+                                "persona": crate::persona::persona_active_json(&spec, &active, uses_qwen, default_voice),
                                 "greeting": spec.greeting,
                                 "directive": directive,
                             })
