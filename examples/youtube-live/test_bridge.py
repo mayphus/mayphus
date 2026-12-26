@@ -584,6 +584,45 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(t_img.size, (360, 420))
         self.assertGreater(t_img.getpixel((180, 2))[0], t_img.getpixel((180, 2))[2])
 
+        # Standby card with small procedural PNG art + centered align preserves aspect ratio and centers.
+        import base64
+        art = overlay_feeder.Image.new("RGB", (112, 72), (239, 68, 68))
+        art_buf = io.BytesIO()
+        art.save(art_buf, format="PNG")
+        art_uri = "data:image/png;base64," + base64.b64encode(art_buf.getvalue()).decode("ascii")
+        hal_standby = {
+            "type": "show_card",
+            "kind": "standby",
+            "sticky": True,
+            "a2ui": {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "main",
+                    "dataModel": {"accent": "#EF4444"},
+                    "components": [
+                        {"id": "art", "component": "Image", "url": art_uri, "alt": "HAL 9000"},
+                        {"id": "eyebrow", "component": "Text", "text": "HAL 9000", "variant": "caption", "color": "#EF4444"},
+                        {"id": "clock", "component": "Text", "text": "08:30", "variant": "hero", "color": "#FFFFFF"},
+                        {"id": "b0", "component": "Badge", "text": "HUMOR 75%", "color": "#EF4444"},
+                        {"id": "badges", "component": "Row", "children": ["b0"], "gap": "sm", "align": "center"},
+                        {"id": "root", "component": "Column", "children": ["art", "eyebrow", "clock", "badges"], "gap": "sm", "align": "center"},
+                    ],
+                },
+            },
+        }
+        s_img = overlay_feeder.render_a2ui_card(hal_standby, width=360, height=420)
+        self.assertEqual(s_img.size, (360, 420))
+        # Red art should appear near the horizontal center, not stretched edge-to-edge to x=25.
+        red_xs = [
+            x for y in range(60, 220) for x in range(22, 338)
+            if s_img.getpixel((x, y))[0] > 200 and s_img.getpixel((x, y))[1] < 100
+        ]
+        self.assertTrue(red_xs, "expected centered red art pixels")
+        self.assertGreater(min(red_xs), 70)
+        self.assertLess(max(red_xs), 290)
+        center_avg = (min(red_xs) + max(red_xs)) / 2.0
+        self.assertLess(abs(center_avg - 180.0), 8.0)
+
 
 if __name__ == "__main__":
     unittest.main()

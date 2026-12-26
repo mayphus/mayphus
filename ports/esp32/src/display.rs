@@ -4,9 +4,6 @@ use esp_idf_sys as sys;
 use std::ptr;
 
 const BAND_ROWS: i32 = 16;
-const IND_BAND_Y0: i32 = 212;
-const IND_BAND_Y1: i32 = 236;
-const IND_BAR_Y: i32 = 222;
 pub const FRAME_RGB565_BYTES: usize = (LCD_WIDTH * LCD_HEIGHT * 2) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,12 +133,16 @@ impl Display {
         }
     }
 
-    pub fn has_card(&self) -> bool {
-        self.has_card
+    /// Blit a full 240x240 big-endian RGB565 frame rendered by the Mayphus backend or local A2UI renderer.
+    pub fn draw_rgb565_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
+        self.blit_full_frame(rgb565_be)?;
+        self.has_card = true;
+        self.screen_dirty = false;
+        self.last_state = None;
+        Ok(())
     }
 
-    /// Blit a full 240x240 big-endian RGB565 frame rendered by the Mayphus backend.
-    pub fn draw_rgb565_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
+    fn blit_full_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
         if rgb565_be.len() != FRAME_RGB565_BYTES {
             anyhow::bail!(
                 "invalid RGB565 frame size: got {}, expected {}",
@@ -149,11 +150,27 @@ impl Display {
                 FRAME_RGB565_BYTES
             );
         }
-        let mut row = 0;
-        while row < LCD_HEIGHT {
-            let rows = (LCD_HEIGHT - row).min(BAND_ROWS);
+        self.draw_rgb565_band(0, LCD_HEIGHT, rgb565_be)
+    }
+
+    /// Blit a horizontal band of full-width rows (big-endian RGB565) without altering `has_card`.
+    pub fn draw_rgb565_band(&mut self, y0: i32, rows_total: i32, rgb565_be: &[u8]) -> Result<()> {
+        if y0 < 0 || rows_total <= 0 || y0 + rows_total > LCD_HEIGHT {
+            anyhow::bail!("invalid band range: y0={y0}, rows={rows_total}");
+        }
+        let expected = (rows_total * LCD_WIDTH * 2) as usize;
+        if rgb565_be.len() != expected {
+            anyhow::bail!(
+                "invalid RGB565 band size: got {}, expected {}",
+                rgb565_be.len(),
+                expected
+            );
+        }
+        let mut off = 0;
+        while off < rows_total {
+            let rows = (rows_total - off).min(BAND_ROWS);
             let px_count = (rows * LCD_WIDTH) as usize;
-            let byte_off = (row * LCD_WIDTH * 2) as usize;
+            let byte_off = (off * LCD_WIDTH * 2) as usize;
             let slice = &rgb565_be[byte_off..byte_off + px_count * 2];
             for (dst, pair) in self.buf[..px_count].iter_mut().zip(slice.chunks_exact(2)) {
                 *dst = u16::from_ne_bytes([pair[0], pair[1]]);
@@ -162,17 +179,14 @@ impl Display {
                 let _ = sys::esp_lcd_panel_draw_bitmap(
                     self.panel,
                     0,
-                    row,
+                    y0 + off,
                     LCD_WIDTH,
-                    row + rows,
+                    y0 + off + rows,
                     self.buf.as_ptr() as *const _,
                 );
             }
-            row += rows;
+            off += rows;
         }
-        self.has_card = true;
-        self.screen_dirty = false;
-        self.last_state = None;
         Ok(())
     }
 
@@ -196,109 +210,26 @@ impl Display {
         if self.last_state == Some(qstate) && !self.screen_dirty {
             return;
         }
-        let full_clear = self.screen_dirty || (self.has_card && matches!(qstate, IndicatorState::Setup | IndicatorState::Muted));
-        if full_clear {
-            self.has_card = false;
-            self.clear_full_black();
+        // Fast partial-band update for live speaking level changes without re-rasterizing text.
+        if !self.screen_dirty
+            && !self.has_card
+            && matches!(self.last_state, Some(IndicatorState::Speak(_)))
+        {
+            if let IndicatorState::Speak(lv) = qstate {
+                let band = crate::a2ui::render_speak_eq_band(lv);
+                let _ = self.draw_rgb565_band(
+                    crate::a2ui::SPEAK_EQ_Y0,
+                    crate::a2ui::SPEAK_EQ_H,
+                    &band,
+                );
+                self.last_state = Some(qstate);
+                return;
+            }
         }
-        self.last_state = Some(qstate);
+        self.has_card = false;
         self.screen_dirty = false;
-        self.render_indicator(qstate);
+        self.last_state = Some(qstate);
+        let frame = crate::a2ui::render_status_frame(qstate);
+        let _ = self.blit_full_frame(&frame);
     }
-
-    fn clear_full_black(&mut self) {
-        self.buf.fill(0);
-        let mut row = 0;
-        while row < LCD_HEIGHT {
-            let rows = (LCD_HEIGHT - row).min(BAND_ROWS);
-            unsafe {
-                let _ = sys::esp_lcd_panel_draw_bitmap(
-                    self.panel,
-                    0,
-                    row,
-                    LCD_WIDTH,
-                    row + rows,
-                    self.buf.as_ptr() as *const _,
-                );
-            }
-            row += rows;
-        }
-    }
-
-    fn render_indicator(&mut self, state: IndicatorState) {
-        let band_h = IND_BAND_Y1 - IND_BAND_Y0;
-        let mut band = vec![0u16; (LCD_WIDTH * band_h) as usize];
-        let local_bar_y = IND_BAR_Y - IND_BAND_Y0;
-        let draw_rect = |buf: &mut [u16], x: i32, y: i32, w: i32, h: i32, color: u16| {
-            let x0 = x.max(0);
-            let y0 = y.max(0);
-            let x1 = (x + w).min(LCD_WIDTH);
-            let y1 = (y + h).min(band_h);
-            for py in y0..y1 {
-                let row = (py * LCD_WIDTH) as usize;
-                for px in x0..x1 {
-                    buf[row + px as usize] = color;
-                }
-            }
-        };
-
-        match state {
-            IndicatorState::Idle => {}
-            IndicatorState::Setup => {
-                let c = rgb565_be(0x6b, 0x72, 0x80);
-                draw_rect(&mut band, (LCD_WIDTH - 48) / 2, local_bar_y, 48, 4, c);
-            }
-            IndicatorState::Connecting => {
-                let c = rgb565_be(0xf5, 0x9e, 0x0b);
-                draw_rect(&mut band, (LCD_WIDTH - 40) / 2, local_bar_y, 40, 4, c);
-            }
-            IndicatorState::Listen => {
-                let c = rgb565_be(0x38, 0xbd, 0xf8);
-                draw_rect(&mut band, (LCD_WIDTH - 120) / 2, local_bar_y, 120, 6, c);
-                draw_rect(&mut band, (LCD_WIDTH - 6) / 2, local_bar_y - 10, 6, 6, c);
-            }
-            IndicatorState::Think => {
-                let c = rgb565_be(0xf5, 0x9e, 0x0b);
-                draw_rect(&mut band, (LCD_WIDTH - 76) / 2, local_bar_y, 76, 6, c);
-            }
-            IndicatorState::Speak(lv) => {
-                let c = rgb565_be(0xff, 0xff, 0xff);
-                let w = 36 + ((lv as i32) * 164) / 255;
-                draw_rect(&mut band, (LCD_WIDTH - w) / 2, local_bar_y, w, 6, c);
-            }
-            IndicatorState::Muted => {
-                let c = rgb565_be(0xb9, 0x1c, 0x1c);
-                draw_rect(&mut band, (LCD_WIDTH - 32) / 2, local_bar_y, 32, 4, c);
-            }
-            IndicatorState::Error => {
-                let c = rgb565_be(0xef, 0x44, 0x44);
-                draw_rect(&mut band, (LCD_WIDTH - 96) / 2, local_bar_y, 96, 6, c);
-            }
-        }
-
-        let mut row = IND_BAND_Y0;
-        while row < IND_BAND_Y1 {
-            let rows = (IND_BAND_Y1 - row).min(BAND_ROWS);
-            let src_start = ((row - IND_BAND_Y0) * LCD_WIDTH) as usize;
-            let len = (rows * LCD_WIDTH) as usize;
-            self.buf[..len].copy_from_slice(&band[src_start..src_start + len]);
-            unsafe {
-                let _ = sys::esp_lcd_panel_draw_bitmap(
-                    self.panel,
-                    0,
-                    row,
-                    LCD_WIDTH,
-                    row + rows,
-                    self.buf.as_ptr() as *const _,
-                );
-            }
-            row += rows;
-        }
-    }
-}
-
-#[inline]
-fn rgb565_be(r: u8, g: u8, b: u8) -> u16 {
-    let c = (((r & 0xf8) as u16) << 8) | (((g & 0xfc) as u16) << 3) | ((b as u16) >> 3);
-    c.swap_bytes()
 }

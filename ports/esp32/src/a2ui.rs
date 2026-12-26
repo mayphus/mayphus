@@ -3,9 +3,11 @@
 //! decodes JPEG/PNG images into PSRAM, and updates timer countdowns locally every second.
 
 use crate::board::{LCD_HEIGHT, LCD_WIDTH};
+use crate::display::IndicatorState;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::OnceLock;
 
@@ -14,6 +16,8 @@ const H: usize = LCD_HEIGHT as usize;
 const PAD_X: i32 = 12;
 const INNER_W: i32 = (W as i32) - PAD_X * 2;
 const MAX_IMAGE_BYTES: usize = 512 * 1024;
+pub const SPEAK_EQ_Y0: i32 = 74;
+pub const SPEAK_EQ_H: i32 = 60;
 
 static FONT_BYTES: &[u8] = include_bytes!("../assets/font_cjk.ttf");
 static FONT_REF: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
@@ -39,38 +43,46 @@ struct RgbImage {
 }
 
 struct Canvas {
-    px: Vec<u8>, // W * H * 2 big-endian RGB565
+    w: usize,
+    h: usize,
+    px: Vec<u8>, // w * h * 2 big-endian RGB565
 }
 
 impl Canvas {
     fn new_black() -> Self {
+        Self::new_black_sized(W, H)
+    }
+
+    fn new_black_sized(w: usize, h: usize) -> Self {
         Self {
-            px: vec![0u8; W * H * 2],
+            w,
+            h,
+            px: vec![0u8; w * h * 2],
         }
     }
 
     #[inline]
     fn set_rgb565(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8) {
-        if x < 0 || y < 0 || x >= W as i32 || y >= H as i32 {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return;
         }
         let c: u16 = (((r & 0xf8) as u16) << 8) | (((g & 0xfc) as u16) << 3) | ((b as u16) >> 3);
         let be = c.to_be_bytes();
-        let idx = (y as usize * W + x as usize) * 2;
+        let idx = (y as usize * self.w + x as usize) * 2;
         self.px[idx] = be[0];
         self.px[idx + 1] = be[1];
     }
 
     #[inline]
     fn blend_rgb(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, alpha: u8) {
-        if x < 0 || y < 0 || x >= W as i32 || y >= H as i32 || alpha == 0 {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha == 0 {
             return;
         }
         if alpha == 255 {
             self.set_rgb565(x, y, r, g, b);
             return;
         }
-        let idx = (y as usize * W + x as usize) * 2;
+        let idx = (y as usize * self.w + x as usize) * 2;
         let dst = u16::from_be_bytes([self.px[idx], self.px[idx + 1]]);
         let dr = ((dst >> 11) & 0x1f) as u16 * 255 / 31;
         let dg = ((dst >> 5) & 0x3f) as u16 * 255 / 63;
@@ -86,11 +98,84 @@ impl Canvas {
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8)) {
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(W as i32);
-        let y1 = (y + h).min(H as i32);
+        let x1 = (x + w).min(self.w as i32);
+        let y1 = (y + h).min(self.h as i32);
         for py in y0..y1 {
             for px in x0..x1 {
                 self.set_rgb565(px, py, color.0, color.1, color.2);
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: (u8, u8, u8)) {
+        let x0 = (cx - r - 1.5).floor().max(0.0) as i32;
+        let x1 = (cx + r + 1.5).ceil().min(self.w as f32) as i32;
+        let y0 = (cy - r - 1.5).floor().max(0.0) as i32;
+        let y1 = (cy + r + 1.5).ceil().min(self.h as f32) as i32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let d = (dx * dx + dy * dy).sqrt();
+                let a = (r + 0.5 - d).clamp(0.0, 1.0);
+                if a > 0.01 {
+                    self.blend_rgb(px, py, color.0, color.1, color.2, (a * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn stroke_ring(&mut self, cx: f32, cy: f32, r: f32, thickness: f32, color: (u8, u8, u8)) {
+        let half = thickness * 0.5;
+        let outer = r + half + 1.5;
+        let x0 = (cx - outer).floor().max(0.0) as i32;
+        let x1 = (cx + outer).ceil().min(self.w as f32) as i32;
+        let y0 = (cy - outer).floor().max(0.0) as i32;
+        let y1 = (cy + outer).ceil().min(self.h as f32) as i32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let d = (dx * dx + dy * dy).sqrt();
+                let edge = (d - r).abs() - half;
+                let a = (0.5 - edge).clamp(0.0, 1.0);
+                if a > 0.01 {
+                    self.blend_rgb(px, py, color.0, color.1, color.2, (a * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn draw_thick_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: (u8, u8, u8),
+    ) {
+        let half = thickness * 0.5;
+        let pad = half + 1.5;
+        let min_x = x0.min(x1) - pad;
+        let max_x = x0.max(x1) + pad;
+        let min_y = y0.min(y1) - pad;
+        let max_y = y0.max(y1) + pad;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = (vx * vx + vy * vy).max(1e-5);
+        for py in (min_y.floor().max(0.0) as i32)..(max_y.ceil().min(self.h as f32) as i32) {
+            for px in (min_x.floor().max(0.0) as i32)..(max_x.ceil().min(self.w as f32) as i32) {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let t = (((fx - x0) * vx + (fy - y0) * vy) / len2).clamp(0.0, 1.0);
+                let dx = fx - (x0 + t * vx);
+                let dy = fy - (y0 + t * vy);
+                let d = (dx * dx + dy * dy).sqrt();
+                let a = (half + 0.5 - d).clamp(0.0, 1.0);
+                if a > 0.01 {
+                    self.blend_rgb(px, py, color.0, color.1, color.2, (a * 255.0).round() as u8);
+                }
             }
         }
     }
@@ -133,17 +218,10 @@ impl Canvas {
         }
     }
 
-    fn blit_image_fit(&mut self, img: &RgbImage, box_x: i32, box_y: i32, max_w: i32, max_h: i32) -> i32 {
-        if img.w == 0 || img.h == 0 || max_w <= 0 || max_h <= 0 {
-            return 0;
+    fn blit_image_fit(&mut self, img: &RgbImage, ox: i32, oy: i32, dw: i32, dh: i32) {
+        if img.w == 0 || img.h == 0 || dw <= 0 || dh <= 0 {
+            return;
         }
-        let sx = max_w as f32 / img.w as f32;
-        let sy = max_h as f32 / img.h as f32;
-        let scale = sx.min(sy);
-        let dw = ((img.w as f32 * scale).round() as i32).clamp(1, max_w);
-        let dh = ((img.h as f32 * scale).round() as i32).clamp(1, max_h);
-        let ox = box_x + (max_w - dw) / 2;
-        let oy = box_y + (max_h - dh) / 2;
         for y in 0..dh {
             let src_y = ((y as usize) * img.h) / (dh as usize);
             let row_off = src_y * img.w * 3;
@@ -153,7 +231,6 @@ impl Canvas {
                 self.set_rgb565(ox + x, oy + y, img.data[si], img.data[si + 1], img.data[si + 2]);
             }
         }
-        dh
     }
 
     fn draw_text_line(
@@ -369,9 +446,56 @@ fn load_a2ui_image(src: &str) -> Option<RgbImage> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Start,
+    Center,
+    End,
+}
+
+fn parse_align(raw: Option<&str>, fallback: Align) -> Align {
+    match raw.map(str::trim) {
+        Some("center") => Align::Center,
+        Some("end") => Align::End,
+        Some("start") => Align::Start,
+        _ => fallback,
+    }
+}
+
+#[inline]
+fn aligned_x(box_x: i32, container_w: i32, elem_w: i32, align: Align) -> i32 {
+    match align {
+        Align::Start => box_x,
+        Align::Center => box_x + (container_w - elem_w) / 2,
+        Align::End => box_x + container_w - elem_w,
+    }
+}
+
+fn fit_dims(src_w: usize, src_h: usize, max_w: i32, max_h: i32) -> (i32, i32) {
+    if src_w == 0 || src_h == 0 || max_w <= 0 || max_h <= 0 {
+        return (0, 0);
+    }
+    let sx = max_w as f32 / src_w as f32;
+    let sy = max_h as f32 / src_h as f32;
+    let scale = sx.min(sy);
+    let dw = ((src_w as f32 * scale).round() as i32).clamp(1, max_w);
+    let dh = ((src_h as f32 * scale).round() as i32).clamp(1, max_h);
+    (dw, dh)
+}
+
+enum RawBlock {
+    Text { text: String, variant: String, color: (u8, u8, u8), align: Align },
+    Image { url: String, align: Align },
+    BadgeRow { items: Vec<String>, color: (u8, u8, u8), align: Align },
+    Progress { label: String, value: u8, color: (u8, u8, u8) },
+    ListItem { title: String, trailing: String, color: (u8, u8, u8) },
+    Divider,
+}
+
 enum Block {
-    Text { lines: Vec<String>, size: f32, line_h: i32, color: (u8, u8, u8) },
-    BadgeRow { items: Vec<String>, color: (u8, u8, u8) },
+    Text { lines: Vec<(String, i32)>, size: f32, line_h: i32, color: (u8, u8, u8), align: Align, width: i32 },
+    Image { img_idx: usize, dw: i32, dh: i32, align: Align },
+    BadgeRow { rows: Vec<(Vec<(String, i32)>, i32)>, color: (u8, u8, u8), align: Align, width: i32 },
     Progress { label: String, value: u8, color: (u8, u8, u8) },
     ListItem { title: String, trailing: String, color: (u8, u8, u8) },
     Divider,
@@ -380,11 +504,386 @@ enum Block {
 fn block_height(b: &Block) -> i32 {
     match b {
         Block::Text { lines, line_h, .. } => (lines.len() as i32) * *line_h,
-        Block::BadgeRow { items, .. } => if items.is_empty() { 0 } else { 26 },
+        Block::Image { dh, .. } => *dh,
+        Block::BadgeRow { rows, .. } => {
+            if rows.is_empty() {
+                0
+            } else {
+                (rows.len() as i32) * 24 + ((rows.len() as i32) - 1) * 5
+            }
+        }
         Block::Progress { .. } => 30,
         Block::ListItem { .. } => 26,
         Block::Divider => 9,
     }
+}
+
+fn block_width(b: &Block) -> i32 {
+    match b {
+        Block::Text { width, .. } => *width,
+        Block::Image { dw, .. } => *dw,
+        Block::BadgeRow { width, .. } => *width,
+        Block::Progress { .. } | Block::ListItem { .. } | Block::Divider => INNER_W,
+    }
+}
+
+fn collect_component_blocks(
+    node: &Value,
+    comp_map: &HashMap<&str, &Value>,
+    accent: (u8, u8, u8),
+    countdown: bool,
+    fire_at_ms: Option<i64>,
+    now_ms: i64,
+    cur_align: Align,
+    out: &mut Vec<RawBlock>,
+) {
+    let comp_type = node.get("component").and_then(Value::as_str).unwrap_or("");
+    let id = node.get("id").and_then(Value::as_str).unwrap_or("");
+    match comp_type {
+        "Column" => {
+            let col_align = parse_align(node.get("align").and_then(Value::as_str), cur_align);
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for ch in children {
+                    if let Some(cid) = ch.as_str() {
+                        if let Some(child_node) = comp_map.get(cid) {
+                            collect_component_blocks(
+                                child_node, comp_map, accent, countdown, fire_at_ms, now_ms, col_align, out,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        "Card" => {
+            if let Some(cid) = node.get("child").and_then(Value::as_str) {
+                if let Some(child_node) = comp_map.get(cid) {
+                    collect_component_blocks(
+                        child_node, comp_map, accent, countdown, fire_at_ms, now_ms, cur_align, out,
+                    );
+                }
+            }
+        }
+        "Row" => {
+            let row_align = parse_align(node.get("align").and_then(Value::as_str), cur_align);
+            let mut kids = Vec::new();
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for ch in children {
+                    if let Some(cid) = ch.as_str() {
+                        if let Some(child_node) = comp_map.get(cid) {
+                            kids.push(*child_node);
+                        }
+                    }
+                }
+            }
+            let all_pills = !kids.is_empty()
+                && kids.iter().all(|k| {
+                    matches!(
+                        k.get("component").and_then(Value::as_str),
+                        Some("Badge") | Some("Metric")
+                    )
+                });
+            if all_pills {
+                let mut items = Vec::new();
+                for k in kids {
+                    match k.get("component").and_then(Value::as_str).unwrap_or("") {
+                        "Badge" => {
+                            let text = k.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                            if !text.is_empty() && items.len() < 4 {
+                                items.push(text.to_string());
+                            }
+                        }
+                        "Metric" => {
+                            let val = k.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                            let lbl = k.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                            if !val.is_empty() && items.len() < 4 {
+                                items.push(if lbl.is_empty() {
+                                    val.to_string()
+                                } else {
+                                    format!("{lbl} {val}")
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !items.is_empty() {
+                    out.push(RawBlock::BadgeRow { items, color: accent, align: row_align });
+                }
+            } else {
+                for k in kids {
+                    collect_component_blocks(
+                        k, comp_map, accent, countdown, fire_at_ms, now_ms, row_align, out,
+                    );
+                }
+            }
+        }
+        "Text" => {
+            let raw = node.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            let text = if countdown && id == "headline" {
+                if let Some(target_ms) = fire_at_ms {
+                    format_remaining(target_ms - now_ms)
+                } else {
+                    raw.to_string()
+                }
+            } else {
+                raw.to_string()
+            };
+            if text.is_empty() {
+                return;
+            }
+            let variant = node.get("variant").and_then(Value::as_str).unwrap_or("body");
+            let color = node
+                .get("color")
+                .and_then(Value::as_str)
+                .and_then(parse_hex_rgb)
+                .unwrap_or(match variant {
+                    "caption" => (0x9c, 0xa3, 0xaf),
+                    "h2" => (0xd1, 0xd5, 0xdb),
+                    "body" => (0xe5, 0xe5, 0xea),
+                    _ => (0xff, 0xff, 0xff),
+                });
+            out.push(RawBlock::Text {
+                text,
+                variant: variant.to_string(),
+                color,
+                align: cur_align,
+            });
+        }
+        "Image" => {
+            if let Some(u) = node.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(RawBlock::Image {
+                    url: u.to_string(),
+                    align: cur_align,
+                });
+            }
+        }
+        "Badge" => {
+            let text = node.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if !text.is_empty() {
+                out.push(RawBlock::BadgeRow {
+                    items: vec![text.to_string()],
+                    color: accent,
+                    align: cur_align,
+                });
+            }
+        }
+        "Metric" => {
+            let val = node.get("value").and_then(Value::as_str).unwrap_or("").trim();
+            let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
+            if !val.is_empty() {
+                let entry = if lbl.is_empty() { val.to_string() } else { format!("{lbl} {val}") };
+                out.push(RawBlock::BadgeRow {
+                    items: vec![entry],
+                    color: accent,
+                    align: cur_align,
+                });
+            }
+        }
+        "Progress" => {
+            let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
+            if !lbl.is_empty() {
+                let val = node.get("value").and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
+                let col = node.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
+                out.push(RawBlock::Progress {
+                    label: lbl.to_string(),
+                    value: val,
+                    color: col,
+                });
+            }
+        }
+        "ListItem" => {
+            let title = node.get("title").and_then(Value::as_str).unwrap_or("").trim();
+            if !title.is_empty() {
+                let trailing = node
+                    .get("trailing")
+                    .or_else(|| node.get("badge"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let col = node.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
+                out.push(RawBlock::ListItem {
+                    title: title.to_string(),
+                    trailing: trailing.to_string(),
+                    color: col,
+                });
+            }
+        }
+        "Divider" => {
+            out.push(RawBlock::Divider);
+        }
+        _ => {}
+    }
+}
+
+fn layout_badge_rows(f: &FontRef<'static>, items: &[String]) -> (Vec<(Vec<(String, i32)>, i32)>, i32) {
+    let size = 14.0f32;
+    let gap_x = 6i32;
+    let mut rows: Vec<(Vec<(String, i32)>, i32)> = Vec::new();
+    let mut cur: Vec<(String, i32)> = Vec::new();
+    let mut cur_w = 0i32;
+    let mut max_w = 0i32;
+
+    for item in items {
+        let tw = measure_width(f, item, size).ceil() as i32;
+        let pw = (tw + 14).min(INNER_W);
+        let next_w = if cur.is_empty() { pw } else { cur_w + gap_x + pw };
+        if !cur.is_empty() && next_w > INNER_W {
+            max_w = max_w.max(cur_w);
+            rows.push((std::mem::take(&mut cur), cur_w));
+            cur_w = pw;
+        } else {
+            cur_w = next_w;
+        }
+        cur.push((item.clone(), pw));
+    }
+    if !cur.is_empty() {
+        max_w = max_w.max(cur_w);
+        rows.push((cur, cur_w));
+    }
+    (rows, max_w)
+}
+
+fn measure_blocks(
+    f: &FontRef<'static>,
+    raw_blocks: &[RawBlock],
+    images: &[Option<RgbImage>],
+    kind: &str,
+    hero_size: f32,
+    hero_line_h: i32,
+    standby_img_max_h: i32,
+) -> Vec<Block> {
+    let has_img = raw_blocks.iter().any(|b| matches!(b, RawBlock::Image { .. }));
+    let has_non_img = raw_blocks.iter().any(|b| !matches!(b, RawBlock::Image { .. }));
+    let is_standby = kind == "standby";
+
+    // Measure non-image text/content first so picture flashcards can size the photo cleanly.
+    let mut text_blocks_est_h = 0i32;
+    for rb in raw_blocks {
+        if let RawBlock::Text { text, variant, .. } = rb {
+            let (size, line_h, max_lines) = match variant.as_str() {
+                "hero" => (hero_size, hero_line_h, 2),
+                "h1" => (
+                    if has_img && !is_standby { 24.0 } else { 30.0 },
+                    if has_img && !is_standby { 28 } else { 35 },
+                    3,
+                ),
+                "h2" => (
+                    if has_img && !is_standby { 17.0 } else { 20.0 },
+                    if has_img && !is_standby { 21 } else { 25 },
+                    3,
+                ),
+                "caption" => (15.0, 19, 2),
+                _ => (18.0, 23, 4),
+            };
+            let lines = wrap_lines(f, text, size, INNER_W as f32, max_lines);
+            text_blocks_est_h += (lines.len() as i32) * line_h + 6;
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(raw_blocks.len());
+    let mut img_cursor = 0usize;
+    for rb in raw_blocks {
+        match rb {
+            RawBlock::Image { align, .. } => {
+                let idx = img_cursor;
+                img_cursor += 1;
+                if let Some(Some(img)) = images.get(idx) {
+                    let (max_w, max_h) = if is_standby {
+                        (112, standby_img_max_h)
+                    } else if !has_non_img {
+                        (INNER_W, H as i32 - 24)
+                    } else {
+                        (INNER_W, (H as i32 - 28 - text_blocks_est_h).clamp(72, 146))
+                    };
+                    let (dw, dh) = fit_dims(img.w, img.h, max_w, max_h);
+                    if dw > 0 && dh > 0 {
+                        blocks.push(Block::Image { img_idx: idx, dw, dh, align: *align });
+                    }
+                }
+            }
+            RawBlock::Text { text, variant, color, align } => {
+                let (size, line_h, max_lines) = match variant.as_str() {
+                    "hero" => (hero_size, hero_line_h, 2),
+                    "h1" => (
+                        if has_img && !is_standby { 24.0 } else { 30.0 },
+                        if has_img && !is_standby { 28 } else { 35 },
+                        3,
+                    ),
+                    "h2" => (
+                        if has_img && !is_standby { 17.0 } else { 20.0 },
+                        if has_img && !is_standby { 21 } else { 25 },
+                        3,
+                    ),
+                    "caption" => (15.0, 19, 2),
+                    _ => (18.0, 23, 4),
+                };
+                let raw_lines = wrap_lines(f, text, size, INNER_W as f32, max_lines);
+                if !raw_lines.is_empty() {
+                    let mut width = 0i32;
+                    let lines = raw_lines
+                        .into_iter()
+                        .map(|l| {
+                            let lw = measure_width(f, &l, size).round() as i32;
+                            width = width.max(lw);
+                            (l, lw)
+                        })
+                        .collect();
+                    blocks.push(Block::Text {
+                        lines,
+                        size,
+                        line_h,
+                        color: *color,
+                        align: *align,
+                        width,
+                    });
+                }
+            }
+            RawBlock::BadgeRow { items, color, align } => {
+                let (rows, width) = layout_badge_rows(f, items);
+                if !rows.is_empty() {
+                    blocks.push(Block::BadgeRow {
+                        rows,
+                        color: *color,
+                        align: *align,
+                        width,
+                    });
+                }
+            }
+            RawBlock::Progress { label, value, color } => {
+                blocks.push(Block::Progress {
+                    label: label.clone(),
+                    value: *value,
+                    color: *color,
+                });
+            }
+            RawBlock::ListItem { title, trailing, color } => {
+                blocks.push(Block::ListItem {
+                    title: title.clone(),
+                    trailing: trailing.clone(),
+                    color: *color,
+                });
+            }
+            RawBlock::Divider => blocks.push(Block::Divider),
+        }
+    }
+    blocks
+}
+
+fn measure_total_height(blocks: &[Block], gap: i32) -> i32 {
+    let mut total = 0i32;
+    let mut count = 0i32;
+    for b in blocks {
+        let bh = block_height(b);
+        if bh <= 0 {
+            continue;
+        }
+        if count > 0 {
+            total += gap;
+        }
+        total += bh;
+        count += 1;
+    }
+    total
 }
 
 /// Render an A2UI v1.0 `show_card` envelope directly on the ESP32-S3 into a 240x240 RGB565 frame.
@@ -408,159 +907,68 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
         .and_then(parse_hex_rgb)
         .unwrap_or((0x3b, 0x82, 0xf6));
 
-    // Check for an Image component first (reserve upper area on picture cards).
-    let mut image_src: Option<String> = None;
+    let mut comp_map: HashMap<&str, &Value> = HashMap::with_capacity(comps.len());
     for c in comps {
-        if c.get("component").and_then(Value::as_str) == Some("Image") {
-            if let Some(u) = c.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                image_src = Some(u.to_string());
-                break;
-            }
-        }
-    }
-    let decoded_img = image_src.as_deref().and_then(load_a2ui_image);
-
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut badge_acc: Vec<String> = Vec::new();
-    let mut metric_acc: Vec<(String, String, (u8, u8, u8))> = Vec::new();
-
-    for c in comps {
-        let comp_type = c.get("component").and_then(Value::as_str).unwrap_or("");
-        let id = c.get("id").and_then(Value::as_str).unwrap_or("");
-        match comp_type {
-            "Text" => {
-                let raw = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                let text = if countdown && id == "headline" {
-                    if let Some(target_ms) = fire_at_ms {
-                        format_remaining(target_ms - now_ms)
-                    } else {
-                        raw.to_string()
-                    }
-                } else {
-                    raw.to_string()
-                };
-                if text.is_empty() {
-                    continue;
-                }
-                let variant = c.get("variant").and_then(Value::as_str).unwrap_or("body");
-                let color = c
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(match variant {
-                        "caption" => (0x9c, 0xa3, 0xaf),
-                        "h2" => (0xd1, 0xd5, 0xdb),
-                        "body" => (0xe5, 0xe5, 0xea),
-                        _ => (0xff, 0xff, 0xff),
-                    });
-                let (size, line_h, max_lines) = match variant {
-                    "hero" => (56.0, 62, 2),
-                    "h1" => (if decoded_img.is_some() { 26.0 } else { 32.0 }, if decoded_img.is_some() { 30 } else { 38 }, 3),
-                    "h2" => (if decoded_img.is_some() { 18.0 } else { 22.0 }, if decoded_img.is_some() { 22 } else { 27 }, 3),
-                    "caption" => (16.0, 20, 2),
-                    _ => (20.0, 25, 4),
-                };
-                let lines = wrap_lines(f, &text, size, INNER_W as f32, max_lines);
-                if !lines.is_empty() {
-                    blocks.push(Block::Text { lines, size, line_h, color });
-                }
-            }
-            "Metric" => {
-                let val = c.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                let lbl = c.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                if !val.is_empty() {
-                    let col = c.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
-                    metric_acc.push((val.to_string(), lbl.to_string(), col));
-                }
-            }
-            "Badge" => {
-                let text = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                if !text.is_empty() && badge_acc.len() < 4 {
-                    badge_acc.push(text.to_string());
-                }
-            }
-            "Progress" => {
-                let lbl = c.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                if !lbl.is_empty() {
-                    let val = c.get("value").and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
-                    let col = c.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
-                    blocks.push(Block::Progress { label: lbl.to_string(), value: val, color: col });
-                }
-            }
-            "ListItem" => {
-                let title = c.get("title").and_then(Value::as_str).unwrap_or("").trim();
-                if !title.is_empty() {
-                    let trailing = c
-                        .get("trailing")
-                        .or_else(|| c.get("badge"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let col = c.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
-                    blocks.push(Block::ListItem { title: title.to_string(), trailing: trailing.to_string(), color: col });
-                }
-            }
-            "Divider" => {
-                blocks.push(Block::Divider);
-            }
-            // Buttons are skipped on non-touch 240x240 TFT; Svg markup degrades gracefully to accompanying text.
-            "Button" | "Svg" | "Image" | "Column" | "Row" | "Card" => {}
-            _ => {}
+        if let Some(id) = c.get("id").and_then(Value::as_str) {
+            comp_map.insert(id, c);
         }
     }
 
-    if !metric_acc.is_empty() {
-        for (val, lbl, _col) in metric_acc {
-            let entry = if lbl.is_empty() { val } else { format!("{lbl} {val}") };
-            if badge_acc.len() < 4 {
-                badge_acc.push(entry);
+    let mut raw_blocks = Vec::new();
+    if let Some(root) = comp_map.get("root") {
+        collect_component_blocks(
+            root, &comp_map, accent, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
+        );
+    } else {
+        for c in comps {
+            let ct = c.get("component").and_then(Value::as_str).unwrap_or("");
+            if !matches!(ct, "Column" | "Row" | "Card") {
+                collect_component_blocks(
+                    c, &comp_map, accent, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
+                );
             }
         }
     }
-    if !badge_acc.is_empty() {
-        blocks.push(Block::BadgeRow { items: badge_acc, color: accent });
+
+    let mut images: Vec<Option<RgbImage>> = Vec::new();
+    for rb in &raw_blocks {
+        if let RawBlock::Image { url, .. } = rb {
+            images.push(load_a2ui_image(url));
+        }
     }
+
+    // Pass 1: standard sizing; tighten gap or shrink hero/standby art if tall card would clip.
+    let mut gap = 6i32;
+    let mut blocks = measure_blocks(f, &raw_blocks, &images, &kind, 54.0, 58, 62);
+    let mut total_h = measure_total_height(&blocks, gap);
+    if total_h > H as i32 - 16 {
+        gap = 3;
+        total_h = measure_total_height(&blocks, gap);
+    }
+    if total_h > H as i32 - 12 {
+        blocks = measure_blocks(f, &raw_blocks, &images, &kind, 44.0, 48, 52);
+        total_h = measure_total_height(&blocks, gap);
+    }
+
+    let mut container_w = 0i32;
+    for b in &blocks {
+        container_w = container_w.max(block_width(b));
+    }
+    container_w = container_w.clamp(1, INNER_W);
+    let box_x = ((W as i32 - container_w) / 2).max(PAD_X);
+    let mut y = ((H as i32 - total_h) / 2).max(8);
 
     let mut canvas = Canvas::new_black();
-    let gap = 8i32;
-
-    if let Some(img) = &decoded_img {
-        let img_max_h = if blocks.is_empty() { H as i32 - 20 } else { 150 };
-        let used_h = canvas.blit_image_fit(img, 10, 10, W as i32 - 20, img_max_h);
-        let mut y = 10 + used_h + 10;
-        for b in &blocks {
-            if y >= H as i32 - 6 {
-                break;
-            }
-            y += draw_block(&mut canvas, f, b, y, true) + 4;
+    for b in &blocks {
+        let bh = block_height(b);
+        if bh <= 0 {
+            continue;
         }
-    } else {
-        let mut total_h = 0i32;
-        for (i, b) in blocks.iter().enumerate() {
-            let bh = block_height(b);
-            if bh == 0 {
-                continue;
-            }
-            total_h += bh;
-            if i + 1 < blocks.len() {
-                total_h += gap;
-            }
+        if y + bh > H as i32 - 4 && y > 8 {
+            break;
         }
-        let mut y = ((H as i32 - total_h) / 2).max(12);
-        for b in &blocks {
-            let bh = block_height(b);
-            if bh == 0 {
-                continue;
-            }
-            if y + bh > H as i32 - 4 && y > 12 {
-                break;
-            }
-            y += draw_block(&mut canvas, f, b, y, false) + gap;
-        }
+        y += draw_block(&mut canvas, f, b, &images, box_x, container_w, y) + gap;
     }
-
-    // Subtle 3px accent bar at bottom edge to indicate active card.
-    canvas.fill_rect((W as i32 - 48) / 2, H as i32 - 5, 48, 3, accent);
 
     Some(RenderedCard {
         rgb565_be: canvas.px,
@@ -571,54 +979,66 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
     })
 }
 
-fn draw_block(canvas: &mut Canvas, f: &FontRef<'static>, block: &Block, y: i32, center_text: bool) -> i32 {
+fn draw_block(
+    canvas: &mut Canvas,
+    f: &FontRef<'static>,
+    block: &Block,
+    images: &[Option<RgbImage>],
+    box_x: i32,
+    container_w: i32,
+    y: i32,
+) -> i32 {
     match block {
-        Block::Text { lines, size, line_h, color } => {
+        Block::Image { img_idx, dw, dh, align } => {
+            if let Some(Some(img)) = images.get(*img_idx) {
+                let ox = aligned_x(box_x, container_w, *dw, *align);
+                canvas.blit_image_fit(img, ox, y, *dw, *dh);
+            }
+            *dh
+        }
+        Block::Text { lines, size, line_h, color, align, .. } => {
             let scaled = f.as_scaled(PxScale::from(*size));
             let ascent = scaled.ascent().round() as i32;
             let mut cy = y;
-            for line in lines {
-                let x = if center_text {
-                    let lw = measure_width(f, line, *size).round() as i32;
-                    ((W as i32 - lw) / 2).max(PAD_X)
-                } else {
-                    PAD_X
-                };
+            for (line, lw) in lines {
+                let x = aligned_x(box_x, container_w, *lw, *align);
                 canvas.draw_text_line(f, line, *size, x, cy + ascent, *color);
                 cy += *line_h;
             }
             (lines.len() as i32) * *line_h
         }
-        Block::BadgeRow { items, color } => {
+        Block::BadgeRow { rows, color, align, .. } => {
             let pill_bg = ((color.0 / 5).max(18), (color.1 / 5).max(18), (color.2 / 5).max(22));
             let size = 14.0f32;
             let scaled = f.as_scaled(PxScale::from(size));
             let ascent = scaled.ascent().round() as i32;
-            let mut x = PAD_X;
-            for item in items {
-                let tw = measure_width(f, item, size).ceil() as i32;
-                let pw = (tw + 14).min(INNER_W);
-                if x + pw > W as i32 - PAD_X && x > PAD_X {
-                    break;
+            let mut cy = y;
+            for (r_idx, (pills, row_w)) in rows.iter().enumerate() {
+                let mut x = aligned_x(box_x, container_w, *row_w, *align);
+                for (item, pw) in pills {
+                    canvas.fill_rounded_rect(x, cy, *pw, 24, 12, pill_bg);
+                    canvas.draw_text_line(f, item, size, x + 7, cy + 4 + ascent, *color);
+                    x += *pw + 6;
                 }
-                canvas.fill_rounded_rect(x, y, pw, 24, 12, pill_bg);
-                canvas.draw_text_line(f, item, size, x + 7, y + 4 + ascent, *color);
-                x += pw + 6;
+                cy += 24;
+                if r_idx + 1 < rows.len() {
+                    cy += 5;
+                }
             }
-            26
+            cy - y
         }
         Block::Progress { label, value, color } => {
             let size = 15.0f32;
             let scaled = f.as_scaled(PxScale::from(size));
             let ascent = scaled.ascent().round() as i32;
-            canvas.draw_text_line(f, label, size, PAD_X, y + ascent, (0xd1, 0xd5, 0xdb));
+            canvas.draw_text_line(f, label, size, box_x, y + ascent, (0xd1, 0xd5, 0xdb));
             let pct_str = format!("{value}%");
             let pw = measure_width(f, &pct_str, size).ceil() as i32;
-            canvas.draw_text_line(f, &pct_str, size, W as i32 - PAD_X - pw, y + ascent, *color);
-            canvas.fill_rounded_rect(PAD_X, y + 21, INNER_W, 7, 3, (0x27, 0x27, 0x2a));
-            let fill_w = (INNER_W * (*value as i32)) / 100;
+            canvas.draw_text_line(f, &pct_str, size, box_x + container_w - pw, y + ascent, *color);
+            canvas.fill_rounded_rect(box_x, y + 21, container_w, 7, 3, (0x27, 0x27, 0x2a));
+            let fill_w = (container_w * (*value as i32)) / 100;
             if fill_w > 0 {
-                canvas.fill_rounded_rect(PAD_X, y + 21, fill_w.max(4), 7, 3, *color);
+                canvas.fill_rounded_rect(box_x, y + 21, fill_w.max(4), 7, 3, *color);
             }
             30
         }
@@ -626,18 +1046,139 @@ fn draw_block(canvas: &mut Canvas, f: &FontRef<'static>, block: &Block, y: i32, 
             let size = 18.0f32;
             let scaled = f.as_scaled(PxScale::from(size));
             let ascent = scaled.ascent().round() as i32;
-            canvas.draw_text_line(f, title, size, PAD_X, y + ascent, (0xf5, 0xf5, 0xf7));
+            canvas.draw_text_line(f, title, size, box_x, y + ascent, (0xf5, 0xf5, 0xf7));
             if !trailing.is_empty() {
                 let tw = measure_width(f, trailing, size).ceil() as i32;
-                canvas.draw_text_line(f, trailing, size, W as i32 - PAD_X - tw, y + ascent, *color);
+                canvas.draw_text_line(f, trailing, size, box_x + container_w - tw, y + ascent, *color);
             }
             26
         }
         Block::Divider => {
-            canvas.fill_rect(PAD_X, y + 4, INNER_W, 1, (0x27, 0x27, 0x2a));
+            canvas.fill_rect(box_x, y + 4, container_w, 1, (0x27, 0x27, 0x2a));
             9
         }
     }
+}
+
+fn draw_centered_text(canvas: &mut Canvas, f: &FontRef<'static>, text: &str, size: f32, top_y: i32, color: (u8, u8, u8)) {
+    let scaled = f.as_scaled(PxScale::from(size));
+    let ascent = scaled.ascent().round() as i32;
+    let lw = measure_width(f, text, size).round() as i32;
+    let x = ((canvas.w as i32 - lw) / 2).max(PAD_X);
+    canvas.draw_text_line(f, text, size, x, top_y + ascent, color);
+}
+
+fn draw_speak_eq_bars(canvas: &mut Canvas, lv: u8) {
+    const WEIGHTS: [f32; 5] = [0.45, 0.78, 1.0, 0.78, 0.45];
+    let bar_w = 12i32;
+    let gap = 10i32;
+    let total_w = 5 * bar_w + 4 * gap;
+    let start_x = (canvas.w as i32 - total_w) / 2;
+    let center_y = canvas.h as i32 / 2;
+    let norm = (lv as f32 / 255.0).clamp(0.0, 1.0);
+    let max_h = (canvas.h as i32 - 8).max(20) as f32;
+    for (i, w_fac) in WEIGHTS.iter().enumerate() {
+        let h = (12.0 + norm * (max_h - 12.0) * *w_fac).round() as i32;
+        let x = start_x + (i as i32) * (bar_w + gap);
+        let y = center_y - h / 2;
+        let color = if i == 2 {
+            (0xff, 0xff, 0xff)
+        } else {
+            (0x38, 0xbd, 0xf8)
+        };
+        canvas.fill_rounded_rect(x, y, bar_w, h, bar_w / 2, color);
+    }
+}
+
+/// Render only the 60px equalizer strip for fast, stutter-free `Speak(lv)` updates over SPI.
+pub fn render_speak_eq_band(lv: u8) -> Vec<u8> {
+    let mut band = Canvas::new_black_sized(W, SPEAK_EQ_H as usize);
+    draw_speak_eq_bars(&mut band, lv);
+    band.px
+}
+
+/// Render a full 240x240 centered status frame replacing the legacy bottom indicator bar.
+pub fn render_status_frame(state: IndicatorState) -> Vec<u8> {
+    let mut canvas = Canvas::new_black();
+    if matches!(state, IndicatorState::Idle) {
+        return canvas.px;
+    }
+
+    let cx = (W as f32) * 0.5;
+    let icon_cy = 100.0f32;
+    let label_y = 148i32;
+    let sub_y = 178i32;
+
+    match state {
+        IndicatorState::Idle => {}
+        IndicatorState::Setup => {
+            canvas.stroke_ring(cx, icon_cy, 22.0, 3.5, (0x64, 0x74, 0x8b));
+            canvas.fill_circle(cx, icon_cy, 7.0, (0x38, 0xbd, 0xf8));
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Setup", 24.0, label_y, (0xf5, 0xf5, 0xf7));
+                draw_centered_text(&mut canvas, f, "Connect Wi-Fi & Server", 15.0, sub_y, (0x94, 0xa3, 0xb8));
+            }
+        }
+        IndicatorState::Connecting => {
+            for (dx, r) in [(-22.0, 6.0), (0.0, 7.5), (22.0, 6.0)] {
+                canvas.fill_circle(cx + dx, icon_cy, r, (0xf5, 0x9e, 0x0b));
+            }
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Connecting", 24.0, label_y, (0xf5, 0xf5, 0xf7));
+                draw_centered_text(&mut canvas, f, "Voice", 16.0, sub_y, (0xf5, 0x9e, 0x0b));
+            }
+        }
+        IndicatorState::Listen => {
+            canvas.stroke_ring(cx, icon_cy, 30.0, 2.5, (0x1e, 0x4e, 0x6b));
+            canvas.stroke_ring(cx, icon_cy, 20.0, 3.5, (0x38, 0xbd, 0xf8));
+            canvas.fill_circle(cx, icon_cy, 9.0, (0x7d, 0xd3, 0xfc));
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Listening", 24.0, label_y, (0xff, 0xff, 0xff));
+                draw_centered_text(&mut canvas, f, "Speak now", 16.0, sub_y, (0x38, 0xbd, 0xf8));
+            }
+        }
+        IndicatorState::Think => {
+            for (dx, color) in [
+                (-22.0, (0xb4, 0x53, 0x09)),
+                (0.0, (0xf5, 0x9e, 0x0b)),
+                (22.0, (0xfc, 0xd3, 0x4d)),
+            ] {
+                canvas.fill_circle(cx + dx, icon_cy, 7.5, color);
+            }
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Thinking", 24.0, label_y, (0xff, 0xff, 0xff));
+            }
+        }
+        IndicatorState::Speak(lv) => {
+            let eq = render_speak_eq_band(lv);
+            let dst_off = (SPEAK_EQ_Y0 as usize) * W * 2;
+            canvas.px[dst_off..dst_off + eq.len()].copy_from_slice(&eq);
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Speaking", 24.0, label_y, (0xff, 0xff, 0xff));
+            }
+        }
+        IndicatorState::Muted => {
+            let red = (0xef, 0x44, 0x44);
+            canvas.stroke_ring(cx, icon_cy, 23.0, 4.0, red);
+            canvas.draw_thick_line(cx - 15.0, icon_cy + 15.0, cx + 15.0, icon_cy - 15.0, 4.0, red);
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Muted", 24.0, label_y, (0xff, 0xff, 0xff));
+                draw_centered_text(&mut canvas, f, "Mic off", 16.0, sub_y, red);
+            }
+        }
+        IndicatorState::Error => {
+            let red = (0xef, 0x44, 0x44);
+            canvas.stroke_ring(cx, icon_cy, 23.0, 4.0, red);
+            canvas.draw_thick_line(cx, icon_cy - 11.0, cx, icon_cy + 3.0, 4.5, red);
+            canvas.fill_circle(cx, icon_cy + 11.5, 2.8, red);
+            if let Some(f) = font() {
+                draw_centered_text(&mut canvas, f, "Error", 24.0, label_y, (0xff, 0xff, 0xff));
+                draw_centered_text(&mut canvas, f, "Check connection", 15.0, sub_y, red);
+            }
+        }
+    }
+
+    canvas.px
 }
 
 /// Pure A2UI v1.0 demo card for local serial verification (`DEMO`).

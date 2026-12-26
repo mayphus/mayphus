@@ -32,7 +32,7 @@ pub fn build_picture_surface(
         components.push(comp_text("subtitle", s, "h2", Some("#9CA3AF")));
         root_children.push("subtitle");
     }
-    components.push(comp_column("root", root_children, "md"));
+    components.push(comp_column_aligned("root", root_children, "md", Some("center")));
 
     let mut envelope = json!({
         "type": "show_card",
@@ -269,8 +269,17 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         }
     }
 
+    let align = args
+        .get("align")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|s| match s {
+            "center" => Some("center"),
+            "end" => Some("end"),
+            _ => None,
+        });
     let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
-    components.push(comp_column("root", root_refs, "md"));
+    components.push(comp_column_aligned("root", root_refs, "md", align));
 
     Ok(json!({
         "type": "show_card",
@@ -472,7 +481,7 @@ pub fn build_timer_surface(
             "dismiss",
             json!({ "timerId": rec.id }),
         ));
-        components.push(comp_row("actions", vec!["btn_snooze", "btn_dismiss"], "md", true));
+        components.push(comp_row_aligned("actions", vec!["btn_snooze", "btn_dismiss"], "md", true, Some("center")));
     } else {
         components.push(comp_button(
             "btn_cancel",
@@ -481,10 +490,10 @@ pub fn build_timer_surface(
             "timer",
             json!({ "action": "cancel", "query": rec.id }),
         ));
-        components.push(comp_row("actions", vec!["btn_cancel"], "md", true));
+        components.push(comp_row_aligned("actions", vec!["btn_cancel"], "md", true, Some("center")));
     }
     root_children.push("actions");
-    components.push(comp_column("root", root_children, "md"));
+    components.push(comp_column_aligned("root", root_children, "md", Some("center")));
 
     json!({
         "type": "show_card",
@@ -640,7 +649,7 @@ pub fn build_standby_surface_for_persona(
             }
             if !badge_ids.is_empty() {
                 let refs: Vec<&str> = badge_ids.iter().map(String::as_str).collect();
-                components.push(comp_row("persona_badges", refs, "sm", true));
+                components.push(comp_row_aligned("persona_badges", refs, "sm", true, Some("center")));
                 root_children.push("persona_badges".into());
             }
         }
@@ -651,7 +660,7 @@ pub fn build_standby_surface_for_persona(
         root_children.push("weather".into());
     }
     let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
-    components.push(comp_column("root", root_refs, "sm"));
+    components.push(comp_column_aligned("root", root_refs, "sm", Some("center")));
 
     json!({
         "type": "show_card",
@@ -700,12 +709,31 @@ mod tests {
         let hal_comps = a2ui_components(&hal_card).unwrap();
         assert!(hal_comps.iter().any(|c| c["component"] == "Image" && c["url"].as_str().unwrap().starts_with("data:image/png;base64,")));
         assert!(hal_comps.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "HAL 9000"));
+        assert!(hal_comps.iter().any(|c| c["id"] == "root" && c["align"] == "center"));
 
-        let baymax = mayphus::persona::resolve_persona(&cat, "baymax").unwrap();
-        let b_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(baymax), None);
-        let b_comps = a2ui_components(&b_card).unwrap();
-        assert!(b_comps.iter().any(|c| c["component"] == "Image"));
-        assert!(b_comps.iter().any(|c| c["id"] == "eyebrow" && c["text"] == "BAYMAX"));
+        for (id, expected_eyebrow) in [
+            ("baymax", "BAYMAX"),
+            ("her", "SAMANTHA"),
+            ("glados", "APERTURE // GLaDOS"),
+            ("moss", "550W // MOSS"),
+            ("jarvis", "J.A.R.V.I.S."),
+        ] {
+            let p = mayphus::persona::resolve_persona(&cat, id).unwrap();
+            let card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(p), None);
+            let comps = a2ui_components(&card).unwrap();
+            assert!(
+                comps.iter().any(|c| c["component"] == "Image" && c["url"].as_str().unwrap().starts_with("data:image/png;base64,")),
+                "{id}: expected Image"
+            );
+            assert!(
+                comps.iter().any(|c| c["id"] == "eyebrow" && c["text"] == expected_eyebrow),
+                "{id}: expected eyebrow {expected_eyebrow}"
+            );
+            assert!(
+                comps.iter().any(|c| c["id"] == "root" && c["align"] == "center"),
+                "{id}: expected centered root"
+            );
+        }
 
         let tars = mayphus::persona::resolve_persona(&cat, "tars").unwrap();
         let t_active = mayphus::persona::ActivePersona {
@@ -715,14 +743,48 @@ mod tests {
         };
         let t_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(tars), Some(&t_active));
         let t_comps = a2ui_components(&t_card).unwrap();
+        assert!(t_comps.iter().any(|c| c["component"] == "Image"));
         assert!(t_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "HUMOR 40%"));
         assert!(t_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "HONESTY 90%"));
+        assert!(t_comps.iter().any(|c| c["id"] == "persona_badges" && c["align"] == "center"));
 
         let shaniu = mayphus::persona::resolve_persona(&cat, "shaniu").unwrap();
         let s_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(shaniu), None);
         let s_comps = a2ui_components(&s_card).unwrap();
+        assert!(!s_comps.iter().any(|c| c["component"] == "Image"));
         assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "真人模式"));
         assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "乖"));
+    }
+
+    #[test]
+    fn sets_center_align_only_on_centered_surfaces() {
+        let pic = build_picture_surface("Cat", "猫", None, "Cat", "#F59E0B", 30, None);
+        let pic_root = a2ui_components(&pic).unwrap().iter().find(|c| c["id"] == "root").unwrap();
+        assert_eq!(pic_root["align"], "center");
+
+        let rec = TimerRecord {
+            id: "t1".into(),
+            kind: "timer".into(),
+            label: "Tea".into(),
+            fire_at_ms: 1_700_000_600_000,
+            duration_ms: 600_000,
+            status: "active".into(),
+            node_id: "pb62".into(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let timer = build_timer_surface(&rec, 1_700_000_000_000, 28_800, false);
+        let t_comps = a2ui_components(&timer).unwrap();
+        assert_eq!(t_comps.iter().find(|c| c["id"] == "root").unwrap()["align"], "center");
+        assert_eq!(t_comps.iter().find(|c| c["id"] == "actions").unwrap()["align"], "center");
+
+        let notice = build_notice_surface("notice", "INFO", "Hi", "Ready", "#3B82F6", 10);
+        let n_root = a2ui_components(&notice).unwrap().iter().find(|c| c["id"] == "root").unwrap();
+        assert!(n_root.get("align").is_none());
+
+        let dyn_center = build_dynamic_surface(&json!({ "title": "Centered", "align": "center" })).unwrap();
+        let dc_root = a2ui_components(&dyn_center).unwrap().iter().find(|c| c["id"] == "root").unwrap();
+        assert_eq!(dc_root["align"], "center");
     }
 }
 

@@ -9,7 +9,9 @@ const ART_H: usize = 72;
 
 static HAL_EYE: OnceLock<String> = OnceLock::new();
 static BAYMAX_EYES: OnceLock<String> = OnceLock::new();
-static SHANIU_HOLO: OnceLock<String> = OnceLock::new();
+static HER_INFINITY: OnceLock<String> = OnceLock::new();
+static GLADOS_EYE: OnceLock<String> = OnceLock::new();
+static MOSS_EYE: OnceLock<String> = OnceLock::new();
 static TARS_TERMINAL: OnceLock<String> = OnceLock::new();
 static JARVIS_HUD: OnceLock<String> = OnceLock::new();
 
@@ -17,7 +19,9 @@ pub fn persona_art_data_uri(art_id: &str) -> Option<&'static str> {
     match art_id.trim() {
         "hal_eye" => Some(HAL_EYE.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_hal_eye()))),
         "baymax_eyes" => Some(BAYMAX_EYES.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_baymax_eyes()))),
-        "shaniu_holo" => Some(SHANIU_HOLO.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_shaniu_holo()))),
+        "her_infinity" => Some(HER_INFINITY.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_her_infinity()))),
+        "glados_eye" => Some(GLADOS_EYE.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_glados_eye()))),
+        "moss_eye" => Some(MOSS_EYE.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_moss_eye()))),
         "tars_terminal" => Some(TARS_TERMINAL.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_tars_terminal()))),
         "jarvis_hud" => Some(JARVIS_HUD.get_or_init(|| encode_png_data_uri(ART_W, ART_H, &render_jarvis_hud()))),
         _ => None,
@@ -169,7 +173,106 @@ fn approx_atan2(y: f32, x: f32) -> f32 {
     }
 }
 
-fn render_shaniu_holo() -> Vec<u8> {
+/// Self-contained sin approximation over radians (avoids newer GLIBC `sinf` when cross-compiling).
+#[inline]
+fn approx_sin(rad: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    let mut x = rad % tau;
+    if x > pi {
+        x -= tau;
+    } else if x < -pi {
+        x += tau;
+    }
+    // Fold into [-pi/2, pi/2]
+    if x > pi * 0.5 {
+        x = pi - x;
+    } else if x < -pi * 0.5 {
+        x = -pi - x;
+    }
+    let x2 = x * x;
+    x * (1.0 - x2 * (0.166_666_67 - x2 * (0.008_333_334 - x2 * 0.000_198_412_7)))
+}
+
+#[inline]
+fn approx_cos(rad: f32) -> f32 {
+    approx_sin(rad + std::f32::consts::FRAC_PI_2)
+}
+
+fn render_her_infinity() -> Vec<u8> {
+    let mut rgb = vec![0u8; ART_W * ART_H * 3];
+    let cx = (ART_W as f32) * 0.5;
+    let cy = (ART_H as f32) * 0.5;
+
+    // Sample a smooth figure-8 / lemniscate of Gerono: (a*sin(t), b*sin(t)*cos(t))
+    const SAMPLES: usize = 240;
+    let a = 36.0f32;
+    let b = 33.0f32;
+    let mut pts = [(0.0f32, 0.0f32, 0.0f32); SAMPLES];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let t = (i as f32) * (std::f32::consts::TAU / SAMPLES as f32);
+        let s = approx_sin(t);
+        let c = approx_cos(t);
+        // z encodes over/under crossing depth at the center
+        *pt = (a * s, b * s * c, c);
+    }
+
+    for y in 0..ART_H {
+        for x in 0..ART_W {
+            let px = x as f32 - cx + 0.5;
+            let py = y as f32 - cy + 0.5;
+
+            let mut best_d2 = f32::MAX;
+            let mut best_z = 0.0f32;
+            let mut second_d2 = f32::MAX;
+            for &(sx, sy, sz) in &pts {
+                let dx = px - sx;
+                let dy = py - sy;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    if (sz - best_z).abs() > 0.5 {
+                        second_d2 = best_d2;
+                    }
+                    best_d2 = d2;
+                    best_z = sz;
+                } else if d2 < second_d2 && (sz - best_z).abs() > 0.5 {
+                    second_d2 = d2;
+                }
+            }
+
+            let d = best_d2.sqrt();
+            if d > 13.5 {
+                continue;
+            }
+            // Subtle shadow on the lower strand near the center crossing
+            let cross_shadow = if second_d2.sqrt() < 9.5 && best_z < 0.0 {
+                0.76
+            } else {
+                1.0
+            };
+            // Warm coral-rose halo (#FB7185) + crisp luminous warm-cream ribbon core
+            let halo = (1.0 - d / 13.5).max(0.0).powi(2) * 0.42;
+            let band = if d < 5.2 {
+                (1.0 - (d / 5.2).powi(4)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let core = if d < 2.9 {
+                (1.0 - d / 2.9).powi(2)
+            } else {
+                0.0
+            };
+
+            let r = (251.0 * (halo + band * 0.92) + 60.0 * core) * cross_shadow;
+            let g = (113.0 * (halo + band * 0.78) + 142.0 * core) * cross_shadow;
+            let bl = (133.0 * (halo + band * 0.74) + 115.0 * core) * cross_shadow;
+            set_px(&mut rgb, x, y, clamp_u8(r), clamp_u8(g), clamp_u8(bl));
+        }
+    }
+    rgb
+}
+
+fn render_glados_eye() -> Vec<u8> {
     let mut rgb = vec![0u8; ART_W * ART_H * 3];
     let cx = (ART_W as f32) * 0.5;
     let cy = (ART_H as f32) * 0.5;
@@ -178,32 +281,46 @@ fn render_shaniu_holo() -> Vec<u8> {
             let dx = x as f32 - cx + 0.5;
             let dy = y as f32 - cy + 0.5;
             let d = (dx * dx + dy * dy).sqrt();
-            let mut glow = 0.0f32;
-            // Concentric holographic rings
-            for ring in [16.0f32, 24.0, 31.0] {
-                let rd = (d - ring).abs();
-                if rd < 2.2 {
-                    glow = glow.max((1.0 - rd / 2.2).powi(2) * if ring > 28.0 { 0.7 } else { 0.95 });
+            if d > 33.5 {
+                continue;
+            }
+            if d >= 28.5 {
+                // Dark anodized Aperture chassis ring with crisp side sheen
+                let sheen = 0.6 + 0.4 * ((dx * -0.6 + dy * -0.8) / 33.0);
+                let c = clamp_u8(88.0 * sheen + 22.0);
+                set_px(&mut rgb, x, y, c, c, clamp_u8(c as f32 * 1.04));
+            } else if d >= 24.5 {
+                // Recessed inner lens housing + horizontal shutter hint
+                let shutter = if dy.abs() > 19.0 { 16 } else { 22 };
+                set_px(&mut rgb, x, y, shutter, shutter, shutter + 4);
+            } else if d >= 21.5 {
+                // Fine metallic aperture lip
+                let edge = 1.0 - ((d - 23.0).abs() / 1.5).clamp(0.0, 1.0);
+                let c = clamp_u8(54.0 + 70.0 * edge);
+                set_px(&mut rgb, x, y, c, clamp_u8(c as f32 * 0.92), clamp_u8(c as f32 * 0.85));
+            } else {
+                // Glowing golden-amber optical core (#F97316 -> #FBBF24 -> warm white)
+                let t = (d / 21.5).clamp(0.0, 1.0);
+                let mut r = 255.0 * (1.0 - t * t * 0.55);
+                let mut g = 188.0 * (1.0 - t * 0.72).powi(2);
+                let mut b = 36.0 * (1.0 - t).powi(3);
+                // Bright yellow-amber pupil center
+                if d < 7.5 {
+                    let k = 1.0 - d / 7.5;
+                    r = (r + 80.0 * k).min(255.0);
+                    g = (g + 150.0 * k).min(255.0);
+                    b = (b + 145.0 * k * k).min(255.0);
                 }
-            }
-            // Radial ticks on outer band
-            if (26.5..=29.5).contains(&d) {
-                let ang = approx_atan2(dy, dx).abs();
-                let sector = (ang * 6.0 / std::f32::consts::PI).fract();
-                if !(0.12..=0.88).contains(&sector) {
-                    glow = glow.max(0.55);
+                // Crisp specular glint
+                let hx = dx + 6.5;
+                let hy = dy + 7.5;
+                let hd = (hx * hx + hy * hy).sqrt();
+                if hd < 3.6 {
+                    let hk = (1.0 - hd / 3.6).powi(2);
+                    r = (r + 220.0 * hk).min(255.0);
+                    g = (g + 215.0 * hk).min(255.0);
+                    b = (b + 195.0 * hk).min(255.0);
                 }
-            }
-            // Central glowing diamond core
-            let manhattan = dx.abs() + dy.abs();
-            if manhattan < 10.5 {
-                let k = 1.0 - manhattan / 10.5;
-                glow = (glow + 0.95 * k.powf(0.8)).min(1.25);
-            }
-            if glow > 0.01 {
-                let r = (56.0 * glow + 120.0 * (glow - 0.85).max(0.0)).min(255.0);
-                let g = (189.0 * glow + 100.0 * (glow - 0.85).max(0.0)).min(255.0);
-                let b = (248.0 * glow).min(255.0);
                 set_px(&mut rgb, x, y, clamp_u8(r), clamp_u8(g), clamp_u8(b));
             }
         }
@@ -211,35 +328,175 @@ fn render_shaniu_holo() -> Vec<u8> {
     rgb
 }
 
+fn render_moss_eye() -> Vec<u8> {
+    let mut rgb = vec![0u8; ART_W * ART_H * 3];
+    let w = ART_W as f32;
+    let h = ART_H as f32;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+
+    // 550W industrial visor housing: dark titanium chamfered rectangle
+    let half_w = 43.0f32;
+    let half_h = 26.0f32;
+    let corner_r = 7.0f32;
+
+    for y in 0..ART_H {
+        for x in 0..ART_W {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dx = px - cx;
+            let dy = py - cy;
+
+            // Signed distance to rounded visor box
+            let qx = dx.abs() - (half_w - corner_r);
+            let qy = dy.abs() - (half_h - corner_r);
+            let out_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - corner_r;
+            if out_d > 1.0 {
+                continue;
+            }
+            let box_alpha = (0.8 - out_d).clamp(0.0, 1.0);
+
+            // Brushed dark titanium chassis base
+            let sheen = 0.72 + 0.28 * ((dx * -0.4 + dy * -0.8) / half_w);
+            let mut r = 44.0 * sheen;
+            let mut g = 46.0 * sheen;
+            let mut b = 52.0 * sheen;
+
+            // Crisp outer chamfer border
+            if out_d > -2.4 {
+                let rim = 1.0 - ((out_d + 1.2).abs() / 1.2).clamp(0.0, 1.0);
+                r += 58.0 * rim;
+                g += 62.0 * rim;
+                b += 68.0 * rim;
+            } else {
+                // Inner recessed visor slot
+                let inner_ok = dx.abs() < half_w - 6.0 && dy.abs() < half_h - 6.0;
+                if inner_ok {
+                    r = 14.0;
+                    g = 14.0;
+                    b = 18.0;
+                }
+            }
+
+            // Recessed circular crimson camera aperture (#DC2626)
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 17.5 {
+                if d >= 14.8 {
+                    let bezel = 0.55 + 0.45 * ((dx * -0.5 + dy * -0.86) / 17.5);
+                    r = 105.0 * bezel;
+                    g = 108.0 * bezel;
+                    b = 116.0 * bezel;
+                } else {
+                    let t = (d / 14.8).clamp(0.0, 1.0);
+                    r = 235.0 * (1.0 - t * t * 0.85);
+                    g = 24.0 * (1.0 - t).powi(3);
+                    b = 20.0 * (1.0 - t).powi(4);
+                    if d < 4.5 {
+                        let k = 1.0 - d / 4.5;
+                        r = (r + 120.0 * k).min(255.0);
+                        g = (g + 165.0 * k * k).min(255.0);
+                        b = (b + 110.0 * k * k).min(255.0);
+                    }
+                    // Subtle optical glint
+                    let hd = ((dx + 4.5).powi(2) + (dy + 4.5).powi(2)).sqrt();
+                    if hd < 2.6 {
+                        let hk = (1.0 - hd / 2.6).powi(2);
+                        r = (r + 190.0 * hk).min(255.0);
+                        g = (g + 170.0 * hk).min(255.0);
+                        b = (b + 170.0 * hk).min(255.0);
+                    }
+                }
+            }
+
+            // Small corner telemetry LED indicator (upper right of visor)
+            let ld = ((dx - 31.0).powi(2) + (dy + 13.0).powi(2)).sqrt();
+            if ld < 3.6 {
+                let lk = (1.0 - ld / 3.6).powi(2);
+                r = (r + 220.0 * lk).min(255.0);
+                g = (g + 38.0 * lk).min(255.0);
+                b = (b + 38.0 * lk).min(255.0);
+            }
+
+            // Subtle left-side recessed louver vents
+            if (-36.0..-26.0).contains(&dx) && dy.abs() < 11.0 {
+                let slot = ((dy + 11.0) / 4.4).fract();
+                if slot < 0.36 {
+                    r = 8.0;
+                    g = 8.0;
+                    b = 10.0;
+                }
+            }
+
+            set_px(
+                &mut rgb,
+                x,
+                y,
+                clamp_u8(r * box_alpha),
+                clamp_u8(g * box_alpha),
+                clamp_u8(b * box_alpha),
+            );
+        }
+    }
+    rgb
+}
+
 fn render_tars_terminal() -> Vec<u8> {
     let mut rgb = vec![0u8; ART_W * ART_H * 3];
-    // Four articulated monolith slabs
-    let slab_w = 13usize;
+    // Four articulated brushed gunmetal/titanium monolith slabs
+    let slab_w = 14usize;
     let gap = 5usize;
     let total_w = 4 * slab_w + 3 * gap;
     let start_x = (ART_W - total_w) / 2;
-    let top_y = 9usize;
-    let bot_y = ART_H - 9;
+    let top_y = 8usize;
+    let bot_y = ART_H - 8;
     for i in 0..4 {
         let x0 = start_x + i * (slab_w + gap);
         let y_shift = if i == 1 || i == 2 { 0 } else { 4 };
-        for y in (top_y + y_shift)..(bot_y - y_shift) {
+        let y0 = top_y + y_shift;
+        let y1 = bot_y - y_shift;
+        for y in y0..y1 {
             for x in x0..(x0 + slab_w) {
-                let edge = x == x0 || x == x0 + slab_w - 1 || y == top_y + y_shift || y == bot_y - y_shift - 1;
-                let seam = y == ART_H / 2 || (i == 1 && y == ART_H / 2 - 14);
-                if seam {
-                    set_px(&mut rgb, x, y, 6, 48, 34);
-                } else if edge {
-                    set_px(&mut rgb, x, y, 52, 211, 153);
+                let lx = x - x0;
+                let left_bevel = lx == 0;
+                let right_bevel = lx == slab_w - 1;
+                let top_bevel = y == y0;
+                let bot_bevel = y == y1 - 1;
+                let seam = y == ART_H / 2;
+
+                // Glowing emerald telemetry display strip on upper middle slab (slab 1)
+                let in_screen = i == 1 && (2..slab_w - 2).contains(&lx) && (y0 + 7..y0 + 18).contains(&y);
+                let in_screen_bezel = i == 1 && (1..slab_w - 1).contains(&lx) && (y0 + 6..y0 + 19).contains(&y);
+
+                if in_screen {
+                    let sy = y - (y0 + 7);
+                    let sx = lx - 2;
+                    let is_bar = (sy == 3 && sx < 7) || (sy == 6 && sx < 5) || (sy == 8 && sx < 8);
+                    if is_bar {
+                        set_px(&mut rgb, x, y, 110, 231, 183);
+                    } else {
+                        set_px(&mut rgb, x, y, 10, 92, 66);
+                    }
+                } else if in_screen_bezel {
+                    set_px(&mut rgb, x, y, 18, 22, 26);
+                } else if seam {
+                    set_px(&mut rgb, x, y, 12, 16, 20);
+                } else if top_bevel || left_bevel {
+                    set_px(&mut rgb, x, y, 132, 142, 154);
+                } else if bot_bevel || right_bevel {
+                    set_px(&mut rgb, x, y, 32, 36, 42);
                 } else {
-                    let shade = 0.7 + 0.3 * (1.0 - (x - x0) as f32 / slab_w as f32);
+                    // Subtle vertical brushed metallic gradient across each slab
+                    let sheen = 0.78 + 0.22 * (1.0 - lx as f32 / slab_w as f32);
+                    let streak = if x % 3 == 0 { 4.0 } else { 0.0 };
+                    let v = (y as f32 - y0 as f32) / (y1 - y0).max(1) as f32;
+                    let base = (76.0 - 16.0 * v) * sheen + streak;
                     set_px(
                         &mut rgb,
                         x,
                         y,
-                        clamp_u8(16.0 * shade),
-                        clamp_u8(165.0 * shade),
-                        clamp_u8(116.0 * shade),
+                        clamp_u8(base * 0.94),
+                        clamp_u8(base),
+                        clamp_u8(base * 1.07),
                     );
                 }
             }
@@ -273,7 +530,7 @@ fn render_jarvis_hud() -> Vec<u8> {
             }
             // Bright white-blue reactor core
             if d < 10.5 {
-                intensity = (intensity + 1.15 * (1.0 - d / 10.5).powf(0.65)).min(1.4);
+                intensity = (intensity + 1.15 * (1.0 - d / 10.5).sqrt()).min(1.4);
             }
             if intensity > 0.01 {
                 let r = (96.0 * intensity + 150.0 * (intensity - 0.85).max(0.0)).min(255.0);
@@ -393,11 +650,20 @@ mod tests {
 
     #[test]
     fn generates_valid_png_data_uris_for_all_persona_arts() {
-        for id in ["hal_eye", "baymax_eyes", "shaniu_holo", "tars_terminal", "jarvis_hud"] {
+        for id in [
+            "hal_eye",
+            "baymax_eyes",
+            "her_infinity",
+            "glados_eye",
+            "moss_eye",
+            "tars_terminal",
+            "jarvis_hud",
+        ] {
             let uri = persona_art_data_uri(id).expect("art uri");
             assert!(uri.starts_with("data:image/png;base64,iVBORw0KGgo"), "{id}: bad png header");
             assert!(uri.len() > 1000, "{id}: unexpectedly small");
         }
+        assert!(persona_art_data_uri("shaniu_holo").is_none());
         assert!(persona_art_data_uri("unknown_art").is_none());
     }
 }

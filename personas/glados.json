@@ -9,6 +9,6 @@
   "accent": "#F97316",
   "ledRgb": "883808",
   "standbyEyebrow": "APERTURE // GLaDOS",
-  "standbyArt": null,
+  "standbyArt": "glados_eye",
   "defaultParams": {}
 }

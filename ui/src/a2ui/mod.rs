@@ -170,22 +170,53 @@ pub(super) fn a2ui_surface(primary_color: &str, _root_id: &str, components: Vec<
 }
 
 pub(super) fn comp_column(id: &str, children: Vec<&str>, gap: &str) -> Value {
-    json!({
+    comp_column_aligned(id, children, gap, None)
+}
+
+pub(super) fn comp_column_aligned(
+    id: &str,
+    children: Vec<&str>,
+    gap: &str,
+    align: Option<&str>,
+) -> Value {
+    let mut obj = json!({
         "id": id,
         "component": "Column",
         "children": children,
         "gap": gap
-    })
+    });
+    if let Some(a) = align {
+        if matches!(a, "center" | "end") {
+            obj["align"] = json!(a);
+        }
+    }
+    obj
 }
 
 pub(super) fn comp_row(id: &str, children: Vec<&str>, gap: &str, wrap: bool) -> Value {
-    json!({
+    comp_row_aligned(id, children, gap, wrap, None)
+}
+
+pub(super) fn comp_row_aligned(
+    id: &str,
+    children: Vec<&str>,
+    gap: &str,
+    wrap: bool,
+    align: Option<&str>,
+) -> Value {
+    let mut obj = json!({
         "id": id,
         "component": "Row",
         "children": children,
         "gap": gap,
         "wrap": wrap
-    })
+    });
+    if let Some(a) = align {
+        if matches!(a, "center" | "end") {
+            obj["align"] = json!(a);
+        }
+    }
+    obj
 }
 
 pub(super) fn comp_text(id: &str, text: &str, variant: &str, color: Option<&str>) -> Value {

@@ -101,7 +101,7 @@ def build_fallback_clock_card(now_secs: float | None = None) -> dict[str, Any]:
                     {"id": "eyebrow", "component": "Text", "text": "MAYPHUS LIVE", "variant": "caption", "color": "#34D399"},
                     {"id": "clock", "component": "Text", "text": clock, "variant": "hero", "color": "#FFFFFF"},
                     {"id": "date", "component": "Text", "text": date_label, "variant": "h2", "color": "#D1D5DB"},
-                    {"id": "root", "component": "Column", "children": ["eyebrow", "clock", "date"], "gap": "sm"},
+                    {"id": "root", "component": "Column", "children": ["eyebrow", "clock", "date"], "gap": "sm", "align": "center"},
                 ],
             },
         },
@@ -340,6 +340,32 @@ def _make_countdown_override(card: dict[str, Any], comp_map: dict[str, dict[str,
     return format_remaining_mmss(int(fire_at) - now_ms)
 
 
+def _norm_align(raw: Any) -> str:
+    if isinstance(raw, str):
+        v = raw.strip().lower()
+        if v in ("center", "end"):
+            return v
+    return "start"
+
+
+def _aligned_x(max_w: int, elem_w: int, align: str) -> int:
+    if align == "center":
+        return max(0, (max_w - elem_w) // 2)
+    if align == "end":
+        return max(0, max_w - elem_w)
+    return 0
+
+
+def _contain_fit(img: Any, max_w: int, max_h: int) -> Any:
+    src_w, src_h = img.size
+    if src_w <= 0 or src_h <= 0 or max_w <= 0 or max_h <= 0:
+        return img
+    scale = min(max_w / float(src_w), max_h / float(src_h))
+    dst_w = max(1, min(max_w, int(round(src_w * scale))))
+    dst_h = max(1, min(max_h, int(round(src_h * scale))))
+    return img.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
+
+
 def _render_block_text(
     draw: Any,
     text: str,
@@ -349,6 +375,7 @@ def _render_block_text(
     fonts: _FontCache,
     y: int,
     paint: bool,
+    align: str = "start",
 ) -> int:
     if not text:
         return y
@@ -393,7 +420,8 @@ def _render_block_text(
     lh = _line_height(font, size) + extra_gap
     for line in lines:
         if paint:
-            draw.text((0, y), line, font=font, fill=(*color_rgb, 255))
+            lw = _text_width(draw, line, font)
+            draw.text((_aligned_x(max_w, lw, align), y), line, font=font, fill=(*color_rgb, 255))
         y += lh
     return y
 
@@ -406,6 +434,7 @@ def _render_badge_flow(
     fonts: _FontCache,
     y: int,
     paint: bool,
+    align: str = "start",
 ) -> int:
     if not items:
         return y
@@ -413,8 +442,10 @@ def _render_badge_flow(
     gap_y = 7
     pad_x = 10
     pad_y = 5
-    cur_x = 0
-    row_h = 0
+    # Group pills into wrapped rows so row-level alignment works cleanly.
+    rows: list[list[tuple[str, Any, int, int, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]]] = []
+    cur_row: list[tuple[str, Any, int, int, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+    cur_w = 0
     for item in items:
         kind = item.get("component")
         if kind == "Button":
@@ -442,23 +473,39 @@ def _render_badge_flow(
         lh = _line_height(font, 13)
         pill_w = min(max_w, tw + pad_x * 2)
         pill_h = lh + pad_y * 2
-        if cur_x > 0 and cur_x + pill_w > max_w:
-            y += row_h + gap_y
-            cur_x = 0
-            row_h = 0
+        next_w = pill_w if not cur_row else (cur_w + gap_x + pill_w)
+        if cur_row and next_w > max_w:
+            rows.append(cur_row)
+            cur_row = []
+            cur_w = 0
+            next_w = pill_w
+        cur_row.append((label, font, pill_w, pill_h, fill, outline, txt_col))
+        cur_w = next_w
+    if cur_row:
+        rows.append(cur_row)
+    if not rows:
+        return y
+
+    for r_idx, row in enumerate(rows):
+        row_w = sum(p[2] for p in row) + gap_x * (len(row) - 1)
+        row_h = max(p[3] for p in row)
+        cur_x = _aligned_x(max_w, row_w, align)
         if paint:
-            draw.rounded_rectangle(
-                (cur_x, y, cur_x + pill_w, y + pill_h),
-                radius=pill_h // 2,
-                fill=fill,
-                outline=outline,
-                width=1,
-            )
-            shown = _ellipsize(draw, label, font, max(8, pill_w - pad_x * 2))
-            draw.text((cur_x + pad_x, y + pad_y - 1), shown, font=font, fill=txt_col)
-        cur_x += pill_w + gap_x
-        row_h = max(row_h, pill_h)
-    return y + row_h if row_h > 0 else y
+            for label, font, pill_w, pill_h, fill, outline, txt_col in row:
+                draw.rounded_rectangle(
+                    (cur_x, y, cur_x + pill_w, y + pill_h),
+                    radius=pill_h // 2,
+                    fill=fill,
+                    outline=outline,
+                    width=1,
+                )
+                shown = _ellipsize(draw, label, font, max(8, pill_w - pad_x * 2))
+                draw.text((cur_x + pad_x, y + pad_y - 1), shown, font=font, fill=txt_col)
+                cur_x += pill_w + gap_x
+        y += row_h
+        if r_idx + 1 < len(rows):
+            y += gap_y
+    return y
 
 
 def _render_metric_row(
@@ -593,6 +640,8 @@ def _render_image_node(
     y: int,
     image_cache: dict[str, tuple[float, Any]] | None,
     paint: bool,
+    align: str = "start",
+    card_kind: str = "",
 ) -> int:
     url = str(comp.get("url") or "").strip()
     if not url:
@@ -600,6 +649,13 @@ def _render_image_node(
     img = fetch_image(url, cache=image_cache)
     if img is None:
         return y
+    is_art = card_kind == "standby" or (img.size[0] <= 160 and img.size[1] <= 120)
+    if is_art:
+        fitted = _contain_fit(img, min(max_w, 168), min(max_h, 108))
+        if paint:
+            ox = _aligned_x(max_w, fitted.size[0], align)
+            canvas.paste(fitted, (ox, y), fitted)
+        return y + fitted.size[1]
     target_h = min(max_h, 155)
     if paint:
         cropped = _cover_crop(img, max_w, target_h)
@@ -623,24 +679,29 @@ def _render_node(
     hero_used: list[bool],
     image_cache: dict[str, tuple[float, Any]] | None,
     paint: bool,
+    align: str = "start",
+    card_kind: str = "",
 ) -> int:
     comp = comp_map.get(node_id)
     if comp is None:
         return y
     ctype = comp.get("component")
     if ctype == "Column":
+        col_align = _norm_align(comp.get("align")) if comp.get("align") else align
         gap = GAP_PX.get(str(comp.get("gap") or "md"), 12)
         children = [cid for cid in (comp.get("children") or []) if isinstance(cid, str) and cid in comp_map]
         for idx, cid in enumerate(children):
             prev_y = y
             y = _render_node(
-                canvas, draw, cid, comp_map, accent, max_w, fonts, y, countdown_text, hero_used, image_cache, paint
+                canvas, draw, cid, comp_map, accent, max_w, fonts, y, countdown_text, hero_used, image_cache, paint,
+                align=col_align, card_kind=card_kind,
             )
             if y > prev_y and idx < len(children) - 1:
                 y += gap
         return y
 
     if ctype == "Row":
+        row_align = _norm_align(comp.get("align")) if comp.get("align") else align
         children = [comp_map[cid] for cid in (comp.get("children") or []) if isinstance(cid, str) and cid in comp_map]
         if not children:
             return y
@@ -648,7 +709,7 @@ def _render_node(
         if types == {"Metric"}:
             return _render_metric_row(draw, children, accent, max_w, fonts, y, paint)
         if types <= {"Badge", "Button"}:
-            return _render_badge_flow(draw, children, accent, max_w, fonts, y, paint)
+            return _render_badge_flow(draw, children, accent, max_w, fonts, y, paint, align=row_align)
         # Mixed row fallback: render children sequentially
         gap = GAP_PX.get(str(comp.get("gap") or "sm"), 8)
         for idx, child in enumerate(children):
@@ -656,7 +717,8 @@ def _render_node(
             if isinstance(cid, str):
                 prev_y = y
                 y = _render_node(
-                    canvas, draw, cid, comp_map, accent, max_w, fonts, y, countdown_text, hero_used, image_cache, paint
+                    canvas, draw, cid, comp_map, accent, max_w, fonts, y, countdown_text, hero_used, image_cache, paint,
+                    align=row_align, card_kind=card_kind,
                 )
                 if y > prev_y and idx < len(children) - 1:
                     y += gap
@@ -670,10 +732,10 @@ def _render_node(
             hero_used[0] = True
         default_col = (255, 255, 255) if variant in ("hero", "h1") else (209, 213, 219)
         color = parse_hex_color(comp.get("color"), default_col)
-        return _render_block_text(draw, text, variant, color, max_w, fonts, y, paint)
+        return _render_block_text(draw, text, variant, color, max_w, fonts, y, paint, align=align)
 
     if ctype in ("Badge", "Button"):
-        return _render_badge_flow(draw, [comp], accent, max_w, fonts, y, paint)
+        return _render_badge_flow(draw, [comp], accent, max_w, fonts, y, paint, align=align)
 
     if ctype == "Metric":
         return _render_metric_row(draw, [comp], accent, max_w, fonts, y, paint)
@@ -690,7 +752,7 @@ def _render_node(
         return y + 7
 
     if ctype == "Image":
-        return _render_image_node(canvas, comp, max_w, 155, y, image_cache, paint)
+        return _render_image_node(canvas, comp, max_w, 155, y, image_cache, paint, align=align, card_kind=card_kind)
 
     return y
 
@@ -746,6 +808,7 @@ def render_a2ui_card(
         width=1,
     )
 
+    card_kind = str(card.get("kind") or "")
     # Pass 1: measure total content height to vertically center compact cards.
     probe = Image.new("RGBA", (inner_w, 8), (0, 0, 0, 0))
     probe_draw = ImageDraw.Draw(probe)
@@ -756,6 +819,7 @@ def render_a2ui_card(
         total_h = _render_node(
             probe, probe_draw, rid, comp_map, accent, inner_w, fonts, total_h,
             countdown_text, hero_used_probe, image_cache, paint=False,
+            card_kind=card_kind,
         )
         if total_h > prev_h and idx < len(root_ids) - 1:
             total_h += 12
@@ -771,6 +835,7 @@ def render_a2ui_card(
         cur_y = _render_node(
             content, content_draw, rid, comp_map, accent, inner_w, fonts, cur_y,
             countdown_text, hero_used_paint, image_cache, paint=True,
+            card_kind=card_kind,
         )
         if cur_y > prev_y and idx < len(root_ids) - 1:
             cur_y += 12

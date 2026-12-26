@@ -141,6 +141,34 @@ fn print_status(
     ));
 }
 
+fn restore_or_fallback(
+    display: &mut Display,
+    card_state: &mut Option<CardState>,
+    fallback: IndicatorState,
+) {
+    if matches!(fallback, IndicatorState::Muted | IndicatorState::Setup) {
+        display.set_state(fallback);
+        return;
+    }
+    if let Some(cs) = card_state.as_mut() {
+        let expired = cs
+            .expires_at
+            .map(|exp| Instant::now() >= exp)
+            .unwrap_or(false);
+        if !expired {
+            if let Some(rendered) = a2ui::render_card(&cs.card, now_unix_ms()) {
+                if display.draw_rgb565_frame(&rendered.rgb565_be).is_ok() {
+                    cs.last_refresh = Instant::now();
+                    return;
+                }
+            }
+        } else {
+            *card_state = None;
+        }
+    }
+    display.clear_card(fallback);
+}
+
 fn render_and_show_card(
     envelope: Value,
     display: &mut Display,
@@ -238,6 +266,7 @@ fn handle_mesh_text(
     display: &mut Display,
     card_state: &mut Option<CardState>,
     fallback: IndicatorState,
+    muted: bool,
 ) {
     let Ok(msg) = serde_json::from_str::<Value>(text) else {
         return;
@@ -250,8 +279,28 @@ fn handle_mesh_text(
     let (ok, output) = match tool {
         "display_show_card" => {
             let args = msg.get("args").cloned().unwrap_or(Value::Null);
-            let shown = render_and_show_card(args, display, card_state, fallback);
-            (shown, if shown { "Shown card" } else { "Invalid A2UI v1.0 card" })
+            let is_standby = args.get("kind").and_then(Value::as_str) == Some("standby");
+            if muted && is_standby {
+                // Keep standby card ready in memory without overwriting the Muted screen.
+                let sticky = args.get("sticky").and_then(Value::as_bool).unwrap_or(true);
+                let ttl_secs = args.get("ttlSecs").and_then(Value::as_u64).unwrap_or(0);
+                let expires_at = if !sticky && ttl_secs > 0 {
+                    Some(Instant::now() + Duration::from_secs(ttl_secs))
+                } else {
+                    None
+                };
+                *card_state = Some(CardState {
+                    card: args,
+                    kind: "standby".to_string(),
+                    expires_at,
+                    countdown: false,
+                    last_refresh: Instant::now(),
+                });
+                (true, "Queued standby card")
+            } else {
+                let shown = render_and_show_card(args, display, card_state, fallback);
+                (shown, if shown { "Shown card" } else { "Invalid A2UI v1.0 card" })
+            }
         }
         "display_clear_card" => {
             *card_state = None;
@@ -279,6 +328,8 @@ fn run_voice_session(
     if ip.is_empty() || cfg.server_url.is_empty() {
         write_usb_line("ERR;voice_not_ready");
         display.set_state(IndicatorState::Error);
+        std::thread::sleep(Duration::from_millis(1200));
+        restore_or_fallback(display, card_state, fallback);
         return;
     }
 
@@ -292,6 +343,8 @@ fn run_voice_session(
         Err(e) => {
             write_usb_line(&format!("ERR;voice_connect={e}"));
             display.set_state(IndicatorState::Error);
+            std::thread::sleep(Duration::from_millis(1200));
+            restore_or_fallback(display, card_state, fallback);
             return;
         }
     };
@@ -308,6 +361,8 @@ fn run_voice_session(
     if let Err(e) = ws.send_text(&start.to_string()) {
         write_usb_line(&format!("ERR;voice_start={e}"));
         display.set_state(IndicatorState::Error);
+        std::thread::sleep(Duration::from_millis(1200));
+        restore_or_fallback(display, card_state, fallback);
         return;
     }
 
@@ -316,6 +371,8 @@ fn run_voice_session(
     let mut ready = false;
     let mut tts_speaking = false;
     let mut end_pending = false;
+    let mut turn_card_shown = false;
+    let mut had_error = false;
     let mut last_activity = Instant::now();
     let mut last_ptt = true;
     let mut last_mute = btn_pressed(BUTTON_MUTE);
@@ -339,7 +396,9 @@ fn run_voice_session(
                 tts_speaking = false;
                 end_pending = false;
                 let _ = ws.send_text(r#"{"type":"interrupt"}"#);
-                display.set_state(IndicatorState::Listen);
+                if !turn_card_shown {
+                    display.set_state(IndicatorState::Listen);
+                }
                 last_activity = Instant::now();
             } else {
                 let _ = ws.send_text(r#"{"type":"stop"}"#);
@@ -376,9 +435,9 @@ fn run_voice_session(
             Ok(Some(WsEvent::Binary(pcm))) => {
                 last_activity = Instant::now();
                 tts_speaking = true;
-                let has_card = display.has_card();
+                let show_eq = !turn_card_shown;
                 let _ = audio.write_pcm24k_le(&pcm, &CANCEL_PLAYBACK, |lv| {
-                    if !has_card {
+                    if show_eq {
                         display.set_state(IndicatorState::Speak(lv));
                     }
                 });
@@ -392,16 +451,18 @@ fn run_voice_session(
                     "ready" => {
                         ready = true;
                         CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
-                        display.set_state(IndicatorState::Listen);
+                        if !turn_card_shown {
+                            display.set_state(IndicatorState::Listen);
+                        }
                         write_usb_line("EVT;voice=ready");
                     }
                     "speech_started" | "transcript_interim" => {
-                        if !tts_speaking {
+                        if !tts_speaking && !turn_card_shown {
                             display.set_state(IndicatorState::Listen);
                         }
                     }
                     "transcript_final" => {
-                        if !tts_speaking {
+                        if !tts_speaking && !turn_card_shown {
                             display.set_state(IndicatorState::Think);
                         }
                     }
@@ -409,7 +470,7 @@ fn run_voice_session(
                         audio.disable_rx();
                         CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
                         tts_speaking = true;
-                        if !display.has_card() {
+                        if !turn_card_shown {
                             display.set_state(IndicatorState::Speak(0));
                         }
                     }
@@ -419,16 +480,19 @@ fn run_voice_session(
                         if frame.get("interrupted").and_then(Value::as_bool) == Some(true) {
                             end_pending = false;
                         }
-                        if !display.has_card() {
+                        if !turn_card_shown {
                             display.set_state(IndicatorState::Listen);
                         }
                     }
                     "show_card" => {
-                        render_and_show_card(frame, display, card_state, fallback);
+                        if render_and_show_card(frame, display, card_state, fallback) {
+                            turn_card_shown = true;
+                        }
                     }
                     "clear_card" => {
                         *card_state = None;
-                        display.clear_card(fallback);
+                        turn_card_shown = false;
+                        display.clear_card(IndicatorState::Listen);
                     }
                     "end_session" => {
                         end_pending = true;
@@ -439,13 +503,14 @@ fn run_voice_session(
                         if end_pending {
                             break;
                         }
-                        if !display.has_card() {
+                        if !turn_card_shown {
                             display.set_state(IndicatorState::Listen);
                         }
                     }
                     "error" => {
                         let msg = frame.get("message").and_then(Value::as_str).unwrap_or("error");
                         write_usb_line(&format!("ERR;voice={msg}"));
+                        had_error = true;
                         display.set_state(IndicatorState::Error);
                         break;
                     }
@@ -467,7 +532,12 @@ fn run_voice_session(
     audio.flush_and_stop_tx();
     audio.disable_rx();
     ws.send_close();
-    display.set_state(fallback);
+    if had_error {
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+    if !turn_card_shown || had_error {
+        restore_or_fallback(display, card_state, fallback);
+    }
     write_usb_line("EVT;voice=ended");
 }
 
@@ -651,6 +721,7 @@ fn main() -> Result<()> {
                             &mut display,
                             &mut card_state,
                             fallback,
+                            muted,
                         );
                     }
                     Ok(Some(WsEvent::Closed)) => alive = false,
@@ -690,12 +761,12 @@ fn main() -> Result<()> {
         if unmute_btn && !last_unmute {
             muted = false;
             CANCEL_PLAYBACK.store(false, Ordering::Relaxed);
-            card_state = None;
-            display.clear_card(if ip.is_empty() || cfg.server_url.is_empty() {
+            let next_fallback = if ip.is_empty() || cfg.server_url.is_empty() {
                 IndicatorState::Setup
             } else {
                 IndicatorState::Idle
-            });
+            };
+            restore_or_fallback(&mut display, &mut card_state, next_fallback);
             write_usb_line("EVT;muted=0");
         }
         if ptt && !last_ptt && !muted {
@@ -728,8 +799,10 @@ fn main() -> Result<()> {
         }
         if expired {
             card_state = None;
-            display.clear_card(fallback);
-        } else if needs_refresh {
+            if !muted {
+                display.clear_card(fallback);
+            }
+        } else if needs_refresh && !muted {
             if let Some(cs) = card_state.as_mut() {
                 if let Some(rendered) = a2ui::render_card(&cs.card, now_unix_ms()) {
                     let _ = display.draw_rgb565_frame(&rendered.rgb565_be);

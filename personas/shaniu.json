@@ -9,7 +9,7 @@
   "accent": "#38BDF8",
   "ledRgb": "186699",
   "standbyEyebrow": "SHANIU 2060",
-  "standbyArt": "shaniu_holo",
+  "standbyArt": null,
   "defaultParams": {
     "mode": "真人模式",
     "mood": "乖"
