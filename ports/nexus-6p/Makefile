@@ -1,4 +1,4 @@
-.PHONY: build test status boot-hook deploy
+.PHONY: build test status wifi boot-hook deploy
 
 build:
 	@bash scripts/build.sh
@@ -8,6 +8,9 @@ test:
 
 status:
 	@bash scripts/status.sh
+
+wifi:
+	@bash scripts/wifi.sh
 
 boot-hook:
 	@bash scripts/install-boot-hook.sh

@@ -517,3 +517,31 @@ pub fn spawn_input_reader(tx: mpsc::UnboundedSender<InputEvent>) {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn spawn_input_reader(_tx: mpsc::UnboundedSender<InputEvent>) {}
+
+/// Poke standalone Android `wpa_supplicant` via its Unix datagram control socket so it
+/// starts scanning and associates without needing `wpa_cli` or Android's Wi-Fi framework.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn kick_wifi_supplicant() {
+    use std::os::unix::net::UnixDatagram;
+    use std::path::Path;
+
+    let sock_path = Path::new("/data/vendor/wifi/wpa/sockets/wlan0");
+    if !sock_path.exists() {
+        return;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return;
+    };
+    let mut sent = false;
+    for cmd in [b"ENABLE_NETWORK 0".as_slice(), b"REASSOCIATE".as_slice()] {
+        if sock.send_to(cmd, sock_path).is_ok() {
+            sent = true;
+        }
+    }
+    if sent {
+        tracing::info!("kicked wpa_supplicant (ENABLE_NETWORK 0, REASSOCIATE)");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn kick_wifi_supplicant() {}

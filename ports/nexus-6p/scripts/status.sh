@@ -8,6 +8,9 @@ source "$ROOT_DIR/scripts/adb.sh"
 n6p_su '
 echo "=== PID ==="
 pidof mayphus-nexus6p || echo "not running"
+echo "=== WIFI ==="
+ip -4 addr show wlan0 2>/dev/null || echo "wlan0 down"
+echo "wpa_supplicant pid=$(pidof wpa_supplicant || echo down)"
 echo "=== MEMORY ==="
 free -h
 echo "=== BATTERY ==="

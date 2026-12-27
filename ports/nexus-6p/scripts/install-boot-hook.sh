@@ -17,7 +17,12 @@ TMP_HOOK="$(mktemp "${TMPDIR:-/tmp}/99-mayphus.XXXXXX")"
 trap 'rm -f "$TMP_HOOK"' EXIT
 cat > "$TMP_HOOK" <<'SH'
 #!/system/bin/sh
-sleep 5
+i=0
+while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 60 ]; do
+  sleep 1
+  i=$((i + 1))
+done
+sleep 2
 if [ -x /data/local/mayphus/start-mayphus.sh ]; then
   /data/local/mayphus/start-mayphus.sh &
 fi

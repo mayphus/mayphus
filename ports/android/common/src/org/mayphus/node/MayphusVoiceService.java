@@ -55,6 +55,7 @@ public final class MayphusVoiceService extends Service {
 
     private volatile boolean running = false;
     private volatile boolean localCoreStarted = false;
+    private volatile boolean userUnlockedReceiverRegistered = false;
     private volatile String baseUrl = ConfigStore.DEFAULT_BASE_URL;
     private volatile String token = "";
     private volatile String nodeId = FlavorBridge.defaultNodeId();
@@ -86,6 +87,17 @@ public final class MayphusVoiceService extends Service {
                 }
             };
 
+    private final android.content.BroadcastReceiver userUnlockedReceiver =
+            new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context context, Intent intent) {
+                    if (intent == null || !Intent.ACTION_USER_UNLOCKED.equals(intent.getAction())) {
+                        return;
+                    }
+                    ensureLocalCoreStarted(true);
+                }
+            };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -108,19 +120,9 @@ public final class MayphusVoiceService extends Service {
         }
         startHeartbeatLoop();
         startVoiceWatchdogLoop();
-        try {
-            NativeCore.start(
-                    getFilesDir().getAbsolutePath(),
-                    geminiApiKey,
-                    baseUrl,
-                    amapKey,
-                    token,
-                    nodeId);
-            localCoreStarted = true;
-            Log.i(TAG, "Started embedded Rust core on 127.0.0.1:9123");
-        } catch (Throwable err) {
-            localCoreStarted = false;
-            Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
+        ensureLocalCoreStarted(false);
+        if (!localCoreStarted) {
+            registerUserUnlockedReceiver();
         }
         flavor.start(
                 this,
@@ -141,6 +143,9 @@ public final class MayphusVoiceService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!localCoreStarted && ConfigStore.isUserUnlocked(this)) {
+            ensureLocalCoreStarted(true);
+        }
         if (intent != null) {
             String action = intent.getStringExtra("action");
             if ("toggle_voice".equals(action)) {
@@ -167,6 +172,7 @@ public final class MayphusVoiceService extends Service {
             unregisterReceiver(stageEmptyReceiver);
         } catch (Throwable ignored) {
         }
+        unregisterUserUnlockedReceiver();
         stopVoiceSession();
         if (meshWs != null) {
             meshWs.close();
@@ -966,6 +972,61 @@ public final class MayphusVoiceService extends Service {
         } catch (Throwable err) {
             Log.w(TAG, "dispatchShowCard failed: " + err.getMessage());
         }
+    }
+
+    private synchronized void ensureLocalCoreStarted(boolean reconnectMesh) {
+        if (localCoreStarted) {
+            return;
+        }
+        if (!ConfigStore.isUserUnlocked(this)) {
+            Log.i(TAG, "Deferring NativeCore.start until user storage unlocks");
+            return;
+        }
+        loadConfig();
+        try {
+            NativeCore.start(
+                    getFilesDir().getAbsolutePath(),
+                    geminiApiKey,
+                    baseUrl,
+                    amapKey,
+                    token,
+                    nodeId);
+            localCoreStarted = true;
+            unregisterUserUnlockedReceiver();
+            Log.i(TAG, "Started embedded Rust core on 127.0.0.1:9123");
+            if (reconnectMesh) {
+                meshBackoffMs = 3_000L;
+                executor.execute(this::connectMesh);
+            }
+        } catch (Throwable err) {
+            localCoreStarted = false;
+            Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
+        }
+    }
+
+    private void registerUserUnlockedReceiver() {
+        if (userUnlockedReceiverRegistered) {
+            return;
+        }
+        android.content.IntentFilter filter =
+                new android.content.IntentFilter(Intent.ACTION_USER_UNLOCKED);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(userUnlockedReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(userUnlockedReceiver, filter);
+        }
+        userUnlockedReceiverRegistered = true;
+    }
+
+    private void unregisterUserUnlockedReceiver() {
+        if (!userUnlockedReceiverRegistered) {
+            return;
+        }
+        try {
+            unregisterReceiver(userUnlockedReceiver);
+        } catch (Throwable ignored) {
+        }
+        userUnlockedReceiverRegistered = false;
     }
 
     private void registerStageEmptyReceiver() {

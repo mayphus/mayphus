@@ -43,6 +43,8 @@ fi
 if [ -n "${USB_REVERSE_PORT:-}" ]; then
   echo "[nexus-6p] setting up adb reverse tcp:${USB_REVERSE_PORT} tcp:${USB_REVERSE_PORT}..."
   n6p_adb reverse "tcp:${USB_REVERSE_PORT}" "tcp:${USB_REVERSE_PORT}" >/dev/null
+else
+  n6p_adb reverse --remove-all >/dev/null 2>&1 || true
 fi
 
 TMP_ENV="$(mktemp "${TMPDIR:-/tmp}/n6p-node.env.XXXXXX")"
@@ -82,7 +84,8 @@ n6p_su "
   chmod 644 /data/local/mayphus/services.disable
 "
 
-echo "[nexus-6p] 5/5 starting mayphus-nexus6p..."
+echo "[nexus-6p] 5/5 installing boot hook and starting mayphus-nexus6p..."
+bash "$ROOT_DIR/scripts/install-boot-hook.sh"
 n6p_su "/data/local/mayphus/start-mayphus.sh"
 sleep 2
 bash "$ROOT_DIR/scripts/status.sh"

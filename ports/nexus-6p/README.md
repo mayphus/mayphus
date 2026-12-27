@@ -23,16 +23,17 @@ From `ports/nexus-6p/`:
 
 ```sh
 make build       # cross-compile mayphus-nexus6p (~3.3 MB aarch64)
-make deploy      # push binary, configs, and restart on device
-make status      # check daemon and device state
-make boot-hook   # install persistent boot startup hook
+make wifi        # provision standalone Wi-Fi (wpa_supplicant + static IP)
+make deploy      # push binary, configs, install boot hook, and restart
+make status      # check daemon, Wi-Fi, and device state
+make boot-hook   # install persistent Magisk boot startup hook
 make test        # run Python unit tests in test/
 ```
 
 ## Directory Layout
 
 - [src/](src/) — `main.rs`, `fb.rs`, `a2ui.rs`, `audio.rs`, `hw.rs`, `config.rs`
-- [scripts/](scripts/) — `build.sh`, `adb.sh`, `start-mayphus.sh`, `install-boot-hook.sh`, `status.sh`
+- [scripts/](scripts/) — `build.sh`, `adb.sh`, `wifi.sh`, `start-mayphus.sh`, `install-boot-hook.sh`, `status.sh`
 - [config/](config/) — `services.disable` list and defaults
 - [test/](test/) — Python config/script tests
 

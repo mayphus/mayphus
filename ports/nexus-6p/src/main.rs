@@ -525,6 +525,9 @@ async fn main() -> Result<()> {
             ]
         });
 
+        hw::kick_wifi_supplicant();
+        let mut connect_failures: u32 = 0;
+
         loop {
             let url = server_to_ws_url(&mesh_cfg.server_url, "/mesh/ws", &mesh_cfg.token);
             let Ok(req) = build_ws_request(&url, &mesh_cfg.token) else {
@@ -533,6 +536,7 @@ async fn main() -> Result<()> {
             };
             match tokio_tungstenite::connect_async(req).await {
                 Ok((ws, _)) => {
+                    connect_failures = 0;
                     info!("mesh ws connected: {}/mesh/ws", mesh_cfg.server_url.trim_end_matches('/'));
                     let (mut tx, mut rx) = ws.split();
                     let _ = tx.send(Message::Text(reg.to_string().into())).await;
@@ -567,7 +571,11 @@ async fn main() -> Result<()> {
                     warn!("mesh ws disconnected; reconnecting");
                 }
                 Err(e) => {
+                    connect_failures = connect_failures.saturating_add(1);
                     warn!("mesh ws connect failed: {e}");
+                    if connect_failures % 3 == 0 {
+                        hw::kick_wifi_supplicant();
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(4)).await;
