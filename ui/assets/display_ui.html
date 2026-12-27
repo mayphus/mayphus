@@ -133,10 +133,10 @@
     flex: 1 1 130px; min-width: 120px;
     padding: 14px 0; border-radius: 0;
     background: transparent; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-    display: flex; flex-direction: column; gap: 4px;
+    display: flex; flex-direction: column; gap: 8px;
   }
   body.mode-tv .metric-tile { padding: 18px 0; }
-  .metric-val { font-size: clamp(24px, 4vw, 44px); font-weight: 650; line-height: 1.05; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+  .metric-val { font-size: clamp(24px, 4vw, 44px); font-weight: 650; line-height: 1.18; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
   .metric-lbl { font-family: var(--mono); font-size: clamp(11px, 1.2vw, 15px); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 
   .list-item {
@@ -200,7 +200,7 @@
     object-fit: contain; border-radius: 10px;
     opacity: 0; transition: opacity 320ms ease;
   }
-  body.mode-tv .pic-frame img { max-height: 78vh; }
+  body.mode-tv .pic-frame img { height: 64vh; width: auto; max-width: 88vw; max-height: 76vh; object-fit: contain; }
   .pic-frame img.loaded { opacity: 1; }
   .pic-frame.empty { display: none; }
   .pic-pulse {

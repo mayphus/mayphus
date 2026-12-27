@@ -128,12 +128,15 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
         if matches!(e.domain.as_str(), "switch" | "select") {
             let name_lower = e.name.to_ascii_lowercase();
             const NOISY_CAM_TOKENS: &[&str] = &[
+                "camera",
                 "watermark",
                 "glimmer",
                 "night vision",
                 "wdr",
+                "wide dynamic range",
                 "indicator light",
                 "motion tracking",
+                "motion detection",
                 "camera control",
                 "sleep mode",
                 "cruise",
@@ -546,7 +549,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                     "\nHome Assistant entities (live snapshot — do NOT call getlivecontext unless a tool call fails):\n\
                      - CRITICAL: always pass the EXACT verbatim entity name from this list (e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp') and omit 'area' when using an exact entity name.\n\
                      - For 'the light' (turn on/off/up/down/brighter/dim), ignore camera indicator light switches and control the active domain=light entity directly (never ask 'which light?'). For 'turn up'/'brighter' call hasslightset with brightness=100; for 'dim'/'turn down' use brightness=20.\n\
-                     - When asked to show/display home or device status, ALWAYS call ui_show in step 1 with concise sensor metrics (up to 4: e.g. Living Room Temp, Humidity, Bedroom Temp, PM2.5) and key device items (up to 5 clean short labels like 'Desk Lamp', 'Air Purifier' with state badge). Never output markdown bullets or raw camera switch names.\n{ha_ctx}"
+                     - When asked to show/display home or device status, ALWAYS call ui_show in step 1 with concise sensor metrics (up to 4: e.g. Living Room Temp, Humidity, Bedroom Temp, PM2.5) and key device items (up to 5 clean short labels like 'Desk Lamp', 'Air Purifier' with room in subtitle and 'ON'/'OFF' in badge—never put domain names like 'light'/'fan'/'switch' in trailing, and never output markdown bullets).\n{ha_ctx}"
                 ));
             } else {
                 system.push_str(
@@ -1146,7 +1149,7 @@ mod tests {
             "ok": true,
             "output": {
                 "ok": true,
-                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: Mi 360 Camera Control Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: Glimmer Full Color Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: Time Watermark Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n  attributes:\\n    unit_of_measurement: °C\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
+                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: Mi 360 Camera Control Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: Mi 360° Home Security Camera 2K Pro Motion Detection\\n  domain: switch\\n  state: 'off'\\n- names: Mi 360° Home Security Camera 2K Pro Wide Dynamic Range Mode\\n  domain: switch\\n  state: 'on'\\n- names: Glimmer Full Color Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: Time Watermark Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n  attributes:\\n    unit_of_measurement: °C\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
             }
         });
         let compact = compact_ha_live_context(&raw).expect("compact");
