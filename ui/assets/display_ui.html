@@ -6,8 +6,8 @@
 <title>Mayphus Display</title>
 <style>
   :root {
-    --bg: #0c0d10;
-    --surface: #12141a;
+    --bg: #000000;
+    --surface: #0a0b0e;
     --text: #f2f3f5;
     --text-2: #c8cbd2;
     --muted: #8f939e;
@@ -67,7 +67,9 @@
     will-change: transform, opacity;
   }
   .surface.surface-standby, .surface.pic-wrap { margin: auto; }
-  .surface.surface-wide, .surface.wx-wrap { width: 100%; }
+  .surface.surface-wide, .surface.wx-wrap { width: 100%; max-width: 1040px; margin: auto; }
+  body.mode-tv .surface.surface-wide, body.mode-tv .surface.wx-wrap { max-width: 1240px; }
+  .surface.no-anim { animation: none !important; }
   .surface.leaving { opacity: 0; transform: translateY(8px); }
   @keyframes surfaceIn {
     from { opacity: 0; transform: translateY(10px); }
@@ -189,13 +191,13 @@
     position: relative; max-width: 100%; display: flex; align-items: center; justify-content: center;
     border-radius: 0; overflow: hidden;
     box-shadow: none;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    min-height: 180px; min-width: min(360px, 80vw);
+    background: transparent;
+    border: 0;
+    min-height: 0; min-width: 0;
   }
   .pic-frame img {
     display: block; max-width: 100%; max-height: 74vh; width: auto; height: auto;
-    object-fit: contain; border-radius: 0;
+    object-fit: contain; border-radius: 10px;
     opacity: 0; transition: opacity 320ms ease;
   }
   body.mode-tv .pic-frame img { max-height: 78vh; }
@@ -302,6 +304,8 @@
   var reconnectTimer = null;
   var hadCard = false;
   var activeCardId = null;
+  var activeCardKind = null;
+  var activeCardUntilMs = 0;
 
   function getToken() {
     var qtok = params.get('token') || '';
@@ -362,6 +366,8 @@
     var wasVisible = hadCard || stage.childNodes.length > 0;
     hadCard = false;
     activeCardId = null;
+    activeCardKind = null;
+    activeCardUntilMs = 0;
     showIdle();
     if (notifyHost !== false && wasVisible) {
       try {
@@ -376,9 +382,23 @@
     if (cardTimer) { clearTimeout(cardTimer); cardTimer = null; }
     var sticky = !!envelope.sticky;
     var ttl = Number(envelope.ttlSecs || 25);
+    var effTtl = Math.max(3, Math.min(120, ttl));
+    activeCardKind = envelope.kind || 'card';
+    activeCardUntilMs = sticky ? Number.MAX_SAFE_INTEGER : (Date.now() + effTtl * 1000);
     if (!sticky && ttl > 0) {
-      cardTimer = setTimeout(function () { clearCard(true); }, Math.max(3, Math.min(120, ttl)) * 1000);
+      cardTimer = setTimeout(function () { clearCard(true); }, effTtl * 1000);
     }
+  }
+
+  function isNightNow() {
+    var sun = loadSunTimes();
+    var sr = parseHhmmMins(sun.sunrise);
+    var ss = parseHhmmMins(sun.sunset);
+    if (sr === null) sr = 390;
+    if (ss === null) ss = 1110;
+    var now = new Date();
+    var mins = now.getHours() * 60 + now.getMinutes();
+    return mins < sr || mins >= ss;
   }
 
   function weatherIconKind(code, condition) {
@@ -431,17 +451,24 @@
     }
   }
 
-  function makeWeatherSvg(code, condition, accent) {
+  function makeWeatherSvg(code, condition, accent, allowNight) {
     var kind = weatherIconKind(code, condition);
+    var night = (allowNight !== false) && isNightNow();
     var ac = accent || '#60a5fa';
     var inner = '';
-    if (kind === 'sun') {
+    if (kind === 'sun' && night) {
+      inner = '<path d="M38 14a18 18 0 1 0 12 31A15 15 0 0 1 38 14z" fill="#cbd5e1"/>' +
+        '<g fill="#94a3b8"><circle cx="48" cy="18" r="1.8"/><circle cx="53" cy="28" r="1.3"/><circle cx="44" cy="11" r="1.1"/></g>';
+    } else if (kind === 'sun') {
       inner = '<circle cx="32" cy="32" r="12" fill="#f59e0b"/>' +
         '<g stroke="#fbbf24" stroke-width="3.5" stroke-linecap="round">' +
         '<line x1="32" y1="6" x2="32" y2="13"/><line x1="32" y1="51" x2="32" y2="58"/>' +
         '<line x1="6" y1="32" x2="13" y2="32"/><line x1="51" y1="32" x2="58" y2="32"/>' +
         '<line x1="13.6" y1="13.6" x2="18.6" y2="18.6"/><line x1="45.4" y1="45.4" x2="50.4" y2="50.4"/>' +
         '<line x1="50.4" y1="13.6" x2="45.4" y2="18.6"/><line x1="18.6" y1="45.4" x2="13.6" y2="50.4"/></g>';
+    } else if (kind === 'partly' && night) {
+      inner = '<path d="M30 13a11 11 0 1 0 7 19A9 9 0 0 1 30 13z" fill="#94a3b8"/>' +
+        '<path d="M22 46h23a9 9 0 0 0 1-17.9A13 13 0 0 0 21 31a7.5 7.5 0 0 0 1 15z" fill="#cbd5e1"/>';
     } else if (kind === 'partly') {
       inner = '<circle cx="25" cy="24" r="9" fill="#f59e0b"/>' +
         '<path d="M22 46h23a9 9 0 0 0 1-17.9A13 13 0 0 0 21 31a7.5 7.5 0 0 0 1 15z" fill="#cbd5e1"/>';
@@ -522,7 +549,7 @@
 
     if (w.tomorrow && (w.tomorrow.highC !== null && w.tomorrow.highC !== undefined)) {
       var tm = el('div', 'wx-tomorrow');
-      var tIcon = makeWeatherSvg(w.tomorrow.code, w.tomorrow.condition, accent);
+      var tIcon = makeWeatherSvg(w.tomorrow.code, w.tomorrow.condition, accent, false);
       if (tIcon) tm.appendChild(tIcon);
       var tParts = ['Tomorrow'];
       if (w.tomorrow.condition) tParts.push(w.tomorrow.condition);
@@ -590,6 +617,10 @@
 
   function renderA2UI(envelope) {
     if (envelope.sun) { saveSunTimes(envelope.sun); applySolarTheme(); }
+    if (envelope.kind === 'standby' && !envelope.force && activeCardKind && activeCardKind !== 'standby' && Date.now() < activeCardUntilMs) {
+      return;
+    }
+    var wasStandby = (activeCardKind === 'standby');
     if (envelope.kind === 'weather' && envelope.weather) {
       renderWeather(envelope);
       return;
@@ -721,7 +752,10 @@
     var root = mk('root');
     if (root) {
       var surfCls = 'surface';
-      if (envelope.kind === 'standby') surfCls += ' surface-standby';
+      if (envelope.kind === 'standby') {
+        surfCls += ' surface-standby';
+        if (wasStandby) surfCls += ' no-anim';
+      }
       var isWide = surface.components.some(function (c) {
         return c && (c.component === 'ListItem' || c.component === 'Progress' || c.component === 'Metric');
       });

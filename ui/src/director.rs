@@ -234,14 +234,14 @@ Return ONLY ONE valid JSON object (no markdown, no explanation):
    {{"action":"none"}}
 
 2) Real photograph flashcard (use when the user or a child names, teaches, or asks about a concrete animal, fruit, food, object, vehicle, plant, nature thing, landmark, planet, or asks to see something):
-   {{"action":"picture","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief bilingual or kid-friendly caption>","accent":"#RRGGBB","ttlSecs":35}}
-   Example: User="cat" or "猫" -> {{"action":"picture","query":"Cat","title":"Cat","subtitle":"猫","accent":"#F59E0B","ttlSecs":35}}
+   {{"action":"picture","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief bilingual or kid-friendly caption>","accent":"#RRGGBB","ttlSecs":45}}
+   Example: User="cat" or "猫" -> {{"action":"picture","query":"Cat","title":"Cat","subtitle":"猫","accent":"#F59E0B","ttlSecs":45}}
 
 3) Minimal glanceable structured card (ONLY when the spoken answer has key numbers, comparisons, lists, steps, or schedules worth glancing at):
-   {{"action":"card","kind":"info","title":"...","subtitle":"...","body":"...","metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":35}}
+   {{"action":"card","kind":"info","title":"...","subtitle":"...","body":"...","metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":45}}
 
 4) Minimal dark-mode SVG diagram (ONLY when a crisp vector visual like a clock face, simple chart, math grouping, or geometry diagram communicates better than a photo or text):
-   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":35}}
+   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":45}}
 
 Turn:
 User: {user_text}
@@ -380,48 +380,13 @@ pub fn spawn_visual_director_with_flag(
                 let ttl_secs = decision
                     .get("ttlSecs")
                     .and_then(Value::as_u64)
-                    .unwrap_or(35);
+                    .unwrap_or(45);
                 let card_id = format!("pic-{}", now_unix_ms());
-
-                if has_cached_picture(&state.config.data_dir, query) {
-                    if let Ok(pic) =
-                        fetch_real_picture(&state.http, &state.config.data_dir, query).await
-                    {
-                        if state.display.generation() == expected_gen {
-                            let card = build_picture_surface(
-                                title,
-                                subtitle,
-                                Some(&pic.image_src),
-                                &pic.alt,
-                                accent,
-                                ttl_secs,
-                                Some(&card_id),
-                            );
-                            tracing::info!("visual director: cached picture '{query}'");
-                            emitted.store(true, Ordering::Relaxed);
-                            spawn_display_forward(&state, "display_show_card", card);
-                        }
-                        return;
-                    }
-                }
-
-                // Progressive reveal: show clean word card immediately, then cross-fade in the real photo.
-                let placeholder = build_picture_surface(
-                    title,
-                    subtitle,
-                    None,
-                    query,
-                    accent,
-                    ttl_secs,
-                    Some(&card_id),
-                );
-                emitted.store(true, Ordering::Relaxed);
-                spawn_display_forward(&state, "display_show_card", placeholder);
-                let placeholder_gen = state.display.generation();
+                let cached = has_cached_picture(&state.config.data_dir, query);
 
                 match fetch_real_picture(&state.http, &state.config.data_dir, query).await {
                     Ok(pic) => {
-                        if state.display.generation() == placeholder_gen {
+                        if state.display.generation() == expected_gen {
                             let full_card = build_picture_surface(
                                 title,
                                 subtitle,
@@ -431,7 +396,12 @@ pub fn spawn_visual_director_with_flag(
                                 ttl_secs,
                                 Some(&card_id),
                             );
-                            tracing::info!("visual director: real picture '{query}'");
+                            if cached {
+                                tracing::info!("visual director: cached picture '{query}'");
+                            } else {
+                                tracing::info!("visual director: real picture '{query}'");
+                            }
+                            emitted.store(true, Ordering::Relaxed);
                             spawn_display_forward(&state, "display_show_card", full_card);
                         }
                     }
@@ -454,7 +424,7 @@ pub fn spawn_visual_director_with_flag(
                     "subtitle": decision.get("subtitle").cloned().unwrap_or_else(|| json!("")),
                     "svg": decision.get("svg").cloned().unwrap_or_else(|| json!("")),
                     "accent": decision.get("accent").cloned().unwrap_or_else(|| json!("#3B82F6")),
-                    "ttlSecs": decision.get("ttlSecs").cloned().unwrap_or_else(|| json!(35))
+                    "ttlSecs": decision.get("ttlSecs").cloned().unwrap_or_else(|| json!(45))
                 });
                 if let Ok(card) = build_dynamic_surface(&args) {
                     tracing::info!("visual director: svg diagram");

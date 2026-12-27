@@ -303,7 +303,7 @@ pub(super) async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
-    if let Some(ref home_city) = state.config.weather_city {
+    if let Some(home_city) = mayphus_skills::weather::resolve_default_city(state) {
         instructions.push_str(&format!("\n- Home city: {home_city}\n"));
     }
     if let Some(info) = active_media {

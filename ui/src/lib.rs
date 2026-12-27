@@ -130,7 +130,7 @@ mod hooks {
                     let ttl_secs = effective_args
                         .get("ttlSecs")
                         .and_then(Value::as_u64)
-                        .unwrap_or(35);
+                        .unwrap_or(45);
                     let alt = effective_args
                         .get("imageQuery")
                         .and_then(Value::as_str)

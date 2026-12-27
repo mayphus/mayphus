@@ -122,9 +122,29 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
     let mut cur: Option<Entry> = None;
     let push_if_active = |entries: &mut Vec<Entry>, e: Entry| {
         let st_lower = e.state.to_ascii_lowercase();
-        if !e.name.is_empty() && st_lower != "unavailable" && st_lower != "unknown" {
-            entries.push(e);
+        if e.name.is_empty() || st_lower == "unavailable" || st_lower == "unknown" {
+            return;
         }
+        if matches!(e.domain.as_str(), "switch" | "select") {
+            let name_lower = e.name.to_ascii_lowercase();
+            const NOISY_CAM_TOKENS: &[&str] = &[
+                "watermark",
+                "glimmer",
+                "night vision",
+                "wdr",
+                "indicator light",
+                "motion tracking",
+                "camera control",
+                "sleep mode",
+                "cruise",
+                "ptz",
+                "lens",
+            ];
+            if NOISY_CAM_TOKENS.iter().any(|tok| name_lower.contains(tok)) {
+                return;
+            }
+        }
+        entries.push(e);
     };
     for line in body.lines() {
         let trimmed = line.trim();
@@ -513,6 +533,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let has_ha_context_tool = tools
         .iter()
         .any(|t| t.get("name").and_then(Value::as_str) == Some(HA_GETLIVECONTEXT_TOOL));
+    let mut ha_ctx_injected = false;
     if tools.iter().any(|t| {
         t.get("name")
             .and_then(Value::as_str)
@@ -520,11 +541,12 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     }) {
         if has_ha_context_tool {
             if let Some(ha_ctx) = get_cached_ha_context(state, &tool_owners).await {
+                ha_ctx_injected = true;
                 system.push_str(&format!(
                     "\nHome Assistant entities (live snapshot — do NOT call getlivecontext unless a tool call fails):\n\
                      - CRITICAL: always pass the EXACT verbatim entity name from this list (e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp') and omit 'area' when using an exact entity name.\n\
                      - For 'the light' (turn on/off/up/down/brighter/dim), ignore camera indicator light switches and control the active domain=light entity directly (never ask 'which light?'). For 'turn up'/'brighter' call hasslightset with brightness=100; for 'dim'/'turn down' use brightness=20.\n\
-                     - When asked to show/display home or device status, call ui_show with real sensor metrics (temperature, humidity, PM2.5) and key device items from this list—never output markdown bullets.\n{ha_ctx}"
+                     - When asked to show/display home or device status, ALWAYS call ui_show in step 1 with concise sensor metrics (up to 4: e.g. Living Room Temp, Humidity, Bedroom Temp, PM2.5) and key device items (up to 5 clean short labels like 'Desk Lamp', 'Air Purifier' with state badge). Never output markdown bullets or raw camera switch names.\n{ha_ctx}"
                 ));
             } else {
                 system.push_str(
@@ -603,6 +625,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let mut last_card: Option<Value> = None;
     let mut clear_card = false;
     let mut failed_calls: HashSet<(String, String)> = HashSet::new();
+    let mut ha_tool_failed = false;
 
     for step_idx in 0..MAX_AGENT_STEPS {
         let rem_secs = AGENT_TOTAL_BUDGET
@@ -624,13 +647,24 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             };
         }
         let step_timeout = rem_secs.min(AGENT_STEP_MAX_TIMEOUT_SECS);
+        let filtered_tools: Vec<Value>;
+        let step_tools: &[Value] = if ha_ctx_injected && !ha_tool_failed {
+            filtered_tools = tools
+                .iter()
+                .filter(|t| t.get("name").and_then(Value::as_str) != Some(HA_GETLIVECONTEXT_TOOL))
+                .cloned()
+                .collect();
+            &filtered_tools
+        } else {
+            &tools
+        };
         let llm_started = tokio::time::Instant::now();
         let step = match call_text_llm_tool_step(
             &state.http,
             llm,
             &system,
             &messages,
-            &tools,
+            step_tools,
             step_timeout,
         )
         .await
@@ -737,6 +771,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                         failed_calls.insert(key);
                         if call.name.starts_with("mcp_homeassistant_") {
                             invalidate_ha_cache = true;
+                            ha_tool_failed = true;
                         }
                         if call.name == "media_play" {
                             invalidate_media_cache = true;
@@ -1111,12 +1146,12 @@ mod tests {
             "ok": true,
             "output": {
                 "ok": true,
-                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n  attributes:\\n    unit_of_measurement: °C\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
+                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: Mi 360 Camera Control Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: Glimmer Full Color Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: Time Watermark Switch Status\\n  domain: switch\\n  state: 'on'\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n  attributes:\\n    unit_of_measurement: °C\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
             }
         });
         let compact = compact_ha_live_context(&raw).expect("compact");
         let lines: Vec<&str> = compact.lines().collect();
-        assert_eq!(lines.len(), 3, "unavailable/unknown entities must be filtered out: {lines:?}");
+        assert_eq!(lines.len(), 3, "unavailable/unknown and noisy camera switches must be filtered out: {lines:?}");
         assert_eq!(lines[0], "- Desk lamp Light (light, area=Second Bedroom, state=on)");
         assert_eq!(lines[1], "- Air Purifier (fan, area=Bedroom, state=off)");
         assert_eq!(lines[2], "- CPU temp (sensor, state=33.0°C)");
@@ -1131,6 +1166,110 @@ mod tests {
                 json!({ "ok": true })
             )]),
             "Updated Desk lamp Light."
+        );
+    }
+
+    #[tokio::test]
+    async fn hides_getlivecontext_when_ha_cache_fresh_and_reexposes_on_ha_failure() {
+        let round = Arc::new(AtomicUsize::new(0));
+        let round_srv = round.clone();
+        let seen_has_ctx_tool = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let seen_srv = seen_has_ctx_tool.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let round = round_srv.clone();
+                let seen = seen_srv.clone();
+                async move {
+                    let has_ctx = body
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter().any(|t| {
+                                t.pointer("/function/name").and_then(Value::as_str)
+                                    == Some(HA_GETLIVECONTEXT_TOOL)
+                            })
+                        })
+                        .unwrap_or(false);
+                    seen.lock().unwrap().push(has_ctx);
+                    let r = round.fetch_add(1, Ordering::SeqCst);
+                    if r == 0 {
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": Value::Null,
+                                    "tool_calls": [{
+                                        "id": "call-ha-fail",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "mcp_homeassistant_intent__hassturnon",
+                                            "arguments": "{\"name\":\"Missing Light\"}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Could not find Missing Light."
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mayphus-agent-hactx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).unwrap());
+        let mut cfg = NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.llm_base_url = format!("http://{addr}");
+        cfg.llm_api_key = "mock-key".into();
+        cfg.llm_model = "mock-model".into();
+        cfg.gemini_api_key.clear();
+        cfg.peers.clear();
+
+        let mut state = AppState::new(cfg, store);
+        *state.ha_context_cache.write().await = Some((
+            std::time::Instant::now(),
+            "- Desk lamp Light (light, state=on)".into(),
+        ));
+        state.local_tools = Arc::new(std::sync::RwLock::new(vec![
+            json!({
+                "name": HA_GETLIVECONTEXT_TOOL,
+                "description": "Get HA live context",
+                "parameters": {}
+            }),
+            json!({
+                "name": "mcp_homeassistant_intent__hassturnon",
+                "description": "Turn on HA entity",
+                "parameters": { "name": { "type": "string" } }
+            }),
+        ]));
+        state.tool_executor = Some(Arc::new(|_name, _args| {
+            Box::pin(async { Ok(json!({ "ok": false, "error": "entity not found" })) })
+        }));
+
+        let res = run_agent_turn(&state, "Turn on missing light").await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.ok);
+        assert_eq!(
+            *seen_has_ctx_tool.lock().unwrap(),
+            vec![false, true],
+            "getlivecontext must be hidden when cache is fresh and re-exposed after HA error"
         );
     }
 

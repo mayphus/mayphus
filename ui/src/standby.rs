@@ -130,13 +130,16 @@ pub fn spawn_standby_loop(state: AppState) {
                                 .ok(),
                             None => None,
                         };
-                        let card = crate::a2ui::build_standby_surface_for_persona(
+                        let mut card = crate::a2ui::build_standby_surface_for_persona(
                             now_secs,
                             tz_offset,
                             weather.as_ref(),
                             Some(&persona_spec),
                             Some(&active_persona),
                         );
+                        if persona_changed {
+                            card["force"] = json!(true);
+                        }
                         state.display.show_card(card.clone());
 
                         let mut join_set = tokio::task::JoinSet::new();

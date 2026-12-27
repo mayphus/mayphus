@@ -91,6 +91,11 @@ fn read_cached_picture(data_dir: &Path, norm_key: &str) -> Option<FetchedPicture
     if bytes.is_empty() {
         return None;
     }
+    if bytes.len() > MAX_DATA_URI_BYTES
+        && rewrite_wikimedia_thumb_width(&meta.url, THUMB_TARGET_PX).is_some()
+    {
+        return None;
+    }
     Some(FetchedPicture {
         image_src: build_image_src(&bytes, &meta.mime, &meta.url),
         url: meta.url,
@@ -496,6 +501,25 @@ mod tests {
         let hit = read_cached_picture(&dir, &norm).expect("cache hit");
         assert_eq!(hit.url, "https://example.com/cat.jpg");
         assert!(hit.image_src.starts_with("data:image/jpeg;base64,"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_wikimedia_cache_entry_is_rejected_for_refresh() {
+        let dir =
+            std::env::temp_dir().join(format!("mayphus-visuals-big-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let norm = normalize_query("Bird");
+        let meta = CachedPictureMeta {
+            url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Bird.jpg/800px-Bird.jpg"
+                .into(),
+            mime: "image/jpeg".into(),
+            alt: "Bird".into(),
+            attribution: Some("Wikipedia: Bird".into()),
+        };
+        let big = vec![0u8; MAX_DATA_URI_BYTES + 1024];
+        write_cached_picture(&dir, &norm, &meta, &big);
+        assert!(read_cached_picture(&dir, &norm).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

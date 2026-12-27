@@ -323,6 +323,60 @@ pub async fn fetch_weather(client: &reqwest::Client, city: &str) -> Result<Value
     fetch_forecast_for_coords(client, geo.lat, geo.lon, &label, &city_key).await
 }
 
+/// Extract a canonical known city name from free-form text (e.g. a saved memory note).
+pub fn extract_city_from_text(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    const PATTERNS: &[(&str, &str)] = &[
+        ("hangzhou", "Hangzhou"),
+        ("杭州", "Hangzhou"),
+        ("beijing", "Beijing"),
+        ("北京", "Beijing"),
+        ("shanghai", "Shanghai"),
+        ("上海", "Shanghai"),
+        ("shenzhen", "Shenzhen"),
+        ("深圳", "Shenzhen"),
+        ("guangzhou", "Guangzhou"),
+        ("广州", "Guangzhou"),
+        ("chengdu", "Chengdu"),
+        ("成都", "Chengdu"),
+        ("hong kong", "Hong Kong"),
+        ("hongkong", "Hong Kong"),
+        ("香港", "Hong Kong"),
+        ("taipei", "Taipei"),
+        ("台北", "Taipei"),
+        ("tokyo", "Tokyo"),
+        ("东京", "Tokyo"),
+        ("singapore", "Singapore"),
+        ("新加坡", "Singapore"),
+        ("san francisco", "San Francisco"),
+        ("new york", "New York"),
+        ("london", "London"),
+    ];
+    for (needle, canonical) in PATTERNS {
+        if lower.contains(needle) {
+            return Some((*canonical).to_string());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "server")]
+pub fn resolve_default_city(state: &mayphus::node::AppState) -> Option<String> {
+    state
+        .config
+        .weather_city
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .store
+                .list_active_memories_for_voice(10)
+                .ok()
+                .and_then(|mems| mems.into_iter().find_map(|m| extract_city_from_text(&m)))
+        })
+}
+
 #[cfg(feature = "server")]
 pub struct WeatherSkill;
 
@@ -349,7 +403,7 @@ impl mayphus::node::Skill for WeatherSkill {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| state.config.weather_city.clone());
+            .or_else(|| resolve_default_city(state));
         Box::pin(async move {
             let Some(city) = city else {
                 return json!({
@@ -402,6 +456,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res["ok"], true);
         assert_eq!(res["temperature_c"], json!(12.0));
+    }
+
+    #[tokio::test]
+    async fn weather_skill_falls_back_to_memory_city() {
+        weather_cache_put(
+            "hangzhou",
+            json!({ "ok": true, "location": "Hangzhou, China", "temperature_c": 4.0 }),
+        );
+        let dir = std::env::temp_dir().join(format!("mayphus-weather-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(mayphus::store::NodeStore::open(&dir).expect("store"));
+        store.add_memory("User lives in Hangzhou.", "test").unwrap();
+        let mut cfg = mayphus::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.weather_city = None;
+        let state = mayphus::node::AppState::new(cfg, store);
+        assert_eq!(resolve_default_city(&state).as_deref(), Some("Hangzhou"));
+        let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["location"], json!("Hangzhou, China"));
     }
 
     #[test]

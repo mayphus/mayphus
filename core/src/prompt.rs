@@ -90,9 +90,9 @@ pub fn build_voice_tool_guidance_with_caps(
     }
     if has("weather") {
         if has_display {
-            parts.push("ALWAYS call the `weather` tool immediately (never Google Search) for any weather, temperature, rain, humidity, forecast, or 'show weather' request—calling `weather` also renders the live weather card on the connected display. If the user does not name a city, omit `city` or use Home city/Memory—do NOT ask which city when a city is already known.".into());
+            parts.push("ALWAYS call the `weather` tool immediately (NEVER Google Search) for any weather, temperature, rain, humidity, forecast, or 'show weather' request so the spoken temperature matches the live weather card rendered on the connected display. If the user does not name a city, omit `city` or use Home city/Memory—do NOT ask which city when a city is already known.".into());
         } else {
-            parts.push("ALWAYS call the `weather` tool immediately for any weather, temperature, rain, humidity, or forecast request. If the user does not name a city, omit `city` or use Home city/Memory—do NOT ask which city when a city is already known.".into());
+            parts.push("ALWAYS call the `weather` tool immediately (never web search) for any weather, temperature, rain, humidity, or forecast request. If the user does not name a city, omit `city` or use Home city/Memory—do NOT ask which city when a city is already known.".into());
         }
     }
     if enable_google_search {

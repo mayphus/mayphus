@@ -96,7 +96,7 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     let ttl_secs = args
         .get("ttlSecs")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64)))
-        .unwrap_or(30)
+        .unwrap_or(45)
         .clamp(10, 90);
 
     let image_url = args
@@ -413,7 +413,7 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
         "type": "show_card",
         "kind": "weather",
         "sticky": false,
-        "ttlSecs": 25,
+        "ttlSecs": 45,
         "weather": weather_meta,
         "a2ui": a2ui_surface(accent, "root", components)
     });

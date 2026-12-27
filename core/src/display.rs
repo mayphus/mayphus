@@ -59,6 +59,15 @@ impl DisplayHandle {
     }
 
     pub fn show_card(&self, mut card: Value) {
+        let incoming_standby = card.get("kind").and_then(Value::as_str) == Some("standby");
+        let force = card.get("force").and_then(Value::as_bool) == Some(true);
+        if incoming_standby && !force {
+            if let Some(cur) = self.active_card() {
+                if cur.get("kind").and_then(Value::as_str) != Some("standby") {
+                    return;
+                }
+            }
+        }
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(obj) = card.as_object_mut() {
             obj.entry("type".to_string())
@@ -277,5 +286,44 @@ mod tests {
             pick_display_peers_from_map(&peers, Some("offline")),
             vec!["mi8".to_string(), "pi4".to_string()]
         );
+    }
+
+    #[test]
+    fn standby_does_not_clobber_active_card_unless_forced_or_cleared() {
+        let disp = DisplayHandle::new();
+        let mut rx = disp.subscribe();
+
+        let weather = json!({
+            "kind": "weather",
+            "ttlSecs": 45,
+            "a2ui": { "createSurface": { "components": [] } }
+        });
+        disp.show_card(weather);
+        let gen_after_weather = disp.generation();
+        let _ = rx.try_recv().expect("weather broadcast");
+
+        let standby = json!({
+            "kind": "standby",
+            "sticky": true,
+            "a2ui": { "createSurface": { "components": [] } }
+        });
+        disp.show_card(standby.clone());
+        assert_eq!(disp.generation(), gen_after_weather);
+        assert_eq!(disp.active_card().unwrap()["kind"], "weather");
+        assert!(rx.try_recv().is_err(), "standby must not broadcast over active card");
+
+        let mut forced = standby.clone();
+        forced["force"] = json!(true);
+        disp.show_card(forced);
+        assert!(disp.generation() > gen_after_weather);
+        assert_eq!(disp.active_card().unwrap()["kind"], "standby");
+        assert_eq!(rx.try_recv().unwrap()["kind"], "standby");
+
+        disp.show_card(json!({ "kind": "picture", "ttlSecs": 45 }));
+        let _ = rx.try_recv().unwrap();
+        disp.clear_card();
+        let _ = rx.try_recv().unwrap();
+        disp.show_card(standby);
+        assert_eq!(disp.active_card().unwrap()["kind"], "standby");
     }
 }
