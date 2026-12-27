@@ -1,7 +1,9 @@
 use crate::a2ui::{build_dynamic_surface, build_picture_surface, build_weather_surface};
 use mayphus::llm::call_fast_json_llm;
 use mayphus::node::{now_unix_ms, spawn_display_forward, AppState};
-use crate::visuals::{fetch_real_picture, generate_picture, has_cached_picture};
+use crate::visuals::{
+    fetch_real_picture, generate_picture, has_cached_generated_picture, has_cached_picture,
+};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -213,36 +215,63 @@ pub fn parse_director_decision(raw: &str) -> Option<Value> {
         .trim()
         .to_ascii_lowercase();
     match action.as_str() {
-        "none" | "picture" | "card" | "svg" => Some(parsed),
+        "none" | "keep" | "clear" | "previous" | "statement" | "picture" | "card" | "svg" => {
+            Some(parsed)
+        }
         _ => None,
     }
 }
 
-fn build_director_prompt(user_text: &str, assistant_text: &str) -> String {
+fn build_director_prompt(
+    user_text: &str,
+    assistant_text: &str,
+    current_screen: Option<&str>,
+    recent_turns: &[String],
+) -> String {
     let assistant_line = if assistant_text.trim().is_empty() {
-        "Assistant: (currently speaking — decide from User request alone; return \"none\" unless User clearly wants a visual/picture)"
+        "Assistant: (just starting to speak — only act immediately if User explicitly wants a visual, picture, chart, or navigation; otherwise return \"none\")"
             .to_string()
     } else {
         format!("Assistant: {assistant_text}")
     };
+    let screen_block = match current_screen {
+        Some(s) if !s.trim().is_empty() => format!("\nCurrent screen: {s}\n"),
+        _ => "\nCurrent screen: (idle / blank)\n".to_string(),
+    };
+    let history_block = if recent_turns.is_empty() {
+        String::new()
+    } else {
+        format!("Recent conversation:\n{}\n", recent_turns.join("\n"))
+    };
     format!(
-        r##"You are the silent Visual Companion Director for a calm #000000 home display running alongside a voice assistant.
-Decide whether this voice turn deserves a visual on screen right now. Keep the display QUIET whenever a visual does not genuinely help.
-
+        r##"You are the Living Slide / Whiteboard Companion for a calm #000000 home display running alongside a voice assistant.
+As the conversation flows, keep the screen synchronized like a quiet Keynote deck or whiteboard — effortless, visual, never cluttered.
+{screen_block}{history_block}
 Return ONLY ONE valid JSON object (no markdown, no explanation):
-1) Quiet / no display needed (default for chit-chat, opinions, confirmations, simple Q&A):
+1) Quiet / no change (default for greetings, confirmations, trivial chit-chat):
    {{"action":"none"}}
 
-2) Real photograph or AI illustration flashcard (use when the user or a child names, teaches, or asks to see a concrete thing or creative scene):
-   {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief bilingual or kid-friendly caption>","accent":"#RRGGBB","ttlSecs":45}}
+2) Keep current slide visible & extend its timer (when continuing to talk about what is already on screen):
+   {{"action":"keep"}}
+
+3) Go back to the previous slide (when user says "go back", "previous slide", "上一页"):
+   {{"action":"previous"}}
+
+4) Clear the screen back to black (when user asks to clear/dismiss/hide the display):
+   {{"action":"clear"}}
+
+5) Keynote statement slide (GREAT for casual explanations, core ideas, memorable takeaways, quotes, or bilingual phrases when no chart/photo is needed):
+   {{"action":"statement","eyebrow":"<1-2 word topic>","title":"<short punchy headline <= 12 words>","subtitle":"<brief supporting line>","accent":"#RRGGBB","ttlSecs":60}}
+
+6) Real photograph or AI illustration flashcard (concrete animals, places, objects, or creative scenes):
+   {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief caption>","accent":"#RRGGBB","ttlSecs":60}}
    For imaginative/creative/story scenes not found on Wikipedia, set "imageMode":"generate" and provide "prompt":"<vivid English visual description>".
-   Example: User="cat" or "猫" -> {{"action":"picture","imageMode":"photo","query":"Cat","title":"Cat","subtitle":"猫","accent":"#F59E0B","ttlSecs":45}}
 
-3) Adaptive structured card (use "layout":"split" to pair a photo/illustration with facts on wide screens, or include "chart" for deterministic line/bar charts):
-   {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":45}}
+7) Adaptive structured slide (use "layout":"split" to pair a photo/illustration with facts on wide screens, or include "chart" for deterministic line/bar charts; when evolving the current slide like "add Jupiter" or "simplify", return the full updated slide):
+   {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":60}}
 
-4) Minimal dark-mode SVG diagram (ONLY when a crisp vector visual like a clock face, architecture diagram, or geometry sketch communicates better than a chart or photo):
-   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":45}}
+8) Minimal dark-mode SVG diagram (ONLY for architecture diagrams, clock faces, or geometry sketches):
+   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":60}}
 
 Turn:
 User: {user_text}
@@ -336,7 +365,28 @@ pub fn spawn_visual_director_with_flag(
         if !llm.is_configured() {
             return;
         }
-        let prompt = build_director_prompt(&user_text, &assistant_text);
+        let current_screen = state.display.active_card_summary();
+        let recent_turns: Vec<String> = state
+            .store
+            .list_recent_context_messages("general", 4, mayphus::store::CONTEXT_WINDOW_MS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| {
+                let txt = mayphus::types::truncate_chars_ellipsis(m.text.trim(), 120);
+                if txt.is_empty() {
+                    None
+                } else {
+                    let who = if m.role == "user" { "User" } else { "Assistant" };
+                    Some(format!("- {who}: {txt}"))
+                }
+            })
+            .collect();
+        let prompt = build_director_prompt(
+            &user_text,
+            &assistant_text,
+            current_screen.as_deref(),
+            &recent_turns,
+        );
         let raw = match call_fast_json_llm(&state.http, llm, &prompt, 6).await {
             Ok(s) => s,
             Err(e) => {
@@ -356,6 +406,69 @@ pub fn spawn_visual_director_with_flag(
             .unwrap_or("none")
             .to_ascii_lowercase();
         match action.as_str() {
+            "keep" => {
+                if let Some(mut cur) = state.display.active_card() {
+                    if cur.get("kind").and_then(Value::as_str) != Some("standby") {
+                        state.display.extend_active_ttl(60);
+                        cur["ttlSecs"] = json!(60);
+                        cur["keepAlive"] = json!(true);
+                        emitted.store(true, Ordering::Relaxed);
+                        tracing::info!("visual director: keep alive active slide");
+                        let st_bg = state.clone();
+                        tokio::spawn(async move {
+                            let owners = {
+                                let peers = st_bg.peers.read().await;
+                                mayphus::node::pick_display_peers_from_map(
+                                    &peers,
+                                    st_bg.config.display_peer.as_deref(),
+                                )
+                            };
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for owner in owners {
+                                let st = st_bg.clone();
+                                let c = cur.clone();
+                                join_set.spawn(async move {
+                                    let _ = mayphus::mesh::call_peer_tool(
+                                        &st,
+                                        &owner,
+                                        "display_show_card",
+                                        &c,
+                                    )
+                                    .await;
+                                });
+                            }
+                            while join_set.join_next().await.is_some() {}
+                        });
+                    }
+                }
+            }
+            "clear" => {
+                tracing::info!("visual director: clear display");
+                emitted.store(true, Ordering::Relaxed);
+                spawn_display_forward(&state, "display_clear_card", json!({}));
+            }
+            "previous" => {
+                if let Some(prev) = state.display.previous_card() {
+                    tracing::info!("visual director: previous slide");
+                    emitted.store(true, Ordering::Relaxed);
+                    spawn_display_forward(&state, "display_show_card", prev);
+                }
+            }
+            "statement" => {
+                let mut stmt_args = decision.clone();
+                if let Some(obj) = stmt_args.as_object_mut() {
+                    obj.insert("layout".into(), json!("statement"));
+                    obj.entry("kind".to_string()).or_insert_with(|| json!("statement"));
+                    obj.entry("cardId".to_string())
+                        .or_insert_with(|| json!(format!("stmt-{}", now_unix_ms())));
+                    obj.entry("ttlSecs".to_string()).or_insert_with(|| json!(60));
+                }
+                if let Ok(card) = build_dynamic_surface(&stmt_args) {
+                    tracing::info!("visual director: statement slide");
+                    emitted.store(true, Ordering::Relaxed);
+                    spawn_display_forward(&state, "display_show_card", card);
+                }
+            }
             "picture" => {
                 let image_mode = decision
                     .get("imageMode")
@@ -398,13 +511,34 @@ pub fn spawn_visual_director_with_flag(
                 let ttl_secs = decision
                     .get("ttlSecs")
                     .and_then(Value::as_u64)
-                    .unwrap_or(45);
+                    .unwrap_or(60);
                 let card_id = format!("pic-{}", now_unix_ms());
                 let cached = !query.is_empty() && has_cached_picture(&state.config.data_dir, query);
 
-                let pic_res = if image_mode == "generate"
-                    && !state.config.gemini_api_key.trim().is_empty()
-                {
+                let mut wait_gen = expected_gen;
+                let will_generate = image_mode == "generate"
+                    && !state.config.gemini_api_key.trim().is_empty();
+                if will_generate {
+                    let p = prompt_opt.unwrap_or(label_fallback);
+                    if !has_cached_generated_picture(&state.config.data_dir, p) {
+                        if let Ok(preview) = build_dynamic_surface(&json!({
+                            "kind": "statement",
+                            "layout": "statement",
+                            "cardId": card_id,
+                            "eyebrow": "Visualizing",
+                            "title": title,
+                            "subtitle": subtitle,
+                            "accent": accent,
+                            "ttlSecs": ttl_secs
+                        })) {
+                            emitted.store(true, Ordering::Relaxed);
+                            spawn_display_forward(&state, "display_show_card", preview);
+                            wait_gen = state.display.generation();
+                        }
+                    }
+                }
+
+                let pic_res = if will_generate {
                     let p = prompt_opt.unwrap_or(label_fallback);
                     match generate_picture(
                         &state.http,
@@ -436,7 +570,7 @@ pub fn spawn_visual_director_with_flag(
 
                 match pic_res {
                     Ok((pic, tag)) => {
-                        if state.display.generation() == expected_gen {
+                        if state.display.generation() == wait_gen {
                             let full_card = build_picture_surface(
                                 title,
                                 subtitle,
@@ -458,6 +592,15 @@ pub fn spawn_visual_director_with_flag(
             }
             "card" => {
                 let mut card_args = decision.clone();
+                let card_id = card_args
+                    .get("cardId")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("slide-{}", now_unix_ms()));
+                if let Some(obj) = card_args.as_object_mut() {
+                    obj.insert("cardId".into(), json!(card_id));
+                }
+                let mut wait_gen = expected_gen;
                 let has_img_url = card_args
                     .get("imageUrl")
                     .and_then(Value::as_str)
@@ -478,6 +621,13 @@ pub fn spawn_visual_director_with_flag(
                         .map(String::from);
                     let resolved = if let Some(prompt) = img_prompt {
                         if !state.config.gemini_api_key.trim().is_empty() {
+                            if !has_cached_generated_picture(&state.config.data_dir, &prompt) {
+                                if let Ok(preview) = build_dynamic_surface(&card_args) {
+                                    emitted.store(true, Ordering::Relaxed);
+                                    spawn_display_forward(&state, "display_show_card", preview);
+                                    wait_gen = state.display.generation();
+                                }
+                            }
                             generate_picture(
                                 &state.http,
                                 &state.config.data_dir,
@@ -502,7 +652,7 @@ pub fn spawn_visual_director_with_flag(
                         }
                     }
                 }
-                if state.display.generation() == expected_gen {
+                if state.display.generation() == wait_gen {
                     if let Ok(card) = build_dynamic_surface(&card_args) {
                         tracing::info!("visual director: dynamic card");
                         emitted.store(true, Ordering::Relaxed);
@@ -590,15 +740,31 @@ mod tests {
 
         assert!(parse_director_decision(r#"{"action":"unknown"}"#).is_none());
         assert!(parse_director_decision("not json").is_none());
+        assert_eq!(parse_director_decision(r#"{"action":"keep"}"#).unwrap()["action"], "keep");
+        assert_eq!(parse_director_decision(r#"{"action":"clear"}"#).unwrap()["action"], "clear");
+        assert_eq!(parse_director_decision(r#"{"action":"previous"}"#).unwrap()["action"], "previous");
+        assert_eq!(
+            parse_director_decision(r#"{"action":"statement","title":"Key idea"}"#).unwrap()["action"],
+            "statement"
+        );
     }
 
     #[test]
-    fn prompt_handles_empty_assistant_for_early_launch() {
-        let early = build_director_prompt("cat", "");
+    fn prompt_handles_empty_assistant_and_stateful_context() {
+        let early = build_director_prompt("cat", "", None, &[]);
         assert!(early.contains("User: cat"));
-        assert!(early.contains("currently speaking"));
+        assert!(early.contains("just starting to speak"));
+        assert!(early.contains("idle / blank"));
 
-        let full = build_director_prompt("cat", "That is a cat.");
-        assert!(full.contains("Assistant: That is a cat."));
+        let turns = vec!["- User: Tell me about Saturn".to_string()];
+        let full = build_director_prompt(
+            "Compare with Jupiter",
+            "Jupiter is much larger.",
+            Some("kind=overview; title=Saturn; metrics=[Moons:146]"),
+            &turns,
+        );
+        assert!(full.contains("Current screen: kind=overview; title=Saturn"));
+        assert!(full.contains("- User: Tell me about Saturn"));
+        assert!(full.contains("Assistant: Jupiter is much larger."));
     }
 }

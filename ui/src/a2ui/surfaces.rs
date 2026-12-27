@@ -293,8 +293,8 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     let ttl_secs = args
         .get("ttlSecs")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64)))
-        .unwrap_or(45)
-        .clamp(10, 90);
+        .unwrap_or(60)
+        .clamp(10, 120);
 
     let image_url = args
         .get("imageUrl")
@@ -482,7 +482,14 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         || !metric_ids.is_empty()
         || !item_ids.is_empty()
         || progress_count > 0;
-    let use_split = has_visual
+    let use_statement = requested_layout == "statement"
+        && media_children.is_empty()
+        && chart_svg.is_none()
+        && metric_ids.is_empty()
+        && item_ids.is_empty()
+        && progress_count == 0;
+    let use_split = !use_statement
+        && has_visual
         && !content_children.is_empty()
         && ((requested_layout == "split") || (requested_layout == "auto" && has_rich_text));
 
@@ -493,6 +500,10 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         components.push(comp_column("content_col", content_refs, "md"));
         components.push(comp_row("root", vec!["media_col", "content_col"], "lg", false));
         "split"
+    } else if use_statement {
+        let root_refs: Vec<&str> = content_children.iter().map(String::as_str).collect();
+        components.push(comp_column_aligned("root", root_refs, "md", Some("center")));
+        "statement"
     } else {
         let mut root_children = media_children;
         root_children.extend(content_children);
@@ -514,14 +525,23 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         }
     };
 
-    Ok(json!({
+    let mut env = json!({
         "type": "show_card",
         "kind": kind,
         "layout": effective_layout,
         "sticky": false,
         "ttlSecs": ttl_secs,
         "a2ui": a2ui_surface(&accent, "root", components)
-    }))
+    });
+    if let Some(cid) = args
+        .get("cardId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env["cardId"] = json!(cid);
+    }
+    Ok(env)
 }
 
 pub fn weather_accent_color(cond: &str, temp_c: Option<f64>) -> &'static str {
@@ -1326,6 +1346,24 @@ mod tests {
             .unwrap()
             .iter()
             .any(|c| c["id"] == "chart" && c["component"] == "Svg"));
+
+        let stmt = build_dynamic_surface(&json!({
+            "layout": "statement",
+            "cardId": "stmt-42",
+            "eyebrow": "Memory",
+            "title": "Review right before you forget.",
+            "subtitle": "Ebbinghaus forgetting curve"
+        }))
+        .expect("statement card");
+        assert_eq!(stmt["layout"], "statement");
+        assert_eq!(stmt["cardId"], "stmt-42");
+        assert_eq!(stmt["ttlSecs"], 60);
+        let stmt_root = a2ui_components(&stmt)
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "root")
+            .expect("stmt root");
+        assert_eq!(stmt_root["align"], "center");
     }
 }
 

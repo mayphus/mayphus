@@ -87,6 +87,15 @@ pub fn has_cached_picture(data_dir: &Path, query: &str) -> bool {
     meta_path.is_file() && bin_path.is_file()
 }
 
+pub fn has_cached_generated_picture(data_dir: &Path, prompt: &str) -> bool {
+    let norm = normalize_query(&format!("gen:{prompt}"));
+    if norm.is_empty() {
+        return false;
+    }
+    let (meta_path, bin_path) = cache_paths(data_dir, &norm);
+    meta_path.is_file() && bin_path.is_file()
+}
+
 fn read_cached_picture(data_dir: &Path, norm_key: &str) -> Option<FetchedPicture> {
     let (meta_path, bin_path) = cache_paths(data_dir, norm_key);
     let meta_raw = fs::read_to_string(&meta_path).ok()?;

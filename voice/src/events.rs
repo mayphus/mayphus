@@ -90,6 +90,7 @@ pub(super) async fn handle_qwen_event(ev: &Value, ctx: &mut EventCtx<'_>) -> Eve
                 ctx.turn.assistant_buf.push_str(txt);
                 if !txt.trim().is_empty() {
                     ctx.turn.has_activity = true;
+                    crate::turn::maybe_trigger_mid_speech_director(ctx.state, ctx.turn);
                 }
             }
         }
@@ -343,6 +344,9 @@ pub(super) async fn handle_gemini_event(ev: &Value, ctx: &mut EventCtx<'_>) -> E
         .and_then(|v| v.as_str())
     {
         ctx.turn.assistant_buf.push_str(txt);
+        if !txt.trim().is_empty() {
+            crate::turn::maybe_trigger_mid_speech_director(ctx.state, ctx.turn);
+        }
     }
     if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
         for p in parts {

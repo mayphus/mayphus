@@ -96,6 +96,51 @@ mod hooks {
                         .map(String::from);
 
                     if let Some(prompt) = img_prompt {
+                        let shared_card_id = effective_args
+                            .get("cardId")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("gen-{}", now_unix_ms()));
+                        if let Some(obj) = effective_args.as_object_mut() {
+                            obj.insert("cardId".into(), json!(shared_card_id));
+                        }
+                        if !state.config.gemini_api_key.trim().is_empty()
+                            && !crate::visuals::has_cached_generated_picture(
+                                &state.config.data_dir,
+                                &prompt,
+                            )
+                        {
+                            let preview_title = effective_args
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Creating visual");
+                            let preview_sub = effective_args
+                                .get("subtitle")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let preview_accent = effective_args
+                                .get("accent")
+                                .and_then(Value::as_str)
+                                .unwrap_or("#3B82F6");
+                            if let Ok(preview) = crate::a2ui::build_dynamic_surface(&json!({
+                                "kind": "statement",
+                                "layout": "statement",
+                                "cardId": shared_card_id,
+                                "eyebrow": "Visualizing",
+                                "title": preview_title,
+                                "subtitle": preview_sub,
+                                "accent": preview_accent,
+                                "ttlSecs": 60
+                            })) {
+                                mayphus::node::spawn_display_forward(
+                                    &state,
+                                    "display_show_card",
+                                    preview,
+                                );
+                            }
+                        }
                         let gen_res = if !state.config.gemini_api_key.trim().is_empty() {
                             crate::visuals::generate_picture(
                                 &state.http,
@@ -198,6 +243,7 @@ mod hooks {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(title);
+                    let cid = effective_args.get("cardId").and_then(Value::as_str);
                     let card = crate::a2ui::build_picture_surface(
                         title,
                         subtitle,
@@ -205,7 +251,7 @@ mod hooks {
                         alt,
                         accent,
                         ttl_secs,
-                        None,
+                        cid,
                     );
                     return json!({ "ok": true, "shown": true, "a2uiCard": card });
                 }

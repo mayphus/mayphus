@@ -13,10 +13,13 @@ use tracing::warn;
 
 type CachedDisplayCard = Option<(Value, Option<std::time::Instant>)>;
 
+const MAX_DISPLAY_HISTORY: usize = 5;
+
 #[derive(Clone)]
 pub struct DisplayHandle {
     tx: broadcast::Sender<Value>,
     latest: Arc<std::sync::RwLock<CachedDisplayCard>>,
+    history: Arc<std::sync::RwLock<Vec<Value>>>,
     generation: Arc<AtomicU64>,
 }
 
@@ -26,6 +29,7 @@ impl DisplayHandle {
         Self {
             tx,
             latest: Arc::new(std::sync::RwLock::new(None)),
+            history: Arc::new(std::sync::RwLock::new(Vec::new())),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -34,6 +38,7 @@ impl DisplayHandle {
         Self {
             tx,
             latest: Arc::new(std::sync::RwLock::new(None)),
+            history: Arc::new(std::sync::RwLock::new(Vec::new())),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -87,7 +92,183 @@ impl DisplayHandle {
         if let Ok(mut guard) = self.latest.write() {
             *guard = Some((card.clone(), expiry));
         }
+        if !incoming_standby {
+            if let Ok(mut hist) = self.history.write() {
+                let incoming_id = card
+                    .get("cardId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let replaced = incoming_id
+                    .and_then(|id| {
+                        hist.last_mut().and_then(|last| {
+                            if last.get("cardId").and_then(Value::as_str) == Some(id) {
+                                *last = card.clone();
+                                Some(())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .is_some();
+                if !replaced {
+                    hist.push(card.clone());
+                    if hist.len() > MAX_DISPLAY_HISTORY {
+                        let excess = hist.len() - MAX_DISPLAY_HISTORY;
+                        hist.drain(0..excess);
+                    }
+                }
+            }
+        }
         let _ = self.tx.send(card);
+    }
+
+    pub fn extend_active_ttl(&self, secs: u64) -> bool {
+        let eff_secs = secs.clamp(10, 180);
+        let extended = if let Ok(mut guard) = self.latest.write() {
+            if let Some((ref mut card, ref mut expiry)) = *guard {
+                let is_standby = card.get("kind").and_then(Value::as_str) == Some("standby");
+                let expired = expiry.is_some_and(|exp| std::time::Instant::now() >= exp);
+                if is_standby || expired {
+                    if expired {
+                        *guard = None;
+                    }
+                    false
+                } else {
+                    if card.get("sticky").and_then(Value::as_bool) != Some(true) {
+                        *expiry = Some(std::time::Instant::now() + Duration::from_secs(eff_secs));
+                    }
+                    if let Some(obj) = card.as_object_mut() {
+                        obj.insert("ttlSecs".into(), json!(eff_secs));
+                    }
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if extended {
+            let _ = self.tx.send(json!({ "type": "keep_alive", "ttlSecs": eff_secs }));
+        }
+        extended
+    }
+
+    pub fn previous_card(&self) -> Option<Value> {
+        let mut hist = self.history.write().ok()?;
+        if hist.len() < 2 {
+            return None;
+        }
+        hist.pop();
+        hist.last().cloned()
+    }
+
+    pub fn active_card_summary(&self) -> Option<String> {
+        let card = self.active_card()?;
+        let kind = card.get("kind").and_then(Value::as_str).unwrap_or("card");
+        if kind == "standby" {
+            return None;
+        }
+        let layout = card.get("layout").and_then(Value::as_str).unwrap_or("");
+        let mut parts: Vec<String> = Vec::new();
+        if !layout.is_empty() {
+            parts.push(format!("kind={kind}, layout={layout}"));
+        } else {
+            parts.push(format!("kind={kind}"));
+        }
+        if let Some(pic) = card.get("picture").and_then(Value::as_object) {
+            if let Some(t) = pic.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                parts.push(format!("title={t}"));
+            }
+            if let Some(s) = pic.get("subtitle").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                parts.push(format!("subtitle={s}"));
+            }
+        } else if let Some(wx) = card.get("weather").and_then(Value::as_object) {
+            let loc = wx.get("location").and_then(Value::as_str).unwrap_or("");
+            let cond = wx.get("condition").and_then(Value::as_str).unwrap_or("");
+            let temp = wx.get("temperatureC").and_then(Value::as_f64);
+            if let Some(t) = temp {
+                parts.push(format!("weather={loc} {cond} {t:.0}°C"));
+            }
+        } else if let Some(comps) = card
+            .pointer("/a2ui/createSurface/components")
+            .and_then(Value::as_array)
+        {
+            let mut metrics = Vec::new();
+            let mut items = Vec::new();
+            let mut progs = Vec::new();
+            for c in comps {
+                let comp = c.get("component").and_then(Value::as_str).unwrap_or("");
+                match comp {
+                    "Text" => {
+                        let id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                        let txt = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        match id {
+                            "title" | "hero" | "headline" => parts.push(format!("{id}={txt}")),
+                            "subtitle" => parts.push(format!("subtitle={txt}")),
+                            "body" => parts.push(format!(
+                                "body={}",
+                                crate::types::truncate_chars_ellipsis(txt, 140)
+                            )),
+                            _ => {}
+                        }
+                    }
+                    "Metric" if metrics.len() < 4 => {
+                        let lbl = c.get("label").and_then(Value::as_str).unwrap_or("");
+                        let val = c.get("value").and_then(Value::as_str).unwrap_or("");
+                        if !val.is_empty() {
+                            metrics.push(if lbl.is_empty() {
+                                val.to_string()
+                            } else {
+                                format!("{lbl}:{val}")
+                            });
+                        }
+                    }
+                    "ListItem" if items.len() < 5 => {
+                        let t = c.get("title").and_then(Value::as_str).unwrap_or("");
+                        let tr = c
+                            .get("badge")
+                            .or_else(|| c.get("trailing"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !t.is_empty() {
+                            items.push(if tr.is_empty() {
+                                t.to_string()
+                            } else {
+                                format!("{t} ({tr})")
+                            });
+                        }
+                    }
+                    "Progress" if progs.len() < 4 => {
+                        let lbl = c.get("label").and_then(Value::as_str).unwrap_or("");
+                        let val = c.get("value").and_then(Value::as_u64).unwrap_or(0);
+                        if !lbl.is_empty() {
+                            progs.push(format!("{lbl} {val}%"));
+                        }
+                    }
+                    "Image" => parts.push("has_image=true".into()),
+                    "Svg" => {
+                        let id = c.get("id").and_then(Value::as_str).unwrap_or("svg");
+                        parts.push(format!("has_{id}=true"));
+                    }
+                    _ => {}
+                }
+            }
+            if !metrics.is_empty() {
+                parts.push(format!("metrics=[{}]", metrics.join(", ")));
+            }
+            if !items.is_empty() {
+                parts.push(format!("items=[{}]", items.join(", ")));
+            }
+            if !progs.is_empty() {
+                parts.push(format!("progress=[{}]", progs.join(", ")));
+            }
+        }
+        Some(crate::types::truncate_chars_ellipsis(&parts.join("; "), 500))
     }
 
     pub fn clear_card(&self) {
@@ -325,5 +506,59 @@ mod tests {
         let _ = rx.try_recv().unwrap();
         disp.show_card(standby);
         assert_eq!(disp.active_card().unwrap()["kind"], "standby");
+    }
+
+    #[test]
+    fn summarizes_active_card_extends_ttl_and_navigates_history() {
+        let disp = DisplayHandle::new();
+        let mut rx = disp.subscribe();
+
+        disp.show_card(json!({ "kind": "standby", "sticky": true }));
+        assert!(disp.active_card_summary().is_none());
+        let _ = rx.try_recv().unwrap();
+
+        disp.show_card(json!({
+            "kind": "overview",
+            "layout": "split",
+            "cardId": "c1",
+            "ttlSecs": 45,
+            "a2ui": {
+                "createSurface": {
+                    "components": [
+                        { "id": "image", "component": "Image", "url": "data:image/jpeg;base64,AAAA" },
+                        { "id": "title", "component": "Text", "text": "Saturn" },
+                        { "id": "m0", "component": "Metric", "label": "Moons", "value": "146" }
+                    ]
+                }
+            }
+        }));
+        let _ = rx.try_recv().unwrap();
+        let summary = disp.active_card_summary().expect("summary");
+        assert!(summary.contains("Saturn"));
+        assert!(summary.contains("Moons:146"));
+        assert!(!summary.contains("base64"));
+
+        let gen_before = disp.generation();
+        assert!(disp.extend_active_ttl(60));
+        assert_eq!(disp.generation(), gen_before);
+        let ka = rx.try_recv().expect("keep_alive");
+        assert_eq!(ka["type"], "keep_alive");
+        assert_eq!(ka["ttlSecs"], 60);
+
+        // Progressive replace with same cardId must not duplicate history.
+        disp.show_card(json!({
+            "kind": "overview",
+            "cardId": "c1",
+            "a2ui": { "createSurface": { "components": [{ "id": "title", "component": "Text", "text": "Saturn v2" }] } }
+        }));
+        assert!(disp.previous_card().is_none());
+
+        disp.show_card(json!({
+            "kind": "board",
+            "cardId": "c2",
+            "a2ui": { "createSurface": { "components": [{ "id": "title", "component": "Text", "text": "Jupiter" }] } }
+        }));
+        let prev = disp.previous_card().expect("previous card");
+        assert_eq!(prev["cardId"], "c1");
     }
 }

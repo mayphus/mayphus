@@ -187,7 +187,7 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
                 "type": "OBJECT",
                 "properties": {
                     "kind": { "type": "STRING", "description": "Short category label, e.g. home, status, schedule, list, summary, overview" },
-                    "layout": { "type": "STRING", "description": "Optional layout: auto (default), focus, split (visual left + facts right on wide displays), or board" },
+                    "layout": { "type": "STRING", "description": "Optional layout: auto (default), focus, split (visual left + facts right on wide displays), board, or statement (Keynote large-type takeaway slide)" },
                     "eyebrow": { "type": "STRING", "description": "Optional small label above title" },
                     "hero": { "type": "STRING", "description": "Optional large primary readout" },
                     "title": { "type": "STRING", "description": "Card title" },
@@ -254,7 +254,7 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
                         "description": "Optional minimal self-contained <svg> diagram on transparent/dark background"
                     },
                     "actions": actions_schema,
-                    "ttlSecs": { "type": "INTEGER", "description": "Display duration in seconds (10-90, default 30)" }
+                    "ttlSecs": { "type": "INTEGER", "description": "Display duration in seconds (10-120, default 60)" }
                 }
             }
         }),

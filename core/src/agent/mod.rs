@@ -391,20 +391,71 @@ fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
                 .map(|e| format!("Adjusted {e}."))
                 .unwrap_or_else(|| "Climate updated.".into()),
             _ => match name.as_str() {
-                "ui_show" => args
-                    .get("title")
-                    .or_else(|| args.get("imageQuery"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|t| format!("Showing {t}."))
-                    .unwrap_or_else(|| {
-                        if args.get("imagePrompt").and_then(Value::as_str).is_some() {
-                            "Showing visual.".into()
-                        } else {
-                            "Displayed.".into()
+                "ui_show" => {
+                    let title = args
+                        .get("title")
+                        .or_else(|| args.get("imageQuery"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let mut facts = Vec::new();
+                    if let Some(metrics) = args.get("metrics").and_then(Value::as_array) {
+                        for m in metrics.iter().take(3) {
+                            let val = m.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                            let lbl = m.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                            if !val.is_empty() {
+                                facts.push(if lbl.is_empty() {
+                                    val.to_string()
+                                } else {
+                                    format!("{lbl}: {val}")
+                                });
+                            }
                         }
-                    }),
+                    }
+                    if facts.is_empty() {
+                        if let Some(pts) = args.pointer("/chart/points").and_then(Value::as_array) {
+                            let unit = args
+                                .pointer("/chart/unit")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            for p in pts.iter().take(4) {
+                                if let Some(v) = p.get("value").and_then(Value::as_f64) {
+                                    let lbl = p
+                                        .get("label")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    let vs = if (v - v.round()).abs() < 0.05 {
+                                        format!("{:.0}{unit}", v.round())
+                                    } else {
+                                        format!("{v:.1}{unit}")
+                                    };
+                                    facts.push(if lbl.is_empty() {
+                                        vs
+                                    } else {
+                                        format!("{lbl} {vs}")
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let base = match title {
+                        Some(t) => format!("Showing {t}"),
+                        None if args.get("imagePrompt").and_then(Value::as_str).is_some() => {
+                            "Showing visual".to_string()
+                        }
+                        None => "Displayed".to_string(),
+                    };
+                    if facts.is_empty() {
+                        format!("{base}.")
+                    } else {
+                        truncate_chars_ellipsis(
+                            &format!("{base} on screen ({}).", facts.join("; ")),
+                            200,
+                        )
+                    }
+                }
                 "display_show_card" => "Displayed.".into(),
                 "display_clear_card" => "Cleared display.".into(),
                 "media_play" => res
@@ -1404,6 +1455,20 @@ mod tests {
                 json!({ "ok": true, "timer": { "label": "Tea" } })
             )]),
             "Timer set: Tea."
+        );
+        assert_eq!(
+            build_fast_action_reply(&[(
+                "ui_show".into(),
+                json!({
+                    "title": "Saturn",
+                    "metrics": [
+                        { "label": "Diameter", "value": "120,536 km" },
+                        { "label": "Moons", "value": "146" }
+                    ]
+                }),
+                json!({ "ok": true })
+            )]),
+            "Showing Saturn on screen (Diameter: 120,536 km; Moons: 146)."
         );
     }
 }

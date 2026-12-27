@@ -19,6 +19,8 @@ pub(super) struct TurnState {
     pub(super) emitted_card: bool,
     pub(super) early_director_fired: bool,
     pub(super) early_director_emitted: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) mid_director_fired: bool,
+    pub(super) mid_director_emitted: Arc<std::sync::atomic::AtomicBool>,
     pub(super) user_buf: String,
     pub(super) assistant_buf: String,
     pub(super) pending_user_turn: Option<(String, tokio::time::Instant)>,
@@ -33,6 +35,8 @@ impl TurnState {
             emitted_card: false,
             early_director_fired: false,
             early_director_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mid_director_fired: false,
+            mid_director_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_buf: String::new(),
             assistant_buf: String::new(),
             pending_user_turn: None,
@@ -45,14 +49,90 @@ impl TurnState {
         self.emitted_card = false;
         self.early_director_fired = false;
         self.early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.mid_director_fired = false;
+        self.mid_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     }
 
     pub(super) fn on_interrupted(&mut self) {
         self.early_director_fired = false;
         self.early_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.mid_director_fired = false;
+        self.mid_director_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.assistant_buf.clear();
         self.tts_started = false;
     }
+}
+
+pub(super) fn should_fire_early_director(user_text: &str, is_weather: bool) -> bool {
+    if is_weather {
+        return true;
+    }
+    let trimmed = user_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    const EXPLICIT_CUES: &[&str] = &[
+        "show", "picture", "photo", "draw", "generate", "illustrate", "chart", "graph",
+        "diagram", "compare", "display", "screen", "slide", "previous", "go back",
+        "显示", "看", "画", "图", "对比", "上一页", "回退", "清屏",
+    ];
+    if EXPLICIT_CUES.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    let word_count = trimmed.split_whitespace().count();
+    let char_count = trimmed.chars().count();
+    word_count <= 2 && char_count <= 24 && !lower.contains('?') && !lower.contains('？')
+}
+
+pub(super) fn has_first_sentence_for_director(assistant_buf: &str) -> bool {
+    let trimmed = assistant_buf.trim();
+    let len = trimmed.chars().count();
+    if len >= 70 {
+        return true;
+    }
+    len >= 24
+        && trimmed
+            .chars()
+            .any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n'))
+}
+
+fn resolve_turn_user_text(turn: &TurnState) -> String {
+    let cur = turn.user_buf.trim();
+    if !cur.is_empty() {
+        return cur.to_string();
+    }
+    if let Some((prev_u, ts)) = &turn.pending_user_turn {
+        if tokio::time::Instant::now().saturating_duration_since(*ts) < Duration::from_secs(15) {
+            return prev_u.clone();
+        }
+    }
+    String::new()
+}
+
+pub(super) fn maybe_trigger_mid_speech_director(state: &AppState, turn: &mut TurnState) {
+    if turn.emitted_card
+        || turn.early_director_fired
+        || turn.mid_director_fired
+        || is_control_only_turn(&turn.tools)
+    {
+        return;
+    }
+    if !has_first_sentence_for_director(&turn.assistant_buf) {
+        return;
+    }
+    let u = resolve_turn_user_text(turn);
+    if u.is_empty() {
+        return;
+    }
+    turn.mid_director_fired = true;
+    state.ui.spawn_visual_director(
+        state.clone(),
+        u,
+        turn.assistant_buf.trim().to_string(),
+        state.display.generation(),
+        Some(turn.mid_director_emitted.clone()),
+    );
 }
 
 pub(super) fn format_tool_action_note(tools: &[Value]) -> Option<String> {
@@ -196,11 +276,13 @@ pub(super) async fn finalize_voice_turn(
         let early_emitted = turn
             .early_director_emitted
             .load(std::sync::atomic::Ordering::Relaxed);
+        let mid_emitted = turn
+            .mid_director_emitted
+            .load(std::sync::atomic::Ordering::Relaxed);
         let is_weather = state.ui.looks_like_weather_query(&u);
         let allow_director = !control_only || is_weather;
-        let should_run_post_director =
-            !turn.early_director_fired || (is_weather && !early_emitted);
-        if !turn.emitted_card && allow_director && !early_emitted && should_run_post_director {
+        let any_stream_emitted = early_emitted || mid_emitted;
+        if !turn.emitted_card && allow_director && !any_stream_emitted && !turn.mid_director_fired {
             let expected_gen = state.display.generation();
             state.ui.spawn_visual_director(
                 state.clone(),
@@ -241,23 +323,9 @@ pub(super) async fn emit_tts_audio_chunk(
             ))
             .await;
         if !turn.emitted_card && !turn.early_director_fired && !is_control_only_turn(&turn.tools) {
-            let early_u = {
-                let cur = turn.user_buf.trim();
-                if !cur.is_empty() {
-                    cur.to_string()
-                } else if let Some((prev_u, ts)) = &turn.pending_user_turn {
-                    if tokio::time::Instant::now().saturating_duration_since(*ts)
-                        < Duration::from_secs(15)
-                    {
-                        prev_u.clone()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                }
-            };
-            if !early_u.is_empty() {
+            let early_u = resolve_turn_user_text(turn);
+            let is_weather = !early_u.is_empty() && state.ui.looks_like_weather_query(&early_u);
+            if !early_u.is_empty() && should_fire_early_director(&early_u, is_weather) {
                 turn.early_director_fired = true;
                 state.ui.spawn_visual_director(
                     state.clone(),
@@ -361,5 +429,37 @@ pub(super) async fn spawn_voice_tool_call(
     };
     if !call_id.is_empty() {
         in_flight_tools.insert(call_id, handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_director_only_fires_for_weather_explicit_cues_or_short_nouns() {
+        assert!(should_fire_early_director("What's the weather?", true));
+        assert!(should_fire_early_director("Show me a chart of power draw", false));
+        assert!(should_fire_early_director("画一只猫", false));
+        assert!(should_fire_early_director("cat", false));
+        assert!(should_fire_early_director("猫", false));
+        assert!(!should_fire_early_director("Why do airplanes stay in the sky?", false));
+        assert!(!should_fire_early_director("Tell me something interesting about space", false));
+        assert!(!should_fire_early_director("为什么天空是蓝色的？", false));
+    }
+
+    #[test]
+    fn mid_speech_director_triggers_after_first_sentence() {
+        assert!(!has_first_sentence_for_director("Sure, let me"));
+        assert!(!has_first_sentence_for_director("Yes."));
+        assert!(has_first_sentence_for_director(
+            "Airplanes fly because wings deflect air downward and create lift."
+        ));
+        assert!(has_first_sentence_for_director(
+            "天空呈现蓝色是因为瑞利散射，短波蓝光比红光更容易在大气中散开。"
+        ));
+        assert!(has_first_sentence_for_director(
+            "This is a long continuous explanation without punctuation that keeps going past seventy characters easily"
+        ));
     }
 }
