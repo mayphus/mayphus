@@ -161,11 +161,12 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
         return None;
     }
 
-    // Prioritize controllable domains so lights/switches/fans/media never get truncated.
+    // Prioritize primary lights/fans/climate/sensors so dashboards & light control see them first.
     let priority = |d: &str| match d {
-        "light" | "switch" | "fan" | "climate" | "cover" | "lock" | "scene" | "script" => 0u8,
-        "media_player" | "vacuum" | "todo" => 1u8,
-        _ => 2u8,
+        "light" | "fan" | "climate" | "cover" | "lock" | "scene" | "script" => 0u8,
+        "sensor" => 1u8,
+        "switch" | "media_player" | "vacuum" | "todo" => 2u8,
+        _ => 3u8,
     };
     entries.sort_by_key(|e| priority(&e.domain));
 
@@ -520,7 +521,10 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         if has_ha_context_tool {
             if let Some(ha_ctx) = get_cached_ha_context(state, &tool_owners).await {
                 system.push_str(&format!(
-                    "\nHome Assistant entities (CRITICAL: always pass the EXACT verbatim entity name from this list, e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp', and omit 'area' when using an exact entity name; if an entity call fails, retry once with the exact verbatim name. If only one active device matches e.g. 'the light', control it directly without asking which one. When asked to show/display home or device status, call ui_show with real metrics like temperature/humidity/PM2.5 and device items from this list—never output markdown bullets):\n{ha_ctx}"
+                    "\nHome Assistant entities (live snapshot — do NOT call getlivecontext unless a tool call fails):\n\
+                     - CRITICAL: always pass the EXACT verbatim entity name from this list (e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp') and omit 'area' when using an exact entity name.\n\
+                     - For 'the light' (turn on/off/up/down/brighter/dim), ignore camera indicator light switches and control the active domain=light entity directly (never ask 'which light?'). For 'turn up'/'brighter' call hasslightset with brightness=100; for 'dim'/'turn down' use brightness=20.\n\
+                     - When asked to show/display home or device status, call ui_show with real sensor metrics (temperature, humidity, PM2.5) and key device items from this list—never output markdown bullets.\n{ha_ctx}"
                 ));
             } else {
                 system.push_str(
@@ -681,10 +685,20 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             } => {
                 messages.push(assistant_message);
                 let tool_started = tokio::time::Instant::now();
-                let failed_ref = &failed_calls;
-                let futs = calls.into_iter().map(|call| {
-                    let owners_ref = &tool_owners;
+                let mut seen_in_batch: HashSet<(String, String)> = HashSet::new();
+                let mut unique_calls = Vec::with_capacity(calls.len());
+                let mut dup_calls = Vec::new();
+                for call in calls {
                     let key = canonical_call_key(&call.name, &call.args);
+                    if seen_in_batch.insert(key.clone()) {
+                        unique_calls.push((call, key));
+                    } else {
+                        dup_calls.push((call, key));
+                    }
+                }
+                let failed_ref = &failed_calls;
+                let futs = unique_calls.into_iter().map(|(call, key)| {
+                    let owners_ref = &tool_owners;
                     async move {
                         let res = if call.name == "delegate" {
                             json!({ "ok": false, "error": "cannot recurse into delegate" })
@@ -700,6 +714,14 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                     }
                 });
                 let results = futures_util::future::join_all(futs).await;
+                for (dup_call, _) in dup_calls {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": dup_call.id,
+                        "name": dup_call.name,
+                        "content": "{\"ok\":true,\"note\":\"deduplicated identical call in same batch\"}"
+                    }));
+                }
                 let tool_ms = tool_started.elapsed().as_millis();
                 let mut all_ok = true;
                 let mut all_fast_exit = !results.is_empty();
