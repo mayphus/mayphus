@@ -70,7 +70,16 @@ pub fn should_suppress_media_duck_restore_delegate_result(res: &Value) -> bool {
             return false;
         };
         let lower = tool.to_ascii_lowercase();
-        matches!(lower.as_str(), "media_play" | "speaker_calm" | "media_control")
+        if lower == "media_control" {
+            if let Some(action) = step.get("action").and_then(Value::as_str) {
+                return matches!(
+                    action.trim().to_ascii_lowercase().as_str(),
+                    "stop" | "pause" | "play_pause" | "next" | "resume"
+                );
+            }
+            return true;
+        }
+        matches!(lower.as_str(), "media_play" | "speaker_calm")
             || lower.contains("media")
     })
 }

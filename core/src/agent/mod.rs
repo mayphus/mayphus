@@ -22,6 +22,8 @@ const MAX_TOOL_OUTPUT_CHARS: usize = 6000;
 const HA_CONTEXT_CACHE_TTL: Duration = Duration::from_secs(600);
 const HA_CONTEXT_MAX_CHARS: usize = 1500;
 const HA_GETLIVECONTEXT_TOOL: &str = "mcp_homeassistant_homeassistant__getlivecontext";
+const MEDIA_LIBRARY_CACHE_TTL: Duration = Duration::from_secs(600);
+const MEDIA_LIBRARY_MAX_CHARS: usize = 800;
 
 const CONTEXT_RESET_CUES: &[&str] = &[
     "new topic",
@@ -195,6 +197,66 @@ async fn get_cached_ha_context(
     Some(compact)
 }
 
+pub(crate) fn compact_media_library(raw: &Value) -> Option<String> {
+    let data = raw
+        .get("output")
+        .or_else(|| raw.get("result"))
+        .unwrap_or(raw);
+    let cols = data.get("collections").and_then(Value::as_array)?;
+    let mut names = Vec::new();
+    let mut total_len = 0usize;
+    for col in cols {
+        let Some(name) = col.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let add_len = name.len() + if names.is_empty() { 0 } else { 2 };
+        if total_len + add_len > MEDIA_LIBRARY_MAX_CHARS && !names.is_empty() {
+            break;
+        }
+        total_len += add_len;
+        names.push(name);
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(", "))
+    }
+}
+
+async fn get_cached_media_library(
+    state: &AppState,
+    tool_owners: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    {
+        let cache = state.media_library_cache.read().await;
+        if let Some((ts, ref compact)) = *cache {
+            if ts.elapsed() < MEDIA_LIBRARY_CACHE_TTL {
+                return Some(compact.clone());
+            }
+        }
+    }
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        execute_core_tool(
+            state,
+            tool_owners,
+            "media_control",
+            &json!({ "action": "library" }),
+        ),
+    )
+    .await
+    .ok()?;
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let compact = compact_media_library(&res)?;
+    *state.media_library_cache.write().await = Some((std::time::Instant::now(), compact.clone()));
+    Some(compact)
+}
+
 fn is_deterministic_action_tool(name: &str, args: &Value) -> bool {
     if matches!(
         name,
@@ -206,6 +268,8 @@ fn is_deterministic_action_tool(name: &str, args: &Value) -> bool {
             | "display_show_card"
             | "display_clear_card"
             | "media_play"
+            | "memory_write"
+            | "memory_forget"
     ) || name.starts_with("mcp_homeassistant_intent__hassclimate")
     {
         return true;
@@ -218,6 +282,15 @@ fn is_deterministic_action_tool(name: &str, args: &Value) -> bool {
             .trim()
             .to_ascii_lowercase();
         return !action.is_empty() && !matches!(action.as_str(), "status" | "library");
+    }
+    if name == "timer" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        return matches!(action.as_str(), "set" | "cancel" | "snooze");
     }
     false
 }
@@ -267,6 +340,30 @@ fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
                 let act = args.get("action").and_then(Value::as_str).unwrap_or("done");
                 format!("Media {act}.")
             }
+            "timer" => {
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let label = res
+                    .pointer("/timer/label")
+                    .or_else(|| args.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match act.as_str() {
+                    "set" => label
+                        .map(|l| format!("Timer set: {l}."))
+                        .unwrap_or_else(|| "Timer set.".into()),
+                    "cancel" => "Timer cancelled.".into(),
+                    "snooze" => "Timer snoozed.".into(),
+                    _ => "Done.".into(),
+                }
+            }
+            "memory_write" => "Saved to memory.".into(),
+            "memory_forget" => "Updated memory.".into(),
             _ => "Done.".into(),
         };
         parts.push(part);
@@ -343,6 +440,19 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
+    let has_media_tools = tools
+        .iter()
+        .any(|t| t.get("name").and_then(Value::as_str) == Some("media_play"))
+        && tools
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("media_control"));
+    if has_media_tools {
+        if let Some(lib) = get_cached_media_library(state, &tool_owners).await {
+            system.push_str(&format!(
+                "\nLocal TV media library (use exact title with media_play; do NOT invent unavailable titles): {lib}"
+            ));
+        }
+    }
     if !persona_block.is_empty() {
         system.push_str(&persona_block);
     }
@@ -543,6 +653,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 let mut batch_names = Vec::with_capacity(results.len());
                 let mut batch_summary_items = Vec::with_capacity(results.len());
                 let mut invalidate_ha_cache = false;
+                let mut invalidate_media_cache = false;
                 for (call, key, res) in results {
                     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
                     if !ok {
@@ -550,6 +661,9 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                         failed_calls.insert(key);
                         if call.name.starts_with("mcp_homeassistant_") {
                             invalidate_ha_cache = true;
+                        }
+                        if call.name == "media_play" {
+                            invalidate_media_cache = true;
                         }
                     }
                     if !is_deterministic_action_tool(&call.name, &call.args) {
@@ -562,7 +676,13 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                         last_card = Some(card);
                         clear_card = false;
                     }
-                    steps.push(json!({ "tool": call.name, "ok": ok }));
+                    let mut step_entry = json!({ "tool": call.name, "ok": ok });
+                    if call.name == "media_control" {
+                        if let Some(act) = call.args.get("action").and_then(Value::as_str) {
+                            step_entry["action"] = json!(act);
+                        }
+                    }
+                    steps.push(step_entry);
                     batch_names.push(call.name.clone());
                     let mut content = res.to_string();
                     if content.chars().count() > MAX_TOOL_OUTPUT_CHARS {
@@ -579,6 +699,9 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 }
                 if invalidate_ha_cache {
                     *state.ha_context_cache.write().await = None;
+                }
+                if invalidate_media_cache {
+                    *state.media_library_cache.write().await = None;
                 }
                 let fast_exit = all_ok && all_fast_exit;
                 info!(
@@ -981,5 +1104,33 @@ mod tests {
         assert!(res.ok);
         assert_eq!(res.reply, "Desk lamp Light turned off.");
         assert_eq!(round.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn compacts_media_library_and_handles_timer_memory_fast_exit() {
+        let raw = json!({
+            "output": {
+                "collections": [
+                    { "name": "Bluey" },
+                    { "name": "Sarah and Duck" }
+                ]
+            }
+        });
+        assert_eq!(
+            compact_media_library(&raw).as_deref(),
+            Some("Bluey, Sarah and Duck")
+        );
+        assert!(is_deterministic_action_tool("timer", &json!({ "action": "set" })));
+        assert!(is_deterministic_action_tool("timer", &json!({ "action": "cancel" })));
+        assert!(!is_deterministic_action_tool("timer", &json!({ "action": "list" })));
+        assert!(is_deterministic_action_tool("memory_write", &json!({ "note": "x" })));
+        assert_eq!(
+            build_fast_action_reply(&[(
+                "timer".into(),
+                json!({ "action": "set", "label": "Tea" }),
+                json!({ "ok": true, "timer": { "label": "Tea" } })
+            )]),
+            "Timer set: Tea."
+        );
     }
 }

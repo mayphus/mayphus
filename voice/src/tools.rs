@@ -78,6 +78,11 @@ pub(super) async fn build_live_tools(
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
+    let delegate_excludes: &[&str] = if delegate_enabled && !dev_tools {
+        &["media_play", "media_control"]
+    } else {
+        &[]
+    };
     let collected = collect_mesh_tools(
         state,
         &mut seen,
@@ -87,7 +92,7 @@ pub(super) async fn build_live_tools(
             max_direct_voice_mcp: 3,
             max_desc_chars: None,
             inject_target_node: false,
-            exclude_names: &[],
+            exclude_names: delegate_excludes,
         },
     )
     .await;
@@ -97,9 +102,9 @@ pub(super) async fn build_live_tools(
 
     if delegate_enabled && seen.insert("delegate".to_string()) {
         let desc = if mcp_count > 0 {
-            "Delegate smart-home / Home Assistant / camera-NVR / MCP actions, driving navigation/routes, or multi-step cross-tool requests to the backend personal agent. Pass the user's request in plain language; it will inspect state, run the needed tools, and return a concise factual result to speak. For showing a picture or visual card, call `ui_show` directly."
+            "Delegate backend actions in plain language: smart-home / Home Assistant / camera-NVR / MCP controls, TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
         } else {
-            "Delegate driving navigation/routes or multi-step cross-tool tasks (e.g. checking weather before setting an alarm, searching older memories, combining lookups/actions) to the backend personal agent. Pass the request in plain language. For showing a picture or visual card, call `ui_show` directly."
+            "Delegate backend actions in plain language: TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
         };
         decls.push(json!({
             "name": "delegate",
@@ -118,8 +123,11 @@ pub(super) async fn build_live_tools(
         let Some(name) = t.get("name").and_then(Value::as_str) else {
             continue;
         };
-        // Keep the live voice toolset lean: `memory_search` routes through `delegate`, while `ui_show` runs directly for instant pictures/cards.
-        if name == "memory_search" && delegate_enabled && !dev_tools {
+        // Keep the live voice frontend ultra-lean: only `persona` stays direct; UI, memory, media, and timer route through `delegate`.
+        if delegate_enabled
+            && !dev_tools
+            && matches!(name, "ui_show" | "memory_search" | "memory_write" | "memory_forget")
+        {
             continue;
         }
         if seen.insert(name.to_string()) {
@@ -132,9 +140,9 @@ pub(super) async fn build_live_tools(
             let Some(name) = t.get("name").and_then(Value::as_str).map(String::from) else {
                 continue;
             };
-            if t.get("voice").and_then(Value::as_bool) == Some(false)
-                && delegate_enabled
+            if delegate_enabled
                 && !dev_tools
+                && (t.get("voice").and_then(Value::as_bool) == Some(false) || name == "timer")
             {
                 continue;
             }

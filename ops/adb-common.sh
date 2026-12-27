@@ -69,13 +69,19 @@ mayphus_adb_try_wifi_or_hub() {
   local fallback_hub="${2:-pb62}"
   local label="${3:-mayphus}"
 
+  local wifi_q
+  wifi_q=$(printf '%q' "$wifi_addr")
   adb connect "$wifi_addr" >/dev/null 2>&1 || true
+  if [ "$(adb -s "$wifi_addr" get-state 2>/dev/null || true)" = "offline" ]; then
+    adb disconnect "$wifi_addr" >/dev/null 2>&1 || true
+    adb connect "$wifi_addr" >/dev/null 2>&1 || true
+  fi
   if adb -s "$wifi_addr" get-state >/dev/null 2>&1; then
     printf 'local\n'
     return 0
   fi
 
-  if ssh -o ConnectTimeout=3 "$fallback_hub" "adb connect $(printf '%q' "$wifi_addr") >/dev/null 2>&1 || true; adb -s $(printf '%q' "$wifi_addr") get-state >/dev/null 2>&1" 2>/dev/null; then
+  if ssh -o ConnectTimeout=3 "$fallback_hub" "adb connect $wifi_q >/dev/null 2>&1 || true; if [ \"\$(adb -s $wifi_q get-state 2>/dev/null || true)\" = \"offline\" ]; then adb disconnect $wifi_q >/dev/null 2>&1 || true; adb connect $wifi_q >/dev/null 2>&1 || true; fi; adb -s $wifi_q get-state >/dev/null 2>&1" 2>/dev/null; then
     echo "[$label] local Wi-Fi ADB unreachable; falling back to ADB_HOST=$fallback_hub" >&2
     printf '%s\n' "$fallback_hub"
     return 0

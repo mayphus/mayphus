@@ -64,6 +64,15 @@ fn suppresses_media_duck_restore_on_user_playback_actions() {
         "steps": [{ "tool": "media_control", "ok": true }]
     })));
     assert!(should_suppress_media_duck_restore_delegate_result(&json!({
+        "steps": [{ "tool": "media_control", "ok": true, "action": "pause" }]
+    })));
+    assert!(!should_suppress_media_duck_restore_delegate_result(&json!({
+        "steps": [{ "tool": "media_control", "ok": true, "action": "volume_up" }]
+    })));
+    assert!(!should_suppress_media_duck_restore_delegate_result(&json!({
+        "steps": [{ "tool": "media_control", "ok": true, "action": "library" }]
+    })));
+    assert!(should_suppress_media_duck_restore_delegate_result(&json!({
         "steps": [{ "tool": "mcp_homeassistant_media_player_turn_off", "ok": true }]
     })));
     assert!(!should_suppress_media_duck_restore_delegate_result(&json!({
@@ -134,17 +143,16 @@ async fn default_voice_toolset_stays_lean() {
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
         .collect();
-    let max_tools = 12usize;
+    let max_tools = 4usize;
     assert!(
         names.len() <= max_tools,
         "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
         names.len()
     );
-    assert!(names.contains(&"timer"));
-    assert!(names.contains(&"ui_show"));
-    assert!(names.contains(&"media_play"));
-    assert!(names.contains(&"media_control"));
+    assert!(names.contains(&"end_session"));
     assert!(names.contains(&"delegate"));
+    assert!(names.contains(&"persona"));
+    assert!(names.contains(&"weather"));
     assert!(
         !names.iter().any(|n| n.starts_with("mcp_")),
         "mcp_* tools must stay hidden behind delegate: {names:?}"
@@ -153,7 +161,33 @@ async fn default_voice_toolset_stays_lean() {
         tool_owners.get("mcp_homeassistant_peer_0").map(String::as_str),
         Some("pi4")
     );
-    for hidden in ["web_search", "scm_read", "scm_save", "scm_eval", "peer_list", "web_fetch", "rule", "display_show_card", "speaker_speak", "shell_exec"] {
+    assert_eq!(
+        tool_owners.get("media_play").map(String::as_str),
+        Some("pi4")
+    );
+    assert_eq!(
+        tool_owners.get("media_control").map(String::as_str),
+        Some("pi4")
+    );
+    for hidden in [
+        "media_play",
+        "media_control",
+        "ui_show",
+        "timer",
+        "memory_write",
+        "memory_forget",
+        "memory_search",
+        "web_search",
+        "scm_read",
+        "scm_save",
+        "scm_eval",
+        "peer_list",
+        "web_fetch",
+        "rule",
+        "display_show_card",
+        "speaker_speak",
+        "shell_exec",
+    ] {
         assert!(
             !names.contains(&hidden),
             "hidden/dev tool '{hidden}' should not be in default voice toolset: {names:?}"
@@ -307,7 +341,7 @@ async fn qwen_voice_toolset_includes_web_search_and_stays_lean() {
         .filter_map(|d| d.get("name").and_then(Value::as_str))
         .collect();
     assert!(names.contains(&"web_search"), "expected web_search in Qwen toolset: {names:?}");
-    assert!(names.len() <= 12, "Qwen toolset bloated ({}): {names:?}", names.len());
+    assert!(names.len() <= 5, "Qwen toolset bloated ({}): {names:?}", names.len());
     let guidance = mayphus::prompt::build_voice_tool_guidance_with_caps(&names, false, false, false);
     assert!(guidance.contains("web_search"));
     let _ = std::fs::remove_dir_all(&dir);

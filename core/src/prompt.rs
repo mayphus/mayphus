@@ -130,11 +130,26 @@ pub fn build_voice_tool_guidance_with_caps(
         parts.push("Use `ui_show` directly to display a picture (pass `imageQuery` and `title`) or a clean visual card on connected screens.".into());
     }
     if has("delegate") {
+        let mut delegated = vec![
+            "TV media playback/control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power)",
+            "displaying pictures or visual cards (e.g. 'show me ...')",
+            "timers, alarms, and reminders",
+            "saving, forgetting, or searching memories",
+            "multi-step cross-tool requests",
+        ];
         if has_smart_home {
-            parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests. For lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call `delegate`—never guess entity names or claim you lack access without calling it.".into());
-        } else {
-            parts.push("Use `delegate` (passing a clear natural-language task) for searching older memories or multi-step requests. Do NOT claim you can control smart-home devices or lights unless smart-home tools are actually connected.".into());
+            delegated.insert(0, "smart-home, Home Assistant, camera NVR, and MCP actions");
         }
+        let smart_home_note = if has_smart_home {
+            " For lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call `delegate`—never guess entity names or claim you lack access without calling it."
+        } else {
+            " Do NOT claim you can control smart-home devices or lights unless smart-home tools are actually connected."
+        };
+        parts.push(format!(
+            "Use `delegate` (passing a clear natural-language task) for {}.{}",
+            delegated.join(", "),
+            smart_home_note
+        ));
     }
     if has("media_play") || has("media_control") {
         let mut media_bits = Vec::new();
