@@ -466,12 +466,16 @@ pub async fn run_eval_memory_cli(args: &[String]) -> Result<(), String> {
     if let Some(m) = env_or_fallback("MAYPHUS_GEMINI_MEMORY_MODEL", &file_env) {
         cfg.gemini_memory_model = m;
     }
+    if let Some(m) = env_or_fallback("MAYPHUS_GEMINI_HARD_MODEL", &file_env) {
+        cfg.gemini_hard_model = m;
+    }
     let llm = mayphus::llm::TextLlmConfig {
         llm_api_key: &cfg.llm_api_key,
         llm_base_url: &cfg.llm_base_url,
         llm_model: &cfg.llm_model,
         gemini_api_key: &cfg.gemini_api_key,
         gemini_model: &cfg.gemini_memory_model,
+        gemini_hard_model: &cfg.gemini_hard_model,
     };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))

@@ -5,6 +5,7 @@ pub const DEFAULT_VOICE_PROVIDER: &str = "gemini";
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-live-1";
 pub const DEFAULT_GEMINI_TTS_MODEL: &str = "gemini-3.8-flash-tts";
 pub const DEFAULT_GEMINI_MEMORY_MODEL: &str = "gemini-3.6-flash";
+pub const DEFAULT_GEMINI_HARD_MODEL: &str = "gemini-4-helium";
 pub const DEFAULT_GEMINI_VOICE: &str = "Charon";
 pub const DEFAULT_QWEN_REALTIME_MODEL: &str = "qwen3.8-omni-flash-realtime";
 pub const DEFAULT_QWEN_REALTIME_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
@@ -46,6 +47,10 @@ fn default_display_mode() -> String {
     DEFAULT_DISPLAY_MODE.to_string()
 }
 
+fn default_gemini_hard_model() -> String {
+    DEFAULT_GEMINI_HARD_MODEL.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub node_id: String,
@@ -58,6 +63,8 @@ pub struct NodeConfig {
     pub gemini_live_model: String,
     pub gemini_tts_model: String,
     pub gemini_memory_model: String,
+    #[serde(default = "default_gemini_hard_model")]
+    pub gemini_hard_model: String,
     pub dashscope_api_key: String,
     pub qwen_realtime_model: String,
     pub qwen_realtime_url: String,
@@ -211,6 +218,8 @@ impl NodeConfig {
                 .unwrap_or_else(|_| DEFAULT_GEMINI_TTS_MODEL.into()),
             gemini_memory_model: std::env::var("MAYPHUS_GEMINI_MEMORY_MODEL")
                 .unwrap_or_else(|_| DEFAULT_GEMINI_MEMORY_MODEL.into()),
+            gemini_hard_model: std::env::var("MAYPHUS_GEMINI_HARD_MODEL")
+                .unwrap_or_else(|_| DEFAULT_GEMINI_HARD_MODEL.into()),
             dashscope_api_key,
             qwen_realtime_model,
             qwen_realtime_url,
@@ -240,6 +249,7 @@ impl NodeConfig {
             llm_model: &self.llm_model,
             gemini_api_key: &self.gemini_api_key,
             gemini_model: &self.gemini_memory_model,
+            gemini_hard_model: &self.gemini_hard_model,
         }
     }
 }

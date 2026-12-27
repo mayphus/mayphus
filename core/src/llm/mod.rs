@@ -14,6 +14,70 @@ pub struct TextLlmConfig<'a> {
     pub llm_model: &'a str,
     pub gemini_api_key: &'a str,
     pub gemini_model: &'a str,
+    pub gemini_hard_model: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmRoute {
+    /// Non-real-time daily agent & background work (prefers DeepInfra DeepSeek when configured).
+    Daily,
+    /// Real-time voice delegation (prefers snappy Gemini 3.6 Flash when configured).
+    Fast,
+    /// Hard reasoning / multi-step recovery (prefers Gemini 4 Helium when configured).
+    Hard,
+}
+
+impl LlmRoute {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LlmRoute::Daily => "daily",
+            LlmRoute::Fast => "fast",
+            LlmRoute::Hard => "hard",
+        }
+    }
+}
+
+pub fn resolve_tool_step_target<'a>(
+    llm: TextLlmConfig<'a>,
+    route: LlmRoute,
+) -> Result<(&'static str, &'a str), String> {
+    let has_openai = !llm.llm_api_key.trim().is_empty();
+    let has_gemini = !llm.gemini_api_key.trim().is_empty();
+    let gemini_fast = llm.gemini_model.trim().trim_start_matches("models/");
+    let gemini_hard = {
+        let h = llm.gemini_hard_model.trim().trim_start_matches("models/");
+        if h.is_empty() { gemini_fast } else { h }
+    };
+    let openai_model = llm.llm_model.trim();
+    match route {
+        LlmRoute::Daily => {
+            if has_openai {
+                Ok(("openai", openai_model))
+            } else if has_gemini {
+                Ok(("gemini", gemini_fast))
+            } else {
+                Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into())
+            }
+        }
+        LlmRoute::Fast => {
+            if has_gemini {
+                Ok(("gemini", gemini_fast))
+            } else if has_openai {
+                Ok(("openai", openai_model))
+            } else {
+                Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into())
+            }
+        }
+        LlmRoute::Hard => {
+            if has_gemini {
+                Ok(("gemini", gemini_hard))
+            } else if has_openai {
+                Ok(("openai", openai_model))
+            } else {
+                Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into())
+            }
+        }
+    }
 }
 
 impl<'a> TextLlmConfig<'a> {
@@ -413,7 +477,29 @@ pub async fn call_text_llm_tool_step(
     tools: &[Value],
     timeout_secs: u64,
 ) -> Result<LlmToolStep, String> {
-    if !llm.llm_api_key.trim().is_empty() {
+    call_text_llm_tool_step_routed(
+        client,
+        llm,
+        system,
+        messages,
+        tools,
+        LlmRoute::Daily,
+        timeout_secs,
+    )
+    .await
+}
+
+pub async fn call_text_llm_tool_step_routed(
+    client: &reqwest::Client,
+    llm: TextLlmConfig<'_>,
+    system: &str,
+    messages: &[Value],
+    tools: &[Value],
+    route: LlmRoute,
+    timeout_secs: u64,
+) -> Result<LlmToolStep, String> {
+    let (provider, model) = resolve_tool_step_target(llm, route)?;
+    if provider == "openai" {
         let base = llm.llm_base_url.trim().trim_end_matches('/');
         let url = format!("{base}/chat/completions");
         let mut oai_msgs = Vec::with_capacity(messages.len() + 1);
@@ -427,7 +513,7 @@ pub async fn call_text_llm_tool_step(
             m
         }));
         let mut payload = json!({
-            "model": llm.llm_model.trim(),
+            "model": model,
             "messages": oai_msgs,
             "temperature": 0.1
         });
@@ -456,10 +542,6 @@ pub async fn call_text_llm_tool_step(
         .await;
     }
 
-    if llm.gemini_api_key.trim().is_empty() {
-        return Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into());
-    }
-    let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
     let mut payload = json!({
         "contents": openai_messages_to_gemini_contents(messages),
@@ -807,6 +889,56 @@ Unprefixed note to ignore
         assert_eq!(
             extract_gemini_text(&body),
             "{\"action\":\"picture\",\"query\":\"Cat\"}"
+        );
+    }
+
+    #[test]
+    fn resolves_three_tier_tool_step_targets() {
+        let both = TextLlmConfig {
+            llm_api_key: "di-key",
+            llm_base_url: "https://api.deepinfra.com/v1/openai",
+            llm_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            gemini_api_key: "gem-key",
+            gemini_model: "gemini-3.6-flash",
+            gemini_hard_model: "gemini-4-helium",
+        };
+        assert_eq!(
+            resolve_tool_step_target(both, LlmRoute::Daily).unwrap(),
+            ("openai", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+        );
+        assert_eq!(
+            resolve_tool_step_target(both, LlmRoute::Fast).unwrap(),
+            ("gemini", "gemini-3.6-flash")
+        );
+        assert_eq!(
+            resolve_tool_step_target(both, LlmRoute::Hard).unwrap(),
+            ("gemini", "gemini-4-helium")
+        );
+
+        let gem_only = TextLlmConfig {
+            llm_api_key: "",
+            ..both
+        };
+        assert_eq!(
+            resolve_tool_step_target(gem_only, LlmRoute::Daily).unwrap(),
+            ("gemini", "gemini-3.6-flash")
+        );
+        assert_eq!(
+            resolve_tool_step_target(gem_only, LlmRoute::Hard).unwrap(),
+            ("gemini", "gemini-4-helium")
+        );
+
+        let oai_only = TextLlmConfig {
+            gemini_api_key: "",
+            ..both
+        };
+        assert_eq!(
+            resolve_tool_step_target(oai_only, LlmRoute::Fast).unwrap(),
+            ("openai", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+        );
+        assert_eq!(
+            resolve_tool_step_target(oai_only, LlmRoute::Hard).unwrap(),
+            ("openai", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
         );
     }
 }

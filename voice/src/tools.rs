@@ -1,6 +1,6 @@
 use mayphus::agent::{
     builtin_agent_tool_decls, collect_mesh_tools, collect_peer_tool_owners, execute_core_tool,
-    run_agent_turn, MeshToolFilter,
+    MeshToolFilter,
 };
 use mayphus::node::AppState;
 use serde_json::{json, Value};
@@ -174,7 +174,7 @@ pub(super) async fn execute_live_tool(
     match name {
         "delegate" => {
             let task = args.get("task").and_then(Value::as_str).unwrap_or("");
-            let res = run_agent_turn(state, task).await;
+            let res = mayphus::agent::run_agent_turn_with_route(state, task, true).await;
             let mut out = if res.ok {
                 json!({
                     "ok": true,
