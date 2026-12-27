@@ -55,6 +55,108 @@ impl TurnState {
     }
 }
 
+pub(super) fn format_tool_action_note(tools: &[Value]) -> Option<String> {
+    let mut notes = Vec::new();
+    for entry in tools {
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() || matches!(name, "end_session" | "voice_mode") {
+            continue;
+        }
+        let ok = entry.get("ok").and_then(Value::as_bool) == Some(true);
+        if let Some(summary) = entry
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            notes.push(format!("{name}: {summary}"));
+        } else if name == "delegate" {
+            let steps = entry
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("tool").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            if !steps.is_empty() {
+                notes.push(format!("delegate({steps})={}", if ok { "ok" } else { "err" }));
+            }
+        } else if ok {
+            notes.push(format!("{name}=ok"));
+        } else {
+            notes.push(format!("{name}=err"));
+        }
+    }
+    if notes.is_empty() {
+        return None;
+    }
+    let joined = notes.join("; ");
+    Some(mayphus::types::truncate_chars_ellipsis(&joined, 120))
+}
+
+pub(super) async fn persist_turn_messages(
+    state: &AppState,
+    session_turns: &Arc<RwLock<Vec<SessionTurn>>>,
+    u: &str,
+    a: &str,
+    tools: &[Value],
+) {
+    let has_tools = !tools.is_empty();
+    if (u.is_empty() && a.is_empty() && !has_tools) || is_noise_turn(u, a, has_tools) {
+        return;
+    }
+    let saved_assistant = match format_tool_action_note(tools) {
+        Some(note) if a.is_empty() => format!("[{note}]"),
+        Some(note) if !a.contains(&note) => format!("{a} [{note}]"),
+        _ => a.to_string(),
+    };
+    if !u.is_empty() {
+        let _ = state.store.append_message("general", "user", u);
+    }
+    if !saved_assistant.is_empty() {
+        let _ = state
+            .store
+            .append_message("general", "assistant", &saved_assistant);
+    }
+    tracing::info!("voice turn: user={u:?} assistant={saved_assistant:?}");
+    let st_sync = state.clone();
+    tokio::spawn(async move {
+        broadcast_and_sync(st_sync, SyncKind::Messages).await;
+    });
+    let control_only = is_control_only_turn(tools);
+    session_turns.write().await.push(SessionTurn {
+        user: u.to_string(),
+        assistant: saved_assistant,
+        control_only,
+    });
+}
+
+pub(super) async fn flush_uncommitted_turn_on_exit(
+    state: &AppState,
+    turn: &mut TurnState,
+    session_turns: &Arc<RwLock<Vec<SessionTurn>>>,
+) {
+    let mut u = turn.user_buf.trim().to_string();
+    let a = turn.assistant_buf.trim().to_string();
+    turn.user_buf.clear();
+    turn.assistant_buf.clear();
+    if u.is_empty() {
+        if let Some((prev_u, ts)) = turn.pending_user_turn.take() {
+            if tokio::time::Instant::now().saturating_duration_since(ts) < Duration::from_secs(15) {
+                u = prev_u;
+            }
+        }
+    } else {
+        turn.pending_user_turn = None;
+    }
+    let tools = std::mem::take(&mut turn.tools);
+    persist_turn_messages(state, session_turns, &u, &a, &tools).await;
+    turn.reset_turn();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize_voice_turn(
     state: &AppState,
@@ -89,17 +191,7 @@ pub(super) async fn finalize_voice_turn(
         *session_had_completed_turn = true;
     }
     if !defer_record && !is_noise_turn(&u, &a, has_tools) {
-        if !u.is_empty() {
-            let _ = state.store.append_message("general", "user", &u);
-        }
-        if !a.is_empty() {
-            let _ = state.store.append_message("general", "assistant", &a);
-        }
-        tracing::info!("voice turn: user={u:?} assistant={a:?}");
-        let st_sync = state.clone();
-        tokio::spawn(async move {
-            broadcast_and_sync(st_sync, SyncKind::Messages).await;
-        });
+        persist_turn_messages(state, session_turns, &u, &a, &turn.tools).await;
         let control_only = is_control_only_turn(&turn.tools);
         let early_emitted = turn
             .early_director_emitted
@@ -107,22 +199,17 @@ pub(super) async fn finalize_voice_turn(
         let is_weather = state.ui.looks_like_weather_query(&u);
         let allow_director = !control_only || is_weather;
         let should_run_post_director =
-            !turn.early_director_fired || is_weather || a.chars().count() >= 60;
+            !turn.early_director_fired || (is_weather && !early_emitted);
         if !turn.emitted_card && allow_director && !early_emitted && should_run_post_director {
             let expected_gen = state.display.generation();
             state.ui.spawn_visual_director(
                 state.clone(),
-                u.clone(),
-                a.clone(),
+                u,
+                a,
                 expected_gen,
                 None,
             );
         }
-        session_turns.write().await.push(SessionTurn {
-            user: u,
-            assistant: a,
-            control_only,
-        });
     }
     turn.reset_turn();
     if turn.tts_started {

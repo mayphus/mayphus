@@ -36,10 +36,13 @@ pub fn media_tool_decls() -> Vec<Value> {
     vec![
         json!({
             "name": "media_play",
-            "description": "Play video, shows, or music fullscreen on this HDMI/media node via mpv. Automatically remembers playback progress and resumes where you left off (or advances to the next episode if finished). Pass either a direct media url OR a search query (searches local media library first, then YouTube).",
+            "description": "Play local library video, shows, or music fullscreen on this HDMI/media node via mpv (or a direct http/https/file media URL). Automatically remembers playback progress and resumes where you left off (or advances to the next episode if finished). Use `media_control(action=\"library\")` to inspect available local titles. YouTube search is disabled by default unless MAYPHUS_MEDIA_YOUTUBE=1.",
             "parameters": {
-                "url": { "type": "string", "description": "Optional direct media URL (http/https/file)" },
-                "query": { "type": "string", "description": "Show, video, or music search query, or 'tv'/'media'/'music' to play/resume from the local library on the TV" }
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Optional direct media URL (http/https/file)" },
+                    "query": { "type": "string", "description": "Local library show/video/music title, or 'tv'/'media'/'music'/'continue' to play/resume" }
+                }
             }
         }),
         json!({

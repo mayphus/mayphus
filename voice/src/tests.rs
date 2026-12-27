@@ -134,13 +134,14 @@ async fn default_voice_toolset_stays_lean() {
         .iter()
         .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
         .collect();
-    let max_tools = 10usize;
+    let max_tools = 12usize;
     assert!(
         names.len() <= max_tools,
         "default voice toolset bloated ({} > {max_tools} tools): {names:?}",
         names.len()
     );
     assert!(names.contains(&"timer"));
+    assert!(names.contains(&"ui_show"));
     assert!(names.contains(&"media_play"));
     assert!(names.contains(&"media_control"));
     assert!(names.contains(&"delegate"));
@@ -202,7 +203,29 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
 fn voice_helpers_filter_noise_and_gate_synthesis() {
     assert!(is_noise_turn("da", "", false));
     assert!(is_noise_turn("之", "Sorry?", false));
+    assert!(is_noise_turn("ça", "Hmm? I'm not sure what you mean by that.", false));
+    assert!(!is_noise_turn("ok", "Sure, anything else?", false));
     assert!(!is_noise_turn("hi", "Yes?", true));
+
+    let note = turn::format_tool_action_note(&[
+        json!({ "name": "media_play", "ok": true, "summary": "playing \"Bluey S01E01\"" }),
+    ]);
+    assert_eq!(note.as_deref(), Some("media_play: playing \"Bluey S01E01\""));
+
+    let info_playing = duck::parse_active_media_info(
+        "pi4",
+        &json!({ "output": { "active": true, "playing": true, "title": "Bluey" } }),
+        true,
+    )
+    .expect("active playing");
+    assert_eq!(info_playing.state_label, "playing (paused while listening)");
+    let info_yielded = duck::parse_active_media_info(
+        "pi4",
+        &json!({ "output": { "active": false, "yielded": true, "title": "Bluey" } }),
+        true,
+    )
+    .expect("yielded media");
+    assert_eq!(info_yielded.state_label, "yielded for display card");
 
     assert!(!session::should_synthesize_session_memory("User: hi\nMayphus: Hello."));
     assert!(!session::should_synthesize_session_memory("User: pause\nMayphus: Paused."));
@@ -284,7 +307,7 @@ async fn qwen_voice_toolset_includes_web_search_and_stays_lean() {
         .filter_map(|d| d.get("name").and_then(Value::as_str))
         .collect();
     assert!(names.contains(&"web_search"), "expected web_search in Qwen toolset: {names:?}");
-    assert!(names.len() <= 10, "Qwen toolset bloated ({}): {names:?}", names.len());
+    assert!(names.len() <= 12, "Qwen toolset bloated ({}): {names:?}", names.len());
     let guidance = mayphus::prompt::build_voice_tool_guidance_with_caps(&names, false, false, false);
     assert!(guidance.contains("web_search"));
     let _ = std::fs::remove_dir_all(&dir);

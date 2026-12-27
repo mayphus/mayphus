@@ -246,31 +246,39 @@ pub async fn play_media_url_full(
     *ACTIVE_MEDIA_COLLECTION.lock().await = collection_key.clone();
     *ACTIVE_MEDIA_POS.lock().await = (eff_start, 0.0);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    if let Ok(Some(status)) = child.try_wait() {
-        let mut guard = ACTIVE_MEDIA_PID.lock().await;
-        if *guard == pid {
-            *guard = None;
-            drop(guard);
-            *ACTIVE_MEDIA_TITLE.lock().await = None;
-            *ACTIVE_MEDIA_KIND.lock().await = None;
-            *ACTIVE_MEDIA_PATH.lock().await = None;
-            *ACTIVE_MEDIA_COLLECTION.lock().await = None;
-            *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
+    let is_remote = url.starts_with("http://") || url.starts_with("https://");
+    let poll_attempts = if is_remote { 30 } else { 3 };
+    for attempt in 0..poll_attempts {
+        tokio::time::sleep(Duration::from_millis(if is_remote { 100 } else { 50 })).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut guard = ACTIVE_MEDIA_PID.lock().await;
+            if *guard == pid {
+                *guard = None;
+                drop(guard);
+                *ACTIVE_MEDIA_TITLE.lock().await = None;
+                *ACTIVE_MEDIA_KIND.lock().await = None;
+                *ACTIVE_MEDIA_PATH.lock().await = None;
+                *ACTIVE_MEDIA_COLLECTION.lock().await = None;
+                *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
+            }
+            if !status.success() {
+                let log_tail = tokio::fs::read_to_string(MPV_LOG_PATH)
+                    .await
+                    .unwrap_or_default();
+                let chars: Vec<char> = log_tail.trim().chars().collect();
+                let tail: String = if chars.len() > 500 {
+                    chars[chars.len() - 500..].iter().collect()
+                } else {
+                    chars.into_iter().collect()
+                };
+                return Err(format!("mpv exited immediately ({status}): {tail}"));
+            }
+            return Ok(());
         }
-        if !status.success() {
-            let log_tail = tokio::fs::read_to_string(MPV_LOG_PATH)
-                .await
-                .unwrap_or_default();
-            let chars: Vec<char> = log_tail.trim().chars().collect();
-            let tail: String = if chars.len() > 500 {
-                chars[chars.len() - 500..].iter().collect()
-            } else {
-                chars.into_iter().collect()
-            };
-            return Err(format!("mpv exited immediately ({status}): {tail}"));
+        // For remote streams, stop waiting as soon as mpv reports a loaded time-pos or duration.
+        if is_remote && attempt >= 4 && query_mpv_pos_duration().await.is_some() {
+            break;
         }
-        return Ok(());
     }
 
     record_media_progress(
@@ -482,6 +490,13 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
         }));
     }
 
+    if !youtube_search_enabled() {
+        return Err(format_media_search_error(
+            effective_query,
+            "YouTube search is disabled (set MAYPHUS_MEDIA_YOUTUBE=1 to enable)",
+            &list_media_library(),
+        ));
+    }
     let yt_query = if effective_query.is_empty() {
         "relaxing 4k nature"
     } else {
@@ -502,6 +517,17 @@ pub async fn play_media_target(url: &str, query: &str) -> Result<Value, String> 
         "mediaKind": "video",
         "resumedFromSec": 0.0,
     }))
+}
+
+fn youtube_search_enabled() -> bool {
+    std::env::var("MAYPHUS_MEDIA_YOUTUBE")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn format_media_search_error(query: &str, yt_err: &str, library: &Value) -> String {
@@ -546,6 +572,8 @@ async fn stop_mpv_process_only() {
     if let Some(pid) = pid {
         let _ = tokio::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .await;
     }
@@ -1006,5 +1034,16 @@ mod tests {
         clear_yielded_media().await;
         assert!(!has_yielded_media().await);
         assert!(restore_yielded_media(None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn play_media_target_fails_fast_when_youtube_disabled() {
+        std::env::remove_var("MAYPHUS_MEDIA_YOUTUBE");
+        let started = std::time::Instant::now();
+        let err = play_media_target("", "mayphus_nonexistent_test_query_999")
+            .await
+            .expect_err("unmatched query must fail fast when YouTube disabled");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.contains("YouTube search is disabled"), "unexpected err: {err}");
     }
 }

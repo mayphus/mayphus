@@ -7,7 +7,9 @@ use std::time::Duration;
 
 const USER_AGENT: &str = "Mayphus/1.0 (personal-assistant)";
 const MAX_DOWNLOAD_BYTES: usize = 3 * 1024 * 1024;
-const MAX_DATA_URI_BYTES: usize = 350 * 1024;
+const MAX_DATA_URI_BYTES: usize = 120 * 1024;
+const THUMB_TARGET_PX: u32 = 480;
+const THUMB_COMPACT_PX: u32 = 320;
 const ALLOWED_MIMES: &[&str] = &["image/jpeg", "image/png", "image/webp"];
 const SKIP_TITLE_TOKENS: &[&str] = &[
     "icon",
@@ -114,7 +116,7 @@ fn is_raster_url(url: &str) -> bool {
     !path.ends_with(".svg") && !path.ends_with(".gif") && !path.ends_with(".tif") && !path.ends_with(".tiff")
 }
 
-/// Rewrite a Wikimedia `/NNNpx-` thumbnail URL to `/800px-` when original image is >= 800px wide.
+/// Rewrite a Wikimedia `/NNNpx-` thumbnail URL to `target_px` width.
 pub fn rewrite_wikimedia_thumb_width(thumb_url: &str, target_px: u32) -> Option<String> {
     let bytes = thumb_url.as_bytes();
     let mut i = 0;
@@ -172,8 +174,8 @@ fn parse_wikipedia_summary(json: &Value, fallback_alt: &str) -> Option<Candidate
         .unwrap_or(fallback_alt)
         .trim()
         .to_string();
-    let (url, fallback_url) = if orig_w >= 800 {
-        match rewrite_wikimedia_thumb_width(thumb, 800) {
+    let (url, fallback_url) = if orig_w >= THUMB_TARGET_PX as u64 {
+        match rewrite_wikimedia_thumb_width(thumb, THUMB_TARGET_PX) {
             Some(hi) if hi != thumb => (hi, Some(thumb.to_string())),
             _ => (thumb.to_string(), None),
         }
@@ -262,7 +264,7 @@ async fn fetch_wikipedia_candidate(
     let url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}");
     let resp = http
         .get(&url)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(4))
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send()
         .await
@@ -277,11 +279,11 @@ async fn fetch_wikipedia_candidate(
 async fn fetch_commons_candidate(http: &reqwest::Client, query: &str) -> Option<CandidateImage> {
     let encoded = mayphus::types::url_encode_component(query.trim());
     let url = format!(
-        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=800&format=json"
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size&iiurlwidth={THUMB_TARGET_PX}&format=json"
     );
     let resp = http
         .get(&url)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(4))
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send()
         .await
@@ -343,7 +345,7 @@ pub async fn fetch_real_picture(
             .ok_or_else(|| format!("no real picture found for '{query}'"))?,
     };
 
-    let (used_url, mime, bytes) = match download_image_bytes(http, &candidate.url).await {
+    let (mut used_url, mut mime, mut bytes) = match download_image_bytes(http, &candidate.url).await {
         Ok((m, b)) => (candidate.url.clone(), m, b),
         Err(first_err) => {
             if let Some(ref fb) = candidate.fallback_url {
@@ -354,6 +356,20 @@ pub async fn fetch_real_picture(
             }
         }
     };
+
+    if bytes.len() > MAX_DATA_URI_BYTES {
+        if let Some(small_url) = rewrite_wikimedia_thumb_width(&used_url, THUMB_COMPACT_PX) {
+            if small_url != used_url {
+                if let Ok((m, b)) = download_image_bytes(http, &small_url).await {
+                    if b.len() < bytes.len() {
+                        used_url = small_url;
+                        mime = m;
+                        bytes = b;
+                    }
+                }
+            }
+        }
+    }
 
     let meta = CachedPictureMeta {
         url: used_url.clone(),
@@ -415,7 +431,7 @@ mod tests {
         });
         let parsed = parse_wikipedia_summary(&ok, "cat").expect("cat candidate");
         assert_eq!(parsed.alt, "Cat");
-        assert!(parsed.url.contains("/800px-Cat.jpg"));
+        assert!(parsed.url.contains("/480px-Cat.jpg"));
         assert!(parsed.fallback_url.as_deref().unwrap().contains("/330px-Cat.jpg"));
     }
 

@@ -1,5 +1,5 @@
 use mayphus::config::{civil_date_time, tz_offset_secs};
-use mayphus::mesh::call_peer_tool;
+use mayphus::mesh::call_peer_tool_with_timeout;
 use mayphus::node::{now_unix_ms, AppState};
 use mayphus::prompt::{is_in_quiet_hours, DEFAULT_QUIET_HOURS};
 use serde_json::{json, Value};
@@ -101,9 +101,14 @@ pub fn spawn_standby_loop(state: AppState) {
                             if tv_cleared_for_quiet.contains(&peer) {
                                 continue;
                             }
-                            let res =
-                                call_peer_tool(&state, &peer, "display_clear_card", &json!({}))
-                                    .await;
+                            let res = call_peer_tool_with_timeout(
+                                &state,
+                                &peer,
+                                "display_clear_card",
+                                &json!({}),
+                                Duration::from_secs(5),
+                            )
+                            .await;
                             if res.get("ok").and_then(Value::as_bool) == Some(true) {
                                 info!("standby: overnight dim cleared TV peer '{peer}'");
                                 tv_cleared_for_quiet.insert(peer);
@@ -140,11 +145,12 @@ pub fn spawn_standby_loop(state: AppState) {
                             let card_c = card.clone();
                             let peer_id = peer.clone();
                             join_set.spawn(async move {
-                                let res = call_peer_tool(
+                                let res = call_peer_tool_with_timeout(
                                     &st,
                                     &peer_id,
                                     "display_show_card",
                                     &card_c,
+                                    Duration::from_secs(5),
                                 )
                                 .await;
                                 if res.get("ok").and_then(Value::as_bool) != Some(true) {

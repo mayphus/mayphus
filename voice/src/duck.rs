@@ -3,6 +3,52 @@ use mayphus::node::AppState;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActiveMediaInfo {
+    pub(super) peer_id: String,
+    pub(super) state_label: &'static str,
+    pub(super) title: String,
+}
+
+pub(super) fn parse_active_media_info(
+    peer_id: &str,
+    status: &Value,
+    will_duck: bool,
+) -> Option<ActiveMediaInfo> {
+    let data = status
+        .get("output")
+        .or_else(|| status.get("result"))
+        .unwrap_or(status);
+    let active = data.get("active").and_then(Value::as_bool) == Some(true);
+    let yielded = data.get("yielded").and_then(Value::as_bool) == Some(true);
+    if !active && !yielded {
+        return None;
+    }
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let state_label = if !active && yielded {
+        "yielded for display card"
+    } else if data.get("playing").and_then(Value::as_bool) == Some(true) {
+        if will_duck {
+            "playing (paused while listening)"
+        } else {
+            "playing"
+        }
+    } else {
+        "paused"
+    };
+    Some(ActiveMediaInfo {
+        peer_id: peer_id.to_string(),
+        state_label,
+        title,
+    })
+}
 
 pub fn should_suppress_media_duck_restore_tool(name: &str, args: &Value) -> bool {
     match name {
@@ -76,21 +122,19 @@ impl MediaDuckGuard {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(super) fn start(state: AppState) -> Self {
+    pub(super) fn start_with_probe(
+        state: AppState,
+    ) -> (Self, oneshot::Receiver<Option<ActiveMediaInfo>>) {
         let suppress_media = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if !state.config.duck_media {
-            return Self {
-                task: None,
-                state: None,
-                suppress_media,
-            };
-        }
+        let (probe_tx, probe_rx) = oneshot::channel();
+        let should_duck = state.config.duck_media;
         let s = state.clone();
         let task = tokio::spawn(async move {
             let mut paused_peers = Vec::new();
+            let probe_timeout = Duration::from_millis(600);
             let duck_timeout = Duration::from_millis(1200);
 
-            let media_peers: Vec<String> = {
+            let mut media_peers: Vec<String> = {
                 let peers = s.peers.read().await;
                 peers
                     .iter()
@@ -98,8 +142,14 @@ impl MediaDuckGuard {
                     .map(|(id, _)| id.clone())
                     .collect()
             };
+            media_peers.sort();
 
-            let futs = media_peers.into_iter().map(|peer_id| {
+            if media_peers.is_empty() {
+                let _ = probe_tx.send(None);
+                return MediaDuckState { paused_peers };
+            }
+
+            let status_futs = media_peers.into_iter().map(|peer_id| {
                 let s = s.clone();
                 async move {
                     let status = call_peer_tool_with_timeout(
@@ -107,16 +157,34 @@ impl MediaDuckGuard {
                         &peer_id,
                         "media_control",
                         &json!({ "action": "status" }),
-                        duck_timeout,
+                        probe_timeout,
                     )
                     .await;
-                    let data = status
-                        .get("output")
-                        .or_else(|| status.get("result"))
-                        .unwrap_or(&status);
-                    let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
-                    let paused = data.get("paused").and_then(|v| v.as_bool()) == Some(true);
-                    if playing && !paused {
+                    (peer_id, status)
+                }
+            });
+            let statuses = futures_util::future::join_all(status_futs).await;
+
+            // Publish the pre-duck media snapshot immediately before pausing peers.
+            let active_info = statuses
+                .iter()
+                .find_map(|(peer_id, status)| parse_active_media_info(peer_id, status, should_duck));
+            let _ = probe_tx.send(active_info);
+
+            if !should_duck {
+                return MediaDuckState { paused_peers };
+            }
+
+            let pause_futs = statuses.into_iter().filter_map(|(peer_id, status)| {
+                let data = status
+                    .get("output")
+                    .or_else(|| status.get("result"))
+                    .unwrap_or(&status);
+                let playing = data.get("playing").and_then(|v| v.as_bool()) == Some(true);
+                let paused = data.get("paused").and_then(|v| v.as_bool()) == Some(true);
+                if playing && !paused {
+                    let s = s.clone();
+                    Some(async move {
                         let res = call_peer_tool_with_timeout(
                             &s,
                             &peer_id,
@@ -126,14 +194,17 @@ impl MediaDuckGuard {
                         )
                         .await;
                         if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                            return Some(peer_id);
+                            Some(peer_id)
+                        } else {
+                            None
                         }
-                    }
+                    })
+                } else {
                     None
                 }
             });
             paused_peers.extend(
-                futures_util::future::join_all(futs)
+                futures_util::future::join_all(pause_futs)
                     .await
                     .into_iter()
                     .flatten(),
@@ -144,11 +215,14 @@ impl MediaDuckGuard {
             }
             MediaDuckState { paused_peers }
         });
-        Self {
-            task: Some(task),
-            state: Some(state),
-            suppress_media,
-        }
+        (
+            Self {
+                task: Some(task),
+                state: Some(state),
+                suppress_media,
+            },
+            probe_rx,
+        )
     }
 }
 

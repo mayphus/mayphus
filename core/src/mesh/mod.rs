@@ -28,7 +28,7 @@ use tracing::{info, warn};
 
 static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(15);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 const PEER_TIMEOUT: Duration = Duration::from_secs(75);
 
@@ -133,7 +133,8 @@ pub async fn call_peer_tool_with_timeout(
         "targetNode": owner,
         "toolName": name,
         "args": args,
-        "timeoutSecs": timeout.as_secs(),
+        "timeoutMs": timeout.as_millis().max(100) as u64,
+        "timeoutSecs": timeout.as_secs().max(1),
     });
     if sender.send(req.to_string()).is_err() {
         state.pending_calls.write().await.remove(&call_id);
@@ -200,6 +201,16 @@ async fn resolve_tool_result(state: &AppState, frame: Value) {
     }
 }
 
+fn parse_inbound_tool_timeout(frame: &Value, tool_name: &str) -> Duration {
+    if let Some(ms) = frame.get("timeoutMs").and_then(|v| v.as_u64()) {
+        return Duration::from_millis(ms.max(100));
+    }
+    if let Some(secs) = frame.get("timeoutSecs").and_then(|v| v.as_u64()) {
+        return Duration::from_secs(secs.max(1));
+    }
+    peer_tool_timeout(tool_name)
+}
+
 fn dispatch_inbound_tool_call(
     state: &AppState,
     reply_tx: mpsc::UnboundedSender<String>,
@@ -224,11 +235,7 @@ fn dispatch_inbound_tool_call(
         .trim()
         .to_string();
     let args = frame.get("args").cloned().unwrap_or_else(|| json!({}));
-    let timeout = frame
-        .get("timeoutSecs")
-        .and_then(|v| v.as_u64())
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| peer_tool_timeout(&tool_name));
+    let timeout = parse_inbound_tool_timeout(frame, &tool_name);
 
     if !target_node.is_empty() && caller_peer_id == Some(target_node.as_str()) {
         let _ = reply_tx.send(
@@ -501,6 +508,7 @@ pub async fn run_peer_connectors(state: AppState) {
                 .replacen("http://", "ws://", 1)
                 .replacen("https://", "wss://", 1);
             let target = format!("{ws_url}/mesh/ws");
+            let mut fail_streak: u32 = 0;
             loop {
                 let conn = if state.config.admin_token.is_empty() {
                     connect_async(&target).await
@@ -517,6 +525,7 @@ pub async fn run_peer_connectors(state: AppState) {
                 };
                 match conn {
                     Ok((ws, _)) => {
+                        fail_streak = 0;
                         info!("connected to peer {target}");
                         let init_syncs = SyncKind::ALL.into_iter().map(|kind| {
                             let st = &state;
@@ -708,10 +717,21 @@ pub async fn run_peer_connectors(state: AppState) {
                         }
                     }
                     Err(err) => {
-                        warn!("peer {target} connect failed: {err}");
+                        fail_streak = fail_streak.saturating_add(1);
+                        if fail_streak == 1 || fail_streak.is_multiple_of(10) {
+                            warn!("peer {target} connect failed (attempt #{fail_streak}): {err}");
+                        } else {
+                            tracing::debug!("peer {target} connect failed (attempt #{fail_streak}): {err}");
+                        }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                let backoff_secs = match fail_streak {
+                    0 | 1 => 5,
+                    2 => 10,
+                    3 => 20,
+                    _ => 30,
+                };
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
             }
         });
     }
@@ -736,6 +756,18 @@ mod tests {
         assert_eq!(peer_tool_timeout("media_play"), Duration::from_secs(30));
         assert_eq!(peer_tool_timeout("speaker_speak"), Duration::from_secs(15));
         assert_eq!(peer_tool_timeout("display_show_card"), Duration::from_secs(15));
+        assert_eq!(
+            parse_inbound_tool_timeout(&json!({ "timeoutMs": 350, "timeoutSecs": 0 }), "media_control"),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            parse_inbound_tool_timeout(&json!({ "timeoutSecs": 0 }), "media_control"),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            parse_inbound_tool_timeout(&json!({ "timeoutMs": 10 }), "media_control"),
+            Duration::from_millis(100)
+        );
     }
 
     #[test]

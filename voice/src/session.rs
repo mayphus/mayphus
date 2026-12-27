@@ -227,6 +227,7 @@ pub(super) async fn finish_qwen_setup(
 pub(super) async fn build_initial_voice_context(
     state: &AppState,
     has_camera: bool,
+    pre_probed_media: Option<tokio::sync::oneshot::Receiver<Option<super::duck::ActiveMediaInfo>>>,
 ) -> (
     String,
     Vec<Value>,
@@ -234,17 +235,6 @@ pub(super) async fn build_initial_voice_context(
     String,
     String,
 ) {
-    let media_peer: Option<String> = {
-        let peers = state.peers.read().await;
-        let mut ids: Vec<&String> = peers
-            .iter()
-            .filter(|(_, meta)| super::duck::is_native_media_peer(meta))
-            .map(|(id, _)| id)
-            .collect();
-        ids.sort();
-        ids.into_iter().next().cloned()
-    };
-
     let sync_fut = async {
         let futs = state.config.peers.iter().flat_map(|peer_url| {
             SyncKind::ALL.into_iter().map(move |kind| {
@@ -265,31 +255,33 @@ pub(super) async fn build_initial_voice_context(
     };
 
     let media_status_fut = async {
+        if let Some(rx) = pre_probed_media {
+            return tokio::time::timeout(Duration::from_millis(750), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+        }
+        let media_peer: Option<String> = {
+            let peers = state.peers.read().await;
+            let mut ids: Vec<&String> = peers
+                .iter()
+                .filter(|(_, meta)| super::duck::is_native_media_peer(meta))
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort();
+            ids.into_iter().next().cloned()
+        };
         let peer_id = media_peer?;
         let res = mayphus::mesh::call_peer_tool_with_timeout(
             state,
             &peer_id,
             "media_control",
             &serde_json::json!({ "action": "status" }),
-            Duration::from_millis(350),
+            Duration::from_millis(600),
         )
         .await;
-        let data = res.get("output").or_else(|| res.get("result")).unwrap_or(&res);
-        if data.get("active").and_then(Value::as_bool) != Some(true) {
-            return None;
-        }
-        let title = data
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        let state_label = if data.get("playing").and_then(Value::as_bool) == Some(true) {
-            "playing"
-        } else {
-            "paused"
-        };
-        Some((peer_id, state_label, title))
+        super::duck::parse_active_media_info(&peer_id, &res, false)
     };
 
     let (_, active_media) = tokio::join!(sync_fut, media_status_fut);
@@ -311,9 +303,10 @@ pub(super) async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
-    if let Some((peer_id, state_label, title)) = active_media {
+    if let Some(info) = active_media {
         instructions.push_str(&format!(
-            "\n- Active TV media on {peer_id}: {state_label} \"{title}\"\n"
+            "\n- Active TV media on {}: {} \"{}\"\n",
+            info.peer_id, info.state_label, info.title
         ));
     }
     let (persona_spec, active_persona) = state.active_persona();
@@ -402,7 +395,16 @@ pub(super) fn is_noise_turn(user_text: &str, assistant_text: &str, has_tools: bo
     if u.is_empty() && a.is_empty() {
         return true;
     }
-    u.chars().count() <= 2 && a.chars().count() <= 20
+    let u_chars = u.chars().count();
+    if u_chars <= 2 && !u.is_empty() {
+        let lower = u.to_ascii_lowercase();
+        let is_real_short = matches!(
+            lower.as_str(),
+            "ok" | "no" | "hi" | "yo" | "go" | "on" | "好" | "嗯" | "不" | "停" | "行" | "对" | "是" | "好的" | "谢谢" | "继续" | "暂停" | "闭嘴"
+        );
+        return !is_real_short;
+    }
+    false
 }
 
 #[derive(Debug, Clone)]

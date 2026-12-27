@@ -19,6 +19,9 @@ const MAX_AGENT_STEPS: usize = 6;
 const AGENT_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const AGENT_STEP_MAX_TIMEOUT_SECS: u64 = 12;
 const MAX_TOOL_OUTPUT_CHARS: usize = 6000;
+const HA_CONTEXT_CACHE_TTL: Duration = Duration::from_secs(600);
+const HA_CONTEXT_MAX_CHARS: usize = 1500;
+const HA_GETLIVECONTEXT_TOOL: &str = "mcp_homeassistant_homeassistant__getlivecontext";
 
 const CONTEXT_RESET_CUES: &[&str] = &[
     "new topic",
@@ -85,6 +88,190 @@ fn canonical_call_key(name: &str, args: &Value) -> (String, String) {
 
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
+    let text = raw
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            raw.pointer("/raw/content/0/text")
+                .and_then(Value::as_str)
+        })?;
+    let body = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("result").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| text.to_string());
+
+    #[derive(Default)]
+    struct Entry {
+        name: String,
+        domain: String,
+        area: String,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut cur: Option<Entry> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- names:") {
+            if let Some(e) = cur.take() {
+                if !e.name.is_empty() {
+                    entries.push(e);
+                }
+            }
+            cur = Some(Entry {
+                name: rest.trim().to_string(),
+                ..Entry::default()
+            });
+        } else if let Some(ref mut e) = cur {
+            if let Some(rest) = trimmed.strip_prefix("domain:") {
+                e.domain = rest.trim().to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("areas:") {
+                e.area = rest.trim().to_string();
+            }
+        }
+    }
+    if let Some(e) = cur.take() {
+        if !e.name.is_empty() {
+            entries.push(e);
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    // Prioritize controllable domains so lights/switches/fans/media never get truncated.
+    let priority = |d: &str| match d {
+        "light" | "switch" | "fan" | "climate" | "cover" | "lock" | "scene" | "script" => 0u8,
+        "media_player" | "vacuum" | "todo" => 1u8,
+        _ => 2u8,
+    };
+    entries.sort_by_key(|e| priority(&e.domain));
+
+    let mut out = String::new();
+    for e in entries {
+        let line = if !e.area.is_empty() {
+            format!("- {} ({}, area={})\n", e.name, e.domain, e.area)
+        } else if !e.domain.is_empty() {
+            format!("- {} ({})\n", e.name, e.domain)
+        } else {
+            format!("- {}\n", e.name)
+        };
+        if out.len() + line.len() > HA_CONTEXT_MAX_CHARS && !out.is_empty() {
+            break;
+        }
+        out.push_str(&line);
+    }
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out.trim_end().to_string())
+    }
+}
+
+async fn get_cached_ha_context(
+    state: &AppState,
+    tool_owners: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    {
+        let cache = state.ha_context_cache.read().await;
+        if let Some((ts, ref compact)) = *cache {
+            if ts.elapsed() < HA_CONTEXT_CACHE_TTL {
+                return Some(compact.clone());
+            }
+        }
+    }
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        execute_core_tool(state, tool_owners, HA_GETLIVECONTEXT_TOOL, &json!({})),
+    )
+    .await
+    .ok()?;
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let compact = compact_ha_live_context(&res)?;
+    *state.ha_context_cache.write().await = Some((std::time::Instant::now(), compact.clone()));
+    Some(compact)
+}
+
+fn is_deterministic_action_tool(name: &str, args: &Value) -> bool {
+    if matches!(
+        name,
+        "mcp_homeassistant_intent__hassturnon"
+            | "mcp_homeassistant_intent__hassturnoff"
+            | "mcp_homeassistant_intent__hasslightset"
+            | "mcp_homeassistant_intent__hasssetposition"
+            | "ui_show"
+            | "display_show_card"
+            | "display_clear_card"
+            | "media_play"
+    ) || name.starts_with("mcp_homeassistant_intent__hassclimate")
+    {
+        return true;
+    }
+    if name == "media_control" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        return !action.is_empty() && !matches!(action.as_str(), "status" | "library");
+    }
+    false
+}
+
+fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
+    let mut parts = Vec::with_capacity(batch.len());
+    for (name, args, res) in batch {
+        let entity = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let part = match name.as_str() {
+            "mcp_homeassistant_intent__hassturnon" => {
+                entity.map(|n| format!("{n} turned on.")).unwrap_or_else(|| "Turned on.".into())
+            }
+            "mcp_homeassistant_intent__hassturnoff" => {
+                entity.map(|n| format!("{n} turned off.")).unwrap_or_else(|| "Turned off.".into())
+            }
+            "mcp_homeassistant_intent__hasslightset" => {
+                entity.map(|n| format!("Updated {n}.")).unwrap_or_else(|| "Light updated.".into())
+            }
+            "mcp_homeassistant_intent__hasssetposition" => {
+                entity.map(|n| format!("Adjusted {n}.")).unwrap_or_else(|| "Position updated.".into())
+            }
+            n if n.starts_with("mcp_homeassistant_intent__hassclimate") => {
+                entity.map(|e| format!("Adjusted {e}.")).unwrap_or_else(|| "Climate updated.".into())
+            }
+            "ui_show" => args
+                .get("title")
+                .or_else(|| args.get("imageQuery"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("Showing {t}."))
+                .unwrap_or_else(|| "Displayed.".into()),
+            "display_show_card" => "Displayed.".into(),
+            "display_clear_card" => "Cleared display.".into(),
+            "media_play" => res
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("Playing {t}."))
+                .unwrap_or_else(|| "Playing.".into()),
+            "media_control" => {
+                let act = args.get("action").and_then(Value::as_str).unwrap_or("done");
+                format!("Media {act}.")
+            }
+            _ => "Done.".into(),
+        };
+        parts.push(part);
+    }
+    parts.join(" ")
 }
 
 pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
@@ -159,14 +346,29 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     if !persona_block.is_empty() {
         system.push_str(&persona_block);
     }
+    let has_ha_context_tool = tools
+        .iter()
+        .any(|t| t.get("name").and_then(Value::as_str) == Some(HA_GETLIVECONTEXT_TOOL));
     if tools.iter().any(|t| {
         t.get("name")
             .and_then(Value::as_str)
             .is_some_and(|n| n.starts_with("mcp_"))
     }) {
-        system.push_str(
-            "\nSmart-home: For lights (e.g. desk lamp), switches, or fans, if an entity's exact name/language is unknown or a direct turn-on/off fails, call `getlivecontext` first (e.g. with domain=\"light\") to inspect actual device names, then call the matching control tool with the exact name.",
-        );
+        if has_ha_context_tool {
+            if let Some(ha_ctx) = get_cached_ha_context(state, &tool_owners).await {
+                system.push_str(&format!(
+                    "\nHome Assistant entities (use exact names directly without calling getlivecontext unless a tool call fails):\n{ha_ctx}"
+                ));
+            } else {
+                system.push_str(
+                    "\nSmart-home: For lights (e.g. desk lamp), switches, or fans, if an entity's exact name/language is unknown or a direct turn-on/off fails, call `getlivecontext` first (e.g. with domain=\"light\") to inspect actual device names, then call the matching control tool with the exact name.",
+                );
+            }
+        } else {
+            system.push_str(
+                "\nSmart-home: For lights (e.g. desk lamp), switches, or fans, if an entity's exact name/language is unknown or a direct turn-on/off fails, call `getlivecontext` first (e.g. with domain=\"light\") to inspect actual device names, then call the matching control tool with the exact name.",
+            );
+        }
     }
     {
         let peers = state.peers.read().await;
@@ -235,7 +437,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let mut clear_card = false;
     let mut failed_calls: HashSet<(String, String)> = HashSet::new();
 
-    for _ in 0..MAX_AGENT_STEPS {
+    for step_idx in 0..MAX_AGENT_STEPS {
         let rem_secs = AGENT_TOTAL_BUDGET
             .saturating_sub(started.elapsed())
             .as_secs();
@@ -255,6 +457,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             };
         }
         let step_timeout = rem_secs.min(AGENT_STEP_MAX_TIMEOUT_SECS);
+        let llm_started = tokio::time::Instant::now();
         let step = match call_text_llm_tool_step(
             &state.http,
             llm,
@@ -282,9 +485,15 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 };
             }
         };
+        let llm_ms = llm_started.elapsed().as_millis();
 
         match step {
             LlmToolStep::FinalText(text) => {
+                info!(
+                    "agent step={} llm_ms={} tool_ms=0 tools=[] fast_exit=false",
+                    step_idx + 1,
+                    llm_ms
+                );
                 info!(
                     "agent turn ok=true steps={} ms={}",
                     steps.len(),
@@ -308,6 +517,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 calls,
             } => {
                 messages.push(assistant_message);
+                let tool_started = tokio::time::Instant::now();
                 let failed_ref = &failed_calls;
                 let futs = calls.into_iter().map(|call| {
                     let owners_ref = &tool_owners;
@@ -327,10 +537,23 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                     }
                 });
                 let results = futures_util::future::join_all(futs).await;
+                let tool_ms = tool_started.elapsed().as_millis();
+                let mut all_ok = true;
+                let mut all_fast_exit = !results.is_empty();
+                let mut batch_names = Vec::with_capacity(results.len());
+                let mut batch_summary_items = Vec::with_capacity(results.len());
+                let mut invalidate_ha_cache = false;
                 for (call, key, res) in results {
                     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
                     if !ok {
+                        all_ok = false;
                         failed_calls.insert(key);
+                        if call.name.starts_with("mcp_homeassistant_") {
+                            invalidate_ha_cache = true;
+                        }
+                    }
+                    if !is_deterministic_action_tool(&call.name, &call.args) {
+                        all_fast_exit = false;
                     }
                     if ok && res.get("clearCard").and_then(Value::as_bool) == Some(true) {
                         last_card = None;
@@ -340,6 +563,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                         clear_card = false;
                     }
                     steps.push(json!({ "tool": call.name, "ok": ok }));
+                    batch_names.push(call.name.clone());
                     let mut content = res.to_string();
                     if content.chars().count() > MAX_TOOL_OUTPUT_CHARS {
                         content = content.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
@@ -351,6 +575,35 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                         "name": call.name,
                         "content": content
                     }));
+                    batch_summary_items.push((call.name, call.args, res));
+                }
+                if invalidate_ha_cache {
+                    *state.ha_context_cache.write().await = None;
+                }
+                let fast_exit = all_ok && all_fast_exit;
+                info!(
+                    "agent step={} llm_ms={} tool_ms={} tools={:?} fast_exit={}",
+                    step_idx + 1,
+                    llm_ms,
+                    tool_ms,
+                    batch_names,
+                    fast_exit
+                );
+                if fast_exit {
+                    let reply = build_fast_action_reply(&batch_summary_items);
+                    info!(
+                        "agent turn ok=true steps={} ms={} fast_exit=true",
+                        steps.len(),
+                        started.elapsed().as_millis()
+                    );
+                    return AgentResult {
+                        ok: true,
+                        reply,
+                        steps,
+                        a2ui_card: last_card,
+                        clear_card,
+                        error: None,
+                    };
                 }
             }
         }
@@ -649,5 +902,84 @@ mod tests {
         assert!(res.ok, "turn should finish cleanly: {:?}", res.error);
         assert_eq!(exec_count.load(Ordering::SeqCst), 1, "tool must only run once");
         assert!(*seen_guard_msg.lock().unwrap(), "second call must return guard error");
+    }
+
+    #[test]
+    fn compacts_ha_live_context_and_prioritizes_controllable_domains() {
+        let raw = json!({
+            "ok": true,
+            "text": "{\"result\": \"Live Context: overview\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
+        });
+        let compact = compact_ha_live_context(&raw).expect("compact");
+        let lines: Vec<&str> = compact.lines().collect();
+        assert_eq!(lines[0], "- Desk lamp Light (light, area=Second Bedroom)");
+        assert_eq!(lines[1], "- Air Purifier (fan, area=Bedroom)");
+        assert_eq!(lines[2], "- CPU temp (sensor)");
+    }
+
+    #[tokio::test]
+    async fn deterministic_action_fast_exits_after_one_llm_call() {
+        let round = Arc::new(AtomicUsize::new(0));
+        let round_srv = round.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(_body): Json<Value>| {
+                let round = round_srv.clone();
+                async move {
+                    let r = round.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(r, 0, "fast-exit must skip second LLM round-trip");
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": Value::Null,
+                                "tool_calls": [{
+                                    "id": "call-light",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "mcp_homeassistant_intent__hassturnoff",
+                                        "arguments": "{\"name\":\"Desk lamp Light\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mayphus-agent-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(NodeStore::open(&dir).unwrap());
+        let mut cfg = NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.llm_base_url = format!("http://{addr}");
+        cfg.llm_api_key = "mock-key".into();
+        cfg.llm_model = "mock-model".into();
+        cfg.gemini_api_key.clear();
+        cfg.peers.clear();
+
+        let mut state = AppState::new(cfg, store);
+        state.local_tools = Arc::new(std::sync::RwLock::new(vec![json!({
+            "name": "mcp_homeassistant_intent__hassturnoff",
+            "description": "Turn off HA entity",
+            "parameters": { "name": { "type": "string" } }
+        })]));
+        state.tool_executor = Some(Arc::new(|_name, _args| {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }));
+
+        let res = run_agent_turn(&state, "Turn off desk lamp").await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.ok);
+        assert_eq!(res.reply, "Desk lamp Light turned off.");
+        assert_eq!(round.load(Ordering::SeqCst), 1);
     }
 }

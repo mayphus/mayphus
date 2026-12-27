@@ -126,9 +126,12 @@ pub fn build_voice_tool_guidance_with_caps(
         }
         parts.push(format!("Use {}.", mem_bits.join(", ")));
     }
+    if has("ui_show") {
+        parts.push("Use `ui_show` directly to display a picture (pass `imageQuery` and `title`) or a clean visual card on connected screens.".into());
+    }
     if has("delegate") {
         if has_smart_home {
-            parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, displaying visual cards/dashboards on screen (e.g. 'show me ...'), or multi-step cross-tool requests. For lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call `delegate`—never guess entity names or claim you lack access without calling it.".into());
+            parts.push("Use `delegate` (passing a clear natural-language task) for smart-home, Home Assistant, camera NVR, MCP actions, or multi-step cross-tool requests. For lights, switches, fans, or scenes (e.g. desk lamp), ALWAYS call `delegate`—never guess entity names or claim you lack access without calling it.".into());
         } else {
             parts.push("Use `delegate` (passing a clear natural-language task) for searching older memories or multi-step requests. Do NOT claim you can control smart-home devices or lights unless smart-home tools are actually connected.".into());
         }
@@ -136,13 +139,13 @@ pub fn build_voice_tool_guidance_with_caps(
     if has("media_play") || has("media_control") {
         let mut media_bits = Vec::new();
         if has("media_play") {
-            media_bits.push("`media_play` (query or url) to play shows, videos, or music on the connected HDMI/media player");
+            media_bits.push("`media_play` (query or url) to play local library shows/videos/music (or a direct URL) on the connected HDMI/media player");
         }
         if has("media_control") {
             media_bits.push("`media_control` (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for playback, volume, HDMI CEC display power, and library browsing");
         }
         parts.push(format!(
-            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked what cartoons/shows/videos are in the local library, call `media_control(action=\"library\")` immediately instead of asking back. When TV media is active and the user asks for the next episode (e.g. 'next', '下一集', or close speech homophones like '下一级'), call `media_control(action=\"next\")` directly. When asked to play something, pick a local item or pleasant video/music and call media_play directly.",
+            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked what cartoons/shows/videos are in the local library, call `media_control(action=\"library\")` immediately instead of asking back. When TV media is active and the user asks for the next episode (e.g. 'next', '下一集', or close speech homophones like '下一级'), call `media_control(action=\"next\")` directly. Do NOT invent YouTube searches—use local library titles (check `library` if unsure).",
             media_bits.join(" and ")
         ));
     }

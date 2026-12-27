@@ -1,4 +1,4 @@
-use crate::duck::{should_suppress_media_duck_restore_delegate_result, MediaDuckGuard};
+use crate::duck::{should_suppress_media_duck_restore_delegate_result, ActiveMediaInfo, MediaDuckGuard};
 use crate::events::{handle_gemini_event, handle_qwen_event, EventCtx, EventOutcome};
 use crate::gemini_live::DEFAULT_GEMINI_LIVE_WS;
 use crate::qwen_realtime::{
@@ -7,10 +7,9 @@ use crate::qwen_realtime::{
 };
 use crate::session::{
     build_initial_voice_context, connect_and_setup_gemini, connect_qwen_ws, finish_gemini_setup,
-    finish_qwen_setup, is_control_only_turn, is_noise_turn, spawn_post_session_memory_synthesis,
-    SessionTurn,
+    finish_qwen_setup, spawn_post_session_memory_synthesis, SessionTurn,
 };
-use crate::turn::TurnState;
+use crate::turn::{flush_uncommitted_turn_on_exit, TurnState};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -20,7 +19,6 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
-use mayphus::mesh::{broadcast_and_sync, SyncKind};
 use mayphus::node::{spawn_display_forward, ws_msg_to_json, AppState, NodeDiagnostics};
 use serde_json::{json, Value};
 use std::{
@@ -247,6 +245,7 @@ async fn connect_initial_session(
     state: &AppState,
     provider: VoiceProvider,
     has_camera: bool,
+    media_probe_rx: Option<oneshot::Receiver<Option<ActiveMediaInfo>>>,
 ) -> Option<(LiveSession, GeminiWs)> {
     match provider {
         VoiceProvider::Gemini => {
@@ -265,7 +264,7 @@ async fn connect_initial_session(
             );
             let (conn_res, (instructions, tool_decls, tool_owners, active_persona_id, active_voice)) = tokio::join!(
                 tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
-                build_initial_voice_context(state, has_camera),
+                build_initial_voice_context(state, has_camera, media_probe_rx),
             );
             let initial_ws = match conn_res {
                 Ok(Ok((ws, _))) => ws,
@@ -336,7 +335,7 @@ async fn connect_initial_session(
             );
             let (conn_res, (instructions, tool_decls, tool_owners, active_persona_id, active_voice)) = tokio::join!(
                 connect_qwen_ws(&url, &state.config.dashscope_api_key),
-                build_initial_voice_context(state, has_camera),
+                build_initial_voice_context(state, has_camera, media_probe_rx),
             );
             let initial_ws = match conn_res {
                 Ok(ws) => ws,
@@ -529,13 +528,36 @@ async fn handle_tool_done(
 ) -> Option<SessionLoopExit> {
     let ok = res.get("ok").and_then(|v| v.as_bool()) == Some(true);
     let mut entry = json!({ "name": name, "ok": ok });
-    if name == "delegate" {
-        if let Some(steps) = res.get("steps").filter(|v| v.is_array()) {
-            entry["steps"] = steps.clone();
+    if ok {
+        let brief = match name.as_str() {
+            "delegate" => {
+                if let Some(steps) = res.get("steps").filter(|v| v.is_array()) {
+                    entry["steps"] = steps.clone();
+                }
+                res.get("summary")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+            }
+            "media_play" => res
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|t| format!("playing \"{t}\"")),
+            "media_control" => res
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|a| format!("action={a}")),
+            "ui_show" => res
+                .pointer("/a2uiCard/createSurface/dataModel/title")
+                .and_then(Value::as_str)
+                .map(|t| format!("shown \"{t}\"")),
+            _ => None,
+        };
+        if let Some(s) = brief.filter(|s| !s.trim().is_empty()) {
+            entry["summary"] = json!(s.trim());
         }
-        if should_suppress_media_duck_restore_delegate_result(&res) {
-            media_duck.suppress_media_restore();
-        }
+    }
+    if name == "delegate" && should_suppress_media_duck_restore_delegate_result(&res) {
+        media_duck.suppress_media_restore();
     }
     turn.tools.push(entry);
     if ok {
@@ -595,7 +617,7 @@ async fn handle_tool_done(
             match provider {
                 VoiceProvider::Qwen => {
                     let (new_instructions, new_tools, new_owners, pid, pv) =
-                        build_initial_voice_context(state, has_camera).await;
+                        build_initial_voice_context(state, has_camera, None).await;
                     let upd = build_qwen_session_update(&pv, &new_instructions, &new_tools);
                     let _ = g_out_tx.send(upd.to_string());
                     session.instructions = new_instructions;
@@ -656,7 +678,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         return;
     };
 
-    let media_duck = MediaDuckGuard::start(state.clone());
+    let (media_duck, media_probe_rx) = MediaDuckGuard::start_with_probe(state.clone());
     let provider = if state.config.uses_qwen_voice() {
         VoiceProvider::Qwen
     } else {
@@ -664,7 +686,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     };
 
     let Some((mut session, mut active_ws)) =
-        connect_initial_session(&mut client_ws, &state, provider, has_camera).await
+        connect_initial_session(&mut client_ws, &state, provider, has_camera, Some(media_probe_rx)).await
     else {
         return;
     };
@@ -777,27 +799,6 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         "voice session quiet finish deadline reached (in_flight_tools={})",
                         in_flight_tools.len()
                     );
-                    let u = turn.user_buf.trim().to_string();
-                    let a = turn.assistant_buf.trim().to_string();
-                    let has_tools = !turn.tools.is_empty();
-                    if (!u.is_empty() || !a.is_empty() || has_tools) && !is_noise_turn(&u, &a, has_tools) {
-                        if !u.is_empty() {
-                            let _ = state.store.append_message("general", "user", &u);
-                        }
-                        if !a.is_empty() {
-                            let _ = state.store.append_message("general", "assistant", &a);
-                        }
-                        let st_sync = state.clone();
-                        tokio::spawn(async move {
-                            broadcast_and_sync(st_sync, SyncKind::Messages).await;
-                        });
-                        let control_only = is_control_only_turn(&turn.tools);
-                        session_turns.write().await.push(SessionTurn {
-                            user: u,
-                            assistant: a,
-                            control_only,
-                        });
-                    }
                     break SessionLoopExit::CleanClose;
                 }
                 cin = c_in_rx.recv(), if !c_in_closed => {
@@ -934,7 +935,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     }
                     active_persona_ts = cur.updated_at_ms;
                     let (new_instructions, new_tools, new_owners, new_persona_id, new_voice) =
-                        build_initial_voice_context(&state, has_camera).await;
+                        build_initial_voice_context(&state, has_camera, None).await;
                     match provider {
                         VoiceProvider::Qwen => {
                             let upd = build_qwen_session_update(&new_voice, &new_instructions, &new_tools);
@@ -1085,6 +1086,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
             h.abort();
         }
         g_writer.abort();
+        flush_uncommitted_turn_on_exit(&state, &mut turn, &session_turns).await;
 
         match exit {
             SessionLoopExit::ClientClosed | SessionLoopExit::CleanClose => break,
@@ -1104,7 +1106,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 }
                 persona_reloads = persona_reloads.saturating_add(1);
                 let (new_instructions, new_tools, new_owners, new_persona_id, new_voice) =
-                    build_initial_voice_context(&state, has_camera).await;
+                    build_initial_voice_context(&state, has_camera, None).await;
                 let (new_spec, new_active) = state.active_persona();
                 tracing::info!(
                     "reloading gemini live session for persona '{new_persona_id}' (voice={new_voice}, reload={persona_reloads}/{MAX_PERSONA_RELOADS})"

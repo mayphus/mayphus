@@ -462,7 +462,11 @@ pub async fn call_text_llm_tool_step(
     let model = llm.gemini_model.trim().trim_start_matches("models/");
     let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
     let mut payload = json!({
-        "contents": openai_messages_to_gemini_contents(messages)
+        "contents": openai_messages_to_gemini_contents(messages),
+        "generationConfig": {
+            "temperature": 0.1,
+            "thinkingConfig": { "thinkingBudget": 0 }
+        }
     });
     if !system.trim().is_empty() {
         payload["systemInstruction"] = json!({ "parts": [{ "text": system }] });

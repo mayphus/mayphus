@@ -97,9 +97,9 @@ pub(super) async fn build_live_tools(
 
     if delegate_enabled && seen.insert("delegate".to_string()) {
         let desc = if mcp_count > 0 {
-            "Delegate smart-home / Home Assistant / camera-NVR / MCP actions, driving navigation/routes, displaying visual cards/dashboards on screen ('show me ...'), or multi-step cross-tool requests to the backend personal agent. Pass the user's request in plain language; it will inspect state, run the needed tools, and return a concise factual result to speak."
+            "Delegate smart-home / Home Assistant / camera-NVR / MCP actions, driving navigation/routes, or multi-step cross-tool requests to the backend personal agent. Pass the user's request in plain language; it will inspect state, run the needed tools, and return a concise factual result to speak. For showing a picture or visual card, call `ui_show` directly."
         } else {
-            "Delegate driving navigation/routes, displaying visual cards/dashboards on screen ('show me ...'), or multi-step cross-tool tasks (e.g. checking weather before setting an alarm, searching older memories, combining lookups/actions) to the backend personal agent. Pass the request in plain language."
+            "Delegate driving navigation/routes or multi-step cross-tool tasks (e.g. checking weather before setting an alarm, searching older memories, combining lookups/actions) to the backend personal agent. Pass the request in plain language. For showing a picture or visual card, call `ui_show` directly."
         };
         decls.push(json!({
             "name": "delegate",
@@ -118,8 +118,8 @@ pub(super) async fn build_live_tools(
         let Some(name) = t.get("name").and_then(Value::as_str) else {
             continue;
         };
-        // Keep the live voice toolset lean: `ui_show` and `memory_search` route through `delegate`.
-        if name == "ui_show" || (name == "memory_search" && delegate_enabled && !dev_tools) {
+        // Keep the live voice toolset lean: `memory_search` routes through `delegate`, while `ui_show` runs directly for instant pictures/cards.
+        if name == "memory_search" && delegate_enabled && !dev_tools {
             continue;
         }
         if seen.insert(name.to_string()) {

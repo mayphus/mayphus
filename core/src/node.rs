@@ -130,6 +130,7 @@ pub struct AppState {
     pub display: DisplayHandle,
     pub ui: Arc<dyn UiHooks>,
     pub skills: Vec<Arc<dyn Skill>>,
+    pub ha_context_cache: Arc<RwLock<Option<(std::time::Instant, String)>>>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -148,6 +149,7 @@ impl AppState {
             display: DisplayHandle::new(),
             ui: Arc::new(NoopUiHooks),
             skills: Vec::new(),
+            ha_context_cache: Arc::new(RwLock::new(None)),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         }
     }
