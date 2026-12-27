@@ -81,7 +81,10 @@ async fn snapshot_active_media_progress(force_completed: bool) {
     if !has_pid {
         return;
     }
-    let live_pos = query_mpv_pos_duration().await;
+    let live_pos = tokio::time::timeout(Duration::from_millis(300), query_mpv_pos_duration())
+        .await
+        .ok()
+        .flatten();
     let path = ACTIVE_MEDIA_PATH.lock().await.clone();
     let title = ACTIVE_MEDIA_TITLE.lock().await.clone();
     let col = ACTIVE_MEDIA_COLLECTION.lock().await.clone();
@@ -563,19 +566,39 @@ fn format_media_search_error(query: &str, yt_err: &str, library: &Value) -> Stri
 async fn stop_mpv_process_only() {
     snapshot_active_media_progress(false).await;
     let pid = ACTIVE_MEDIA_PID.lock().await.take();
-    if pid.is_some() {
-        // Ask mpv to persist watch-later position cleanly before falling back to SIGTERM.
-        if mpv_ipc(json!(["quit-watch-later"])).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
     if let Some(pid) = pid {
-        let _ = tokio::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+        // Ask mpv to persist watch-later position cleanly with tight timeouts before SIGTERM.
+        let _ = mpv_ipc_timeout(
+            json!(["quit-watch-later"]),
+            Duration::from_millis(150),
+            Duration::from_millis(200),
+        )
+        .await;
+        let pid_str = pid.to_string();
+        let mut still_alive = true;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let alive = tokio::process::Command::new("kill")
+                .args(["-0", &pid_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                still_alive = false;
+                break;
+            }
+        }
+        if still_alive {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-TERM", &pid_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
     }
     *ACTIVE_MEDIA_TITLE.lock().await = None;
     *ACTIVE_MEDIA_KIND.lock().await = None;
@@ -591,8 +614,16 @@ pub async fn stop_local_media() {
 }
 
 pub async fn mpv_ipc(command: Value) -> Result<Value, String> {
+    mpv_ipc_timeout(command, Duration::from_millis(800), Duration::from_millis(1200)).await
+}
+
+pub async fn mpv_ipc_timeout(
+    command: Value,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Value, String> {
     let sock = mpv_socket_path();
-    let stream = tokio::time::timeout(Duration::from_millis(800), UnixStream::connect(&sock))
+    let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(&sock))
         .await
         .map_err(|_| "mpv IPC connect timed out".to_string())?
         .map_err(|e| format!("mpv IPC unavailable: {e}"))?;
@@ -609,7 +640,7 @@ pub async fn mpv_ipc(command: Value) -> Result<Value, String> {
         .map_err(|e| format!("mpv IPC flush: {e}"))?;
 
     let mut lines = BufReader::new(reader).lines();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let deadline = tokio::time::Instant::now() + read_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
