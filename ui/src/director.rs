@@ -546,23 +546,14 @@ pub fn spawn_visual_director_with_flag(
 
                 let pic_res = if will_generate {
                     let p = prompt_opt.unwrap_or(label_fallback);
-                    match generate_picture(
+                    generate_picture(
                         &state.http,
                         &state.config.data_dir,
                         &state.config.gemini_api_key,
                         p,
                     )
                     .await
-                    {
-                        Ok(pic) => Ok((pic, "generated")),
-                        Err(e) if !query.is_empty() => {
-                            tracing::debug!("visual director: generate failed ({e}), falling back to photo");
-                            fetch_real_picture(&state.http, &state.config.data_dir, query)
-                                .await
-                                .map(|pic| (pic, "real"))
-                        }
-                        Err(e) => Err(e),
-                    }
+                    .map(|pic| (pic, "generated"))
                 } else {
                     let q = if !query.is_empty() {
                         query

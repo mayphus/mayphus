@@ -739,7 +739,7 @@ pub async fn run_agent_turn_with_route(
         }
     }
 
-    let base_route = if is_hard_agent_task(effective_task) {
+    let route = if is_hard_agent_task(effective_task) {
         LlmRoute::Hard
     } else if realtime {
         LlmRoute::Fast
@@ -753,7 +753,6 @@ pub async fn run_agent_turn_with_route(
     let mut clear_card = false;
     let mut failed_calls: HashSet<(String, String)> = HashSet::new();
     let mut ha_tool_failed = false;
-    let mut escalated = false;
 
     for step_idx in 0..MAX_AGENT_STEPS {
         let rem_secs = AGENT_TOTAL_BUDGET
@@ -786,12 +785,7 @@ pub async fn run_agent_turn_with_route(
         } else {
             &tools
         };
-        let step_route = if escalated || step_idx >= 2 {
-            LlmRoute::Hard
-        } else {
-            base_route
-        };
-        let step_model = resolve_tool_step_target(llm, step_route)
+        let step_model = resolve_tool_step_target(llm, route)
             .map(|(_, m)| m)
             .unwrap_or("unknown");
         let llm_started = tokio::time::Instant::now();
@@ -801,7 +795,7 @@ pub async fn run_agent_turn_with_route(
             &system,
             &messages,
             step_tools,
-            step_route,
+            route,
             step_timeout,
         )
         .await
@@ -812,7 +806,7 @@ pub async fn run_agent_turn_with_route(
                     "agent turn ok=false steps={} ms={} route={} model={} err=llm_step",
                     steps.len(),
                     started.elapsed().as_millis(),
-                    step_route.as_str(),
+                    route.as_str(),
                     step_model
                 );
                 return AgentResult {
@@ -832,7 +826,7 @@ pub async fn run_agent_turn_with_route(
                 info!(
                     "agent step={} route={} model={} llm_ms={} tool_ms=0 tools=[] fast_exit=false",
                     step_idx + 1,
-                    step_route.as_str(),
+                    route.as_str(),
                     step_model,
                     llm_ms
                 );
@@ -957,14 +951,11 @@ pub async fn run_agent_turn_with_route(
                 if invalidate_media_cache {
                     *state.media_library_cache.write().await = None;
                 }
-                if !all_ok {
-                    escalated = true;
-                }
                 let fast_exit = all_ok && all_fast_exit;
                 info!(
                     "agent step={} route={} model={} llm_ms={} tool_ms={} tools={:?} fast_exit={}",
                     step_idx + 1,
-                    step_route.as_str(),
+                    route.as_str(),
                     step_model,
                     llm_ms,
                     tool_ms,

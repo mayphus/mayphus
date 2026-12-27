@@ -53,28 +53,22 @@ pub fn resolve_tool_step_target<'a>(
         LlmRoute::Daily => {
             if has_openai {
                 Ok(("openai", openai_model))
-            } else if has_gemini {
-                Ok(("gemini", gemini_fast))
             } else {
-                Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into())
+                Err("MAYPHUS_LLM_API_KEY is required for daily route".into())
             }
         }
         LlmRoute::Fast => {
             if has_gemini {
                 Ok(("gemini", gemini_fast))
-            } else if has_openai {
-                Ok(("openai", openai_model))
             } else {
-                Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into())
+                Err("GEMINI_API_KEY is required for fast route".into())
             }
         }
         LlmRoute::Hard => {
             if has_gemini {
                 Ok(("gemini", gemini_hard))
-            } else if has_openai {
-                Ok(("openai", openai_model))
             } else {
-                Err("Neither MAYPHUS_LLM_API_KEY nor GEMINI_API_KEY is configured".into())
+                Err("GEMINI_API_KEY is required for hard route".into())
             }
         }
     }
@@ -139,53 +133,44 @@ pub async fn call_fast_json_llm(
     prompt: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    if !llm.gemini_api_key.trim().is_empty() {
-        let model = std::env::var("MAYPHUS_FAST_LLM_MODEL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_FAST_GEMINI_MODEL.into());
-        let model = model.trim_start_matches("models/");
-        let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
-        let fast_res: Result<String, String> = async {
-            let payload = json!({
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                "generationConfig": {
-                    "thinkingConfig": { "thinkingLevel": "MINIMAL" },
-                    "responseMimeType": "application/json",
-                    "temperature": 0.1,
-                    "maxOutputTokens": 800
-                }
-            });
-            let res = post_json_with_retry(
-                client,
-                &url,
-                ("x-goog-api-key", llm.gemini_api_key.trim()),
-                &payload,
-                timeout_secs,
-            )
-            .await?;
-            if !res.status().is_success() {
-                let status = res.status();
-                let body = res.text().await.unwrap_or_default();
-                return Err(format!("Gemini fast JSON HTTP {status}: {body}"));
-            }
-            let body: Value = res.json().await.map_err(|e| e.to_string())?;
-            let text = extract_gemini_text(&body);
-            if text.is_empty() {
-                return Err("Gemini fast JSON returned empty text".into());
-            }
-            Ok(text)
-        }
-        .await;
-        match fast_res {
-            Ok(text) => return Ok(text),
-            Err(err) => {
-                tracing::debug!("fast JSON LLM ({model}) failed ({err}); falling back to text LLM");
-            }
-        }
+    if llm.gemini_api_key.trim().is_empty() {
+        return Err("GEMINI_API_KEY is required for fast JSON LLM".into());
     }
-    call_text_llm(client, llm, prompt, timeout_secs).await
+    let model = std::env::var("MAYPHUS_FAST_LLM_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_FAST_GEMINI_MODEL.into());
+    let model = model.trim_start_matches("models/");
+    let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
+    let payload = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+        "generationConfig": {
+            "thinkingConfig": { "thinkingLevel": "MINIMAL" },
+            "responseMimeType": "application/json",
+            "temperature": 0.1,
+            "maxOutputTokens": 800
+        }
+    });
+    let res = post_json_with_retry(
+        client,
+        &url,
+        ("x-goog-api-key", llm.gemini_api_key.trim()),
+        &payload,
+        timeout_secs,
+    )
+    .await?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!("Gemini fast JSON HTTP {status}: {body}"));
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let text = extract_gemini_text(&body);
+    if text.is_empty() {
+        return Err("Gemini fast JSON returned empty text".into());
+    }
+    Ok(text)
 }
 
 pub async fn call_text_llm(
@@ -920,7 +905,11 @@ Unprefixed note to ignore
             ..both
         };
         assert_eq!(
-            resolve_tool_step_target(gem_only, LlmRoute::Daily).unwrap(),
+            resolve_tool_step_target(gem_only, LlmRoute::Daily),
+            Err("MAYPHUS_LLM_API_KEY is required for daily route".into())
+        );
+        assert_eq!(
+            resolve_tool_step_target(gem_only, LlmRoute::Fast).unwrap(),
             ("gemini", "gemini-3.6-flash")
         );
         assert_eq!(
@@ -933,12 +922,16 @@ Unprefixed note to ignore
             ..both
         };
         assert_eq!(
-            resolve_tool_step_target(oai_only, LlmRoute::Fast).unwrap(),
+            resolve_tool_step_target(oai_only, LlmRoute::Daily).unwrap(),
             ("openai", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
         );
         assert_eq!(
-            resolve_tool_step_target(oai_only, LlmRoute::Hard).unwrap(),
-            ("openai", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+            resolve_tool_step_target(oai_only, LlmRoute::Fast),
+            Err("GEMINI_API_KEY is required for fast route".into())
+        );
+        assert_eq!(
+            resolve_tool_step_target(oai_only, LlmRoute::Hard),
+            Err("GEMINI_API_KEY is required for hard route".into())
         );
     }
 }

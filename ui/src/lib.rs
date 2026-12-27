@@ -88,12 +88,6 @@ mod hooks {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(String::from);
-                    let title_fb = effective_args
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
 
                     if let Some(prompt) = img_prompt {
                         let shared_card_id = effective_args
@@ -159,20 +153,7 @@ mod hooks {
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!("ui_show: image generation failed ({e}); trying photo fallback");
-                                if let Some(fb) = img_query.or(title_fb) {
-                                    if let Ok(pic) = crate::visuals::fetch_real_picture(
-                                        &state.http,
-                                        &state.config.data_dir,
-                                        &fb,
-                                    )
-                                    .await
-                                    {
-                                        if let Some(obj) = effective_args.as_object_mut() {
-                                            obj.insert("imageUrl".into(), json!(pic.image_src));
-                                        }
-                                    }
-                                }
+                                tracing::warn!("ui_show: image generation failed: {e}");
                             }
                         }
                     } else if let Some(q) = img_query {
