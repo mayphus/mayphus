@@ -7,7 +7,7 @@ use crate::qwen_realtime::{
 };
 use crate::session::{
     build_initial_voice_context, connect_and_setup_gemini, connect_qwen_ws, finish_gemini_setup,
-    finish_qwen_setup, spawn_post_session_memory_synthesis, SessionTurn,
+    finish_qwen_setup, redact_url_key, spawn_post_session_memory_synthesis, SessionTurn,
 };
 use crate::turn::{flush_uncommitted_turn_on_exit, TurnState};
 use axum::{
@@ -272,7 +272,10 @@ async fn connect_initial_session(
                     send_client_error(
                         client_ws,
                         "gemini_connect_failed",
-                        &format!("Failed to connect to Gemini Live: {err}"),
+                        &format!(
+                            "Failed to connect to Gemini Live: {}",
+                            redact_url_key(&err.to_string())
+                        ),
                     )
                     .await;
                     return None;

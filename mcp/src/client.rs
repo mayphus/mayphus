@@ -100,6 +100,48 @@ struct McpClient {
     _child: Option<Mutex<Child>>,
 }
 
+pub fn expand_env_placeholders(input: &str) -> String {
+    expand_env_placeholders_with(input, |name| std::env::var(name).ok())
+}
+
+fn expand_env_placeholders_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !input.contains("${") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var_name = &after[..end];
+            let valid = !var_name.is_empty()
+                && var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if valid {
+                if let Some(val) = lookup(var_name).filter(|v| !v.is_empty()) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push_str("${");
+            out.push_str(var_name);
+            out.push('}');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("${");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 impl McpClient {
     async fn connect_stdio(name: String, cfg: &McpServerConfig) -> Result<Self, String> {
         let cmd_str = cfg
@@ -108,9 +150,14 @@ impl McpClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("mcp server '{name}': missing command"))?;
+        let expanded_env: HashMap<String, String> = cfg
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), expand_env_placeholders(v)))
+            .collect();
         let mut cmd = Command::new(cmd_str);
         cmd.args(&cfg.args)
-            .envs(&cfg.env)
+            .envs(&expanded_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -144,7 +191,12 @@ impl McpClient {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("mcp server '{name}': missing url"))?
             .to_string();
-        let transport = HttpMcpTransport::new(url, cfg.headers.clone());
+        let expanded_headers: HashMap<String, String> = cfg
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), expand_env_placeholders(v)))
+            .collect();
+        let transport = HttpMcpTransport::new(url, expanded_headers);
         let _ = transport
             .request(
                 1,
@@ -447,6 +499,27 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn expands_env_placeholders_and_preserves_unset() {
+        let lookup = |name: &str| match name {
+            "MAYPHUS_HA_TOKEN" => Some("ha-tok-123".to_string()),
+            "EMPTY_VAR" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_placeholders_with("Bearer ${MAYPHUS_HA_TOKEN}", lookup),
+            "Bearer ha-tok-123"
+        );
+        assert_eq!(
+            expand_env_placeholders_with("${MAYPHUS_HA_TOKEN}:${UNSET_VAR}:${EMPTY_VAR}", lookup),
+            "ha-tok-123:${UNSET_VAR}:${EMPTY_VAR}"
+        );
+        assert_eq!(
+            expand_env_placeholders_with("plain-value", lookup),
+            "plain-value"
+        );
+    }
 
     #[test]
     fn normalizes_mcp_tool_names_and_schemas() {

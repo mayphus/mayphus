@@ -477,7 +477,7 @@ pub async fn generate_picture(
         "{clean_prompt}. Clean, crisp composition on a dark #000000-friendly background, rich lighting, no text or watermarks."
     );
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     );
     let payload = serde_json::json!({
         "contents": [{ "parts": [{ "text": styled_prompt }] }],
@@ -489,6 +489,7 @@ pub async fn generate_picture(
 
     let resp = http
         .post(&url)
+        .header("x-goog-api-key", key)
         .timeout(Duration::from_secs(18))
         .json(&payload)
         .send()

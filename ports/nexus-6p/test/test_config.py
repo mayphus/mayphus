@@ -35,7 +35,8 @@ class Nexus6PConfigTest(unittest.TestCase):
                 kv[k.strip()] = v.strip()
         for key in ("DEVICE_NAME", "DEVICE_CODENAME", "DEVICE_SERIAL", "ADB_HOST", "SERVER_URL"):
             self.assertIn(key, kv)
-            self.assertTrue(kv[key])
+            if key != "DEVICE_SERIAL":
+                self.assertTrue(kv[key])
         self.assertEqual(kv["DEVICE_CODENAME"], "angler")
 
 

@@ -224,8 +224,8 @@ mod tests {
             "wss://hub.example.com/voice/stream?token=abc%2B1%2F2"
         );
         assert_eq!(
-            server_to_ws_url("192.168.66.170:9123", "/mesh/ws", "tok"),
-            "ws://192.168.66.170:9123/mesh/ws?token=tok"
+            server_to_ws_url("192.168.1.10:9123", "/mesh/ws", "tok"),
+            "ws://192.168.1.10:9123/mesh/ws?token=tok"
         );
     }
 

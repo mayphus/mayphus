@@ -82,6 +82,25 @@ pub(super) async fn finish_gemini_setup(
     }
 }
 
+pub(super) fn redact_url_key(msg: &str) -> String {
+    if !msg.contains("key=") {
+        return msg.to_string();
+    }
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find("key=") {
+        out.push_str(&rest[..idx + 4]);
+        out.push_str("<redacted>");
+        let after = &rest[idx + 4..];
+        let end = after
+            .find(['&', ' ', '\t', '\n', '\r', '"', '\'', ')', ']'])
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(super) async fn connect_and_setup_gemini(
     url: &str,
     model: &str,
@@ -96,7 +115,7 @@ pub(super) async fn connect_and_setup_gemini(
         Ok(Err(err)) => {
             return Err((
                 "gemini_connect_failed",
-                format!("Failed to connect to Gemini Live: {err}"),
+                format!("Failed to connect to Gemini Live: {}", redact_url_key(&err.to_string())),
             ));
         }
         Err(_) => {

@@ -346,3 +346,19 @@ async fn qwen_voice_toolset_includes_web_search_and_stays_lean() {
     assert!(guidance.contains("web_search"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redacts_url_key_in_ws_errors() {
+    let raw = "HTTP error connecting to wss://generativelanguage.googleapis.com/ws?key=AIzaSySecret12345&alt=json (timeout)";
+    assert_eq!(
+        crate::session::redact_url_key(raw),
+        "HTTP error connecting to wss://generativelanguage.googleapis.com/ws?key=<redacted>&alt=json (timeout)"
+    );
+    let end = "bad url: wss://example.com/ws?key=AIzaEndOnly";
+    assert_eq!(
+        crate::session::redact_url_key(end),
+        "bad url: wss://example.com/ws?key=<redacted>"
+    );
+    let plain = "connection reset by peer";
+    assert_eq!(crate::session::redact_url_key(plain), plain);
+}

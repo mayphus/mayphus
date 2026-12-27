@@ -8,7 +8,7 @@ source "$ROOT_DIR/scripts/adb.sh"
 n6p_load_env
 
 if [ -z "${WIFI_SSID:-}" ] || [ -z "${WIFI_IP:-}" ] || [ -z "${WIFI_GW:-}" ]; then
-  echo "[nexus-6p/wifi] ERROR: set WIFI_SSID, WIFI_IP (CIDR, e.g. 192.168.66.168/24), and WIFI_GW in env or ports/nexus-6p/.env.local" >&2
+  echo "[nexus-6p/wifi] ERROR: set WIFI_SSID, WIFI_IP (CIDR, e.g. 192.168.1.35/24), and WIFI_GW in env or ports/nexus-6p/.env.local" >&2
   exit 1
 fi
 
