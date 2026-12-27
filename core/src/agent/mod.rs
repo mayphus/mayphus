@@ -93,11 +93,16 @@ fn contains_cjk(s: &str) -> bool {
 }
 
 pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
-    let text = raw
+    let inner = raw
+        .get("output")
+        .or_else(|| raw.get("result"))
+        .unwrap_or(raw);
+    let text = inner
         .get("text")
         .and_then(Value::as_str)
         .or_else(|| {
-            raw.pointer("/raw/content/0/text")
+            inner
+                .pointer("/raw/content/0/text")
                 .and_then(Value::as_str)
         })?;
     let body = serde_json::from_str::<Value>(text)
@@ -110,16 +115,21 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
         name: String,
         domain: String,
         area: String,
+        state: String,
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut cur: Option<Entry> = None;
+    let push_if_active = |entries: &mut Vec<Entry>, e: Entry| {
+        let st_lower = e.state.to_ascii_lowercase();
+        if !e.name.is_empty() && st_lower != "unavailable" && st_lower != "unknown" {
+            entries.push(e);
+        }
+    };
     for line in body.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("- names:") {
             if let Some(e) = cur.take() {
-                if !e.name.is_empty() {
-                    entries.push(e);
-                }
+                push_if_active(&mut entries, e);
             }
             cur = Some(Entry {
                 name: rest.trim().to_string(),
@@ -130,13 +140,16 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
                 e.domain = rest.trim().to_string();
             } else if let Some(rest) = trimmed.strip_prefix("areas:") {
                 e.area = rest.trim().to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("state:") {
+                e.state = rest
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string();
             }
         }
     }
     if let Some(e) = cur.take() {
-        if !e.name.is_empty() {
-            entries.push(e);
-        }
+        push_if_active(&mut entries, e);
     }
     if entries.is_empty() {
         return None;
@@ -152,12 +165,20 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
 
     let mut out = String::new();
     for e in entries {
-        let line = if !e.area.is_empty() {
-            format!("- {} ({}, area={})\n", e.name, e.domain, e.area)
-        } else if !e.domain.is_empty() {
-            format!("- {} ({})\n", e.name, e.domain)
-        } else {
+        let mut meta = Vec::new();
+        if !e.domain.is_empty() {
+            meta.push(e.domain);
+        }
+        if !e.area.is_empty() {
+            meta.push(format!("area={}", e.area));
+        }
+        if !e.state.is_empty() {
+            meta.push(format!("state={}", e.state));
+        }
+        let line = if meta.is_empty() {
             format!("- {}\n", e.name)
+        } else {
+            format!("- {} ({})\n", e.name, meta.join(", "))
         };
         if out.len() + line.len() > HA_CONTEXT_MAX_CHARS && !out.is_empty() {
             break;
@@ -330,6 +351,8 @@ fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
             "display_show_card" => "Displayed.".into(),
             "display_clear_card" => "Cleared display.".into(),
             "media_play" => res
+                .get("output")
+                .unwrap_or(res)
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -348,6 +371,8 @@ fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
                     .trim()
                     .to_ascii_lowercase();
                 let label = res
+                    .get("output")
+                    .unwrap_or(res)
                     .pointer("/timer/label")
                     .or_else(|| args.get("label"))
                     .and_then(Value::as_str)
@@ -467,7 +492,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         if has_ha_context_tool {
             if let Some(ha_ctx) = get_cached_ha_context(state, &tool_owners).await {
                 system.push_str(&format!(
-                    "\nHome Assistant entities (use exact names directly without calling getlivecontext unless a tool call fails):\n{ha_ctx}"
+                    "\nHome Assistant entities (use exact names directly without calling getlivecontext unless a tool call fails; if only one active device matches the user's request e.g. 'the light', control it directly without asking which one):\n{ha_ctx}"
                 ));
             } else {
                 system.push_str(
@@ -655,7 +680,8 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 let mut invalidate_ha_cache = false;
                 let mut invalidate_media_cache = false;
                 for (call, key, res) in results {
-                    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                        && res.pointer("/output/ok").and_then(Value::as_bool).unwrap_or(true);
                     if !ok {
                         all_ok = false;
                         failed_calls.insert(key);
@@ -1031,13 +1057,45 @@ mod tests {
     fn compacts_ha_live_context_and_prioritizes_controllable_domains() {
         let raw = json!({
             "ok": true,
-            "text": "{\"result\": \"Live Context: overview\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
+            "output": {
+                "ok": true,
+                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
+            }
         });
         let compact = compact_ha_live_context(&raw).expect("compact");
         let lines: Vec<&str> = compact.lines().collect();
-        assert_eq!(lines[0], "- Desk lamp Light (light, area=Second Bedroom)");
-        assert_eq!(lines[1], "- Air Purifier (fan, area=Bedroom)");
-        assert_eq!(lines[2], "- CPU temp (sensor)");
+        assert_eq!(lines.len(), 3, "unavailable/unknown entities must be filtered out: {lines:?}");
+        assert_eq!(lines[0], "- Desk lamp Light (light, area=Second Bedroom, state=on)");
+        assert_eq!(lines[1], "- Air Purifier (fan, area=Bedroom, state=off)");
+        assert_eq!(lines[2], "- CPU temp (sensor, state=33.0)");
+    }
+
+    #[test]
+    fn unwraps_peer_tool_result_and_propagates_inner_failure() {
+        let err_env = json!({
+            "type": "tool.result",
+            "callId": "rs-1",
+            "ok": true,
+            "output": {
+                "ok": false,
+                "text": "Error calling tool: No entities matched"
+            }
+        });
+        let unwrapped = unwrap_peer_tool_result(err_env);
+        assert_eq!(unwrapped["ok"], false);
+        assert_eq!(unwrapped["text"], "Error calling tool: No entities matched");
+
+        let ok_env = json!({
+            "type": "tool.result",
+            "callId": "rs-2",
+            "ok": true,
+            "output": {
+                "title": "Sarah and Duck S02E22"
+            }
+        });
+        let ok_unwrapped = unwrap_peer_tool_result(ok_env);
+        assert_eq!(ok_unwrapped["ok"], true);
+        assert_eq!(ok_unwrapped["title"], "Sarah and Duck S02E22");
     }
 
     #[tokio::test]

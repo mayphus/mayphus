@@ -307,12 +307,15 @@ fn dispatch_inbound_tool_call(
 async fn exec_local_tool(st: &AppState, call_id: &str, tool: String, args: Value) -> Value {
     if let Some(ref exec) = st.tool_executor {
         match exec(tool, args).await {
-            Ok(output) => json!({
-                "type": "tool.result",
-                "callId": call_id,
-                "ok": true,
-                "output": output
-            }),
+            Ok(output) => {
+                let inner_ok = output.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                json!({
+                    "type": "tool.result",
+                    "callId": call_id,
+                    "ok": inner_ok,
+                    "output": output
+                })
+            }
             Err(err) => json!({
                 "type": "tool.result",
                 "callId": call_id,

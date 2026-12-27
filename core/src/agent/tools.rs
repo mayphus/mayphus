@@ -190,6 +190,21 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
     decls
 }
 
+/// Unwrap the mesh `tool.result` envelope so remote tool outputs match local tool shape
+/// and inner `ok: false` results are never masked by an outer transport `ok: true`.
+pub(crate) fn unwrap_peer_tool_result(res: Value) -> Value {
+    let outer_ok = res.get("ok").and_then(Value::as_bool);
+    if let Some(output) = res.get("output").cloned() {
+        if let Some(mut obj) = output.as_object().cloned() {
+            let inner_ok = obj.get("ok").and_then(Value::as_bool);
+            let eff_ok = !matches!((outer_ok, inner_ok), (Some(false), _) | (_, Some(false)));
+            obj.insert("ok".into(), json!(eff_ok));
+            return Value::Object(obj);
+        }
+    }
+    res
+}
+
 pub async fn execute_core_tool(
     state: &AppState,
     tool_owners: &HashMap<String, String>,
@@ -383,7 +398,9 @@ pub async fn execute_core_tool(
                         .cloned()
                 };
                 if let Some(peer_id) = resolved_peer {
-                    return call_peer_tool(state, &peer_id, name, clean_args).await;
+                    return unwrap_peer_tool_result(
+                        call_peer_tool(state, &peer_id, name, clean_args).await,
+                    );
                 }
                 return json!({
                     "ok": false,
@@ -405,7 +422,9 @@ pub async fn execute_core_tool(
                 None => crate::mesh::find_tool_owner(state, name).await,
             };
             if let Some(owner) = owner {
-                return call_peer_tool(state, &owner, name, clean_args).await;
+                return unwrap_peer_tool_result(
+                    call_peer_tool(state, &owner, name, clean_args).await,
+                );
             }
             json!({
                 "ok": false,
