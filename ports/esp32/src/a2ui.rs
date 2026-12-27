@@ -1,5 +1,7 @@
-//! Native device-side A2UI v1.0 renderer for 240x240 ST7789 pure-black `#000000` displays.
-//! Embeds a subsetted Apache-2.0 CJK+Latin TrueType font in Flash XIP (zero RAM copy),
+//! Native device-side A2UI v1.0 renderer for 240x240 ST7789 displays with Solar Auto Theme
+//! (`#f5f3ee` warm cream daytime, `#0c0d10` dark nighttime), always-on standby idle, and a minimal
+//! top-right corner dot indicator composited over the cached base frame.
+//! Embeds subsetted Latin (SIL OFL 1.1) + CJK (Apache-2.0) TrueType fonts in Flash XIP (zero RAM copy),
 //! decodes JPEG/PNG images into PSRAM, and updates timer countdowns locally every second.
 
 use crate::board::{LCD_HEIGHT, LCD_WIDTH};
@@ -16,16 +18,205 @@ const H: usize = LCD_HEIGHT as usize;
 const PAD_X: i32 = 12;
 const INNER_W: i32 = (W as i32) - PAD_X * 2;
 const MAX_IMAGE_BYTES: usize = 512 * 1024;
-pub const SPEAK_EQ_Y0: i32 = 74;
-pub const SPEAK_EQ_H: i32 = 60;
+const SNTP_VALID_MS: i64 = 1_700_000_000_000;
 
-static FONT_BYTES: &[u8] = include_bytes!("../assets/font_cjk.ttf");
-static FONT_REF: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+pub const DOT_X0: i32 = 208;
+pub const DOT_Y0: i32 = 4;
+pub const DOT_W: i32 = 28;
+pub const DOT_H: i32 = 28;
 
-fn font() -> Option<&'static FontRef<'static>> {
-    FONT_REF
-        .get_or_init(|| FontRef::try_from_slice(FONT_BYTES).ok())
-        .as_ref()
+struct FontStack {
+    latin: Option<FontRef<'static>>,
+    cjk: Option<FontRef<'static>>,
+}
+
+impl FontStack {
+    fn ascent(&self, size: f32) -> i32 {
+        self.latin
+            .as_ref()
+            .or(self.cjk.as_ref())
+            .map(|f| f.as_scaled(PxScale::from(size)).ascent().round() as i32)
+            .unwrap_or_else(|| (size * 0.8).round() as i32)
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.latin.is_some() || self.cjk.is_some()
+    }
+}
+
+static LATIN_FONT_BYTES: &[u8] = include_bytes!("../assets/font_latin.ttf");
+static CJK_FONT_BYTES: &[u8] = include_bytes!("../assets/font_cjk.ttf");
+static FONT_STACK: OnceLock<FontStack> = OnceLock::new();
+
+fn fonts() -> &'static FontStack {
+    FONT_STACK.get_or_init(|| FontStack {
+        latin: FontRef::try_from_slice(LATIN_FONT_BYTES).ok(),
+        cjk: FontRef::try_from_slice(CJK_FONT_BYTES).ok(),
+    })
+}
+
+#[inline]
+fn pick_font_and_gid<'a>(
+    fs: &'a FontStack,
+    ch: char,
+) -> Option<(bool, &'a FontRef<'static>, ab_glyph::GlyphId)> {
+    if let Some(ref f) = fs.latin {
+        let gid = f.glyph_id(ch);
+        if gid.0 != 0 {
+            return Some((true, f, gid));
+        }
+    }
+    if let Some(ref f) = fs.cjk {
+        let gid = f.glyph_id(ch);
+        if gid.0 != 0 {
+            return Some((false, f, gid));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SunTimes {
+    pub sunrise_min: u16,
+    pub sunset_min: u16,
+}
+
+impl Default for SunTimes {
+    fn default() -> Self {
+        Self {
+            sunrise_min: 390, // 06:30
+            sunset_min: 1110, // 18:30
+        }
+    }
+}
+
+pub fn parse_hhmm_mins(raw: &str) -> Option<u16> {
+    let part = raw.trim().rsplit('T').next().unwrap_or(raw.trim());
+    let mut segs = part.split(':');
+    let h: u16 = segs.next()?.trim().parse().ok()?;
+    let m: u16 = segs.next()?.trim().parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+pub fn extract_sun_times(envelope: &Value) -> Option<SunTimes> {
+    let sr = envelope
+        .pointer("/sun/sunrise")
+        .or_else(|| envelope.pointer("/weather/today/sunrise"))
+        .and_then(Value::as_str)
+        .and_then(parse_hhmm_mins)?;
+    let ss = envelope
+        .pointer("/sun/sunset")
+        .or_else(|| envelope.pointer("/weather/today/sunset"))
+        .and_then(Value::as_str)
+        .and_then(parse_hhmm_mins)?;
+    Some(SunTimes {
+        sunrise_min: sr,
+        sunset_min: ss,
+    })
+}
+
+pub fn extract_explicit_theme_is_light(envelope: &Value) -> Option<bool> {
+    match envelope
+        .get("theme")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("light") => Some(true),
+        Some("dark") => Some(false),
+        _ => None,
+    }
+}
+
+pub fn resolve_theme_is_light(
+    now_ms: i64,
+    tz_offset_secs: i64,
+    sun: SunTimes,
+    fallback_is_light: bool,
+) -> bool {
+    if now_ms < SNTP_VALID_MS {
+        return fallback_is_light;
+    }
+    let local_secs = now_ms / 1000 + tz_offset_secs;
+    let mins = (local_secs.rem_euclid(86_400) / 60) as u16;
+    mins >= sun.sunrise_min && mins < sun.sunset_min
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub bg: (u8, u8, u8),
+    pub surface: (u8, u8, u8),
+    pub text: (u8, u8, u8),
+    pub text2: (u8, u8, u8),
+    pub muted: (u8, u8, u8),
+    pub line: (u8, u8, u8),
+    pub line_strong: (u8, u8, u8),
+}
+
+impl ThemePalette {
+    pub const LIGHT: Self = Self {
+        bg: (0xf5, 0xf3, 0xee),
+        surface: (0xea, 0xe7, 0xdf),
+        text: (0x11, 0x12, 0x14),
+        text2: (0x35, 0x38, 0x40),
+        muted: (0x58, 0x5b, 0x63),
+        line: (0xd5, 0xd3, 0xce),
+        line_strong: (0xa7, 0xa6, 0xa3),
+    };
+
+    pub const DARK: Self = Self {
+        bg: (0x0c, 0x0d, 0x10),
+        surface: (0x12, 0x14, 0x1a),
+        text: (0xf2, 0xf3, 0xf5),
+        text2: (0xc8, 0xcb, 0xd2),
+        muted: (0x8f, 0x93, 0x9e),
+        line: (0x2a, 0x2c, 0x31),
+        line_strong: (0x54, 0x56, 0x5c),
+    };
+
+    pub fn for_light(is_light: bool) -> &'static Self {
+        if is_light {
+            &Self::LIGHT
+        } else {
+            &Self::DARK
+        }
+    }
+}
+
+pub fn adapt_color(rgb: (u8, u8, u8), is_light: bool, pal: &ThemePalette) -> (u8, u8, u8) {
+    if !is_light {
+        return rgb;
+    }
+    match rgb {
+        (0xff, 0xff, 0xff)
+        | (0xf5, 0xf5, 0xf7)
+        | (0xe5, 0xe5, 0xea)
+        | (0xe5, 0xe7, 0xeb)
+        | (0xf1, 0xf5, 0xf9)
+        | (0xf8, 0xfa, 0xfc) => pal.text,
+        (0xd1, 0xd5, 0xdb) | (0xd1, 0xd1, 0xd6) | (0xe2, 0xe8, 0xf0) => pal.text2,
+        (0x9c, 0xa3, 0xaf) | (0xa1, 0xa1, 0xaa) | (0x8e, 0x8e, 0x93) | (0x94, 0xa3, 0xb8) => {
+            pal.muted
+        }
+        (r, g, b) => (
+            ((r as f32) * 0.72 + 16.0 * 0.28).round() as u8,
+            ((g as f32) * 0.72 + 18.0 * 0.28).round() as u8,
+            ((b as f32) * 0.72 + 22.0 * 0.28).round() as u8,
+        ),
+    }
+}
+
+fn format_temp_c(t: f64) -> String {
+    let r = t.round() as i64;
+    format!("{r}°")
+}
+
+fn rgb_to_rgb565_be(r: u8, g: u8, b: u8) -> [u8; 2] {
+    let c: u16 = (((r & 0xf8) as u16) << 8) | (((g & 0xfc) as u16) << 3) | ((b as u16) >> 3);
+    c.to_be_bytes()
 }
 
 pub struct RenderedCard {
@@ -49,16 +240,14 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new_black() -> Self {
-        Self::new_black_sized(W, H)
-    }
-
-    fn new_black_sized(w: usize, h: usize) -> Self {
-        Self {
-            w,
-            h,
-            px: vec![0u8; w * h * 2],
+    fn new_filled(w: usize, h: usize, bg: (u8, u8, u8)) -> Self {
+        let be = rgb_to_rgb565_be(bg.0, bg.1, bg.2);
+        let mut px = Vec::with_capacity(w * h * 2);
+        for _ in 0..(w * h) {
+            px.push(be[0]);
+            px.push(be[1]);
         }
+        Self { w, h, px }
     }
 
     #[inline]
@@ -66,8 +255,7 @@ impl Canvas {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return;
         }
-        let c: u16 = (((r & 0xf8) as u16) << 8) | (((g & 0xfc) as u16) << 3) | ((b as u16) >> 3);
-        let be = c.to_be_bytes();
+        let be = rgb_to_rgb565_be(r, g, b);
         let idx = (y as usize * self.w + x as usize) * 2;
         self.px[idx] = be[0];
         self.px[idx + 1] = be[1];
@@ -105,6 +293,16 @@ impl Canvas {
                 self.set_rgb565(px, py, color.0, color.1, color.2);
             }
         }
+    }
+
+    fn draw_rect_outline(&mut self, x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8)) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, 1, color);
+        self.fill_rect(x, y + h - 1, w, 1, color);
+        self.fill_rect(x, y, 1, h, color);
+        self.fill_rect(x + w - 1, y, 1, h, color);
     }
 
     fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: (u8, u8, u8)) {
@@ -180,44 +378,6 @@ impl Canvas {
         }
     }
 
-    fn fill_rounded_rect(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        radius: i32,
-        color: (u8, u8, u8),
-    ) {
-        let r = radius.min(w / 2).min(h / 2).max(0);
-        let r2 = r * r;
-        for dy in 0..h {
-            for dx in 0..w {
-                let mut inside = true;
-                if dx < r && dy < r {
-                    let rx = r - 1 - dx;
-                    let ry = r - 1 - dy;
-                    inside = rx * rx + ry * ry <= r2;
-                } else if dx >= w - r && dy < r {
-                    let rx = dx - (w - r);
-                    let ry = r - 1 - dy;
-                    inside = rx * rx + ry * ry <= r2;
-                } else if dx < r && dy >= h - r {
-                    let rx = r - 1 - dx;
-                    let ry = dy - (h - r);
-                    inside = rx * rx + ry * ry <= r2;
-                } else if dx >= w - r && dy >= h - r {
-                    let rx = dx - (w - r);
-                    let ry = dy - (h - r);
-                    inside = rx * rx + ry * ry <= r2;
-                }
-                if inside {
-                    self.set_rgb565(x + dx, y + dy, color.0, color.1, color.2);
-                }
-            }
-        }
-    }
-
     fn blit_image_fit(&mut self, img: &RgbImage, ox: i32, oy: i32, dw: i32, dh: i32) {
         if img.w == 0 || img.h == 0 || dw <= 0 || dh <= 0 {
             return;
@@ -235,7 +395,7 @@ impl Canvas {
 
     fn draw_text_line(
         &mut self,
-        font: &FontRef<'static>,
+        fs: &FontStack,
         text: &str,
         size: f32,
         x_start: i32,
@@ -243,16 +403,21 @@ impl Canvas {
         color: (u8, u8, u8),
     ) {
         let scale = PxScale::from(size);
-        let scaled = font.as_scaled(scale);
         let mut cursor = x_start as f32;
-        let mut prev = None;
+        let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
         for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
-            if let Some(p) = prev {
-                cursor += scaled.kern(p, gid);
+            let Some((is_latin, f, gid)) = pick_font_and_gid(fs, ch) else {
+                prev = None;
+                continue;
+            };
+            let scaled = f.as_scaled(scale);
+            if let Some((prev_latin, p)) = prev {
+                if prev_latin == is_latin {
+                    cursor += scaled.kern(p, gid);
+                }
             }
             let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor, baseline_y as f32));
-            if let Some(outlined) = font.outline_glyph(glyph) {
+            if let Some(outlined) = f.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 let bx = bounds.min.x as i32;
                 let by = bounds.min.y as i32;
@@ -264,38 +429,53 @@ impl Canvas {
                 });
             }
             cursor += scaled.h_advance(gid);
-            prev = Some(gid);
+            prev = Some((is_latin, gid));
         }
     }
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    let norm = if s.len() == 3 {
+        let mut out = String::with_capacity(6);
+        for ch in s.chars() {
+            out.push(ch);
+            out.push(ch);
+        }
+        out
+    } else if s.len() == 6 {
+        s.to_string()
+    } else {
         return None;
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    };
+    let r = u8::from_str_radix(&norm[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&norm[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&norm[4..6], 16).ok()?;
     Some((r, g, b))
 }
 
-fn measure_width(font: &FontRef<'static>, text: &str, size: f32) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(size));
+fn measure_width(fs: &FontStack, text: &str, size: f32) -> f32 {
+    let scale = PxScale::from(size);
     let mut w = 0.0f32;
-    let mut prev = None;
+    let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
     for ch in text.chars() {
-        let gid = scaled.glyph_id(ch);
-        if let Some(p) = prev {
-            w += scaled.kern(p, gid);
+        let Some((is_latin, f, gid)) = pick_font_and_gid(fs, ch) else {
+            prev = None;
+            continue;
+        };
+        let scaled = f.as_scaled(scale);
+        if let Some((prev_latin, p)) = prev {
+            if prev_latin == is_latin {
+                w += scaled.kern(p, gid);
+            }
         }
         w += scaled.h_advance(gid);
-        prev = Some(gid);
+        prev = Some((is_latin, gid));
     }
     w
 }
 
-fn wrap_lines(font: &FontRef<'static>, text: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+fn wrap_lines(fs: &FontStack, text: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
     let mut out = Vec::new();
     for para in text.split('\n') {
         let trimmed = para.trim();
@@ -306,7 +486,7 @@ fn wrap_lines(font: &FontRef<'static>, text: &str, size: f32, max_w: f32, max_li
         for ch in trimmed.chars() {
             let mut candidate = cur.clone();
             candidate.push(ch);
-            if !cur.is_empty() && measure_width(font, &candidate, size) > max_w {
+            if !cur.is_empty() && measure_width(fs, &candidate, size) > max_w {
                 out.push(cur.trim_end().to_string());
                 if out.len() >= max_lines {
                     return out;
@@ -341,7 +521,37 @@ fn format_remaining(ms: i64) -> String {
     }
 }
 
-fn decode_image_bytes(bytes: &[u8]) -> Option<RgbImage> {
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn local_clock_parts(now_ms: i64, tz_offset_secs: i64) -> (String, String) {
+    const DOW: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local_secs = now_ms / 1000 + tz_offset_secs;
+    let days = local_secs.div_euclid(86_400);
+    let sod = local_secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let (_year, month, day) = civil_from_days(days);
+    let dow = DOW[days.rem_euclid(7) as usize];
+    let mon = MON[(month.saturating_sub(1) as usize).min(11)];
+    (format!("{hh:02}:{mm:02}"), format!("{dow}, {mon} {day}"))
+}
+
+fn decode_image_bytes(bytes: &[u8], bg: (u8, u8, u8)) -> Option<RgbImage> {
     if bytes.len() < 8 {
         return None;
     }
@@ -402,9 +612,10 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<RgbImage> {
                 let mut v = Vec::with_capacity(w * h * 3);
                 for px in raw.chunks_exact(4) {
                     let a = px[3] as u16;
-                    v.push((px[0] as u16 * a / 255) as u8);
-                    v.push((px[1] as u16 * a / 255) as u8);
-                    v.push((px[2] as u16 * a / 255) as u8);
+                    let inv = 255 - a;
+                    v.push(((px[0] as u16 * a + bg.0 as u16 * inv) / 255) as u8);
+                    v.push(((px[1] as u16 * a + bg.1 as u16 * inv) / 255) as u8);
+                    v.push(((px[2] as u16 * a + bg.2 as u16 * inv) / 255) as u8);
                 }
                 v
             }
@@ -418,8 +629,12 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<RgbImage> {
             png::ColorType::GrayscaleAlpha => {
                 let mut v = Vec::with_capacity(w * h * 3);
                 for px in raw.chunks_exact(2) {
-                    let g = (px[0] as u16 * px[1] as u16 / 255) as u8;
-                    v.extend_from_slice(&[g, g, g]);
+                    let a = px[1] as u16;
+                    let inv = 255 - a;
+                    let g = px[0] as u16;
+                    v.push(((g * a + bg.0 as u16 * inv) / 255) as u8);
+                    v.push(((g * a + bg.1 as u16 * inv) / 255) as u8);
+                    v.push(((g * a + bg.2 as u16 * inv) / 255) as u8);
                 }
                 v
             }
@@ -430,20 +645,190 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<RgbImage> {
     None
 }
 
-fn load_a2ui_image(src: &str) -> Option<RgbImage> {
+fn load_a2ui_image(src: &str, bg: (u8, u8, u8)) -> Option<RgbImage> {
     let trimmed = src.trim();
     if let Some((_, b64)) = trimmed.strip_prefix("data:image/").and_then(|s| s.split_once(',')) {
         if b64.len() > MAX_IMAGE_BYTES * 2 {
             return None;
         }
         let bytes = B64.decode(b64.trim()).ok()?;
-        return decode_image_bytes(&bytes);
+        return decode_image_bytes(&bytes, bg);
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let bytes = crate::net::fetch_http_bytes(trimmed, MAX_IMAGE_BYTES).ok()?;
-        return decode_image_bytes(&bytes);
+        return decode_image_bytes(&bytes, bg);
     }
     None
+}
+
+fn draw_weather_icon(canvas: &mut Canvas, cx: f32, cy: f32, size: f32, cond: &str, is_light: bool) {
+    let low = cond.to_ascii_lowercase();
+    let sun_col = if is_light {
+        (0xf5, 0x9e, 0x0b)
+    } else {
+        (0xfb, 0xbf, 0x24)
+    };
+    let cloud_col = if is_light {
+        (0x64, 0x74, 0x8b)
+    } else {
+        (0xcb, 0xd5, 0xe1)
+    };
+    let rain_col = if is_light {
+        (0x25, 0x63, 0xeb)
+    } else {
+        (0x60, 0xa5, 0xfa)
+    };
+    let snow_col = if is_light {
+        (0x47, 0x55, 0x69)
+    } else {
+        (0xe2, 0xe8, 0xf0)
+    };
+
+    let draw_sun = |c: &mut Canvas, scx: f32, scy: f32, sr: f32| {
+        c.fill_circle(scx, scy, sr, sun_col);
+        let r_in = sr * 1.45;
+        let r_out = sr * 2.02;
+        let thick = (sr * 0.28).max(1.8);
+        for i in 0..8 {
+            let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (sa, ca) = ang.sin_cos();
+            c.draw_thick_line(
+                scx + ca * r_in,
+                scy + sa * r_in,
+                scx + ca * r_out,
+                scy + sa * r_out,
+                thick,
+                sun_col,
+            );
+        }
+    };
+    let draw_cloud = |c: &mut Canvas, ccx: f32, ccy: f32, s: f32| {
+        c.fill_circle(ccx - s * 0.20, ccy + s * 0.04, s * 0.20, cloud_col);
+        c.fill_circle(ccx + s * 0.02, ccy - s * 0.10, s * 0.24, cloud_col);
+        c.fill_circle(ccx + s * 0.23, ccy + s * 0.06, s * 0.17, cloud_col);
+        c.fill_rect(
+            (ccx - s * 0.22) as i32,
+            (ccy + s * 0.04) as i32,
+            (s * 0.45) as i32,
+            (s * 0.20) as i32,
+            cloud_col,
+        );
+    };
+
+    if low.contains("rain") || low.contains("drizzle") || low.contains("shower") || low.contains("thunder") || low.contains("storm") {
+        draw_cloud(canvas, cx, cy - size * 0.08, size * 0.90);
+        let drop_thick = (size * 0.07).max(1.6);
+        for dx in [-0.22f32, 0.0, 0.22] {
+            let x = cx + size * dx;
+            let y = cy + size * 0.20;
+            canvas.draw_thick_line(x, y, x - size * 0.05, y + size * 0.16, drop_thick, rain_col);
+        }
+    } else if low.contains("snow") || low.contains("sleet") || low.contains("ice") {
+        draw_cloud(canvas, cx, cy - size * 0.08, size * 0.90);
+        for dx in [-0.22f32, 0.0, 0.22] {
+            canvas.fill_circle(cx + size * dx, cy + size * 0.28, (size * 0.06).max(1.6), snow_col);
+        }
+    } else if low.contains("partly") {
+        draw_sun(canvas, cx - size * 0.16, cy - size * 0.16, size * 0.18);
+        draw_cloud(canvas, cx + size * 0.06, cy + size * 0.06, size * 0.85);
+    } else if low.contains("cloud") || low.contains("overcast") || low.contains("fog") || low.contains("mist") {
+        draw_cloud(canvas, cx, cy, size * 0.96);
+    } else {
+        draw_sun(canvas, cx, cy, size * 0.23);
+    }
+}
+
+fn render_weather_card(
+    f: &FontStack,
+    envelope: &Value,
+    weather: &Value,
+    pal: &ThemePalette,
+    is_light: bool,
+) -> RenderedCard {
+    let kind = envelope
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("weather")
+        .to_string();
+    let sticky = envelope.get("sticky").and_then(Value::as_bool).unwrap_or(false);
+    let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
+
+    let mut canvas = Canvas::new_filled(W, H, pal.bg);
+    let location = weather.get("location").and_then(Value::as_str).unwrap_or("Weather");
+    let short_loc = location.split(',').next().map(str::trim).unwrap_or(location);
+    let cond = weather.get("condition").and_then(Value::as_str).unwrap_or("");
+    let temp = weather.get("temperatureC").and_then(Value::as_f64);
+    let feels = weather.get("feelsLikeC").and_then(Value::as_f64);
+    let hum = weather.get("humidityPct").and_then(Value::as_f64);
+    let wind = weather.get("windKmh").and_then(Value::as_f64);
+    let temp_str = match temp {
+        Some(t) => format_temp_c(t),
+        None => "--°".to_string(),
+    };
+
+    // Compact 240x240 Swiss weather layout.
+    let icon_size = 54.0f32;
+    draw_weather_icon(&mut canvas, PAD_X as f32 + 28.0, 52.0, icon_size, cond, is_light);
+    let temp_size = 56.0f32;
+    let temp_ascent = f.ascent(temp_size);
+    canvas.draw_text_line(f, &temp_str, temp_size, PAD_X + 70, 32 + temp_ascent, pal.text);
+
+    let sub = match (cond.is_empty(), feels) {
+        (false, Some(fl)) => format!("{cond} · {short_loc} · Feels {}", format_temp_c(fl)),
+        (false, None) => format!("{cond} · {short_loc}"),
+        (true, _) => short_loc.to_string(),
+    };
+    let sub_size = 14.0f32;
+    let sub_ascent = f.ascent(sub_size);
+    let sub_lines = wrap_lines(f, &sub, sub_size, INNER_W as f32, 2);
+    let mut sy = 96;
+    for line in sub_lines {
+        canvas.draw_text_line(f, &line, sub_size, PAD_X, sy + sub_ascent, pal.muted);
+        sy += 18;
+    }
+
+    let div_y = (sy + 10).max(124);
+    canvas.fill_rect(PAD_X, div_y, INNER_W, 1, pal.line);
+
+    let mut tiles: Vec<(&str, String)> = Vec::new();
+    if let (Some(lo), Some(hi)) = (
+        weather.pointer("/today/lowC").and_then(Value::as_f64),
+        weather.pointer("/today/highC").and_then(Value::as_f64),
+    ) {
+        tiles.push(("TODAY", format!("{}–{}", format_temp_c(lo), format_temp_c(hi))));
+    }
+    if let Some(r) = weather.pointer("/today/rainProbPct").and_then(Value::as_f64) {
+        tiles.push(("RAIN", format!("{r:.0}%")));
+    }
+    if let Some(hv) = hum {
+        tiles.push(("HUMIDITY", format!("{hv:.0}%")));
+    }
+    if let Some(wv) = wind {
+        tiles.push(("WIND", format!("{wv:.0} km/h")));
+    }
+
+    let lbl_size = 11.0f32;
+    let val_size = 17.0f32;
+    let lbl_ascent = f.ascent(lbl_size);
+    let val_ascent = f.ascent(val_size);
+    let col_w = INNER_W / 2;
+    let grid_y0 = div_y + 14;
+    for (idx, (lbl, val)) in tiles.iter().take(4).enumerate() {
+        let col = (idx % 2) as i32;
+        let row = (idx / 2) as i32;
+        let tx = PAD_X + col * col_w;
+        let ty = grid_y0 + row * 44;
+        canvas.draw_text_line(f, lbl, lbl_size, tx, ty + lbl_ascent, pal.muted);
+        canvas.draw_text_line(f, val, val_size, tx, ty + 14 + val_ascent, pal.text);
+    }
+
+    RenderedCard {
+        rgb565_be: canvas.px,
+        kind,
+        ttl_secs,
+        sticky,
+        countdown: false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -531,6 +916,8 @@ fn collect_component_blocks(
     node: &Value,
     comp_map: &HashMap<&str, &Value>,
     accent: (u8, u8, u8),
+    pal: &ThemePalette,
+    is_light: bool,
     countdown: bool,
     fire_at_ms: Option<i64>,
     now_ms: i64,
@@ -547,7 +934,7 @@ fn collect_component_blocks(
                     if let Some(cid) = ch.as_str() {
                         if let Some(child_node) = comp_map.get(cid) {
                             collect_component_blocks(
-                                child_node, comp_map, accent, countdown, fire_at_ms, now_ms, col_align, out,
+                                child_node, comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, col_align, out,
                             );
                         }
                     }
@@ -558,7 +945,7 @@ fn collect_component_blocks(
             if let Some(cid) = node.get("child").and_then(Value::as_str) {
                 if let Some(child_node) = comp_map.get(cid) {
                     collect_component_blocks(
-                        child_node, comp_map, accent, countdown, fire_at_ms, now_ms, cur_align, out,
+                        child_node, comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, cur_align, out,
                     );
                 }
             }
@@ -612,7 +999,7 @@ fn collect_component_blocks(
             } else {
                 for k in kids {
                     collect_component_blocks(
-                        k, comp_map, accent, countdown, fire_at_ms, now_ms, row_align, out,
+                        k, comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, row_align, out,
                     );
                 }
             }
@@ -636,11 +1023,12 @@ fn collect_component_blocks(
                 .get("color")
                 .and_then(Value::as_str)
                 .and_then(parse_hex_rgb)
+                .map(|rgb| adapt_color(rgb, is_light, pal))
                 .unwrap_or(match variant {
-                    "caption" => (0x9c, 0xa3, 0xaf),
-                    "h2" => (0xd1, 0xd5, 0xdb),
-                    "body" => (0xe5, 0xe5, 0xea),
-                    _ => (0xff, 0xff, 0xff),
+                    "caption" => pal.muted,
+                    "h2" => pal.text2,
+                    "body" => pal.text2,
+                    _ => pal.text,
                 });
             out.push(RawBlock::Text {
                 text,
@@ -660,9 +1048,15 @@ fn collect_component_blocks(
         "Badge" => {
             let text = node.get("text").and_then(Value::as_str).unwrap_or("").trim();
             if !text.is_empty() {
+                let color = node
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex_rgb)
+                    .map(|rgb| adapt_color(rgb, is_light, pal))
+                    .unwrap_or(accent);
                 out.push(RawBlock::BadgeRow {
                     items: vec![text.to_string()],
-                    color: accent,
+                    color,
                     align: cur_align,
                 });
             }
@@ -671,10 +1065,16 @@ fn collect_component_blocks(
             let val = node.get("value").and_then(Value::as_str).unwrap_or("").trim();
             let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
             if !val.is_empty() {
+                let color = node
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex_rgb)
+                    .map(|rgb| adapt_color(rgb, is_light, pal))
+                    .unwrap_or(accent);
                 let entry = if lbl.is_empty() { val.to_string() } else { format!("{lbl} {val}") };
                 out.push(RawBlock::BadgeRow {
                     items: vec![entry],
-                    color: accent,
+                    color,
                     align: cur_align,
                 });
             }
@@ -683,7 +1083,12 @@ fn collect_component_blocks(
             let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
             if !lbl.is_empty() {
                 let val = node.get("value").and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
-                let col = node.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
+                let col = node
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex_rgb)
+                    .map(|rgb| adapt_color(rgb, is_light, pal))
+                    .unwrap_or(accent);
                 out.push(RawBlock::Progress {
                     label: lbl.to_string(),
                     value: val,
@@ -700,7 +1105,12 @@ fn collect_component_blocks(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let col = node.get("color").and_then(Value::as_str).and_then(parse_hex_rgb).unwrap_or(accent);
+                let col = node
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex_rgb)
+                    .map(|rgb| adapt_color(rgb, is_light, pal))
+                    .unwrap_or(accent);
                 out.push(RawBlock::ListItem {
                     title: title.to_string(),
                     trailing: trailing.to_string(),
@@ -715,7 +1125,7 @@ fn collect_component_blocks(
     }
 }
 
-fn layout_badge_rows(f: &FontRef<'static>, items: &[String]) -> (Vec<(Vec<(String, i32)>, i32)>, i32) {
+fn layout_badge_rows(f: &FontStack, items: &[String]) -> (Vec<(Vec<(String, i32)>, i32)>, i32) {
     let size = 14.0f32;
     let gap_x = 6i32;
     let mut rows: Vec<(Vec<(String, i32)>, i32)> = Vec::new();
@@ -744,7 +1154,7 @@ fn layout_badge_rows(f: &FontRef<'static>, items: &[String]) -> (Vec<(Vec<(Strin
 }
 
 fn measure_blocks(
-    f: &FontRef<'static>,
+    f: &FontStack,
     raw_blocks: &[RawBlock],
     images: &[Option<RgbImage>],
     kind: &str,
@@ -756,7 +1166,6 @@ fn measure_blocks(
     let has_non_img = raw_blocks.iter().any(|b| !matches!(b, RawBlock::Image { .. }));
     let is_standby = kind == "standby";
 
-    // Measure non-image text/content first so picture flashcards can size the photo cleanly.
     let mut text_blocks_est_h = 0i32;
     for rb in raw_blocks {
         if let RawBlock::Text { text, variant, .. } = rb {
@@ -887,8 +1296,17 @@ fn measure_total_height(blocks: &[Block], gap: i32) -> i32 {
 }
 
 /// Render an A2UI v1.0 `show_card` envelope directly on the ESP32-S3 into a 240x240 RGB565 frame.
-pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
-    let f = font()?;
+pub fn render_card(envelope: &Value, now_ms: i64, is_light: bool) -> Option<RenderedCard> {
+    let f = fonts();
+    if !f.is_loaded() {
+        return None;
+    }
+    let pal = ThemePalette::for_light(is_light);
+
+    if let Some(weather) = envelope.get("weather").filter(|v| v.is_object()) {
+        return Some(render_weather_card(f, envelope, weather, pal, is_light));
+    }
+
     let comps = envelope
         .pointer("/a2ui/createSurface/components")
         .and_then(Value::as_array)?;
@@ -901,11 +1319,12 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
     let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
     let countdown = envelope.get("countdown").and_then(Value::as_bool).unwrap_or(false);
     let fire_at_ms = envelope.get("fireAtMs").and_then(Value::as_i64);
-    let accent = envelope
+    let raw_accent = envelope
         .pointer("/a2ui/createSurface/dataModel/accent")
         .and_then(Value::as_str)
         .and_then(parse_hex_rgb)
         .unwrap_or((0x3b, 0x82, 0xf6));
+    let accent = adapt_color(raw_accent, is_light, pal);
 
     let mut comp_map: HashMap<&str, &Value> = HashMap::with_capacity(comps.len());
     for c in comps {
@@ -917,14 +1336,14 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
     let mut raw_blocks = Vec::new();
     if let Some(root) = comp_map.get("root") {
         collect_component_blocks(
-            root, &comp_map, accent, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
+            root, &comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
         );
     } else {
         for c in comps {
             let ct = c.get("component").and_then(Value::as_str).unwrap_or("");
             if !matches!(ct, "Column" | "Row" | "Card") {
                 collect_component_blocks(
-                    c, &comp_map, accent, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
+                    c, &comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
                 );
             }
         }
@@ -933,11 +1352,10 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
     let mut images: Vec<Option<RgbImage>> = Vec::new();
     for rb in &raw_blocks {
         if let RawBlock::Image { url, .. } = rb {
-            images.push(load_a2ui_image(url));
+            images.push(load_a2ui_image(url, pal.bg));
         }
     }
 
-    // Pass 1: standard sizing; tighten gap or shrink hero/standby art if tall card would clip.
     let mut gap = 6i32;
     let mut blocks = measure_blocks(f, &raw_blocks, &images, &kind, 54.0, 58, 62);
     let mut total_h = measure_total_height(&blocks, gap);
@@ -958,7 +1376,7 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
     let box_x = ((W as i32 - container_w) / 2).max(PAD_X);
     let mut y = ((H as i32 - total_h) / 2).max(8);
 
-    let mut canvas = Canvas::new_black();
+    let mut canvas = Canvas::new_filled(W, H, pal.bg);
     for b in &blocks {
         let bh = block_height(b);
         if bh <= 0 {
@@ -967,7 +1385,7 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
         if y + bh > H as i32 - 4 && y > 8 {
             break;
         }
-        y += draw_block(&mut canvas, f, b, &images, box_x, container_w, y) + gap;
+        y += draw_block(&mut canvas, f, b, &images, pal, box_x, container_w, y) + gap;
     }
 
     Some(RenderedCard {
@@ -981,9 +1399,10 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
 
 fn draw_block(
     canvas: &mut Canvas,
-    f: &FontRef<'static>,
+    f: &FontStack,
     block: &Block,
     images: &[Option<RgbImage>],
+    pal: &ThemePalette,
     box_x: i32,
     container_w: i32,
     y: i32,
@@ -992,13 +1411,14 @@ fn draw_block(
         Block::Image { img_idx, dw, dh, align } => {
             if let Some(Some(img)) = images.get(*img_idx) {
                 let ox = aligned_x(box_x, container_w, *dw, *align);
+                canvas.fill_rect(ox - 1, y - 1, *dw + 2, *dh + 2, pal.surface);
                 canvas.blit_image_fit(img, ox, y, *dw, *dh);
+                canvas.draw_rect_outline(ox - 1, y - 1, *dw + 2, *dh + 2, pal.line);
             }
             *dh
         }
         Block::Text { lines, size, line_h, color, align, .. } => {
-            let scaled = f.as_scaled(PxScale::from(*size));
-            let ascent = scaled.ascent().round() as i32;
+            let ascent = f.ascent(*size);
             let mut cy = y;
             for (line, lw) in lines {
                 let x = aligned_x(box_x, container_w, *lw, *align);
@@ -1009,17 +1429,12 @@ fn draw_block(
         }
         Block::BadgeRow { rows, color, align, .. } => {
             let size = 14.0f32;
-            let scaled = f.as_scaled(PxScale::from(size));
-            let ascent = scaled.ascent().round() as i32;
+            let ascent = f.ascent(size);
             let mut cy = y;
             for (r_idx, (pills, row_w)) in rows.iter().enumerate() {
                 let mut x = aligned_x(box_x, container_w, *row_w, *align);
                 for (item, pw) in pills {
-                    // Swiss rectilinear 1px hairline badge frame (zero rounded fill)
-                    canvas.fill_rect(x, cy, *pw, 1, *color);
-                    canvas.fill_rect(x, cy + 23, *pw, 1, *color);
-                    canvas.fill_rect(x, cy, 1, 24, *color);
-                    canvas.fill_rect(x + *pw - 1, cy, 1, 24, *color);
+                    canvas.draw_rect_outline(x, cy, *pw, 24, pal.line_strong);
                     canvas.draw_text_line(f, item, size, x + 7, cy + 4 + ascent, *color);
                     x += *pw + 6;
                 }
@@ -1032,14 +1447,12 @@ fn draw_block(
         }
         Block::Progress { label, value, color } => {
             let size = 15.0f32;
-            let scaled = f.as_scaled(PxScale::from(size));
-            let ascent = scaled.ascent().round() as i32;
-            canvas.draw_text_line(f, label, size, box_x, y + ascent, (0xd1, 0xd5, 0xdb));
+            let ascent = f.ascent(size);
+            canvas.draw_text_line(f, label, size, box_x, y + ascent, pal.text2);
             let pct_str = format!("{value}%");
             let pw = measure_width(f, &pct_str, size).ceil() as i32;
             canvas.draw_text_line(f, &pct_str, size, box_x + container_w - pw, y + ascent, *color);
-            // Swiss 2px rectilinear progress track
-            canvas.fill_rect(box_x, y + 23, container_w, 2, (0x30, 0x33, 0x3a));
+            canvas.fill_rect(box_x, y + 23, container_w, 2, pal.line);
             let fill_w = (container_w * (*value as i32)) / 100;
             if fill_w > 0 {
                 canvas.fill_rect(box_x, y + 23, fill_w.max(2), 2, *color);
@@ -1048,141 +1461,131 @@ fn draw_block(
         }
         Block::ListItem { title, trailing, color } => {
             let size = 18.0f32;
-            let scaled = f.as_scaled(PxScale::from(size));
-            let ascent = scaled.ascent().round() as i32;
-            canvas.draw_text_line(f, title, size, box_x, y + ascent, (0xf5, 0xf5, 0xf7));
+            let ascent = f.ascent(size);
+            canvas.draw_text_line(f, title, size, box_x, y + ascent, pal.text);
             if !trailing.is_empty() {
                 let tw = measure_width(f, trailing, size).ceil() as i32;
                 canvas.draw_text_line(f, trailing, size, box_x + container_w - tw, y + ascent, *color);
             }
+            canvas.fill_rect(box_x, y + 25, container_w, 1, pal.line);
             26
         }
         Block::Divider => {
-            canvas.fill_rect(box_x, y + 4, container_w, 1, (0x27, 0x27, 0x2a));
+            canvas.fill_rect(box_x, y + 4, container_w, 1, pal.line);
             9
         }
     }
 }
 
-fn draw_centered_text(canvas: &mut Canvas, f: &FontRef<'static>, text: &str, size: f32, top_y: i32, color: (u8, u8, u8)) {
-    let scaled = f.as_scaled(PxScale::from(size));
-    let ascent = scaled.ascent().round() as i32;
+fn draw_centered_text(canvas: &mut Canvas, f: &FontStack, text: &str, size: f32, top_y: i32, color: (u8, u8, u8)) {
+    let ascent = f.ascent(size);
     let lw = measure_width(f, text, size).round() as i32;
     let x = ((canvas.w as i32 - lw) / 2).max(PAD_X);
     canvas.draw_text_line(f, text, size, x, top_y + ascent, color);
 }
 
-fn draw_speak_eq_bars(canvas: &mut Canvas, lv: u8) {
-    const WEIGHTS: [f32; 5] = [0.45, 0.78, 1.0, 0.78, 0.45];
-    let bar_w = 12i32;
-    let gap = 10i32;
-    let total_w = 5 * bar_w + 4 * gap;
-    let start_x = (canvas.w as i32 - total_w) / 2;
-    let center_y = canvas.h as i32 / 2;
-    let norm = (lv as f32 / 255.0).clamp(0.0, 1.0);
-    let max_h = (canvas.h as i32 - 8).max(20) as f32;
-    for (i, w_fac) in WEIGHTS.iter().enumerate() {
-        let h = (12.0 + norm * (max_h - 12.0) * *w_fac).round() as i32;
-        let x = start_x + (i as i32) * (bar_w + gap);
-        let y = center_y - h / 2;
-        let color = if i == 2 {
-            (0xff, 0xff, 0xff)
+/// Clean Solar-themed fallback idle screen before the hub pushes its first standby card.
+pub fn render_standby_fallback(now_ms: i64, tz_offset_secs: i64, is_light: bool) -> Vec<u8> {
+    let pal = ThemePalette::for_light(is_light);
+    let mut canvas = Canvas::new_filled(W, H, pal.bg);
+    let f = fonts();
+    if f.is_loaded() {
+        if now_ms >= SNTP_VALID_MS {
+            let (time_str, date_str) = local_clock_parts(now_ms, tz_offset_secs);
+            draw_centered_text(&mut canvas, f, "MAYPHUS", 15.0, 56, pal.muted);
+            draw_centered_text(&mut canvas, f, &time_str, 54.0, 84, pal.text);
+            draw_centered_text(&mut canvas, f, &date_str, 20.0, 152, pal.text2);
         } else {
-            (0x38, 0xbd, 0xf8)
-        };
-        canvas.fill_rounded_rect(x, y, bar_w, h, bar_w / 2, color);
+            draw_centered_text(&mut canvas, f, "MAYPHUS", 26.0, 92, pal.text);
+            draw_centered_text(&mut canvas, f, "Connecting", 16.0, 130, pal.muted);
+        }
     }
+    canvas.px
 }
 
-/// Render only the 60px equalizer strip for fast, stutter-free `Speak(lv)` updates over SPI.
-pub fn render_speak_eq_band(lv: u8) -> Vec<u8> {
-    let mut band = Canvas::new_black_sized(W, SPEAK_EQ_H as usize);
-    draw_speak_eq_bars(&mut band, lv);
-    band.px
-}
-
-/// Render a full 240x240 centered status frame replacing the legacy bottom indicator bar.
-pub fn render_status_frame(state: IndicatorState) -> Vec<u8> {
-    let mut canvas = Canvas::new_black();
-    if matches!(state, IndicatorState::Idle) {
-        return canvas.px;
-    }
-
+/// Full-screen setup prompt used only when Wi-Fi or server URL is not yet configured.
+pub fn render_setup_frame(is_light: bool) -> Vec<u8> {
+    let pal = ThemePalette::for_light(is_light);
+    let mut canvas = Canvas::new_filled(W, H, pal.bg);
     let cx = (W as f32) * 0.5;
-    let icon_cy = 100.0f32;
-    let label_y = 148i32;
-    let sub_y = 178i32;
+    let accent = if is_light {
+        (0x02, 0x84, 0xc7)
+    } else {
+        (0x38, 0xbd, 0xf8)
+    };
+    canvas.stroke_ring(cx, 96.0, 22.0, 3.0, pal.line_strong);
+    canvas.fill_circle(cx, 96.0, 7.0, accent);
+    let f = fonts();
+    if f.is_loaded() {
+        draw_centered_text(&mut canvas, f, "Setup", 24.0, 140, pal.text);
+        draw_centered_text(&mut canvas, f, "Connect Wi-Fi & Server", 15.0, 172, pal.muted);
+    }
+    canvas.px
+}
+
+/// Render a minimal `28x28` top-right corner indicator dot composited directly over `base_frame`.
+/// Idle and Setup return the unmodified underlying pixels (zero dot).
+pub fn render_dot_patch(base_frame: &[u8], state: IndicatorState, is_light: bool) -> Vec<u8> {
+    let pw = DOT_W as usize;
+    let ph = DOT_H as usize;
+    let mut patch = Canvas {
+        w: pw,
+        h: ph,
+        px: vec![0u8; pw * ph * 2],
+    };
+    if base_frame.len() == W * H * 2 {
+        for dy in 0..ph {
+            let src_y = (DOT_Y0 as usize) + dy;
+            let src_off = (src_y * W + (DOT_X0 as usize)) * 2;
+            let dst_off = dy * pw * 2;
+            patch.px[dst_off..dst_off + pw * 2].copy_from_slice(&base_frame[src_off..src_off + pw * 2]);
+        }
+    }
+
+    let cx = (pw as f32) * 0.5;
+    let cy = (ph as f32) * 0.5;
+    let cyan = if is_light {
+        (0x02, 0x84, 0xc7)
+    } else {
+        (0x38, 0xbd, 0xf8)
+    };
+    let amber = if is_light {
+        (0xd9, 0x77, 0x06)
+    } else {
+        (0xf5, 0x9e, 0x0b)
+    };
+    let red = if is_light {
+        (0xdc, 0x26, 0x26)
+    } else {
+        (0xef, 0x44, 0x44)
+    };
 
     match state {
-        IndicatorState::Idle => {}
-        IndicatorState::Setup => {
-            canvas.stroke_ring(cx, icon_cy, 22.0, 3.5, (0x64, 0x74, 0x8b));
-            canvas.fill_circle(cx, icon_cy, 7.0, (0x38, 0xbd, 0xf8));
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Setup", 24.0, label_y, (0xf5, 0xf5, 0xf7));
-                draw_centered_text(&mut canvas, f, "Connect Wi-Fi & Server", 15.0, sub_y, (0x94, 0xa3, 0xb8));
-            }
-        }
+        IndicatorState::Idle | IndicatorState::Setup => {}
         IndicatorState::Connecting => {
-            for (dx, r) in [(-22.0, 6.0), (0.0, 7.5), (22.0, 6.0)] {
-                canvas.fill_circle(cx + dx, icon_cy, r, (0xf5, 0x9e, 0x0b));
-            }
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Connecting", 24.0, label_y, (0xf5, 0xf5, 0xf7));
-                draw_centered_text(&mut canvas, f, "Voice", 16.0, sub_y, (0xf5, 0x9e, 0x0b));
-            }
+            patch.fill_circle(cx, cy, 4.5, cyan);
         }
         IndicatorState::Listen => {
-            canvas.stroke_ring(cx, icon_cy, 30.0, 2.5, (0x1e, 0x4e, 0x6b));
-            canvas.stroke_ring(cx, icon_cy, 20.0, 3.5, (0x38, 0xbd, 0xf8));
-            canvas.fill_circle(cx, icon_cy, 9.0, (0x7d, 0xd3, 0xfc));
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Listening", 24.0, label_y, (0xff, 0xff, 0xff));
-                draw_centered_text(&mut canvas, f, "Speak now", 16.0, sub_y, (0x38, 0xbd, 0xf8));
-            }
+            patch.stroke_ring(cx, cy, 8.5, 1.4, cyan);
+            patch.fill_circle(cx, cy, 5.0, cyan);
         }
         IndicatorState::Think => {
-            for (dx, color) in [
-                (-22.0, (0xb4, 0x53, 0x09)),
-                (0.0, (0xf5, 0x9e, 0x0b)),
-                (22.0, (0xfc, 0xd3, 0x4d)),
-            ] {
-                canvas.fill_circle(cx + dx, icon_cy, 7.5, color);
-            }
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Thinking", 24.0, label_y, (0xff, 0xff, 0xff));
-            }
+            patch.fill_circle(cx, cy, 5.0, amber);
         }
         IndicatorState::Speak(lv) => {
-            let eq = render_speak_eq_band(lv);
-            let dst_off = (SPEAK_EQ_Y0 as usize) * W * 2;
-            canvas.px[dst_off..dst_off + eq.len()].copy_from_slice(&eq);
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Speaking", 24.0, label_y, (0xff, 0xff, 0xff));
-            }
+            let r = 4.0 + 2.8 * (lv as f32 / 255.0).clamp(0.0, 1.0);
+            patch.fill_circle(cx, cy, r, cyan);
         }
         IndicatorState::Muted => {
-            let red = (0xef, 0x44, 0x44);
-            canvas.stroke_ring(cx, icon_cy, 23.0, 4.0, red);
-            canvas.draw_thick_line(cx - 15.0, icon_cy + 15.0, cx + 15.0, icon_cy - 15.0, 4.0, red);
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Muted", 24.0, label_y, (0xff, 0xff, 0xff));
-                draw_centered_text(&mut canvas, f, "Mic off", 16.0, sub_y, red);
-            }
+            patch.fill_circle(cx, cy, 5.0, red);
         }
         IndicatorState::Error => {
-            let red = (0xef, 0x44, 0x44);
-            canvas.stroke_ring(cx, icon_cy, 23.0, 4.0, red);
-            canvas.draw_thick_line(cx, icon_cy - 11.0, cx, icon_cy + 3.0, 4.5, red);
-            canvas.fill_circle(cx, icon_cy + 11.5, 2.8, red);
-            if let Some(f) = font() {
-                draw_centered_text(&mut canvas, f, "Error", 24.0, label_y, (0xff, 0xff, 0xff));
-                draw_centered_text(&mut canvas, f, "Check connection", 15.0, sub_y, red);
-            }
+            patch.stroke_ring(cx, cy, 8.5, 1.5, red);
+            patch.fill_circle(cx, cy, 5.0, red);
         }
     }
 
-    canvas.px
+    patch.px
 }
 
 /// Pure A2UI v1.0 demo card for local serial verification (`DEMO`).

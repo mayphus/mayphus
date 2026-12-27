@@ -1,9 +1,12 @@
+use crate::a2ui::{DOT_H, DOT_W, DOT_X0, DOT_Y0};
 use crate::board::*;
 use anyhow::Result;
 use esp_idf_sys as sys;
 use std::ptr;
 
-const BAND_ROWS: i32 = 16;
+const BAND_ROWS: i32 = 8; // 240 * 8 * 2 = 3840 bytes (fits in internal DMA SRAM)
+const DMA_BUF_PIXELS: usize = (LCD_WIDTH * BAND_ROWS) as usize;
+const DMA_BUF_BYTES: usize = DMA_BUF_PIXELS * 2;
 pub const FRAME_RGB565_BYTES: usize = (LCD_WIDTH * LCD_HEIGHT * 2) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,12 +21,60 @@ pub enum IndicatorState {
     Error,
 }
 
+/// Internal DMA-capable SRAM buffer for SPI LCD transfers (never placed in Octal PSRAM).
+struct DmaBuf {
+    ptr: *mut u16,
+    len: usize,
+}
+
+impl DmaBuf {
+    fn alloc_u16(len: usize) -> Result<Self> {
+        let bytes = len * std::mem::size_of::<u16>();
+        let raw = unsafe {
+            sys::heap_caps_malloc(bytes, sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_INTERNAL)
+        };
+        if raw.is_null() {
+            anyhow::bail!("heap_caps_malloc(DMA|INTERNAL, {bytes}) returned null");
+        }
+        unsafe {
+            ptr::write_bytes(raw as *mut u8, 0, bytes);
+        }
+        Ok(Self {
+            ptr: raw as *mut u16,
+            len,
+        })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u16] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    fn as_ptr(&self) -> *const u16 {
+        self.ptr
+    }
+}
+
+impl Drop for DmaBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                sys::heap_caps_free(self.ptr as *mut _);
+            }
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
 pub struct Display {
     panel: sys::esp_lcd_panel_handle_t,
-    buf: Vec<u16>,
-    last_state: Option<IndicatorState>,
-    has_card: bool,
-    screen_dirty: bool,
+    buf: DmaBuf,
+    base_frame: Vec<u8>,
+    indicator: IndicatorState,
+    is_light: bool,
+    in_setup: bool,
+    last_bg_rgb565: u16,
+    last_non_bg: usize,
+    last_lcd_err: i32,
 }
 
 fn check_esp(err: sys::esp_err_t, what: &str) -> Result<()> {
@@ -31,6 +82,21 @@ fn check_esp(err: sys::esp_err_t, what: &str) -> Result<()> {
         anyhow::bail!("{what} failed: {err}");
     }
     Ok(())
+}
+
+fn count_frame_stats(rgb565_be: &[u8]) -> (u16, usize) {
+    if rgb565_be.len() < 2 {
+        return (0, 0);
+    }
+    let bg = u16::from_be_bytes([rgb565_be[0], rgb565_be[1]]);
+    let mut non_bg = 0usize;
+    for pair in rgb565_be.chunks_exact(2) {
+        let px = u16::from_be_bytes([pair[0], pair[1]]);
+        if px != bg {
+            non_bg += 1;
+        }
+    }
+    (bg, non_bg)
 }
 
 impl Display {
@@ -49,7 +115,6 @@ impl Display {
             sys::gpio_set_direction(LCD_BACKLIGHT, sys::gpio_mode_t_GPIO_MODE_OUTPUT);
             sys::gpio_set_level(LCD_BACKLIGHT, 0);
 
-            let max_transfer = (LCD_WIDTH * BAND_ROWS * 2) as i32;
             let bus_cfg = sys::spi_bus_config_t {
                 __bindgen_anon_1: sys::spi_bus_config_t__bindgen_ty_1 {
                     mosi_io_num: LCD_MOSI,
@@ -62,7 +127,7 @@ impl Display {
                 data5_io_num: -1,
                 data6_io_num: -1,
                 data7_io_num: -1,
-                max_transfer_sz: max_transfer,
+                max_transfer_sz: DMA_BUF_BYTES as i32,
                 flags: 0,
                 isr_cpu_id: sys::esp_intr_cpu_affinity_t_ESP_INTR_CPU_AFFINITY_AUTO,
                 intr_flags: 0,
@@ -81,8 +146,8 @@ impl Display {
                 cs_gpio_num: LCD_CS,
                 dc_gpio_num: LCD_DC,
                 spi_mode: 3,
-                pclk_hz: 40_000_000,
-                trans_queue_depth: 2,
+                pclk_hz: 26_000_000,
+                trans_queue_depth: 1,
                 on_color_trans_done: None,
                 user_ctx: ptr::null_mut(),
                 lcd_cmd_bits: 8,
@@ -113,33 +178,99 @@ impl Display {
                 sys::esp_lcd_new_panel_st7789(io, &dev_cfg, &mut panel),
                 "esp_lcd_new_panel_st7789",
             )?;
-            sys::esp_lcd_panel_reset(panel);
-            sys::esp_lcd_panel_init(panel);
-            sys::esp_lcd_panel_swap_xy(panel, false);
-            sys::esp_lcd_panel_mirror(panel, false, false);
-            sys::esp_lcd_panel_invert_color(panel, true);
-            sys::esp_lcd_panel_disp_on_off(panel, true);
+            check_esp(sys::esp_lcd_panel_reset(panel), "esp_lcd_panel_reset")?;
+            check_esp(sys::esp_lcd_panel_init(panel), "esp_lcd_panel_init")?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            check_esp(
+                sys::esp_lcd_panel_swap_xy(panel, false),
+                "esp_lcd_panel_swap_xy",
+            )?;
+            check_esp(
+                sys::esp_lcd_panel_mirror(panel, false, false),
+                "esp_lcd_panel_mirror",
+            )?;
+            check_esp(
+                sys::esp_lcd_panel_invert_color(panel, true),
+                "esp_lcd_panel_invert_color",
+            )?;
+            check_esp(
+                sys::esp_lcd_panel_disp_on_off(panel, true),
+                "esp_lcd_panel_disp_on_off",
+            )?;
 
+            let dma_buf = DmaBuf::alloc_u16(DMA_BUF_PIXELS)?;
             let mut disp = Self {
                 panel,
-                buf: vec![0u16; (LCD_WIDTH * BAND_ROWS) as usize],
-                last_state: None,
-                has_card: false,
-                screen_dirty: true,
+                buf: dma_buf,
+                base_frame: vec![0u8; FRAME_RGB565_BYTES],
+                indicator: IndicatorState::Idle,
+                is_light: true,
+                in_setup: false,
+                last_bg_rgb565: 0,
+                last_non_bg: 0,
+                last_lcd_err: 0,
             };
-            disp.set_state(IndicatorState::Setup);
+            let boot = crate::a2ui::render_standby_fallback(0, 28_800, disp.is_light);
+            if let Err(e) = disp.draw_base_frame(&boot, disp.is_light) {
+                log::warn!("boot frame blit failed: {e}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
             sys::gpio_set_level(LCD_BACKLIGHT, 1);
+            log::info!(
+                "LCD ready (DMA internal buf={}B, pclk=26MHz, boot bg={:04x}, non_bg={}, err={})",
+                DMA_BUF_BYTES,
+                disp.last_bg_rgb565,
+                disp.last_non_bg,
+                disp.last_lcd_err
+            );
             Ok(disp)
         }
     }
 
-    /// Blit a full 240x240 big-endian RGB565 frame rendered by the Mayphus backend or local A2UI renderer.
-    pub fn draw_rgb565_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
+    pub fn diag(&self) -> (u16, usize, i32) {
+        (self.last_bg_rgb565, self.last_non_bg, self.last_lcd_err)
+    }
+
+    /// Blit a full 240x240 base frame (standby or active A2UI card) and preserve any active corner dot.
+    pub fn draw_base_frame(&mut self, rgb565_be: &[u8], is_light: bool) -> Result<()> {
+        if rgb565_be.len() != FRAME_RGB565_BYTES {
+            anyhow::bail!(
+                "invalid RGB565 frame size: got {}, expected {}",
+                rgb565_be.len(),
+                FRAME_RGB565_BYTES
+            );
+        }
+        let (bg, non_bg) = count_frame_stats(rgb565_be);
+        self.last_bg_rgb565 = bg;
+        self.last_non_bg = non_bg;
+        self.base_frame.copy_from_slice(rgb565_be);
+        self.is_light = is_light;
+        self.in_setup = false;
         self.blit_full_frame(rgb565_be)?;
-        self.has_card = true;
-        self.screen_dirty = false;
-        self.last_state = None;
+        if !matches!(self.indicator, IndicatorState::Idle | IndicatorState::Setup) {
+            let patch =
+                crate::a2ui::render_dot_patch(&self.base_frame, self.indicator, self.is_light);
+            if let Err(e) = self.draw_rect_rgb565(DOT_X0, DOT_Y0, DOT_W, DOT_H, &patch) {
+                log::warn!("dot patch blit failed: {e}");
+            }
+        }
         Ok(())
+    }
+
+    pub fn show_setup(&mut self, is_light: bool) {
+        let frame = crate::a2ui::render_setup_frame(is_light);
+        if frame.len() == FRAME_RGB565_BYTES {
+            let (bg, non_bg) = count_frame_stats(&frame);
+            self.last_bg_rgb565 = bg;
+            self.last_non_bg = non_bg;
+            self.base_frame.copy_from_slice(&frame);
+        }
+        self.is_light = is_light;
+        self.in_setup = true;
+        self.indicator = IndicatorState::Setup;
+        if let Err(e) = self.blit_full_frame(&frame) {
+            log::warn!("setup frame blit failed: {e}");
+        }
     }
 
     fn blit_full_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
@@ -153,8 +284,7 @@ impl Display {
         self.draw_rgb565_band(0, LCD_HEIGHT, rgb565_be)
     }
 
-    /// Blit a horizontal band of full-width rows (big-endian RGB565) without altering `has_card`.
-    pub fn draw_rgb565_band(&mut self, y0: i32, rows_total: i32, rgb565_be: &[u8]) -> Result<()> {
+    fn draw_rgb565_band(&mut self, y0: i32, rows_total: i32, rgb565_be: &[u8]) -> Result<()> {
         if y0 < 0 || rows_total <= 0 || y0 + rows_total > LCD_HEIGHT {
             anyhow::bail!("invalid band range: y0={y0}, rows={rows_total}");
         }
@@ -172,64 +302,101 @@ impl Display {
             let px_count = (rows * LCD_WIDTH) as usize;
             let byte_off = (off * LCD_WIDTH * 2) as usize;
             let slice = &rgb565_be[byte_off..byte_off + px_count * 2];
-            for (dst, pair) in self.buf[..px_count].iter_mut().zip(slice.chunks_exact(2)) {
+            for (dst, pair) in self.buf.as_mut_slice()[..px_count]
+                .iter_mut()
+                .zip(slice.chunks_exact(2))
+            {
                 *dst = u16::from_ne_bytes([pair[0], pair[1]]);
             }
-            unsafe {
-                let _ = sys::esp_lcd_panel_draw_bitmap(
+            let rc = unsafe {
+                sys::esp_lcd_panel_draw_bitmap(
                     self.panel,
                     0,
                     y0 + off,
                     LCD_WIDTH,
                     y0 + off + rows,
                     self.buf.as_ptr() as *const _,
-                );
+                )
+            };
+            if rc != sys::ESP_OK {
+                self.last_lcd_err = rc;
+                log::warn!("esp_lcd_panel_draw_bitmap(y={}) failed: {rc}", y0 + off);
+                anyhow::bail!("esp_lcd_panel_draw_bitmap failed: {rc}");
             }
             off += rows;
         }
+        self.last_lcd_err = 0;
         Ok(())
     }
 
-    pub fn clear_card(&mut self, fallback: IndicatorState) {
-        if self.has_card {
-            self.has_card = false;
-            self.screen_dirty = true;
-            self.last_state = None;
+    /// Blit a small rectangular big-endian RGB565 patch (used for the `28x28` top-right dot).
+    pub fn draw_rect_rgb565(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        w: i32,
+        h: i32,
+        rgb565_be: &[u8],
+    ) -> Result<()> {
+        if x0 < 0 || y0 < 0 || w <= 0 || h <= 0 || x0 + w > LCD_WIDTH || y0 + h > LCD_HEIGHT {
+            anyhow::bail!("invalid rect range: ({x0},{y0}) {w}x{h}");
         }
-        self.set_state(fallback);
+        let px_count = (w * h) as usize;
+        if px_count > DMA_BUF_PIXELS || rgb565_be.len() != px_count * 2 {
+            anyhow::bail!(
+                "invalid rect buffer size: got {}, expected {}",
+                rgb565_be.len(),
+                px_count * 2
+            );
+        }
+        for (dst, pair) in self.buf.as_mut_slice()[..px_count]
+            .iter_mut()
+            .zip(rgb565_be.chunks_exact(2))
+        {
+            *dst = u16::from_ne_bytes([pair[0], pair[1]]);
+        }
+        let rc = unsafe {
+            sys::esp_lcd_panel_draw_bitmap(
+                self.panel,
+                x0,
+                y0,
+                x0 + w,
+                y0 + h,
+                self.buf.as_ptr() as *const _,
+            )
+        };
+        if rc != sys::ESP_OK {
+            self.last_lcd_err = rc;
+            log::warn!("esp_lcd_panel_draw_bitmap(rect {x0},{y0} {w}x{h}) failed: {rc}");
+            anyhow::bail!("esp_lcd_panel_draw_bitmap(rect) failed: {rc}");
+        }
+        self.last_lcd_err = 0;
+        Ok(())
     }
 
-    pub fn set_state(&mut self, state: IndicatorState) {
+    /// Update only the minimal `28x28` top-right dot indicator without obscuring standby or cards.
+    pub fn set_indicator(&mut self, state: IndicatorState) {
+        if state == IndicatorState::Setup {
+            if !self.in_setup {
+                self.show_setup(self.is_light);
+            }
+            return;
+        }
         let qstate = match state {
             IndicatorState::Speak(lv) => IndicatorState::Speak((lv / 16) * 16),
             other => other,
         };
-        if self.has_card && matches!(qstate, IndicatorState::Idle) {
+        if self.in_setup {
+            self.indicator = qstate;
             return;
         }
-        if self.last_state == Some(qstate) && !self.screen_dirty {
+        if self.indicator == qstate {
             return;
         }
-        // Fast partial-band update for live speaking level changes without re-rasterizing text.
-        if !self.screen_dirty
-            && !self.has_card
-            && matches!(self.last_state, Some(IndicatorState::Speak(_)))
-        {
-            if let IndicatorState::Speak(lv) = qstate {
-                let band = crate::a2ui::render_speak_eq_band(lv);
-                let _ = self.draw_rgb565_band(
-                    crate::a2ui::SPEAK_EQ_Y0,
-                    crate::a2ui::SPEAK_EQ_H,
-                    &band,
-                );
-                self.last_state = Some(qstate);
-                return;
-            }
+        let patch = crate::a2ui::render_dot_patch(&self.base_frame, qstate, self.is_light);
+        if let Err(e) = self.draw_rect_rgb565(DOT_X0, DOT_Y0, DOT_W, DOT_H, &patch) {
+            log::warn!("set_indicator blit failed: {e}");
         }
-        self.has_card = false;
-        self.screen_dirty = false;
-        self.last_state = Some(qstate);
-        let frame = crate::a2ui::render_status_frame(qstate);
-        let _ = self.blit_full_frame(&frame);
+        self.indicator = qstate;
     }
 }
