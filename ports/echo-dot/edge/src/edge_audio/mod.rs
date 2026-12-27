@@ -85,6 +85,7 @@ enum EdgeTrigger {
 pub(super) enum SessionCmd {
     ActionPressed,
     ForceStop,
+    Yield,
 }
 
 fn read_volume_file(path: &str, fallback: u8) -> u8 {
@@ -476,6 +477,7 @@ pub async fn watch_edge_io(listen_addr: &str) {
                     if let Some(tx) = stop_tx.take() {
                         let _ = tx.send(SessionCmd::ForceStop);
                     }
+                    wake_arbiter.leave_session().await;
                     stop_wake_child(&mut wake_child).await;
                     update_led_state(&current_led, "muted");
                     tokio::spawn(async move {
@@ -537,6 +539,7 @@ pub async fn watch_edge_io(listen_addr: &str) {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     stop_tx = Some(tx);
                     active = true;
+                    wake_arbiter.enter_established().await;
                     let url = ws_url.clone();
                     let led_c = current_led.clone();
                     let doa_c = doa_beam.clone();
@@ -567,11 +570,21 @@ pub async fn watch_edge_io(listen_addr: &str) {
                     }
                     continue;
                 }
-                match wake_arbiter.arbitrate(rms).await {
-                    wake_arb::WakeDecision::Won => {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let arb_outcome = match wake_arbiter.arbitrate(rms).await {
+                    wake_arb::WakeDecision::Won { seq, woke_at } => {
+                        match wake_arbiter.enter_contestable(rms, seq, woke_at, tx.clone()) {
+                            Ok(()) => Ok(()),
+                            Err(loss) => Err(loss),
+                        }
+                    }
+                    loss => Err(loss),
+                };
+                match arb_outcome {
+                    Ok(()) => {
                         info!("wake arbitration won (rms={rms})");
                     }
-                    wake_arb::WakeDecision::Lost { winner, winner_rms } => {
+                    Err(wake_arb::WakeDecision::Lost { winner, winner_rms }) => {
                         info!(
                             "wake arbitration lost to {winner} (their_rms={winner_rms} vs my_rms={rms}); yielding"
                         );
@@ -588,6 +601,24 @@ pub async fn watch_edge_io(listen_addr: &str) {
                         });
                         continue;
                     }
+                    Err(wake_arb::WakeDecision::LostActive { owner }) => {
+                        info!(
+                            "wake arbitration suppressed by active peer {owner} (my_rms={rms}); yielding"
+                        );
+                        if let Some(mut c) = handoff_child {
+                            let _ = c.kill().await;
+                            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
+                        }
+                        update_led_state(&current_led, "idle");
+                        let gen = wake_gen;
+                        let tx_restart = trig_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            let _ = tx_restart.send(EdgeTrigger::RestartWake(gen));
+                        });
+                        continue;
+                    }
+                    Err(wake_arb::WakeDecision::Won { .. }) => unreachable!(),
                 }
                 if let Ok(mut g) = doa_beam.lock() {
                     *g = beam;
@@ -595,7 +626,6 @@ pub async fn watch_edge_io(listen_addr: &str) {
                 let handoff = handoff_child
                     .zip(handoff_stderr)
                     .map(|(child, stderr_lines)| WakeHandoff { child, stderr_lines });
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 stop_tx = Some(tx);
                 active = true;
                 let url = ws_url.clone();
@@ -610,6 +640,7 @@ pub async fn watch_edge_io(listen_addr: &str) {
             EdgeTrigger::SessionEnded => {
                 active = false;
                 stop_tx = None;
+                wake_arbiter.leave_session().await;
                 if let Ok(mut g) = doa_beam.lock() {
                     *g = None;
                 }

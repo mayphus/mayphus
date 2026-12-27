@@ -163,7 +163,7 @@ pub(super) async fn run_edge_voice_session(
         .unwrap_or_default()
         .trim()
         .to_string();
-    let ws_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let ws_fut = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         if admin_tok.is_empty() {
             connect_async(ws_url).await
         } else {
@@ -173,19 +173,52 @@ pub(super) async fn run_edge_voice_session(
             }
             connect_async(req).await
         }
-    })
-    .await;
-    let Ok(Ok((ws, _))) = ws_res else {
-        rec_task.abort();
-        rec_err_task.abort();
-        if let Some(mut c) = rec {
-            let _ = c.kill().await;
+    });
+    tokio::pin!(ws_fut);
+    let ws = loop {
+        tokio::select! {
+            ws_res = &mut ws_fut => {
+                match ws_res {
+                    Ok(Ok((ws, _))) => break ws,
+                    _ => {
+                        rec_task.abort();
+                        rec_err_task.abort();
+                        if let Some(mut c) = rec {
+                            let _ = c.kill().await;
+                        }
+                        update_led_state(&current_led, "error");
+                        play_earcon("error", None, false).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        update_led_state(&current_led, "idle");
+                        return;
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Yield) => {
+                        info!("voice session yielded before connect; returning to wake mode");
+                        rec_task.abort();
+                        rec_err_task.abort();
+                        if let Some(mut c) = rec {
+                            let _ = c.kill().await;
+                        }
+                        update_led_state(&current_led, "idle");
+                        return;
+                    }
+                    Some(SessionCmd::ForceStop) | None => {
+                        rec_task.abort();
+                        rec_err_task.abort();
+                        if let Some(mut c) = rec {
+                            let _ = c.kill().await;
+                        }
+                        update_led_state(&current_led, "idle");
+                        return;
+                    }
+                    Some(SessionCmd::ActionPressed) => {}
+                }
+            }
         }
-        update_led_state(&current_led, "error");
-        play_earcon("error", None, false).await;
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        update_led_state(&current_led, "idle");
-        return;
     };
     let (mut tx, mut rx) = ws.split();
     let _ = tx
@@ -272,6 +305,11 @@ pub(super) async fn run_edge_voice_session(
                             exit_reason = "button_stop";
                             break;
                         }
+                    }
+                    Some(SessionCmd::Yield) => {
+                        exit_reason = "wake_yield";
+                        info!("voice session yielded to stronger/active peer; returning to wake mode");
+                        break;
                     }
                     Some(SessionCmd::ForceStop) | None => {
                         exit_reason = "mute_stop";
@@ -587,7 +625,10 @@ pub(super) async fn run_edge_voice_session(
     if let Some(mut c) = rec {
         let _ = c.kill().await;
     }
-    if exit_reason != "mute_stop" && exit_reason != "assistant_end_session" {
+    if exit_reason != "mute_stop"
+        && exit_reason != "assistant_end_session"
+        && exit_reason != "wake_yield"
+    {
         play_earcon("end", None, false).await;
     } else {
         mute_speaker_amp().await;
