@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const USER_AGENT: &str = "Mayphus/1.0 (personal-assistant)";
+pub const DEFAULT_IMAGE_GEN_MODEL: &str = "gemini-3.1-flash-image";
 const MAX_DOWNLOAD_BYTES: usize = 3 * 1024 * 1024;
 const MAX_DATA_URI_BYTES: usize = 120 * 1024;
+const MAX_GENERATED_DATA_URI_BYTES: usize = 450 * 1024;
 const THUMB_TARGET_PX: u32 = 480;
 const THUMB_COMPACT_PX: u32 = 320;
 const ALLOWED_MIMES: &[&str] = &["image/jpeg", "image/png", "image/webp"];
@@ -22,6 +24,8 @@ const SKIP_TITLE_TOKENS: &[&str] = &[
     "emblem",
     "symbol",
     "seal",
+    "stamp",
+    "coin",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +94,17 @@ fn read_cached_picture(data_dir: &Path, norm_key: &str) -> Option<FetchedPicture
     let bytes = fs::read(&bin_path).ok()?;
     if bytes.is_empty() {
         return None;
+    }
+    if meta.url.starts_with("generated://") {
+        if bytes.len() > MAX_GENERATED_DATA_URI_BYTES || !ALLOWED_MIMES.contains(&meta.mime.as_str()) {
+            return None;
+        }
+        return Some(FetchedPicture {
+            image_src: format!("data:{};base64,{}", meta.mime, B64.encode(&bytes)),
+            url: meta.url,
+            alt: meta.alt,
+            attribution: meta.attribution,
+        });
     }
     if bytes.len() > MAX_DATA_URI_BYTES
         && rewrite_wikimedia_thumb_width(&meta.url, THUMB_TARGET_PX).is_some()
@@ -392,6 +407,113 @@ pub async fn fetch_real_picture(
     })
 }
 
+pub fn parse_gemini_generated_image(body: &Value) -> Result<(String, Vec<u8>), String> {
+    let parts = body
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "gemini image response missing parts".to_string())?;
+    for part in parts {
+        let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) else {
+            continue;
+        };
+        let mime = inline
+            .get("mimeType")
+            .or_else(|| inline.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/jpeg")
+            .trim()
+            .to_ascii_lowercase();
+        if !ALLOWED_MIMES.contains(&mime.as_str()) {
+            continue;
+        }
+        let Some(data_b64) = inline.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        let bytes = B64
+            .decode(data_b64.trim())
+            .map_err(|e| format!("gemini image base64 decode failed: {e}"))?;
+        if bytes.is_empty() || bytes.len() > MAX_GENERATED_DATA_URI_BYTES {
+            return Err(format!("gemini generated image size out of range: {}", bytes.len()));
+        }
+        return Ok((mime, bytes));
+    }
+    Err("gemini response contained no inline image".into())
+}
+
+pub async fn generate_picture(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    api_key: &str,
+    prompt: &str,
+) -> Result<FetchedPicture, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("missing GEMINI_API_KEY for image generation".into());
+    }
+    let clean_prompt = prompt.trim();
+    if clean_prompt.is_empty() {
+        return Err("empty image generation prompt".into());
+    }
+    let norm = normalize_query(&format!("gen:{clean_prompt}"));
+    if let Some(cached) = read_cached_picture(data_dir, &norm) {
+        return Ok(cached);
+    }
+
+    let model = std::env::var("MAYPHUS_GEMINI_IMAGE_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_IMAGE_GEN_MODEL.to_string());
+    let styled_prompt = format!(
+        "{clean_prompt}. Clean, crisp composition on a dark #000000-friendly background, rich lighting, no text or watermarks."
+    );
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    );
+    let payload = serde_json::json!({
+        "contents": [{ "parts": [{ "text": styled_prompt }] }],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": { "imageSize": "512px", "aspectRatio": "1:1" }
+        }
+    });
+
+    let resp = http
+        .post(&url)
+        .timeout(Duration::from_secs(18))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("gemini image request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(180).collect();
+        return Err(format!("gemini image HTTP {status}: {snippet}"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("gemini image json failed: {e}"))?;
+    let (mime, bytes) = parse_gemini_generated_image(&body)?;
+    let hash = mayphus::prompt::fnv1a_hex(&norm);
+    let fake_url = format!("generated://{hash}");
+    let meta = CachedPictureMeta {
+        url: fake_url.clone(),
+        mime: mime.clone(),
+        alt: clean_prompt.to_string(),
+        attribution: Some(format!("Generated ({model})")),
+    };
+    write_cached_picture(data_dir, &norm, &meta, &bytes);
+    let image_src = format!("data:{mime};base64,{}", B64.encode(&bytes));
+    Ok(FetchedPicture {
+        image_src,
+        url: fake_url,
+        alt: clean_prompt.to_string(),
+        attribution: meta.attribution,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +642,51 @@ mod tests {
         let big = vec![0u8; MAX_DATA_URI_BYTES + 1024];
         write_cached_picture(&dir, &norm, &meta, &big);
         assert!(read_cached_picture(&dir, &norm).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_gemini_generated_image_and_caches_above_120k() {
+        let sample = b"\xff\xd8\xff\xe0cat-astronaut";
+        let b64 = B64.encode(sample);
+        let resp_camel = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "inlineData": { "mimeType": "image/jpeg", "data": b64 } }]
+                }
+            }]
+        });
+        let (mime, bytes) = parse_gemini_generated_image(&resp_camel).expect("camel");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(bytes, sample);
+
+        let resp_snake = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "inline_data": { "mime_type": "image/png", "data": b64 } }]
+                }
+            }]
+        });
+        let (mime2, bytes2) = parse_gemini_generated_image(&resp_snake).expect("snake");
+        assert_eq!(mime2, "image/png");
+        assert_eq!(bytes2, sample);
+
+        assert!(parse_gemini_generated_image(&json!({ "candidates": [] })).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("mayphus-visuals-gen-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let norm = normalize_query("gen:orange cat astronaut");
+        let meta = CachedPictureMeta {
+            url: "generated://abc123".into(),
+            mime: "image/jpeg".into(),
+            alt: "orange cat astronaut".into(),
+            attribution: Some("Generated".into()),
+        };
+        let big = vec![0x42u8; MAX_DATA_URI_BYTES + 20_000];
+        write_cached_picture(&dir, &norm, &meta, &big);
+        let hit = read_cached_picture(&dir, &norm).expect("generated cache hit");
+        assert!(hit.image_src.starts_with("data:image/jpeg;base64,"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

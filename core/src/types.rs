@@ -102,6 +102,49 @@ pub fn to_openai_tool_decls(decls: &[Value]) -> Vec<Value> {
 }
 
 pub fn builtin_agent_tool_decls() -> Vec<Value> {
+    let chart_schema = json!({
+        "type": "OBJECT",
+        "description": "Optional deterministic SVG chart (2-16 numeric points). Always prefer this over hand-written SVG for line/bar charts.",
+        "properties": {
+            "type": { "type": "STRING", "description": "line (default) or bar" },
+            "unit": { "type": "STRING", "description": "Optional short unit suffix, e.g. °C, W, %, ms" },
+            "points": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "label": { "type": "STRING" },
+                        "value": { "type": "NUMBER" }
+                    },
+                    "required": ["value"]
+                }
+            }
+        },
+        "required": ["points"]
+    });
+    let actions_schema = json!({
+        "type": "ARRAY",
+        "description": "Up to 3 safe quick-action buttons (name: 'agent', 'timer', 'dismiss', or a safe tool)",
+        "items": {
+            "type": "OBJECT",
+            "properties": {
+                "label": { "type": "STRING" },
+                "variant": { "type": "STRING" },
+                "name": { "type": "STRING" },
+                "context": {
+                    "type": "OBJECT",
+                    "description": "Optional action arguments (e.g. task for agent, action/query/minutes for timer)",
+                    "properties": {
+                        "task": { "type": "STRING" },
+                        "action": { "type": "STRING" },
+                        "query": { "type": "STRING" },
+                        "minutes": { "type": "INTEGER" }
+                    }
+                }
+            },
+            "required": ["label", "name"]
+        }
+    });
     vec![
         json!({
             "name": "memory_search",
@@ -139,11 +182,12 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
         }),
         json!({
             "name": "ui_show",
-            "description": "Render a rich visual card on connected displays (HDMI screen, Android, Web UI, ESP32) when structured visual output helps (metrics, smart-home device states, schedules, lists, progress, comparisons, or quick-action buttons). Do NOT call for trivial one-line answers.",
+            "description": "Render an adaptive visual card on connected displays (HDMI screen, Android, Web UI, ESP32). Supports auto split (visual + facts side-by-side on TV), focus, and board layouts; real photos via imageQuery; custom AI illustrations via imagePrompt; deterministic line/bar charts via chart; metrics, lists, progress bars, inline svg diagrams, and quick-action buttons. Do NOT call for trivial one-line answers.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "kind": { "type": "STRING", "description": "Short category label, e.g. home, status, schedule, list, summary" },
+                    "kind": { "type": "STRING", "description": "Short category label, e.g. home, status, schedule, list, summary, overview" },
+                    "layout": { "type": "STRING", "description": "Optional layout: auto (default), focus, split (visual left + facts right on wide displays), or board" },
                     "eyebrow": { "type": "STRING", "description": "Optional small label above title" },
                     "hero": { "type": "STRING", "description": "Optional large primary readout" },
                     "title": { "type": "STRING", "description": "Card title" },
@@ -198,35 +242,18 @@ pub fn builtin_agent_tool_decls() -> Vec<Value> {
                     },
                     "imageQuery": {
                         "type": "STRING",
-                        "description": "Optional English noun phrase to display a real photograph, e.g. 'Cat', 'Red apple'"
+                        "description": "Optional English noun phrase to fetch a real photograph (e.g. 'Saturn', 'Golden Retriever', 'Pour-over coffee'). Combine with metrics/items/body for an adaptive split card."
                     },
+                    "imagePrompt": {
+                        "type": "STRING",
+                        "description": "Optional English prompt to generate a custom AI illustration on a dark #000000-friendly background (use for creative, imaginary, story, or stylized scenes not found on Wikipedia)."
+                    },
+                    "chart": chart_schema,
                     "svg": {
                         "type": "STRING",
                         "description": "Optional minimal self-contained <svg> diagram on transparent/dark background"
                     },
-                    "actions": {
-                        "type": "ARRAY",
-                        "description": "Up to 3 safe quick-action buttons (name: 'agent', 'timer', 'dismiss', or a safe tool)",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "label": { "type": "STRING" },
-                                "variant": { "type": "STRING" },
-                                "name": { "type": "STRING" },
-                                "context": {
-                                    "type": "OBJECT",
-                                    "description": "Optional action arguments (e.g. task for agent, action/query/minutes for timer)",
-                                    "properties": {
-                                        "task": { "type": "STRING" },
-                                        "action": { "type": "STRING" },
-                                        "query": { "type": "STRING" },
-                                        "minutes": { "type": "INTEGER" }
-                                    }
-                                }
-                            },
-                            "required": ["label", "name"]
-                        }
-                    },
+                    "actions": actions_schema,
                     "ttlSecs": { "type": "INTEGER", "description": "Display duration in seconds (10-90, default 30)" }
                 }
             }

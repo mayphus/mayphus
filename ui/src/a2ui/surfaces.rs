@@ -84,9 +84,206 @@ fn sanitize_card_kind(raw: Option<&str>) -> String {
     }
 }
 
+fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_chart_num(v: f64, unit: &str) -> String {
+    let s = if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.1}")
+    };
+    if unit.is_empty() {
+        s
+    } else {
+        format!("{s}{unit}")
+    }
+}
+
+/// Compile a deterministic dark-mode SVG chart (`"line"` or `"bar"`) from structured numeric points.
+pub fn build_chart_svg(chart: &Value, accent: &str) -> Option<String> {
+    let points_arr = chart.get("points").and_then(Value::as_array)?;
+    let mut pts: Vec<(String, f64)> = Vec::new();
+    for p in points_arr.iter().take(16) {
+        let Some(val) = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let label = p
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        pts.push((label, val));
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+
+    let kind = chart
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("line")
+        .trim()
+        .to_ascii_lowercase();
+    let unit = chart
+        .get("unit")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let col = sanitize_hex_color(Some(accent), "#3B82F6");
+
+    let mut min_v = pts.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
+    let mut max_v = pts.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max);
+    let is_bar = kind == "bar";
+    if is_bar && min_v > 0.0 {
+        min_v = 0.0;
+    }
+    if (max_v - min_v).abs() < 1e-6 {
+        let pad = if max_v.abs() > 1.0 { max_v.abs() * 0.1 } else { 1.0 };
+        min_v -= pad;
+        max_v += pad;
+    } else if !is_bar {
+        let pad = (max_v - min_v) * 0.12;
+        min_v -= pad;
+        max_v += pad;
+    } else {
+        max_v *= 1.12;
+    }
+    let range = (max_v - min_v).max(1e-6);
+
+    let (vw, vh) = (640.0f64, 240.0f64);
+    let (pad_l, pad_r, pad_t, pad_b) = (64.0f64, 24.0f64, 28.0f64, 42.0f64);
+    let pw = vw - pad_l - pad_r;
+    let ph = vh - pad_t - pad_b;
+    let y_of = |v: f64| pad_t + ph * (1.0 - (v - min_v) / range);
+
+    let mut svg = String::from(
+        "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\">",
+    );
+    // Horizontal gridlines & y-axis labels.
+    for step in 0..=2 {
+        let frac = step as f64 / 2.0;
+        let val = min_v + (max_v - min_v) * frac;
+        let y = y_of(val);
+        svg.push_str(&format!(
+            "<line x1=\"{pad_l:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"rgba(255,255,255,0.12)\" stroke-width=\"1\"/>",
+            vw - pad_r
+        ));
+        svg.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#9CA3AF\" font-size=\"12\" text-anchor=\"end\">{}</text>",
+            pad_l - 8.0,
+            y + 4.0,
+            escape_xml(&format_chart_num(val, unit))
+        ));
+    }
+
+    let n = pts.len();
+    if is_bar {
+        let slot = pw / n as f64;
+        let bar_w = (slot * 0.62).clamp(14.0, 72.0);
+        let baseline = y_of(0.0_f64.clamp(min_v, max_v));
+        for (i, (lbl, val)) in pts.iter().enumerate() {
+            let cx = pad_l + slot * (i as f64 + 0.5);
+            let x = cx - bar_w / 2.0;
+            let y_val = y_of(*val);
+            let top = y_val.min(baseline);
+            let h = (baseline - y_val).abs().max(2.0);
+            svg.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"{top:.1}\" width=\"{bar_w:.1}\" height=\"{h:.1}\" rx=\"4\" fill=\"{col}\" fill-opacity=\"0.9\"/>"
+            ));
+            let val_y = (top - 8.0).max(14.0);
+            svg.push_str(&format!(
+                "<text x=\"{cx:.1}\" y=\"{val_y:.1}\" fill=\"#F2F3F5\" font-size=\"13\" font-weight=\"600\" text-anchor=\"middle\">{}</text>",
+                escape_xml(&format_chart_num(*val, unit))
+            ));
+            if !lbl.is_empty() {
+                svg.push_str(&format!(
+                    "<text x=\"{cx:.1}\" y=\"{:.1}\" fill=\"#9CA3AF\" font-size=\"12\" text-anchor=\"middle\">{}</text>",
+                    vh - 14.0,
+                    escape_xml(lbl)
+                ));
+            }
+        }
+    } else {
+        let coords: Vec<(f64, f64)> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, (_, val))| {
+                let x = pad_l + pw * (i as f64 / (n - 1) as f64);
+                (x, y_of(*val))
+            })
+            .collect();
+        let line_pts = coords
+            .iter()
+            .map(|(x, y)| format!("{x:.1},{y:.1}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let base_y = pad_t + ph;
+        let area_pts = format!(
+            "{:.1},{base_y:.1} {line_pts} {:.1},{base_y:.1}",
+            coords[0].0,
+            coords[coords.len() - 1].0
+        );
+        svg.push_str(&format!(
+            "<polygon points=\"{area_pts}\" fill=\"{col}\" fill-opacity=\"0.14\"/>"
+        ));
+        svg.push_str(&format!(
+            "<polyline points=\"{line_pts}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"3\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>"
+        ));
+        let max_idx = pts
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        for (i, ((x, y), (lbl, val))) in coords.iter().zip(pts.iter()).enumerate() {
+            svg.push_str(&format!(
+                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"{col}\"/>"
+            ));
+            let show_val = n <= 7 || i == 0 || i == n - 1 || i == max_idx;
+            if show_val {
+                svg.push_str(&format!(
+                    "<text x=\"{x:.1}\" y=\"{:.1}\" fill=\"#F2F3F5\" font-size=\"12\" text-anchor=\"middle\">{}</text>",
+                    (y - 10.0).max(14.0),
+                    escape_xml(&format_chart_num(*val, unit))
+                ));
+            }
+            let show_lbl = n <= 8 || i == 0 || i == n - 1 || i % ((n / 4).max(1)) == 0;
+            if show_lbl && !lbl.is_empty() {
+                svg.push_str(&format!(
+                    "<text x=\"{x:.1}\" y=\"{:.1}\" fill=\"#9CA3AF\" font-size=\"12\" text-anchor=\"middle\">{}</text>",
+                    vh - 14.0,
+                    escape_xml(lbl)
+                ));
+            }
+        }
+    }
+    svg.push_str("</svg>");
+    sanitize_svg(&svg)
+}
+
 /// Compile high-level semantic card blocks from LLM `ui_show` args into validated A2UI v1.0 JSON.
 pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     let kind = sanitize_card_kind(args.get("kind").and_then(Value::as_str));
+    let requested_layout = args
+        .get("layout")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
     let accent = sanitize_hex_color(args.get("accent").and_then(Value::as_str), "#3B82F6");
     let eyebrow = args.get("eyebrow").and_then(Value::as_str).unwrap_or("").trim();
     let hero = args.get("hero").and_then(Value::as_str).unwrap_or("").trim();
@@ -112,38 +309,47 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         .get("svg")
         .and_then(Value::as_str)
         .and_then(sanitize_svg);
+    let chart_svg = args
+        .get("chart")
+        .and_then(|c| build_chart_svg(c, &accent));
 
     let mut components = Vec::new();
-    let mut root_children: Vec<String> = Vec::new();
+    let mut media_children: Vec<String> = Vec::new();
+    let mut content_children: Vec<String> = Vec::new();
 
-    if !eyebrow.is_empty() {
-        components.push(comp_text("eyebrow", eyebrow, "caption", Some("#9CA3AF")));
-        root_children.push("eyebrow".into());
-    }
     if let Some(src) = image_url {
         let alt = if !title.is_empty() { title } else { &kind };
         components.push(comp_image("image", src, alt));
-        root_children.push("image".into());
+        media_children.push("image".into());
     }
     if let Some(ref svg) = safe_svg {
         components.push(comp_svg("svg", svg));
-        root_children.push("svg".into());
+        media_children.push("svg".into());
+    }
+
+    if !eyebrow.is_empty() {
+        components.push(comp_text("eyebrow", eyebrow, "caption", Some("#9CA3AF")));
+        content_children.push("eyebrow".into());
     }
     if !hero.is_empty() {
         components.push(comp_text("hero", hero, "hero", Some("#FFFFFF")));
-        root_children.push("hero".into());
+        content_children.push("hero".into());
     }
     if !title.is_empty() {
         components.push(comp_text("title", title, "h1", Some("#FFFFFF")));
-        root_children.push("title".into());
+        content_children.push("title".into());
     }
     if !subtitle.is_empty() {
         components.push(comp_text("subtitle", subtitle, "h2", Some("#D1D5DB")));
-        root_children.push("subtitle".into());
+        content_children.push("subtitle".into());
     }
     if !body.is_empty() {
         components.push(comp_text("body", body, "body", Some("#E5E5EA")));
-        root_children.push("body".into());
+        content_children.push("body".into());
+    }
+    if let Some(ref csvg) = chart_svg {
+        components.push(comp_svg("chart", csvg));
+        content_children.push("chart".into());
     }
 
     let mut metric_ids = Vec::new();
@@ -162,7 +368,7 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         if !metric_ids.is_empty() {
             let refs: Vec<&str> = metric_ids.iter().map(String::as_str).collect();
             components.push(comp_row("metrics_row", refs, "sm", true));
-            root_children.push("metrics_row".into());
+            content_children.push("metrics_row".into());
         }
     }
 
@@ -181,14 +387,14 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
             let col = sanitize_hex_color(p.get("color").and_then(Value::as_str), &accent);
             let id = format!("prog{i}");
             components.push(comp_progress(&id, lbl, pct, Some(&col)));
-            root_children.push(id);
+            content_children.push(id);
             progress_count += 1;
         }
     }
 
     let mut item_ids = Vec::new();
     if let Some(items) = args.get("items").and_then(Value::as_array) {
-        let had_header = !root_children.is_empty();
+        let had_header = !content_children.is_empty();
         for (i, it) in items.iter().take(8).enumerate() {
             let it_title = it.get("title").and_then(Value::as_str).unwrap_or("").trim();
             if it_title.is_empty() {
@@ -205,9 +411,9 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         if !item_ids.is_empty() {
             if had_header {
                 components.push(comp_divider("div_items"));
-                root_children.push("div_items".into());
+                content_children.push("div_items".into());
             }
-            root_children.extend(item_ids.clone());
+            content_children.extend(item_ids.clone());
         }
     }
 
@@ -216,12 +422,13 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         && body.is_empty()
         && image_url.is_none()
         && safe_svg.is_none()
+        && chart_svg.is_none()
         && metric_ids.is_empty()
         && item_ids.is_empty()
         && progress_count == 0
     {
         return Err(
-            "ui_show requires at least one of title, hero, body, imageUrl, svg, metrics, items, or progress"
+            "ui_show requires at least one of title, hero, body, imageUrl, svg, chart, metrics, items, or progress"
                 .into(),
         );
     }
@@ -240,7 +447,7 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         if !badge_ids.is_empty() {
             let refs: Vec<&str> = badge_ids.iter().map(String::as_str).collect();
             components.push(comp_row("badges_row", refs, "sm", true));
-            root_children.push("badges_row".into());
+            content_children.push("badges_row".into());
         }
     }
 
@@ -265,25 +472,52 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         if !action_ids.is_empty() {
             let refs: Vec<&str> = action_ids.iter().map(String::as_str).collect();
             components.push(comp_row("actions_row", refs, "sm", true));
-            root_children.push("actions_row".into());
+            content_children.push("actions_row".into());
         }
     }
 
-    let align = args
-        .get("align")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .and_then(|s| match s {
-            "center" => Some("center"),
-            "end" => Some("end"),
-            _ => None,
-        });
-    let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
-    components.push(comp_column_aligned("root", root_refs, "md", align));
+    let has_visual = !media_children.is_empty();
+    let has_rich_text = !body.is_empty()
+        || chart_svg.is_some()
+        || !metric_ids.is_empty()
+        || !item_ids.is_empty()
+        || progress_count > 0;
+    let use_split = has_visual
+        && !content_children.is_empty()
+        && ((requested_layout == "split") || (requested_layout == "auto" && has_rich_text));
+
+    let effective_layout = if use_split {
+        let media_refs: Vec<&str> = media_children.iter().map(String::as_str).collect();
+        let content_refs: Vec<&str> = content_children.iter().map(String::as_str).collect();
+        components.push(comp_column_aligned("media_col", media_refs, "sm", Some("center")));
+        components.push(comp_column("content_col", content_refs, "md"));
+        components.push(comp_row("root", vec!["media_col", "content_col"], "lg", false));
+        "split"
+    } else {
+        let mut root_children = media_children;
+        root_children.extend(content_children);
+        let align = args
+            .get("align")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .and_then(|s| match s {
+                "center" => Some("center"),
+                "end" => Some("end"),
+                _ => None,
+            });
+        let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
+        components.push(comp_column_aligned("root", root_refs, "md", align));
+        if has_rich_text || requested_layout == "board" {
+            "board"
+        } else {
+            "focus"
+        }
+    };
 
     Ok(json!({
         "type": "show_card",
         "kind": kind,
+        "layout": effective_layout,
         "sticky": false,
         "ttlSecs": ttl_secs,
         "a2ui": a2ui_surface(&accent, "root", components)
@@ -1039,6 +1273,59 @@ mod tests {
         assert_eq!(parse_hhmm_mins("2026-12-27T07:05"), Some((425, "07:05".into())));
         assert_eq!(parse_hhmm_mins("18:15"), Some((1095, "18:15".into())));
         assert_eq!(parse_hhmm_mins("invalid"), None);
+    }
+
+    #[test]
+    fn builds_chart_svg_and_adaptive_split_and_board_layouts() {
+        let bar = json!({
+            "type": "bar",
+            "unit": "W",
+            "points": [
+                { "label": "ESP32", "value": 0.5 },
+                { "label": "Dot & <Mi>", "value": 2.0 },
+                { "label": "Pi 4", "value": 6.0 }
+            ]
+        });
+        let bar_svg = build_chart_svg(&bar, "#34D399").expect("bar svg");
+        assert!(bar_svg.contains("<rect"));
+        assert!(bar_svg.contains("Dot &amp; &lt;Mi&gt;"));
+        assert!(bar_svg.contains("6W"));
+
+        let line = json!({
+            "type": "line",
+            "unit": "°C",
+            "points": [
+                { "label": "00:00", "value": 5.0 },
+                { "label": "12:00", "value": 5.0 }
+            ]
+        });
+        let line_svg = build_chart_svg(&line, "#60A5FA").expect("flat line svg");
+        assert!(line_svg.contains("<polyline"));
+        assert!(line_svg.contains("<polygon"));
+
+        let split_card = build_dynamic_surface(&json!({
+            "title": "Saturn",
+            "imageUrl": "https://example.com/saturn.jpg",
+            "metrics": [{ "value": "9.5h", "label": "Day" }]
+        }))
+        .expect("split card");
+        assert_eq!(split_card["layout"], "split");
+        let comps = a2ui_components(&split_card).expect("components");
+        let root = comps.iter().find(|c| c["id"] == "root").expect("root");
+        assert_eq!(root["component"], "Row");
+        assert_eq!(root["children"], json!(["media_col", "content_col"]));
+
+        let board_card = build_dynamic_surface(&json!({
+            "title": "Power Draw",
+            "chart": bar,
+            "metrics": [{ "value": "11.5W", "label": "Total" }]
+        }))
+        .expect("board card");
+        assert_eq!(board_card["layout"], "board");
+        assert!(a2ui_components(&board_card)
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "chart" && c["component"] == "Svg"));
     }
 }
 

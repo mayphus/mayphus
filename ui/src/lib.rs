@@ -76,13 +76,61 @@ mod hooks {
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
                 if !has_img_url {
-                    if let Some(q) = effective_args
+                    let img_prompt = effective_args
+                        .get("imagePrompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let img_query = effective_args
                         .get("imageQuery")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(String::from)
-                    {
+                        .map(String::from);
+                    let title_fb = effective_args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+
+                    if let Some(prompt) = img_prompt {
+                        let gen_res = if !state.config.gemini_api_key.trim().is_empty() {
+                            crate::visuals::generate_picture(
+                                &state.http,
+                                &state.config.data_dir,
+                                &state.config.gemini_api_key,
+                                &prompt,
+                            )
+                            .await
+                        } else {
+                            Err("missing GEMINI_API_KEY".into())
+                        };
+                        match gen_res {
+                            Ok(pic) => {
+                                if let Some(obj) = effective_args.as_object_mut() {
+                                    obj.insert("imageUrl".into(), json!(pic.image_src));
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("ui_show: image generation failed ({e}); trying photo fallback");
+                                if let Some(fb) = img_query.or(title_fb) {
+                                    if let Ok(pic) = crate::visuals::fetch_real_picture(
+                                        &state.http,
+                                        &state.config.data_dir,
+                                        &fb,
+                                    )
+                                    .await
+                                    {
+                                        if let Some(obj) = effective_args.as_object_mut() {
+                                            obj.insert("imageUrl".into(), json!(pic.image_src));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(q) = img_query {
                         if let Ok(pic) =
                             crate::visuals::fetch_real_picture(&state.http, &state.config.data_dir, &q)
                                 .await
@@ -98,15 +146,28 @@ mod hooks {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let has_rich_content = ["metrics", "items", "progress", "actions"]
-                    .iter()
-                    .any(|k| {
-                        effective_args
-                            .get(*k)
-                            .and_then(Value::as_array)
-                            .map(|a| !a.is_empty())
-                            .unwrap_or(false)
-                    })
+                let force_split = effective_args
+                    .get("layout")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().eq_ignore_ascii_case("split"))
+                    .unwrap_or(false);
+                let has_chart = effective_args
+                    .get("chart")
+                    .and_then(|c| c.get("points"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() >= 2)
+                    .unwrap_or(false);
+                let has_rich_content = has_chart
+                    || force_split
+                    || ["metrics", "items", "progress", "actions"]
+                        .iter()
+                        .any(|k| {
+                            effective_args
+                                .get(*k)
+                                .and_then(Value::as_array)
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false)
+                        })
                     || ["body", "svg"].iter().any(|k| {
                         effective_args
                             .get(*k)
@@ -133,6 +194,7 @@ mod hooks {
                         .unwrap_or(45);
                     let alt = effective_args
                         .get("imageQuery")
+                        .or_else(|| effective_args.get("imagePrompt"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(title);

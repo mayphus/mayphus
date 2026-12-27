@@ -398,7 +398,13 @@ fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|t| format!("Showing {t}."))
-                    .unwrap_or_else(|| "Displayed.".into()),
+                    .unwrap_or_else(|| {
+                        if args.get("imagePrompt").and_then(Value::as_str).is_some() {
+                            "Showing visual.".into()
+                        } else {
+                            "Displayed.".into()
+                        }
+                    }),
                 "display_show_card" => "Displayed.".into(),
                 "display_clear_card" => "Cleared display.".into(),
                 "media_play" => res
@@ -514,6 +520,9 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
          ALWAYS call `weather` for weather, temperature, rain, or forecast queries so the live weather card is displayed (if the user omits a city, infer it from Memories when known; otherwise ask briefly and save it with `memory_write`). \
          Use `memory_search` when past context may help. \
          When the answer involves multiple metrics, device states, schedules, lists, comparisons, or useful quick-action buttons, call ui_show to display a clean visual card alongside your brief spoken summary. Keep displays quiet for simple conversational replies. \
+         For concrete topics/animals/places/objects with facts, combine `imageQuery` + `metrics`/`items`/`body` in `ui_show` so wide screens automatically render a crisp split visual+facts layout. \
+         For creative, imaginary, or stylized illustrations ('draw/generate/imagine a cat astronaut'), pass `imagePrompt` in `ui_show` to generate a custom dark-background image. \
+         For numeric trends or quantitative comparisons, pass `chart` (`type: \"line\"|\"bar\"`, `unit`, `points`) in `ui_show` for a crisp deterministic chart. \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );

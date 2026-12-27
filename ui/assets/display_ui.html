@@ -69,6 +69,18 @@
   .surface.surface-standby, .surface.pic-wrap { margin: auto; }
   .surface.surface-wide, .surface.wx-wrap { width: 100%; max-width: 1040px; margin: auto; }
   body.mode-tv .surface.surface-wide, body.mode-tv .surface.wx-wrap { max-width: 1240px; }
+  .surface.surface-split { width: 100%; max-width: 1180px; margin: auto; }
+  body.mode-tv .surface.surface-split { max-width: 1380px; }
+  .surface-split > .row {
+    display: grid;
+    grid-template-columns: minmax(260px, 43%) minmax(0, 1fr);
+    align-items: center;
+    gap: clamp(24px, 3.8vw, 56px);
+  }
+  .surface-split [data-a2ui-id="media_col"] { align-items: center; justify-content: center; }
+  .surface-split .img { border: 0; border-radius: 12px; width: 100%; max-height: 66vh; object-fit: contain; }
+  body.mode-tv .surface-split .img { max-height: 70vh; }
+  .surface-split .svg-wrap svg { max-height: 58vh; width: 100%; }
   .surface.no-anim { animation: none !important; }
   .surface.leaving { opacity: 0; transform: translateY(8px); }
   @keyframes surfaceIn {
@@ -108,7 +120,7 @@
     background: transparent; border: 1px solid var(--line-strong); color: var(--text-2);
   }
   .divider { height: 1px; width: 100%; background: var(--line); margin: 4px 0; }
-  .img { max-width: 100%; max-height: 64vh; border-radius: 0; object-fit: contain; border: 1px solid var(--line); }
+  .img { max-width: 100%; max-height: 64vh; border-radius: 10px; object-fit: contain; border: 0; }
   .surface-standby .img { width: clamp(112px, 18vw, 180px); height: auto; border: 0; border-radius: 0; mix-blend-mode: lighten; }
   :root[data-theme="light"] .surface-standby .img { background: #0e1014; border-radius: 0; padding: 8px 12px; mix-blend-mode: normal; }
   body.mode-tv .surface-standby .img { width: clamp(160px, 14vw, 240px); }
@@ -216,6 +228,8 @@
   @media (max-aspect-ratio: 4/5) {
     .wx-main { flex-direction: column; align-items: flex-start; gap: 16px; }
     .wx-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .surface-split > .row { grid-template-columns: 1fr; gap: 20px; }
+    .surface-split .img { max-height: 38vh; width: auto; max-width: 100%; }
   }
 </style>
 </head>
@@ -759,7 +773,8 @@
       var isWide = surface.components.some(function (c) {
         return c && (c.component === 'ListItem' || c.component === 'Progress' || c.component === 'Metric');
       });
-      if (isWide) surfCls += ' surface-wide';
+      if (envelope.layout === 'split') surfCls += ' surface-split';
+      else if (isWide) surfCls += ' surface-wide';
       var wrap = el('div', surfCls);
       wrap.appendChild(root);
       stage.appendChild(wrap);

@@ -1,7 +1,7 @@
 use crate::a2ui::{build_dynamic_surface, build_picture_surface, build_weather_surface};
 use mayphus::llm::call_fast_json_llm;
 use mayphus::node::{now_unix_ms, spawn_display_forward, AppState};
-use crate::visuals::{fetch_real_picture, has_cached_picture};
+use crate::visuals::{fetch_real_picture, generate_picture, has_cached_picture};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -233,14 +233,15 @@ Return ONLY ONE valid JSON object (no markdown, no explanation):
 1) Quiet / no display needed (default for chit-chat, opinions, confirmations, simple Q&A):
    {{"action":"none"}}
 
-2) Real photograph flashcard (use when the user or a child names, teaches, or asks about a concrete animal, fruit, food, object, vehicle, plant, nature thing, landmark, planet, or asks to see something):
-   {{"action":"picture","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief bilingual or kid-friendly caption>","accent":"#RRGGBB","ttlSecs":45}}
-   Example: User="cat" or "猫" -> {{"action":"picture","query":"Cat","title":"Cat","subtitle":"猫","accent":"#F59E0B","ttlSecs":45}}
+2) Real photograph or AI illustration flashcard (use when the user or a child names, teaches, or asks to see a concrete thing or creative scene):
+   {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief bilingual or kid-friendly caption>","accent":"#RRGGBB","ttlSecs":45}}
+   For imaginative/creative/story scenes not found on Wikipedia, set "imageMode":"generate" and provide "prompt":"<vivid English visual description>".
+   Example: User="cat" or "猫" -> {{"action":"picture","imageMode":"photo","query":"Cat","title":"Cat","subtitle":"猫","accent":"#F59E0B","ttlSecs":45}}
 
-3) Minimal glanceable structured card (ONLY when the spoken answer has key numbers, comparisons, lists, steps, or schedules worth glancing at):
-   {{"action":"card","kind":"info","title":"...","subtitle":"...","body":"...","metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":45}}
+3) Adaptive structured card (use "layout":"split" to pair a photo/illustration with facts on wide screens, or include "chart" for deterministic line/bar charts):
+   {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":45}}
 
-4) Minimal dark-mode SVG diagram (ONLY when a crisp vector visual like a clock face, simple chart, math grouping, or geometry diagram communicates better than a photo or text):
+4) Minimal dark-mode SVG diagram (ONLY when a crisp vector visual like a clock face, architecture diagram, or geometry sketch communicates better than a chart or photo):
    {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":45}}
 
 Turn:
@@ -356,19 +357,36 @@ pub fn spawn_visual_director_with_flag(
             .to_ascii_lowercase();
         match action.as_str() {
             "picture" => {
+                let image_mode = decision
+                    .get("imageMode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("photo")
+                    .trim()
+                    .to_ascii_lowercase();
+                let prompt_opt = decision
+                    .get("prompt")
+                    .or_else(|| decision.get("imagePrompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let query = decision
                     .get("query")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                if query.is_empty() {
+                if query.is_empty() && prompt_opt.is_none() {
                     return;
                 }
+                let label_fallback = if !query.is_empty() {
+                    query
+                } else {
+                    prompt_opt.unwrap_or("")
+                };
                 let title = decision
                     .get("title")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(query);
+                    .unwrap_or(label_fallback);
                 let subtitle = decision
                     .get("subtitle")
                     .and_then(Value::as_str)
@@ -382,10 +400,42 @@ pub fn spawn_visual_director_with_flag(
                     .and_then(Value::as_u64)
                     .unwrap_or(45);
                 let card_id = format!("pic-{}", now_unix_ms());
-                let cached = has_cached_picture(&state.config.data_dir, query);
+                let cached = !query.is_empty() && has_cached_picture(&state.config.data_dir, query);
 
-                match fetch_real_picture(&state.http, &state.config.data_dir, query).await {
-                    Ok(pic) => {
+                let pic_res = if image_mode == "generate"
+                    && !state.config.gemini_api_key.trim().is_empty()
+                {
+                    let p = prompt_opt.unwrap_or(label_fallback);
+                    match generate_picture(
+                        &state.http,
+                        &state.config.data_dir,
+                        &state.config.gemini_api_key,
+                        p,
+                    )
+                    .await
+                    {
+                        Ok(pic) => Ok((pic, "generated")),
+                        Err(e) if !query.is_empty() => {
+                            tracing::debug!("visual director: generate failed ({e}), falling back to photo");
+                            fetch_real_picture(&state.http, &state.config.data_dir, query)
+                                .await
+                                .map(|pic| (pic, "real"))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let q = if !query.is_empty() {
+                        query
+                    } else {
+                        prompt_opt.unwrap_or("")
+                    };
+                    fetch_real_picture(&state.http, &state.config.data_dir, q)
+                        .await
+                        .map(|pic| (pic, if cached { "cached" } else { "real" }))
+                };
+
+                match pic_res {
+                    Ok((pic, tag)) => {
                         if state.display.generation() == expected_gen {
                             let full_card = build_picture_surface(
                                 title,
@@ -396,25 +446,68 @@ pub fn spawn_visual_director_with_flag(
                                 ttl_secs,
                                 Some(&card_id),
                             );
-                            if cached {
-                                tracing::info!("visual director: cached picture '{query}'");
-                            } else {
-                                tracing::info!("visual director: real picture '{query}'");
-                            }
+                            tracing::info!("visual director: {tag} picture '{label_fallback}'");
                             emitted.store(true, Ordering::Relaxed);
                             spawn_display_forward(&state, "display_show_card", full_card);
                         }
                     }
                     Err(e) => {
-                        tracing::debug!("visual director: no picture for '{query}': {e}");
+                        tracing::debug!("visual director: no picture for '{label_fallback}': {e}");
                     }
                 }
             }
             "card" => {
-                if let Ok(card) = build_dynamic_surface(&decision) {
-                    tracing::info!("visual director: dynamic card");
-                    emitted.store(true, Ordering::Relaxed);
-                    spawn_display_forward(&state, "display_show_card", card);
+                let mut card_args = decision.clone();
+                let has_img_url = card_args
+                    .get("imageUrl")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_img_url {
+                    let img_prompt = card_args
+                        .get("imagePrompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let img_query = card_args
+                        .get("imageQuery")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let resolved = if let Some(prompt) = img_prompt {
+                        if !state.config.gemini_api_key.trim().is_empty() {
+                            generate_picture(
+                                &state.http,
+                                &state.config.data_dir,
+                                &state.config.gemini_api_key,
+                                &prompt,
+                            )
+                            .await
+                            .ok()
+                        } else {
+                            None
+                        }
+                    } else if let Some(q) = img_query {
+                        fetch_real_picture(&state.http, &state.config.data_dir, &q)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(pic) = resolved {
+                        if let Some(obj) = card_args.as_object_mut() {
+                            obj.insert("imageUrl".into(), json!(pic.image_src));
+                        }
+                    }
+                }
+                if state.display.generation() == expected_gen {
+                    if let Ok(card) = build_dynamic_surface(&card_args) {
+                        tracing::info!("visual director: dynamic card");
+                        emitted.store(true, Ordering::Relaxed);
+                        spawn_display_forward(&state, "display_show_card", card);
+                    }
                 }
             }
             "svg" => {
