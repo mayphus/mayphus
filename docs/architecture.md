@@ -72,6 +72,8 @@ ports/
   android/            Shared JNI core (`jni/`), common Java (`common/`), and 3 APK flavors (`flavors/{appliance,phone,tv}/`)
   echo-dot/           Echo Dot 2 Rust edge bridge (`edge/`), C/NEON DSP & Fire OS scripts
   esp32/              generic ESP32-S3 thin client (`/voice/stream` + native A2UI v1.0 240×240 renderer)
+  nexus-6p/           bare-Linux aarch64 Nexus 6P daemon (direct `/dev/graphics/fb0` OLED + `libtinyalsa.so`)
+  web/                `wasm32-unknown-unknown` browser node (`core` + `skills` + `ui`, `default-features = false`)
 ops/                  parameterized deploy, backup, shared adb-common.sh & HIL scripts & Pi 4 kiosk
 examples/             generic env, systemd templates & YouTube Live bridge/overlay
 ```
