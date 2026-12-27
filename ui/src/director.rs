@@ -244,34 +244,40 @@ fn build_director_prompt(
         format!("Recent conversation:\n{}\n", recent_turns.join("\n"))
     };
     format!(
-        r##"You are the Living Slide / Whiteboard Companion for a calm #000000 home display running alongside a voice assistant.
-As the conversation flows, keep the screen synchronized like a quiet Keynote deck or whiteboard — effortless, visual, never cluttered.
+        r##"You are the Ambient Living Whiteboard behind a calm #000000 home display running alongside a voice assistant.
+The user should NEVER need to say "show on screen". Your job is to turn speech into effortless spatial visual understanding — like an invisible artist quietly sketching the right Keynote slide whenever visuals help the ear, and staying pure black when conversation is trivial.
 {screen_block}{history_block}
+Principles:
+- Restraint: greetings, confirmations, trivial chit-chat -> "none" (or "keep" if the current slide is still being discussed).
+- Natural visual memory anchor: whenever the assistant mentions concrete real-world things, numbers, comparisons, steps, or memorable core ideas that ears can't easily hold, proactively put the best visual form on screen WITHOUT waiting for a command.
+- Living continuity: check "Current screen". If the user builds on, compares, translates, or simplifies what's on screen, output the full evolved "card" or "statement". If still discussing the same unchanged slide, return "keep".
+- Voice alignment: match the exact names, numbers, and thesis from "Assistant".
+
 Return ONLY ONE valid JSON object (no markdown, no explanation):
-1) Quiet / no change (default for greetings, confirmations, trivial chit-chat):
+1) Quiet / no change (greetings, confirmations, trivial chit-chat):
    {{"action":"none"}}
 
-2) Keep current slide visible & extend its timer (when continuing to talk about what is already on screen):
+2) Keep current slide visible & extend its timer to 90s (continuing to discuss what's already on screen):
    {{"action":"keep"}}
 
-3) Go back to the previous slide (when user says "go back", "previous slide", "上一页"):
+3) Go back to the previous slide ("go back", "previous slide", "上一页"):
    {{"action":"previous"}}
 
-4) Clear the screen back to black (when user asks to clear/dismiss/hide the display):
+4) Clear the screen back to black ("clear", "dismiss", "hide the display"):
    {{"action":"clear"}}
 
-5) Keynote statement slide (GREAT for casual explanations, core ideas, memorable takeaways, quotes, or bilingual phrases when no chart/photo is needed):
-   {{"action":"statement","eyebrow":"<1-2 word topic>","title":"<short punchy headline <= 12 words>","subtitle":"<brief supporting line>","accent":"#RRGGBB","ttlSecs":60}}
+5) Keynote statement slide (conceptual takeaways, quotes, punchy explanations, bilingual phrases, simplified rules):
+   {{"action":"statement","eyebrow":"<1-2 word topic>","title":"<short punchy headline <= 12 words>","subtitle":"<brief supporting line>","accent":"#RRGGBB","ttlSecs":90}}
 
-6) Real photograph or AI illustration flashcard (concrete animals, places, objects, or creative scenes):
-   {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief caption>","accent":"#RRGGBB","ttlSecs":60}}
+6) Real photograph or AI illustration flashcard (concrete animals, places, objects, or imaginative scenes):
+   {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief caption>","accent":"#RRGGBB","ttlSecs":90}}
    For imaginative/creative/story scenes not found on Wikipedia, set "imageMode":"generate" and provide "prompt":"<vivid English visual description>".
 
-7) Adaptive structured slide (use "layout":"split" to pair a photo/illustration with facts on wide screens, or include "chart" for deterministic line/bar charts; when evolving the current slide like "add Jupiter" or "simplify", return the full updated slide):
-   {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":60}}
+7) Adaptive structured slide (use "layout":"split" to pair a photo/illustration with facts on wide screens, or include "chart" for deterministic line/bar charts; when evolving the current slide, output the full updated slide):
+   {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":90}}
 
 8) Minimal dark-mode SVG diagram (ONLY for architecture diagrams, clock faces, or geometry sketches):
-   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":60}}
+   {{"action":"svg","title":"...","subtitle":"...","svg":"<svg viewBox='0 0 400 240' xmlns='http://www.w3.org/2000/svg'>...</svg>","accent":"#RRGGBB","ttlSecs":90}}
 
 Turn:
 User: {user_text}
@@ -409,8 +415,8 @@ pub fn spawn_visual_director_with_flag(
             "keep" => {
                 if let Some(mut cur) = state.display.active_card() {
                     if cur.get("kind").and_then(Value::as_str) != Some("standby") {
-                        state.display.extend_active_ttl(60);
-                        cur["ttlSecs"] = json!(60);
+                        state.display.extend_active_ttl(90);
+                        cur["ttlSecs"] = json!(90);
                         cur["keepAlive"] = json!(true);
                         emitted.store(true, Ordering::Relaxed);
                         tracing::info!("visual director: keep alive active slide");
@@ -461,7 +467,7 @@ pub fn spawn_visual_director_with_flag(
                     obj.entry("kind".to_string()).or_insert_with(|| json!("statement"));
                     obj.entry("cardId".to_string())
                         .or_insert_with(|| json!(format!("stmt-{}", now_unix_ms())));
-                    obj.entry("ttlSecs".to_string()).or_insert_with(|| json!(60));
+                    obj.entry("ttlSecs".to_string()).or_insert_with(|| json!(90));
                 }
                 if let Ok(card) = build_dynamic_surface(&stmt_args) {
                     tracing::info!("visual director: statement slide");
@@ -511,7 +517,7 @@ pub fn spawn_visual_director_with_flag(
                 let ttl_secs = decision
                     .get("ttlSecs")
                     .and_then(Value::as_u64)
-                    .unwrap_or(60);
+                    .unwrap_or(90);
                 let card_id = format!("pic-{}", now_unix_ms());
                 let cached = !query.is_empty() && has_cached_picture(&state.config.data_dir, query);
 
@@ -764,6 +770,7 @@ mod tests {
             &turns,
         );
         assert!(full.contains("Current screen: kind=overview; title=Saturn"));
+        assert!(full.contains("NEVER need to say \"show on screen\""));
         assert!(full.contains("- User: Tell me about Saturn"));
         assert!(full.contains("Assistant: Jupiter is much larger."));
     }

@@ -1218,6 +1218,39 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     }
 
     client_reader.abort();
+    if let Some(mut cur) = state.display.active_card() {
+        let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "standby" | "timer" | "nav" | "") {
+            state.display.extend_active_ttl(25);
+            cur["ttlSecs"] = json!(25);
+            cur["keepAlive"] = json!(true);
+            let st_bg = state.clone();
+            tokio::spawn(async move {
+                let owners = {
+                    let peers = st_bg.peers.read().await;
+                    mayphus::node::pick_display_peers_from_map(
+                        &peers,
+                        st_bg.config.display_peer.as_deref(),
+                    )
+                };
+                let mut join_set = tokio::task::JoinSet::new();
+                for owner in owners {
+                    let st = st_bg.clone();
+                    let c = cur.clone();
+                    join_set.spawn(async move {
+                        let _ = mayphus::mesh::call_peer_tool(
+                            &st,
+                            &owner,
+                            "display_show_card",
+                            &c,
+                        )
+                        .await;
+                    });
+                }
+                while join_set.join_next().await.is_some() {}
+            });
+        }
+    }
     let _ = state.store.maintenance(1000);
     let turns = session_turns.read().await.clone();
     spawn_post_session_memory_synthesis(state, turns);

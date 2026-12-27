@@ -5,7 +5,7 @@ pub use memory::*;
 use serde_json::{json, Value};
 
 pub const DEFAULT_GEMINI_TTS_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
-pub const DEFAULT_FAST_GEMINI_MODEL: &str = "gemini-2.5-flash-lite";
+pub const DEFAULT_FAST_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
 #[derive(Debug, Clone, Copy)]
 pub struct TextLlmConfig<'a> {
@@ -87,10 +87,10 @@ pub async fn call_fast_json_llm(
             let payload = json!({
                 "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
                 "generationConfig": {
-                    "thinkingConfig": { "thinkingBudget": 0 },
+                    "thinkingConfig": { "thinkingLevel": "MINIMAL" },
                     "responseMimeType": "application/json",
                     "temperature": 0.1,
-                    "maxOutputTokens": 400
+                    "maxOutputTokens": 800
                 }
             });
             let res = post_json_with_retry(
@@ -465,7 +465,7 @@ pub async fn call_text_llm_tool_step(
         "contents": openai_messages_to_gemini_contents(messages),
         "generationConfig": {
             "temperature": 0.1,
-            "thinkingConfig": { "thinkingBudget": 0 }
+            "thinkingConfig": { "thinkingLevel": "MINIMAL" }
         }
     });
     if !system.trim().is_empty() {

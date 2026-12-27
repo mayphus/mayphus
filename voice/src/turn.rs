@@ -88,10 +88,10 @@ pub(super) fn should_fire_early_director(user_text: &str, is_weather: bool) -> b
 pub(super) fn has_first_sentence_for_director(assistant_buf: &str) -> bool {
     let trimmed = assistant_buf.trim();
     let len = trimmed.chars().count();
-    if len >= 70 {
+    if len >= 85 {
         return true;
     }
-    len >= 24
+    len >= 42
         && trimmed
             .chars()
             .any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n'))
@@ -282,7 +282,11 @@ pub(super) async fn finalize_voice_turn(
         let is_weather = state.ui.looks_like_weather_query(&u);
         let allow_director = !control_only || is_weather;
         let any_stream_emitted = early_emitted || mid_emitted;
-        if !turn.emitted_card && allow_director && !any_stream_emitted && !turn.mid_director_fired {
+        if !turn.emitted_card
+            && allow_director
+            && !any_stream_emitted
+            && (!turn.mid_director_fired || a.chars().count() >= 55)
+        {
             let expected_gen = state.display.generation();
             state.ui.spawn_visual_director(
                 state.clone(),
@@ -452,14 +456,16 @@ mod tests {
     fn mid_speech_director_triggers_after_first_sentence() {
         assert!(!has_first_sentence_for_director("Sure, let me"));
         assert!(!has_first_sentence_for_director("Yes."));
+        assert!(!has_first_sentence_for_director("That's a great question!"));
+        assert!(!has_first_sentence_for_director("好的，我来介绍一下。"));
         assert!(has_first_sentence_for_director(
             "Airplanes fly because wings deflect air downward and create lift."
         ));
         assert!(has_first_sentence_for_director(
-            "天空呈现蓝色是因为瑞利散射，短波蓝光比红光更容易在大气中散开。"
+            "天空呈现蓝色是因为瑞利散射，短波蓝光比红光更容易在大气中散开，所以我们白天看到的都是蓝天。"
         ));
         assert!(has_first_sentence_for_director(
-            "This is a long continuous explanation without punctuation that keeps going past seventy characters easily"
+            "This is a long continuous explanation without punctuation that keeps going past eighty five characters easily"
         ));
     }
 }

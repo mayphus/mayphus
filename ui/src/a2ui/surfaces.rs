@@ -293,8 +293,8 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     let ttl_secs = args
         .get("ttlSecs")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64)))
-        .unwrap_or(60)
-        .clamp(10, 120);
+        .unwrap_or(90)
+        .clamp(10, 180);
 
     let image_url = args
         .get("imageUrl")
@@ -1357,7 +1357,7 @@ mod tests {
         .expect("statement card");
         assert_eq!(stmt["layout"], "statement");
         assert_eq!(stmt["cardId"], "stmt-42");
-        assert_eq!(stmt["ttlSecs"], 60);
+        assert_eq!(stmt["ttlSecs"], 90);
         let stmt_root = a2ui_components(&stmt)
             .unwrap()
             .iter()

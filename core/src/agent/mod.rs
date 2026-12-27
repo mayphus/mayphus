@@ -574,6 +574,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
          For concrete topics/animals/places/objects with facts, combine `imageQuery` + `metrics`/`items`/`body` in `ui_show` so wide screens automatically render a crisp split visual+facts layout. \
          For creative, imaginary, or stylized illustrations ('draw/generate/imagine a cat astronaut'), pass `imagePrompt` in `ui_show` to generate a custom dark-background image. \
          For numeric trends or quantitative comparisons, pass `chart` (`type: \"line\"|\"bar\"`, `unit`, `points`) in `ui_show` for a crisp deterministic chart. \
+         For conceptual takeaways, quotes, or simplified summaries, pass `layout: \"statement\"` in `ui_show`. \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
@@ -592,6 +593,11 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     }
     if !persona_block.is_empty() {
         system.push_str(&persona_block);
+    }
+    if let Some(screen) = state.display.active_card_summary() {
+        system.push_str(&format!(
+            "\nCurrent screen (evolve or replace cleanly if the user refers to what's on screen, e.g. 'simplify', 'translate', 'add X'):\n{screen}\n"
+        ));
     }
     let has_ha_context_tool = tools
         .iter()
