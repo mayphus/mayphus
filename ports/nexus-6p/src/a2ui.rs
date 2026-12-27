@@ -1,3 +1,4 @@
+use crate::config::ThemeMode;
 use crate::fb::{measure_text, wrap_text, Canvas};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::Value;
@@ -7,6 +8,7 @@ use std::io::Cursor;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum IndicatorState {
     Idle,
     Connecting,
@@ -16,6 +18,140 @@ pub enum IndicatorState {
     Muted,
     Error,
     Volume(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SunTimes {
+    pub sunrise_min: u16,
+    pub sunset_min: u16,
+}
+
+impl Default for SunTimes {
+    fn default() -> Self {
+        Self {
+            sunrise_min: 390, // 06:30
+            sunset_min: 1110, // 18:30
+        }
+    }
+}
+
+pub fn parse_hhmm_mins(raw: &str) -> Option<u16> {
+    let part = raw.trim().rsplit('T').next().unwrap_or(raw.trim());
+    let mut segs = part.split(':');
+    let h: u16 = segs.next()?.trim().parse().ok()?;
+    let m: u16 = segs.next()?.trim().parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+pub fn extract_sun_times(envelope: &Value) -> Option<SunTimes> {
+    let sr = envelope
+        .pointer("/sun/sunrise")
+        .or_else(|| envelope.pointer("/weather/today/sunrise"))
+        .and_then(Value::as_str)
+        .and_then(parse_hhmm_mins)?;
+    let ss = envelope
+        .pointer("/sun/sunset")
+        .or_else(|| envelope.pointer("/weather/today/sunset"))
+        .and_then(Value::as_str)
+        .and_then(parse_hhmm_mins)?;
+    Some(SunTimes {
+        sunrise_min: sr,
+        sunset_min: ss,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub bg: (u8, u8, u8),
+    pub surface: (u8, u8, u8),
+    pub text: (u8, u8, u8),
+    pub text2: (u8, u8, u8),
+    pub muted: (u8, u8, u8),
+    pub line: (u8, u8, u8),
+    pub line_strong: (u8, u8, u8),
+    pub btn_bg: (u8, u8, u8),
+    pub btn_text: (u8, u8, u8),
+}
+
+impl ThemePalette {
+    pub const LIGHT: Self = Self {
+        bg: (0xf5, 0xf3, 0xee),
+        surface: (0xea, 0xe7, 0xdf),
+        text: (0x11, 0x12, 0x14),
+        text2: (0x35, 0x38, 0x40),
+        muted: (0x58, 0x5b, 0x63),
+        line: (0xd5, 0xd3, 0xce),
+        line_strong: (0xa7, 0xa6, 0xa3),
+        btn_bg: (0x11, 0x12, 0x14),
+        btn_text: (0xf5, 0xf3, 0xee),
+    };
+
+    pub const DARK: Self = Self {
+        bg: (0x0c, 0x0d, 0x10),
+        surface: (0x12, 0x14, 0x1a),
+        text: (0xf2, 0xf3, 0xf5),
+        text2: (0xc8, 0xcb, 0xd2),
+        muted: (0x8f, 0x93, 0x9e),
+        line: (0x2a, 0x2c, 0x31),
+        line_strong: (0x54, 0x56, 0x5c),
+        btn_bg: (0xf2, 0xf3, 0xf5),
+        btn_text: (0x0c, 0x0d, 0x10),
+    };
+
+    pub fn for_light(is_light: bool) -> &'static Self {
+        if is_light {
+            &Self::LIGHT
+        } else {
+            &Self::DARK
+        }
+    }
+}
+
+pub fn resolve_theme_is_light(
+    mode: ThemeMode,
+    now_ms: i64,
+    tz_offset_secs: i64,
+    sun: SunTimes,
+) -> bool {
+    match mode {
+        ThemeMode::Light => true,
+        ThemeMode::Dark => false,
+        ThemeMode::Auto => {
+            let local_secs = now_ms / 1000 + tz_offset_secs;
+            let mins = (local_secs.rem_euclid(86_400) / 60) as u16;
+            mins >= sun.sunrise_min && mins < sun.sunset_min
+        }
+    }
+}
+
+pub fn adapt_color(
+    rgb: (u8, u8, u8),
+    is_light: bool,
+    pal: &ThemePalette,
+) -> (u8, u8, u8) {
+    if !is_light {
+        return rgb;
+    }
+    match rgb {
+        (0xff, 0xff, 0xff)
+        | (0xf5, 0xf5, 0xf7)
+        | (0xe5, 0xe5, 0xea)
+        | (0xe5, 0xe7, 0xeb)
+        | (0xf1, 0xf5, 0xf9)
+        | (0xf8, 0xfa, 0xfc) => pal.text,
+        (0xd1, 0xd5, 0xdb) | (0xd1, 0xd1, 0xd6) | (0xe2, 0xe8, 0xf0) => pal.text2,
+        (0x9c, 0xa3, 0xaf) | (0xa1, 0xa1, 0xaa) | (0x8e, 0x8e, 0x93) | (0x94, 0xa3, 0xb8) => {
+            pal.muted
+        }
+        (r, g, b) => (
+            ((r as f32) * 0.72 + 16.0 * 0.28).round() as u8,
+            ((g as f32) * 0.72 + 18.0 * 0.28).round() as u8,
+            ((b as f32) * 0.72 + 22.0 * 0.28).round() as u8,
+        ),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,16 +190,25 @@ struct RgbImage {
 
 fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
     let hex = s.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    let norm = if hex.len() == 3 {
+        let mut out = String::with_capacity(6);
+        for ch in hex.chars() {
+            out.push(ch);
+            out.push(ch);
+        }
+        out
+    } else if hex.len() == 6 {
+        hex.to_string()
+    } else {
         return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    };
+    let r = u8::from_str_radix(&norm[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&norm[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&norm[4..6], 16).ok()?;
     Some((r, g, b))
 }
 
-fn decode_data_image(url: &str) -> Option<RgbImage> {
+fn decode_data_image(url: &str, bg: (u8, u8, u8)) -> Option<RgbImage> {
     let rest = url.strip_prefix("data:")?;
     let (meta, b64) = rest.split_once(";base64,")?;
     if b64.len() > (MAX_IMAGE_BYTES * 4 / 3) + 16 {
@@ -105,9 +250,10 @@ fn decode_data_image(url: &str) -> Option<RgbImage> {
                 let mut out = Vec::with_capacity(w * h * 3);
                 for px in bytes.chunks_exact(4) {
                     let a = px[3] as u16;
-                    out.push(((px[0] as u16 * a) / 255) as u8);
-                    out.push(((px[1] as u16 * a) / 255) as u8);
-                    out.push(((px[2] as u16 * a) / 255) as u8);
+                    let inv = 255 - a;
+                    out.push(((px[0] as u16 * a + bg.0 as u16 * inv) / 255) as u8);
+                    out.push(((px[1] as u16 * a + bg.1 as u16 * inv) / 255) as u8);
+                    out.push(((px[2] as u16 * a + bg.2 as u16 * inv) / 255) as u8);
                 }
                 out
             }
@@ -126,73 +272,79 @@ fn decode_data_image(url: &str) -> Option<RgbImage> {
     }
 }
 
-pub fn render_status_frame(w: usize, h: usize, state: IndicatorState) -> Canvas {
-    let mut c = Canvas::new_black(w, h);
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let unit = (w.min(h) as f32) / 1440.0;
+fn format_temp_c(t: f64) -> String {
+    let r = t.round() as i64;
+    format!("{r}°")
+}
 
-    match state {
-        IndicatorState::Idle => {}
-        IndicatorState::Connecting => {
-            c.draw_ring(cx, cy, 200.0 * unit, 18.0 * unit, (0x38, 0xbd, 0xf8));
-            c.fill_circle(cx, cy, 28.0 * unit, (0x94, 0xa3, 0xb8));
-            c.draw_text_centered("Connecting", cx as i32, (cy + 270.0 * unit) as i32, 48.0 * unit, (0x94, 0xa3, 0xb8));
-        }
-        IndicatorState::Listen => {
-            c.draw_ring(cx, cy, 220.0 * unit, 24.0 * unit, (0x00, 0xdc, 0xff));
-            c.fill_circle(cx, cy, 38.0 * unit, (0xff, 0xff, 0xff));
-            c.draw_text_centered("Listening", cx as i32, (cy + 280.0 * unit) as i32, 52.0 * unit, (0x38, 0xbd, 0xf8));
-        }
-        IndicatorState::Think => {
-            c.draw_ring(cx, cy, 210.0 * unit, 22.0 * unit, (0xf5, 0x9e, 0x0b));
-            c.fill_circle(cx, cy, 30.0 * unit, (0xfd, 0xe6, 0x8a));
-            c.draw_text_centered("Thinking", cx as i32, (cy + 275.0 * unit) as i32, 52.0 * unit, (0xfb, 0xbf, 0x24));
-        }
-        IndicatorState::Speak(level) => {
-            let lv = (level as f32 / 255.0).clamp(0.05, 1.0);
-            let bar_count = 7usize;
-            let bar_w = (68.0 * unit) as i32;
-            let gap = (34.0 * unit) as i32;
-            let total_w = bar_count as i32 * bar_w + (bar_count as i32 - 1) * gap;
-            let x0 = cx as i32 - total_w / 2;
-            let weights = [0.42f32, 0.72, 0.96, 1.0, 0.96, 0.72, 0.42];
-            for (i, wt) in weights.iter().enumerate() {
-                let bh = ((44.0 + 360.0 * lv * wt) * unit) as i32;
-                let bx = x0 + i as i32 * (bar_w + gap);
-                let by = cy as i32 - bh / 2;
-                c.fill_rounded_rect(bx, by, bar_w, bh, bar_w / 2, (0x38, 0xbd, 0xf8));
-            }
-        }
-        IndicatorState::Muted => {
-            c.draw_ring(cx, cy, 200.0 * unit, 20.0 * unit, (0xdc, 0x26, 0x26));
-            c.fill_rounded_rect(
-                (cx - 120.0 * unit) as i32,
-                (cy - 12.0 * unit) as i32,
-                (240.0 * unit) as i32,
-                (24.0 * unit) as i32,
-                (12.0 * unit) as i32,
-                (0xef, 0x44, 0x44),
-            );
-            c.draw_text_centered("Muted", cx as i32, (cy + 270.0 * unit) as i32, 52.0 * unit, (0xf8, 0x71, 0x71));
-        }
-        IndicatorState::Error => {
-            c.draw_ring(cx, cy, 200.0 * unit, 22.0 * unit, (0xef, 0x44, 0x44));
-            c.draw_text_centered("Error", cx as i32, (cy + 270.0 * unit) as i32, 52.0 * unit, (0xf8, 0x71, 0x71));
-        }
-        IndicatorState::Volume(gain) => {
-            let pct = (gain as f32 / 20.0).clamp(0.0, 1.0);
-            let bar_w = (960.0 * unit) as i32;
-            let bar_h = (36.0 * unit) as i32;
-            let bx = cx as i32 - bar_w / 2;
-            let by = cy as i32 - bar_h / 2;
-            c.fill_rounded_rect(bx, by, bar_w, bar_h, bar_h / 2, (0x27, 0x27, 0x2a));
-            let fill_w = ((bar_w as f32 * pct) as i32).max(bar_h);
-            c.fill_rounded_rect(bx, by, fill_w, bar_h, bar_h / 2, (0x38, 0xbd, 0xf8));
-            let label = format!("Volume {}%", (pct * 100.0).round() as u8);
-            c.draw_text_centered(&label, cx as i32, by - (100.0 * unit) as i32, 58.0 * unit, (0xf8, 0xfa, 0xfc));
-        }
-    }
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn local_clock_parts(now_ms: i64, tz_offset_secs: i64) -> (String, String, i64) {
+    const DOW: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local_secs = now_ms / 1000 + tz_offset_secs;
+    let days = local_secs.div_euclid(86_400);
+    let sod = local_secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let (_year, month, day) = civil_from_days(days);
+    let dow = DOW[days.rem_euclid(7) as usize];
+    let mon = MON[(month.saturating_sub(1) as usize).min(11)];
+    (
+        format!("{hh:02}:{mm:02}"),
+        format!("{dow}, {mon} {day}"),
+        local_secs.div_euclid(60),
+    )
+}
+
+fn standby_shift_y(now_ms: i64, tz_offset_secs: i64, unit: f32) -> i32 {
+    let local_secs = now_ms / 1000 + tz_offset_secs;
+    let minute_idx = local_secs.div_euclid(60);
+    ((minute_idx.rem_euclid(5) as i32) - 2) * (16.0 * unit) as i32
+}
+
+pub fn render_standby_frame(
+    w: usize,
+    h: usize,
+    now_ms: i64,
+    theme_mode: ThemeMode,
+    tz_offset_secs: i64,
+    sun: SunTimes,
+) -> Canvas {
+    let is_light = resolve_theme_is_light(theme_mode, now_ms, tz_offset_secs, sun);
+    let pal = ThemePalette::for_light(is_light);
+    let mut c = Canvas::new_filled(w, h, pal.bg);
+    let unit = (w.min(h) as f32) / 1440.0;
+    let cx = w as i32 / 2;
+    let (time_str, date_str, _) = local_clock_parts(now_ms, tz_offset_secs);
+    let shift_y = standby_shift_y(now_ms, tz_offset_secs, unit);
+
+    let eyebrow_px = 38.0 * unit;
+    let clock_px = 260.0 * unit;
+    let date_px = 60.0 * unit;
+    let gap = (28.0 * unit) as i32;
+    let total_h = (eyebrow_px * 1.24) as i32 + gap + (clock_px * 1.05) as i32 + gap + (date_px * 1.24) as i32;
+    let mut y = ((h as i32 - total_h) / 2 + shift_y).max((48.0 * unit) as i32);
+
+    c.draw_text_centered("MAYPHUS", cx, y, eyebrow_px, pal.muted);
+    y += (eyebrow_px * 1.24) as i32 + gap;
+    c.draw_text_centered(&time_str, cx, y, clock_px, pal.text);
+    y += (clock_px * 1.05) as i32 + gap;
+    c.draw_text_centered(&date_str, cx, y, date_px, pal.text2);
     c
 }
 
@@ -205,6 +357,246 @@ fn format_countdown(ms_left: i64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
+    }
+}
+
+fn draw_line_thick(
+    canvas: &mut Canvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    color: (u8, u8, u8),
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let r = thickness * 0.5;
+    let steps = (len / (r.max(1.0) * 0.5)).ceil() as usize;
+    for i in 0..=steps {
+        let t = i as f32 / steps.max(1) as f32;
+        canvas.fill_circle(x0 + dx * t, y0 + dy * t, r, color);
+    }
+}
+
+fn draw_weather_icon(canvas: &mut Canvas, cx: f32, cy: f32, size: f32, cond: &str, is_light: bool) {
+    let low = cond.to_ascii_lowercase();
+    let sun_col = if is_light {
+        (0xf5, 0x9e, 0x0b)
+    } else {
+        (0xfb, 0xbf, 0x24)
+    };
+    let cloud_col = if is_light {
+        (0x64, 0x74, 0x8b)
+    } else {
+        (0xcb, 0xd5, 0xe1)
+    };
+    let rain_col = if is_light {
+        (0x25, 0x63, 0xeb)
+    } else {
+        (0x60, 0xa5, 0xfa)
+    };
+    let snow_col = if is_light {
+        (0x47, 0x55, 0x69)
+    } else {
+        (0xe2, 0xe8, 0xf0)
+    };
+
+    let draw_sun = |c: &mut Canvas, scx: f32, scy: f32, sr: f32| {
+        c.fill_circle(scx, scy, sr, sun_col);
+        let r_in = sr * 1.42;
+        let r_out = sr * 2.02;
+        let thick = (sr * 0.28).max(2.0);
+        for i in 0..8 {
+            let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (sa, ca) = ang.sin_cos();
+            draw_line_thick(
+                c,
+                scx + ca * r_in,
+                scy + sa * r_in,
+                scx + ca * r_out,
+                scy + sa * r_out,
+                thick,
+                sun_col,
+            );
+        }
+    };
+    let draw_cloud = |c: &mut Canvas, ccx: f32, ccy: f32, s: f32| {
+        c.fill_circle(ccx - s * 0.20, ccy + s * 0.04, s * 0.20, cloud_col);
+        c.fill_circle(ccx + s * 0.02, ccy - s * 0.10, s * 0.24, cloud_col);
+        c.fill_circle(ccx + s * 0.23, ccy + s * 0.06, s * 0.17, cloud_col);
+        c.fill_rect(
+            (ccx - s * 0.22) as i32,
+            (ccy + s * 0.04) as i32,
+            (s * 0.45) as i32,
+            (s * 0.20) as i32,
+            cloud_col,
+        );
+    };
+
+    if low.contains("rain") || low.contains("drizzle") || low.contains("shower") || low.contains("thunder") || low.contains("storm") {
+        draw_cloud(canvas, cx, cy - size * 0.08, size * 0.90);
+        let drop_thick = (size * 0.06).max(2.0);
+        for dx in [-0.22f32, 0.0, 0.22] {
+            let x = cx + size * dx;
+            let y = cy + size * 0.20;
+            draw_line_thick(canvas, x, y, x - size * 0.05, y + size * 0.16, drop_thick, rain_col);
+        }
+    } else if low.contains("snow") || low.contains("sleet") || low.contains("ice") {
+        draw_cloud(canvas, cx, cy - size * 0.08, size * 0.90);
+        for dx in [-0.22f32, 0.0, 0.22] {
+            canvas.fill_circle(cx + size * dx, cy + size * 0.28, (size * 0.05).max(2.0), snow_col);
+        }
+    } else if low.contains("partly") {
+        draw_sun(canvas, cx - size * 0.16, cy - size * 0.16, size * 0.18);
+        draw_cloud(canvas, cx + size * 0.06, cy + size * 0.06, size * 0.85);
+    } else if low.contains("cloud") || low.contains("overcast") || low.contains("fog") || low.contains("mist") {
+        draw_cloud(canvas, cx, cy, size * 0.96);
+    } else {
+        draw_sun(canvas, cx, cy, size * 0.23);
+    }
+}
+
+fn render_weather_card(
+    w: usize,
+    h: usize,
+    envelope: &Value,
+    weather: &Value,
+    pal: &ThemePalette,
+    is_light: bool,
+) -> RenderedCard {
+    let kind = envelope
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("weather")
+        .to_string();
+    let sticky = envelope.get("sticky").and_then(Value::as_bool).unwrap_or(false);
+    let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
+
+    let unit = (w.min(h) as f32) / 1440.0;
+    let pad_x = (130.0 * unit) as i32;
+    let inner_w = w as i32 - pad_x * 2;
+    let mut canvas = Canvas::new_filled(w, h, pal.bg);
+
+    let location = weather.get("location").and_then(Value::as_str).unwrap_or("Weather");
+    let cond = weather.get("condition").and_then(Value::as_str).unwrap_or("");
+    let temp = weather.get("temperatureC").and_then(Value::as_f64);
+    let feels = weather.get("feelsLikeC").and_then(Value::as_f64);
+    let hum = weather.get("humidityPct").and_then(Value::as_f64);
+    let wind = weather.get("windKmh").and_then(Value::as_f64);
+    let temp_str = match temp {
+        Some(t) => format_temp_c(t),
+        None => "--°".to_string(),
+    };
+    let loc_line = match feels {
+        Some(f) => format!("{location}  ·  Feels {}", format_temp_c(f)),
+        None => location.to_string(),
+    };
+
+    let mut tiles: Vec<(&str, String)> = Vec::new();
+    if let (Some(lo), Some(hi)) = (
+        weather.pointer("/today/lowC").and_then(Value::as_f64),
+        weather.pointer("/today/highC").and_then(Value::as_f64),
+    ) {
+        tiles.push(("TODAY", format!("{} – {}", format_temp_c(lo), format_temp_c(hi))));
+    }
+    if let Some(r) = weather.pointer("/today/rainProbPct").and_then(Value::as_f64) {
+        tiles.push(("RAIN", format!("{r:.0}%")));
+    }
+    if let Some(hv) = hum {
+        tiles.push(("HUMIDITY", format!("{hv:.0}%")));
+    }
+    if let Some(wv) = wind {
+        tiles.push(("WIND", format!("{wv:.0} km/h")));
+    }
+
+    let tomorrow = weather.get("tomorrow").and_then(Value::as_object);
+    let has_tomorrow = tomorrow.is_some();
+
+    let hero_block_h = (320.0 * unit) as i32;
+    let gap_1 = (54.0 * unit) as i32;
+    let grid_block_h = if tiles.is_empty() { 0 } else { (150.0 * unit) as i32 };
+    let gap_2 = if has_tomorrow { (54.0 * unit) as i32 } else { 0 };
+    let tmw_block_h = if has_tomorrow { (64.0 * unit) as i32 } else { 0 };
+    let total_h = hero_block_h + gap_1 + grid_block_h + gap_2 + tmw_block_h;
+    let y0 = ((h as i32 - total_h) / 2).max((80.0 * unit) as i32);
+
+    // Top band: sun/cloud icon + big temperature on left, condition + location on right.
+    let icon_size = 240.0 * unit;
+    let icon_cx = pad_x as f32 + icon_size * 0.50;
+    let icon_cy = y0 as f32 + hero_block_h as f32 * 0.50;
+    draw_weather_icon(&mut canvas, icon_cx, icon_cy, icon_size, cond, is_light);
+
+    let temp_px = 310.0 * unit;
+    let temp_x = pad_x + (icon_size * 1.18) as i32;
+    let temp_y = y0 + (hero_block_h - (temp_px * 0.90) as i32) / 2;
+    canvas.draw_text(&temp_str, temp_x, temp_y, temp_px, pal.text);
+
+    let cond_px = 92.0 * unit;
+    let loc_px = 42.0 * unit;
+    let cond_w = measure_text(cond, cond_px);
+    let loc_w = measure_text(&loc_line, loc_px);
+    let right_edge = pad_x + inner_w;
+    let right_block_w = cond_w.max(loc_w).min(inner_w / 2);
+    let right_x = right_edge - right_block_w;
+    let right_y = y0 + (hero_block_h - (150.0 * unit) as i32) / 2;
+    if !cond.is_empty() {
+        canvas.draw_text(cond, right_x, right_y, cond_px, pal.text);
+    }
+    canvas.draw_text(&loc_line, right_x, right_y + (108.0 * unit) as i32, loc_px, pal.muted);
+
+    let mut cur_y = y0 + hero_block_h + gap_1;
+    let line_h = (2.0 * unit).round().max(1.0) as i32;
+
+    if !tiles.is_empty() {
+        canvas.fill_rect(pad_x, cur_y, inner_w, line_h, pal.line);
+        cur_y += (42.0 * unit) as i32;
+        let col_w = inner_w / tiles.len() as i32;
+        let lbl_px = 30.0 * unit;
+        let val_px = 68.0 * unit;
+        for (idx, (lbl, val)) in tiles.iter().enumerate() {
+            let tx = pad_x + idx as i32 * col_w;
+            canvas.draw_text(lbl, tx, cur_y, lbl_px, pal.muted);
+            canvas.draw_text(val, tx, cur_y + (46.0 * unit) as i32, val_px, pal.text);
+        }
+        cur_y += grid_block_h - (42.0 * unit) as i32;
+    }
+
+    if let Some(tmw) = tomorrow {
+        cur_y += gap_2;
+        canvas.fill_rect(pad_x, cur_y, inner_w, line_h, pal.line);
+        let row_y = cur_y + (34.0 * unit) as i32;
+        let tmw_cond = tmw.get("condition").and_then(Value::as_str).unwrap_or("");
+        let tmw_lo = tmw.get("lowC").and_then(Value::as_f64);
+        let tmw_hi = tmw.get("highC").and_then(Value::as_f64);
+        let icon_s = 54.0 * unit;
+        draw_weather_icon(
+            &mut canvas,
+            pad_x as f32 + icon_s * 0.5,
+            row_y as f32 + icon_s * 0.45,
+            icon_s,
+            tmw_cond,
+            is_light,
+        );
+        let mut parts = vec!["Tomorrow".to_string()];
+        if !tmw_cond.is_empty() {
+            parts.push(tmw_cond.to_string());
+        }
+        if let (Some(lo), Some(hi)) = (tmw_lo, tmw_hi) {
+            parts.push(format!("{} – {}", format_temp_c(lo), format_temp_c(hi)));
+        }
+        let line_txt = parts.join("  ·  ");
+        canvas.draw_text(&line_txt, pad_x + (icon_s * 1.45) as i32, row_y + (4.0 * unit) as i32, 42.0 * unit, pal.text2);
+    }
+
+    RenderedCard {
+        canvas,
+        kind,
+        ttl_secs,
+        sticky,
+        countdown: false,
+        buttons: Vec::new(),
     }
 }
 
@@ -239,7 +631,6 @@ enum Elem {
         label: String,
         action_name: String,
         context: Value,
-        accent: (u8, u8, u8),
     },
 }
 
@@ -247,7 +638,11 @@ fn extract_text(node: &Value) -> String {
     if let Some(s) = node.get("text").and_then(Value::as_str) {
         return s.to_string();
     }
-    if let Some(s) = node.get("text").and_then(|v| v.get("literalString")).and_then(Value::as_str) {
+    if let Some(s) = node
+        .get("text")
+        .and_then(|v| v.get("literalString"))
+        .and_then(Value::as_str)
+    {
         return s.to_string();
     }
     if let Some(s) = node.get("label").and_then(Value::as_str) {
@@ -259,10 +654,14 @@ fn extract_text(node: &Value) -> String {
 struct CollectCtx<'a> {
     comp_map: &'a HashMap<&'a str, &'a Value>,
     accent: (u8, u8, u8),
+    pal: &'a ThemePalette,
+    is_light: bool,
+    is_standby: bool,
     countdown: bool,
     fire_at_ms: Option<i64>,
     now_ms: i64,
     unit: f32,
+    img_max_h: i32,
 }
 
 fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
@@ -331,7 +730,10 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     }
                 }
                 if !items.is_empty() {
-                    out.push(Elem::BadgeRow { items, color: ctx.accent });
+                    out.push(Elem::BadgeRow {
+                        items,
+                        color: ctx.accent,
+                    });
                 }
             } else {
                 for k in kids {
@@ -355,19 +757,29 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
             }
             if !text.trim().is_empty() {
                 let (px, default_color, center) = match variant {
-                    "hero" => (220.0 * ctx.unit, (0xff, 0xff, 0xff), true),
-                    "display" | "h1" => (124.0 * ctx.unit, (0xff, 0xff, 0xff), true),
-                    "h2" => (74.0 * ctx.unit, (0xd1, 0xd5, 0xdb), true),
-                    "h3" => (60.0 * ctx.unit, ctx.accent, true),
-                    "caption" => (44.0 * ctx.unit, (0x9c, 0xa3, 0xaf), true),
-                    _ => (52.0 * ctx.unit, (0xe5, 0xe5, 0xea), false),
+                    "hero" => (
+                        if ctx.is_standby { 260.0 } else { 220.0 } * ctx.unit,
+                        ctx.pal.text,
+                        true,
+                    ),
+                    "display" | "h1" => (116.0 * ctx.unit, ctx.pal.text, true),
+                    "h2" => (68.0 * ctx.unit, ctx.pal.text2, true),
+                    "h3" => (56.0 * ctx.unit, ctx.accent, true),
+                    "caption" => (38.0 * ctx.unit, ctx.pal.muted, true),
+                    _ => (48.0 * ctx.unit, ctx.pal.text2, false),
                 };
                 let color = node
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
+                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
                     .unwrap_or(default_color);
-                out.push(Elem::Text { text, px, color, center });
+                out.push(Elem::Text {
+                    text,
+                    px,
+                    color,
+                    center,
+                });
             }
         }
         "Badge" => {
@@ -377,8 +789,12 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.accent);
-                out.push(Elem::BadgeRow { items: vec![t], color });
+                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
+                    .unwrap_or(ctx.pal.text2);
+                out.push(Elem::BadgeRow {
+                    items: vec![t],
+                    color,
+                });
             }
         }
         "Metric" => {
@@ -389,9 +805,17 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.accent);
-                let text = if lbl.is_empty() { val.to_string() } else { format!("{lbl} {val}") };
-                out.push(Elem::BadgeRow { items: vec![text], color });
+                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
+                    .unwrap_or(ctx.pal.text2);
+                let text = if lbl.is_empty() {
+                    val.to_string()
+                } else {
+                    format!("{lbl} {val}")
+                };
+                out.push(Elem::BadgeRow {
+                    items: vec![text],
+                    color,
+                });
             }
         }
         "Progress" => {
@@ -402,7 +826,8 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.accent);
+                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
+                    .unwrap_or(ctx.pal.text);
                 out.push(Elem::Progress {
                     label: label.to_string(),
                     value,
@@ -424,7 +849,8 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.accent);
+                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
+                    .unwrap_or(ctx.pal.text2);
                 out.push(Elem::ListItem {
                     title: title.to_string(),
                     subtitle: subtitle.to_string(),
@@ -436,10 +862,10 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
         "Divider" => out.push(Elem::Divider),
         "Image" => {
             if let Some(url) = node.get("url").and_then(Value::as_str) {
-                if let Some(img) = decode_data_image(url) {
+                if let Some(img) = decode_data_image(url, ctx.pal.bg) {
                     out.push(Elem::Image {
                         img,
-                        max_h: (980.0 * ctx.unit) as i32,
+                        max_h: ctx.img_max_h,
                     });
                 }
             }
@@ -460,20 +886,29 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                 label: btn_label,
                 action_name,
                 context,
-                accent: ctx.accent,
             });
         }
         _ => {}
     }
 }
 
-fn layout_badge_rows(items: &[String], px: f32, pad_x: i32, gap_x: i32, max_w: i32) -> Vec<Vec<(String, i32)>> {
+fn layout_badge_rows(
+    items: &[String],
+    px: f32,
+    pad_x: i32,
+    gap_x: i32,
+    max_w: i32,
+) -> Vec<Vec<(String, i32)>> {
     let mut rows: Vec<Vec<(String, i32)>> = Vec::new();
     let mut cur: Vec<(String, i32)> = Vec::new();
     let mut cur_w = 0i32;
     for item in items {
         let pill_w = (measure_text(item, px) + pad_x * 2).min(max_w);
-        let next_w = if cur.is_empty() { pill_w } else { cur_w + gap_x + pill_w };
+        let next_w = if cur.is_empty() {
+            pill_w
+        } else {
+            cur_w + gap_x + pill_w
+        };
         if !cur.is_empty() && next_w > max_w {
             rows.push(std::mem::take(&mut cur));
             cur_w = pill_w;
@@ -488,7 +923,22 @@ fn layout_badge_rows(items: &[String], px: f32, pad_x: i32, gap_x: i32, max_w: i
     rows
 }
 
-pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
+pub fn render_card(
+    w: usize,
+    h: usize,
+    envelope: &Value,
+    now_ms: i64,
+    theme_mode: ThemeMode,
+    tz_offset_secs: i64,
+    sun: SunTimes,
+) -> Option<RenderedCard> {
+    let is_light = resolve_theme_is_light(theme_mode, now_ms, tz_offset_secs, sun);
+    let pal = ThemePalette::for_light(is_light);
+
+    if let Some(weather) = envelope.get("weather").filter(|v| v.is_object()) {
+        return Some(render_weather_card(w, h, envelope, weather, pal, is_light));
+    }
+
     let comps = envelope
         .pointer("/a2ui/createSurface/components")
         .and_then(Value::as_array)?;
@@ -501,16 +951,24 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
     let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
     let countdown = envelope.get("countdown").and_then(Value::as_bool).unwrap_or(false);
     let fire_at_ms = envelope.get("fireAtMs").and_then(Value::as_i64);
-    let accent = envelope
+    let raw_accent = envelope
         .pointer("/a2ui/createSurface/dataModel/accent")
         .and_then(Value::as_str)
         .and_then(parse_hex_rgb)
         .unwrap_or((0x38, 0xbd, 0xf8));
+    let accent = adapt_color(raw_accent, is_light, pal);
 
+    let is_standby = kind == "standby";
     let unit = (w.min(h) as f32) / 1440.0;
-    let pad_x = (96.0 * unit) as i32;
-    let inner_w = w as i32 - pad_x * 2;
-    let gap = (36.0 * unit) as i32;
+    let base_pad_x = (110.0 * unit) as i32;
+    let inner_w = (w as i32 - base_pad_x * 2).min((2160.0 * unit) as i32).max(1);
+    let left_x = (w as i32 - inner_w) / 2;
+    let gap = (if is_standby { 28.0 } else { 34.0 } * unit) as i32;
+    let img_max_h = if is_standby {
+        (260.0 * unit) as i32
+    } else {
+        (h as f32 * 0.62) as i32
+    };
 
     let mut comp_map: HashMap<&str, &Value> = HashMap::with_capacity(comps.len());
     for c in comps {
@@ -522,10 +980,14 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
     let ctx = CollectCtx {
         comp_map: &comp_map,
         accent,
+        pal,
+        is_light,
+        is_standby,
         countdown,
         fire_at_ms,
         now_ms,
         unit,
+        img_max_h,
     };
     let mut elems = Vec::new();
     if let Some(root) = comp_map.get("root") {
@@ -539,13 +1001,12 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
         }
     }
 
-    let pill_px = 42.0 * unit;
-    let pill_h = (82.0 * unit) as i32;
-    let pill_pad_x = (36.0 * unit) as i32;
-    let pill_gap_x = (24.0 * unit) as i32;
-    let pill_gap_y = (20.0 * unit) as i32;
+    let pill_px = 38.0 * unit;
+    let pill_h = (74.0 * unit) as i32;
+    let pill_pad_x = (32.0 * unit) as i32;
+    let pill_gap_x = (22.0 * unit) as i32;
+    let pill_gap_y = (18.0 * unit) as i32;
 
-    // Measure total height for vertical centering on pure-#000000 OLED.
     let mut total_h = 0i32;
     let mut wrapped_cache: Vec<Vec<String>> = Vec::with_capacity(elems.len());
     for (i, el) in elems.iter().enumerate() {
@@ -561,15 +1022,23 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                 wrapped_cache.push(Vec::new());
                 let rows = layout_badge_rows(items, pill_px, pill_pad_x, pill_gap_x, inner_w);
                 let n = rows.len() as i32;
-                if n == 0 { 0 } else { n * pill_h + (n - 1) * pill_gap_y }
+                if n == 0 {
+                    0
+                } else {
+                    n * pill_h + (n - 1) * pill_gap_y
+                }
             }
             Elem::Progress { .. } => {
                 wrapped_cache.push(Vec::new());
-                (110.0 * unit) as i32
+                (108.0 * unit) as i32
             }
             Elem::ListItem { subtitle, .. } => {
                 wrapped_cache.push(Vec::new());
-                if subtitle.is_empty() { (84.0 * unit) as i32 } else { (132.0 * unit) as i32 }
+                if subtitle.is_empty() {
+                    (86.0 * unit) as i32
+                } else {
+                    (134.0 * unit) as i32
+                }
             }
             Elem::Divider => {
                 wrapped_cache.push(Vec::new());
@@ -583,7 +1052,7 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
             }
             Elem::Button { .. } => {
                 wrapped_cache.push(Vec::new());
-                (128.0 * unit) as i32
+                (116.0 * unit) as i32
             }
         };
         if i > 0 {
@@ -592,10 +1061,16 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
         total_h += eh;
     }
 
-    let mut canvas = Canvas::new_black(w, h);
+    let mut canvas = Canvas::new_filled(w, h, pal.bg);
     let mut buttons = Vec::new();
-    let mut y = ((h as i32 - total_h) / 2).max((80.0 * unit) as i32);
+    let shift_y = if is_standby {
+        standby_shift_y(now_ms, tz_offset_secs, unit)
+    } else {
+        0
+    };
+    let mut y = ((h as i32 - total_h) / 2 + shift_y).max((64.0 * unit) as i32);
     let cx = w as i32 / 2;
+    let bdr = (2.0 * unit).round().max(1.0) as i32;
 
     for (i, el) in elems.iter().enumerate() {
         match el {
@@ -606,7 +1081,7 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                         canvas.draw_text_centered(line, cx, y, *px, *color);
                     } else {
                         let tw = measure_text(line, *px);
-                        let tx = if tw < inner_w { cx - tw / 2 } else { pad_x };
+                        let tx = if tw < inner_w { cx - tw / 2 } else { left_x };
                         canvas.draw_text(line, tx, y, *px, *color);
                     }
                     y += lh;
@@ -619,12 +1094,7 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                         + (row.len().saturating_sub(1) as i32) * pill_gap_x;
                     let mut px_x = cx - rw / 2;
                     for (txt, pw) in row {
-                        // Swiss rectilinear hairline badge frame (zero rounded pill fill)
-                        let bdr = (2.0 * unit).round().max(1.0) as i32;
-                        canvas.fill_rect(px_x, y, *pw, bdr, *color);
-                        canvas.fill_rect(px_x, y + pill_h - bdr, *pw, bdr, *color);
-                        canvas.fill_rect(px_x, y, bdr, pill_h, *color);
-                        canvas.fill_rect(px_x + *pw - bdr, y, bdr, pill_h, *color);
+                        canvas.draw_rect_outline(px_x, y, *pw, pill_h, bdr, pal.line_strong);
                         canvas.draw_text_centered(
                             txt,
                             px_x + pw / 2,
@@ -641,49 +1111,79 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                 }
             }
             Elem::Progress { label, value, color } => {
-                let lp = 44.0 * unit;
-                canvas.draw_text(label, pad_x, y, lp, (0xe2, 0xe8, 0xf0));
+                let lp = 42.0 * unit;
+                canvas.draw_text(label, left_x, y, lp, pal.text2);
                 let pct_txt = format!("{value}%");
                 let ptw = measure_text(&pct_txt, lp);
-                canvas.draw_text(&pct_txt, pad_x + inner_w - ptw, y, lp, *color);
-                let by = y + (72.0 * unit) as i32;
+                canvas.draw_text(&pct_txt, left_x + inner_w - ptw, y, lp, *color);
+                let by = y + (70.0 * unit) as i32;
                 let bh = (6.0 * unit).round().max(2.0) as i32;
-                canvas.fill_rect(pad_x, by, inner_w, bh, (0x30, 0x33, 0x3a));
+                canvas.fill_rect(left_x, by, inner_w, bh, pal.line);
                 let fw = (inner_w as f32 * (*value as f32 / 100.0)) as i32;
                 if fw > 0 {
-                    canvas.fill_rect(pad_x, by, fw.max(bh).min(inner_w), bh, *color);
+                    canvas.fill_rect(left_x, by, fw.max(bh).min(inner_w), bh, *color);
                 }
-                y += (110.0 * unit) as i32;
+                y += (108.0 * unit) as i32;
             }
-            Elem::ListItem { title, subtitle, trailing, color } => {
-                let tp = 50.0 * unit;
-                canvas.draw_text(title, pad_x, y, tp, (0xf1, 0xf5, 0xf9));
+            Elem::ListItem {
+                title,
+                subtitle,
+                trailing,
+                color,
+            } => {
+                let tp = 48.0 * unit;
+                canvas.draw_text(title, left_x, y, tp, pal.text);
                 if !trailing.is_empty() {
-                    let rw = measure_text(trailing, 44.0 * unit);
-                    canvas.draw_text(trailing, pad_x + inner_w - rw, y + (4.0 * unit) as i32, 44.0 * unit, *color);
+                    let rw = measure_text(trailing, 42.0 * unit);
+                    canvas.draw_text(
+                        trailing,
+                        left_x + inner_w - rw,
+                        y + (4.0 * unit) as i32,
+                        42.0 * unit,
+                        *color,
+                    );
                 }
-                if !subtitle.is_empty() {
-                    canvas.draw_text(subtitle, pad_x, y + (66.0 * unit) as i32, 40.0 * unit, (0x94, 0xa3, 0xb8));
-                    y += (132.0 * unit) as i32;
+                let row_h = if !subtitle.is_empty() {
+                    canvas.draw_text(subtitle, left_x, y + (64.0 * unit) as i32, 38.0 * unit, pal.muted);
+                    (134.0 * unit) as i32
                 } else {
-                    y += (84.0 * unit) as i32;
-                }
+                    (86.0 * unit) as i32
+                };
+                canvas.fill_rect(left_x, y + row_h - bdr, inner_w, bdr, pal.line);
+                y += row_h;
             }
             Elem::Divider => {
-                canvas.fill_rect(pad_x, y + 4, inner_w, 2, (0x27, 0x27, 0x2a));
+                canvas.fill_rect(left_x, y + 4, inner_w, bdr, pal.line);
                 y += (10.0 * unit) as i32;
             }
             Elem::Image { img, max_h } => {
-                let drawn = canvas.blit_rgb_fit(img.w, img.h, &img.data, [pad_x, y, inner_w, *max_h]);
+                let scale = (inner_w as f32 / img.w.max(1) as f32)
+                    .min(*max_h as f32 / img.h.max(1) as f32);
+                let draw_w = ((img.w as f32 * scale).round() as i32).clamp(1, inner_w);
+                let draw_h = ((img.h as f32 * scale).round() as i32).clamp(1, *max_h);
+                let ox = cx - draw_w / 2;
+                canvas.fill_rect(ox - bdr, y - bdr, draw_w + bdr * 2, draw_h + bdr * 2, pal.surface);
+                let drawn = canvas.blit_rgb_fit(img.w, img.h, &img.data, [left_x, y, inner_w, *max_h]);
+                canvas.draw_rect_outline(ox - bdr, y - bdr, draw_w + bdr * 2, drawn + bdr * 2, bdr, pal.line);
                 y += drawn;
             }
-            Elem::Button { label, action_name, context, accent } => {
-                let bw = (measure_text(label, 52.0 * unit) + (140.0 * unit) as i32)
-                    .clamp((360.0 * unit) as i32, inner_w);
-                let bh = (120.0 * unit) as i32;
+            Elem::Button {
+                label,
+                action_name,
+                context,
+            } => {
+                let bw = (measure_text(label, 48.0 * unit) + (140.0 * unit) as i32)
+                    .clamp((340.0 * unit) as i32, inner_w);
+                let bh = (112.0 * unit) as i32;
                 let bx = cx - bw / 2;
-                canvas.fill_rect(bx, y, bw, bh, *accent);
-                canvas.draw_text_centered(label, cx, y + (32.0 * unit) as i32, 52.0 * unit, (0x00, 0x00, 0x00));
+                canvas.fill_rect(bx, y, bw, bh, pal.btn_bg);
+                canvas.draw_text_centered(
+                    label,
+                    cx,
+                    y + (30.0 * unit) as i32,
+                    48.0 * unit,
+                    pal.btn_text,
+                );
                 buttons.push(TouchButton {
                     x: bx,
                     y,
@@ -692,7 +1192,7 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                     action_name: action_name.clone(),
                     context: context.clone(),
                 });
-                y += bh + (8.0 * unit) as i32;
+                y += bh + (4.0 * unit) as i32;
             }
         }
         y += gap;
@@ -708,128 +1208,120 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
     })
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
-}
-
-fn format_local_clock(now_ms: i64, tz_offset_secs: i64) -> (String, String, i64) {
-    let local_secs = now_ms / 1000 + tz_offset_secs;
-    let days = local_secs.div_euclid(86_400);
-    let sod = local_secs.rem_euclid(86_400);
-    let hh = sod / 3600;
-    let mm = (sod % 3600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    let dow_names = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    let dow = dow_names[days.rem_euclid(7) as usize];
-    (
-        format!("{hh:02}:{mm:02}"),
-        format!("{year:04}-{month:02}-{day:02}  {dow}"),
-        local_secs / 60,
-    )
-}
-
-pub fn render_standby_frame(
-    w: usize,
-    h: usize,
-    now_ms: i64,
-    tz_offset_secs: i64,
-    bat_pct: Option<u8>,
-    charging: bool,
-    online: bool,
-) -> Canvas {
-    let mut c = Canvas::new_black(w, h);
-    let unit = (w.min(h) as f32) / 1440.0;
-    let cx = w as i32 / 2;
-    let (time_str, date_str, minute_idx) = format_local_clock(now_ms, tz_offset_secs);
-    // Subtle 5-minute vertical shift prevents OLED burn-in on static pixels.
-    let shift_y = ((minute_idx.rem_euclid(5) as i32) - 2) * (32.0 * unit) as i32;
-    let cy = h as i32 / 2 + shift_y;
-
-    c.draw_text_centered(&time_str, cx, cy - (190.0 * unit) as i32, 260.0 * unit, (0xf1, 0xf5, 0xf9));
-    c.draw_text_centered(&date_str, cx, cy + (100.0 * unit) as i32, 54.0 * unit, (0x94, 0xa3, 0xb8));
-
-    let net_label = if online { "Online" } else { "Connecting" };
-    let dot_color = if online { (0x22, 0xc5, 0x5e) } else { (0xf5, 0x9e, 0x0b) };
-    let status_text = match bat_pct {
-        Some(pct) if charging => format!("{net_label}  ·  {pct}% +"),
-        Some(pct) => format!("{net_label}  ·  {pct}%"),
-        None => net_label.to_string(),
-    };
-    let bottom_y = h as i32 - (260.0 * unit) as i32;
-    c.fill_circle(cx as f32, (bottom_y - (44.0 * unit) as i32) as f32, 10.0 * unit, dot_color);
-    c.draw_text_centered(&status_text, cx, bottom_y, 44.0 * unit, (0x64, 0x74, 0x8b));
-    c.draw_text_centered(
-        "Tap or press Power to talk",
-        cx,
-        bottom_y + (70.0 * unit) as i32,
-        36.0 * unit,
-        (0x47, 0x55, 0x69),
-    );
-    c
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn standby_frame_formats_clock_and_renders_pixels() {
-        // 2026-12-26 13:45:00 UTC == 21:45 UTC+8
-        let (t, d, _) = format_local_clock(1_798_292_700_000, 28_800);
-        assert_eq!(t, "21:45");
-        assert_eq!(d, "2026-12-26  Sat");
-        let frame = render_standby_frame(360, 640, 1_798_292_700_000, 28_800, Some(60), false, true);
-        assert!(frame.has_non_black_pixel());
+    fn sample_px(c: &Canvas, x: usize, y: usize) -> (u8, u8, u8) {
+        let i = (y * c.w + x) * 4;
+        (c.rgba[i], c.rgba[i + 1], c.rgba[i + 2])
     }
 
     #[test]
-    fn status_frames_render_expected_pixels() {
-        let idle = render_status_frame(360, 640, IndicatorState::Idle);
-        assert!(!idle.has_non_black_pixel());
-        let listen = render_status_frame(360, 640, IndicatorState::Listen);
-        assert!(listen.has_non_black_pixel());
-        let speak = render_status_frame(360, 640, IndicatorState::Speak(180));
-        assert!(speak.has_non_black_pixel());
+    fn solar_theme_switches_day_and_night() {
+        let sun = SunTimes {
+            sunrise_min: 390,
+            sunset_min: 1110,
+        };
+        // 2026-12-27 01:00 UTC == 09:00 UTC+8 (day -> light)
+        let morning_ms = 1_798_333_200_000i64;
+        // 2026-12-27 14:00 UTC == 22:00 UTC+8 (night -> dark)
+        let night_ms = 1_798_380_000_000i64;
+        assert!(resolve_theme_is_light(ThemeMode::Auto, morning_ms, 28_800, sun));
+        assert!(!resolve_theme_is_light(ThemeMode::Auto, night_ms, 28_800, sun));
+        assert!(resolve_theme_is_light(ThemeMode::Light, night_ms, 28_800, sun));
+        assert!(!resolve_theme_is_light(ThemeMode::Dark, morning_ms, 28_800, sun));
+
+        assert_eq!(adapt_color((0xff, 0xff, 0xff), true, &ThemePalette::LIGHT), ThemePalette::LIGHT.text);
+        assert_eq!(adapt_color((0x6f, 0xa8, 0xdc), false, &ThemePalette::DARK), (0x6f, 0xa8, 0xdc));
     }
 
     #[test]
-    fn renders_weather_surface_with_hero_and_badge_row() {
+    fn renders_landscape_weather_in_light_and_dark_themes() {
         let weather = json!({
             "kind": "weather",
             "sticky": false,
             "ttlSecs": 25,
+            "weather": {
+                "location": "Hangzhou, China",
+                "condition": "Clear",
+                "temperatureC": -1.0,
+                "feelsLikeC": -5.0,
+                "humidityPct": 61.0,
+                "windKmh": 5.0,
+                "today": { "lowC": -4.0, "highC": 6.0, "rainProbPct": 0.0, "sunrise": "06:54", "sunset": "17:04" },
+                "tomorrow": { "condition": "Clear", "lowC": -2.0, "highC": 11.0 }
+            }
+        });
+        let extracted = extract_sun_times(&weather).expect("sun times");
+        assert_eq!(extracted.sunrise_min, 6 * 60 + 54);
+        assert_eq!(extracted.sunset_min, 17 * 60 + 4);
+
+        let light = render_card(1280, 720, &weather, 1_798_333_200_000, ThemeMode::Light, 28_800, extracted)
+            .expect("light weather");
+        assert_eq!(sample_px(&light.canvas, 0, 0), ThemePalette::LIGHT.bg);
+        assert!(light.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::LIGHT.text));
+
+        let dark = render_card(1280, 720, &weather, 1_798_380_000_000, ThemeMode::Dark, 28_800, extracted)
+            .expect("dark weather");
+        assert_eq!(sample_px(&dark.canvas, 0, 0), ThemePalette::DARK.bg);
+        assert!(dark.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::DARK.text));
+    }
+
+    #[test]
+    fn formats_temp_without_negative_zero() {
+        assert_eq!(format_temp_c(-0.3), "0°");
+        assert_eq!(format_temp_c(0.2), "0°");
+        assert_eq!(format_temp_c(-1.6), "-2°");
+        assert_eq!(format_temp_c(5.7), "6°");
+    }
+
+    #[test]
+    fn renders_standby_fallback_and_hub_standby_in_solar_themes() {
+        let sun = SunTimes::default();
+        // 2026-12-27 01:34 UTC == 09:34 UTC+8
+        let morning_ms = 1_798_335_240_000i64;
+        // 2026-12-27 14:00 UTC == 22:00 UTC+8
+        let night_ms = 1_798_380_000_000i64;
+        let (t, d, _) = local_clock_parts(morning_ms, 28_800);
+        assert_eq!(t, "09:34");
+        assert_eq!(d, "Sun, Dec 27");
+
+        let light = render_standby_frame(1280, 720, morning_ms, ThemeMode::Auto, 28_800, sun);
+        assert_eq!(sample_px(&light, 0, 0), ThemePalette::LIGHT.bg);
+        assert!(light.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::LIGHT.text));
+
+        let dark = render_standby_frame(1280, 720, night_ms, ThemeMode::Auto, 28_800, sun);
+        assert_eq!(sample_px(&dark, 0, 0), ThemePalette::DARK.bg);
+        assert!(dark.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::DARK.text));
+
+        let hub_standby = json!({
+            "kind": "standby",
+            "sticky": true,
+            "ttlSecs": 0,
             "a2ui": {
                 "createSurface": {
-                    "dataModel": { "accent": "#6FA8DC" },
+                    "dataModel": { "accent": "#34D399" },
                     "components": [
-                        { "id": "temp", "component": "Text", "text": "-2°", "variant": "hero", "color": "#FFFFFF" },
-                        { "id": "sub", "component": "Text", "text": "Clear · Hangzhou", "variant": "h2", "color": "#D1D5DB" },
-                        { "id": "m0", "component": "Badge", "text": "-4°–4°", "color": "#6FA8DC" },
-                        { "id": "m1", "component": "Badge", "text": "Rain 10%", "color": "#6FA8DC" },
-                        { "id": "metrics", "component": "Row", "children": ["m0", "m1"], "gap": "sm", "wrap": true },
-                        { "id": "root", "component": "Column", "children": ["temp", "sub", "metrics"] }
+                        { "id": "eyebrow", "component": "Text", "variant": "caption", "text": "HANGZHOU", "color": "#34D399" },
+                        { "id": "clock", "component": "Text", "variant": "hero", "text": "09:34", "color": "#FFFFFF" },
+                        { "id": "date", "component": "Text", "variant": "h2", "text": "Sun, Dec 27", "color": "#D1D5DB" },
+                        { "id": "weather", "component": "Text", "variant": "body", "text": "0°C · Clear", "color": "#9CA3AF" },
+                        { "id": "root", "component": "Column", "children": ["eyebrow", "clock", "date", "weather"] }
                     ]
                 }
             }
         });
-        let rendered = render_card(720, 1280, &weather, 0).expect("weather card");
-        assert!(rendered.canvas.count_non_black_pixels() > 500);
+        let rendered = render_card(1280, 720, &hub_standby, morning_ms, ThemeMode::Auto, 28_800, sun)
+            .expect("hub standby");
+        assert_eq!(sample_px(&rendered.canvas, 0, 0), ThemePalette::LIGHT.bg);
+        assert!(rendered.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::LIGHT.text));
     }
 
     #[test]
     fn renders_valid_a2ui_card_and_rejects_invalid() {
-        assert!(render_card(360, 640, &json!({}), 0).is_none());
+        assert!(render_card(640, 360, &json!({}), 0, ThemeMode::Light, 28_800, SunTimes::default()).is_none());
         let card = json!({
             "kind": "timer",
             "sticky": true,
@@ -847,8 +1339,9 @@ mod tests {
                 }
             }
         });
-        let rendered = render_card(360, 640, &card, 0).expect("valid card");
-        assert!(rendered.canvas.has_non_black_pixel());
+        let rendered = render_card(640, 360, &card, 0, ThemeMode::Light, 28_800, SunTimes::default())
+            .expect("valid card");
+        assert_eq!(sample_px(&rendered.canvas, 0, 0), ThemePalette::LIGHT.bg);
         assert_eq!(rendered.kind, "timer");
         assert!(rendered.sticky);
         assert!(rendered.countdown);

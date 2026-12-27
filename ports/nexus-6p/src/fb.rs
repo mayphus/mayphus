@@ -1,5 +1,45 @@
+use crate::config::Rotation;
 use ab_glyph::{Font, FontRef, FontVec, PxScale, ScaleFont};
 use std::sync::OnceLock;
+
+/// Maps a physical framebuffer / touch pixel `(px, py)` in portrait `(phys_w, phys_h)`
+/// to logical canvas coordinates `(lx, ly)` for the given clockwise image rotation.
+pub fn map_phys_to_logical(
+    rotation: Rotation,
+    phys_w: usize,
+    phys_h: usize,
+    px: usize,
+    py: usize,
+) -> (usize, usize) {
+    match rotation {
+        Rotation::Deg0 => (px, py),
+        Rotation::Deg90 => (py, phys_w.saturating_sub(1).saturating_sub(px)),
+        Rotation::Deg180 => (
+            phys_w.saturating_sub(1).saturating_sub(px),
+            phys_h.saturating_sub(1).saturating_sub(py),
+        ),
+        Rotation::Deg270 => (phys_h.saturating_sub(1).saturating_sub(py), px),
+    }
+}
+
+pub fn map_touch_to_logical(
+    rotation: Rotation,
+    phys_w: i32,
+    phys_h: i32,
+    raw_x: i32,
+    raw_y: i32,
+) -> (i32, i32) {
+    let cx = raw_x.clamp(0, phys_w.saturating_sub(1));
+    let cy = raw_y.clamp(0, phys_h.saturating_sub(1));
+    let (lx, ly) = map_phys_to_logical(
+        rotation,
+        phys_w.max(1) as usize,
+        phys_h.max(1) as usize,
+        cx as usize,
+        cy as usize,
+    );
+    (lx as i32, ly as i32)
+}
 
 static CJK_FONT_BYTES: &[u8] = include_bytes!("../../esp32/assets/font_cjk.ttf");
 
@@ -93,12 +133,34 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new_black(w: usize, h: usize) -> Self {
-        Self {
-            w,
-            h,
-            rgba: vec![0u8; w * h * 4],
+    pub fn new_filled(w: usize, h: usize, bg: (u8, u8, u8)) -> Self {
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        let px = [bg.0, bg.1, bg.2, 255u8];
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&px);
         }
+        Self { w, h, rgba }
+    }
+
+    #[cfg(test)]
+    pub fn new_black(w: usize, h: usize) -> Self {
+        Self::new_filled(w, h, (0, 0, 0))
+    }
+
+    pub fn draw_rect_outline(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        thickness: i32,
+        color: (u8, u8, u8),
+    ) {
+        let t = thickness.max(1);
+        self.fill_rect(x, y, w, t, color);
+        self.fill_rect(x, y + h - t, w, t, color);
+        self.fill_rect(x, y, t, h, color);
+        self.fill_rect(x + w - t, y, t, h, color);
     }
 
     #[inline]
@@ -143,6 +205,7 @@ impl Canvas {
         }
     }
 
+    #[allow(dead_code)]
     pub fn fill_rounded_rect(
         &mut self,
         x: i32,
@@ -207,6 +270,7 @@ impl Canvas {
         }
     }
 
+    #[allow(dead_code)]
     pub fn draw_ring(&mut self, cx: f32, cy: f32, r_outer: f32, thickness: f32, color: (u8, u8, u8)) {
         let r_inner = (r_outer - thickness).max(0.0);
         let x0 = (cx - r_outer - 1.5).floor().max(0.0) as i32;
@@ -322,6 +386,7 @@ impl Canvas {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn has_non_black_pixel(&self) -> bool {
         self.rgba
             .chunks_exact(4)
@@ -390,7 +455,8 @@ pub fn wrap_text(text: &str, px_size: f32, max_w: i32) -> Vec<String> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod platform {
-    use super::Canvas;
+    use super::{map_phys_to_logical, map_touch_to_logical, Canvas};
+    use crate::config::Rotation;
     use anyhow::{anyhow, Context, Result};
     use std::fs::OpenOptions;
     use std::os::unix::io::AsRawFd;
@@ -472,6 +538,7 @@ mod platform {
         smem_len: usize,
         stride: usize,
         vinfo: FbVarScreeninfo,
+        rotation: Rotation,
         double_buffered: bool,
         front_buf: usize,
         blanked: bool,
@@ -481,7 +548,7 @@ mod platform {
     unsafe impl Send for FbDisplay {}
 
     impl FbDisplay {
-        pub fn open(path: &str, brightness: u8) -> Result<Self> {
+        pub fn open(path: &str, brightness: u8, rotation: Rotation) -> Result<Self> {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -523,29 +590,52 @@ mod platform {
                 smem_len,
                 stride,
                 vinfo: vi,
+                rotation,
                 double_buffered,
                 front_buf: 0,
                 blanked: true,
                 brightness,
             };
             tracing::info!(
-                "fb0 opened: {}x{} bpp={} stride={} double_buffered={}",
+                "fb0 opened: {}x{} logical={}x{} rotation={} bpp={} stride={} double_buffered={}",
                 vi.xres,
                 vi.yres,
+                d.width(),
+                d.height(),
+                rotation.as_degrees(),
                 vi.bits_per_pixel,
                 stride,
                 double_buffered
             );
+            // Start unblanked so the always-on Solar standby screen appears immediately on boot.
             d.set_blank(false);
             Ok(d)
         }
 
         pub fn width(&self) -> usize {
-            self.vinfo.xres as usize
+            if self.rotation.is_landscape() {
+                self.vinfo.yres as usize
+            } else {
+                self.vinfo.xres as usize
+            }
         }
 
         pub fn height(&self) -> usize {
-            self.vinfo.yres as usize
+            if self.rotation.is_landscape() {
+                self.vinfo.xres as usize
+            } else {
+                self.vinfo.yres as usize
+            }
+        }
+
+        pub fn map_touch(&self, raw_x: i32, raw_y: i32) -> (i32, i32) {
+            map_touch_to_logical(
+                self.rotation,
+                self.vinfo.xres as i32,
+                self.vinfo.yres as i32,
+                raw_x,
+                raw_y,
+            )
         }
 
         pub fn is_blanked(&self) -> bool {
@@ -569,7 +659,9 @@ mod platform {
                 tracing::warn!("FBIOBLANK({blank}) failed: {}", std::io::Error::last_os_error());
             }
             self.blanked = blank;
-            if !blank {
+            if blank {
+                let _ = std::fs::write("/sys/class/leds/lcd-backlight/brightness", "0");
+            } else {
                 let _ = std::fs::write(
                     "/sys/class/leds/lcd-backlight/brightness",
                     format!("{}", self.brightness),
@@ -578,10 +670,10 @@ mod platform {
         }
 
         pub fn present(&mut self, canvas: &Canvas) {
-            let w = self.width().min(canvas.w);
-            let h = self.height().min(canvas.h);
+            let phys_w = self.vinfo.xres as usize;
+            let phys_h = self.vinfo.yres as usize;
             let next_buf = if self.double_buffered { 1 - self.front_buf } else { 0 };
-            let y_base = next_buf * self.height();
+            let y_base = next_buf * phys_h;
             let bpp_bytes = (self.vinfo.bits_per_pixel / 8) as usize;
             let is_direct_rgba = bpp_bytes == 4
                 && self.vinfo.red.offset == 0
@@ -589,25 +681,41 @@ mod platform {
                 && self.vinfo.blue.offset == 16;
 
             unsafe {
-                if is_direct_rgba && self.stride == canvas.w * 4 && w == canvas.w {
+                if self.rotation == Rotation::Deg0
+                    && is_direct_rgba
+                    && self.stride == canvas.w * 4
+                    && phys_w == canvas.w
+                {
+                    let copy_h = phys_h.min(canvas.h);
                     let dst = self.map.add(y_base * self.stride);
-                    std::ptr::copy_nonoverlapping(canvas.rgba.as_ptr(), dst, h * self.stride);
+                    std::ptr::copy_nonoverlapping(canvas.rgba.as_ptr(), dst, copy_h * self.stride);
                 } else if bpp_bytes == 4 {
                     let r_off = self.vinfo.red.offset;
                     let g_off = self.vinfo.green.offset;
                     let b_off = self.vinfo.blue.offset;
                     let a_off = self.vinfo.transp.offset;
                     let a_mask = if self.vinfo.transp.length > 0 { 255u32 } else { 0u32 };
-                    for y in 0..h {
-                        let dst_row = self.map.add((y_base + y) * self.stride) as *mut u32;
-                        let src_row = &canvas.rgba[y * canvas.w * 4..(y * canvas.w + w) * 4];
-                        for x in 0..w {
-                            let si = x * 4;
-                            let p = ((src_row[si] as u32) << r_off)
-                                | ((src_row[si + 1] as u32) << g_off)
-                                | ((src_row[si + 2] as u32) << b_off)
-                                | (a_mask << a_off);
-                            *dst_row.add(x) = p;
+                    let src_w = canvas.w;
+                    let src_h = canvas.h;
+                    let src = canvas.rgba.as_ptr();
+                    for py in 0..phys_h {
+                        let dst_row = self.map.add((y_base + py) * self.stride) as *mut u32;
+                        for px in 0..phys_w {
+                            let (lx, ly) = map_phys_to_logical(self.rotation, phys_w, phys_h, px, py);
+                            let p = if lx < src_w && ly < src_h {
+                                let si = (ly * src_w + lx) * 4;
+                                let r = *src.add(si) as u32;
+                                let g = *src.add(si + 1) as u32;
+                                let b = *src.add(si + 2) as u32;
+                                if is_direct_rgba {
+                                    r | (g << 8) | (b << 16) | (a_mask << 24)
+                                } else {
+                                    (r << r_off) | (g << g_off) | (b << b_off) | (a_mask << a_off)
+                                }
+                            } else {
+                                a_mask << a_off
+                            };
+                            *dst_row.add(px) = p;
                         }
                     }
                 }
@@ -640,24 +748,33 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod platform {
-    use super::Canvas;
+    use super::{map_touch_to_logical, Canvas};
+    use crate::config::Rotation;
     use anyhow::Result;
 
     pub struct FbDisplay {
+        rotation: Rotation,
         blanked: bool,
     }
 
     impl FbDisplay {
-        pub fn open(_path: &str, _brightness: u8) -> Result<Self> {
-            Ok(Self { blanked: false })
+        pub fn open(_path: &str, _brightness: u8, rotation: Rotation) -> Result<Self> {
+            Ok(Self {
+                rotation,
+                blanked: false,
+            })
         }
 
         pub fn width(&self) -> usize {
-            1440
+            if self.rotation.is_landscape() { 2560 } else { 1440 }
         }
 
         pub fn height(&self) -> usize {
-            2560
+            if self.rotation.is_landscape() { 1440 } else { 2560 }
+        }
+
+        pub fn map_touch(&self, raw_x: i32, raw_y: i32) -> (i32, i32) {
+            map_touch_to_logical(self.rotation, 1440, 2560, raw_x, raw_y)
         }
 
         pub fn is_blanked(&self) -> bool {
@@ -692,5 +809,24 @@ mod tests {
         let mut c = Canvas::new_black(400, 120);
         c.draw_text_centered("杭州天气", 200, 20, 56.0, (255, 255, 255));
         assert!(c.count_non_black_pixels() > 100);
+    }
+
+    #[test]
+    fn rotation_mapping_matches_physical_edges() {
+        let (pw, ph) = (1440, 2560);
+        // Deg90: Power/Vol edge (px=1439) at top (ly=0); earpiece (py=0) at left (lx=0); USB-C (py=2559) at right (lx=2559).
+        assert_eq!(map_phys_to_logical(Rotation::Deg90, pw, ph, pw - 1, 0), (0, 0));
+        assert_eq!(map_phys_to_logical(Rotation::Deg90, pw, ph, pw - 1, ph - 1), (ph - 1, 0));
+        assert_eq!(map_phys_to_logical(Rotation::Deg90, pw, ph, 0, 0), (0, pw - 1));
+        assert_eq!(map_phys_to_logical(Rotation::Deg90, pw, ph, 0, ph - 1), (ph - 1, pw - 1));
+
+        // Deg270: Power/Vol at bottom (ly=1439); USB-C at left (lx=0).
+        assert_eq!(map_phys_to_logical(Rotation::Deg270, pw, ph, 0, ph - 1), (0, 0));
+        assert_eq!(map_phys_to_logical(Rotation::Deg270, pw, ph, pw - 1, 0), (ph - 1, pw - 1));
+
+        // Deg180 & Deg0
+        assert_eq!(map_phys_to_logical(Rotation::Deg0, pw, ph, 10, 20), (10, 20));
+        assert_eq!(map_phys_to_logical(Rotation::Deg180, pw, ph, 0, 0), (pw - 1, ph - 1));
+        assert_eq!(map_touch_to_logical(Rotation::Deg90, pw as i32, ph as i32, 1439, 100), (100, 0));
     }
 }

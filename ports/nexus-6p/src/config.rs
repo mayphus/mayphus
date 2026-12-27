@@ -3,6 +3,57 @@ use std::path::Path;
 
 pub const DEFAULT_ENV_FILE: &str = "/data/local/mayphus/node.env";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "0" => Some(Self::Deg0),
+            "90" => Some(Self::Deg90),
+            "180" => Some(Self::Deg180),
+            "270" => Some(Self::Deg270),
+            _ => None,
+        }
+    }
+
+    pub fn as_degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+
+    pub fn is_landscape(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server_url: String,
@@ -14,8 +65,9 @@ pub struct Config {
     pub standby_brightness: u8,
     pub bat_min: u8,
     pub bat_max: u8,
-    pub display_idle_secs: u64,
     pub tz_offset_secs: i64,
+    pub rotation: Rotation,
+    pub theme: ThemeMode,
 }
 
 fn parse_env_file(path: &Path) -> HashMap<String, String> {
@@ -88,7 +140,7 @@ impl Config {
             .clamp(10, 255);
         let standby_brightness = get_setting(&fm, &["STANDBY_BRIGHTNESS"])
             .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(96)
+            .unwrap_or(110)
             .clamp(10, 255);
         let bat_min = get_setting(&fm, &["BAT_MIN"])
             .and_then(|s| s.parse::<u8>().ok())
@@ -98,12 +150,15 @@ impl Config {
             .and_then(|s| s.parse::<u8>().ok())
             .unwrap_or(60)
             .clamp(bat_min.saturating_add(5), 95);
-        let display_idle_secs = get_setting(&fm, &["DISPLAY_IDLE_SECS"])
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
         let tz_offset_secs = get_setting(&fm, &["TZ_OFFSET_SECS"])
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(28_800);
+        let rotation = get_setting(&fm, &["ROTATION"])
+            .and_then(|s| Rotation::parse(&s))
+            .unwrap_or(Rotation::Deg90);
+        let theme = get_setting(&fm, &["THEME"])
+            .and_then(|s| ThemeMode::parse(&s))
+            .unwrap_or(ThemeMode::Auto);
 
         Self {
             server_url,
@@ -115,8 +170,9 @@ impl Config {
             standby_brightness,
             bat_min,
             bat_max,
-            display_idle_secs,
             tz_offset_secs,
+            rotation,
+            theme,
         }
     }
 }
@@ -179,10 +235,29 @@ mod tests {
         assert_eq!(cfg.node_id, "nexus6p");
         assert_eq!(cfg.speaker_gain, 12);
         assert_eq!(cfg.brightness, 180);
-        assert_eq!(cfg.standby_brightness, 96);
+        assert_eq!(cfg.standby_brightness, 110);
         assert_eq!(cfg.bat_min, 45);
         assert_eq!(cfg.bat_max, 60);
-        assert_eq!(cfg.display_idle_secs, 0);
         assert_eq!(cfg.tz_offset_secs, 28_800);
+        assert_eq!(cfg.rotation, Rotation::Deg90);
+        assert_eq!(cfg.theme, ThemeMode::Auto);
+    }
+
+    #[test]
+    fn parses_rotation_and_theme_modes() {
+        assert_eq!(Rotation::parse("0"), Some(Rotation::Deg0));
+        assert_eq!(Rotation::parse("90"), Some(Rotation::Deg90));
+        assert_eq!(Rotation::parse("180"), Some(Rotation::Deg180));
+        assert_eq!(Rotation::parse("270"), Some(Rotation::Deg270));
+        assert_eq!(Rotation::parse("45"), None);
+        assert!(Rotation::Deg90.is_landscape());
+        assert!(Rotation::Deg270.is_landscape());
+        assert!(!Rotation::Deg0.is_landscape());
+        assert!(!Rotation::Deg180.is_landscape());
+
+        assert_eq!(ThemeMode::parse("AUTO"), Some(ThemeMode::Auto));
+        assert_eq!(ThemeMode::parse("light"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::parse("Dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse("oled"), None);
     }
 }

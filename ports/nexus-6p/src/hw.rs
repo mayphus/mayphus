@@ -1,5 +1,8 @@
 use crate::a2ui::IndicatorState;
 use serde::Serialize;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const LED_RED: &str = "/sys/class/leds/red/brightness";
@@ -7,45 +10,238 @@ const LED_GREEN: &str = "/sys/class/leds/green/brightness";
 const LED_BLUE: &str = "/sys/class/leds/blue/brightness";
 const BAT_DIR: &str = "/sys/class/power_supply/battery";
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn write_sysfs(path: &str, val: &str) {
     if let Err(e) = std::fs::write(path, val) {
         tracing::debug!("sysfs write {path}={val}: {e}");
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn write_sysfs(_path: &str, _val: &str) {}
+
 fn read_sysfs_string(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-pub struct RgbLed;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedMode {
+    Idle,
+    Connecting,
+    Listen,
+    Think,
+    Speak,
+    Muted,
+    Error,
+    Static(u8, u8, u8),
+}
+
+struct LedShared {
+    mode: LedMode,
+    mode_started: Instant,
+    pulse_until: Option<Instant>,
+    pulse_rgb: (u8, u8, u8),
+    shutdown: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn scale_rgb(rgb: (u8, u8, u8), factor: f32) -> (u8, u8, u8) {
+    let f = factor.clamp(0.0, 1.0);
+    (
+        (rgb.0 as f32 * f).round() as u8,
+        (rgb.1 as f32 * f).round() as u8,
+        (rgb.2 as f32 * f).round() as u8,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn compute_led_rgb(mode: LedMode, elapsed_secs: f32) -> (u8, u8, u8) {
+    let phase = |period: f32| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * elapsed_secs / period).cos());
+    match mode {
+        LedMode::Idle => (0, 0, 0),
+        LedMode::Connecting => scale_rgb((0, 90, 255), 0.15 + 0.70 * phase(0.8)),
+        LedMode::Listen => scale_rgb((20, 210, 255), 0.55 + 0.45 * phase(2.6)),
+        LedMode::Think => scale_rgb((255, 130, 0), 0.10 + 0.85 * phase(1.3)),
+        LedMode::Speak => scale_rgb((0, 140, 255), 0.18 + 0.62 * phase(2.0)),
+        LedMode::Muted => scale_rgb((160, 0, 0), 0.15 + 0.40 * phase(3.5)),
+        LedMode::Error => {
+            if elapsed_secs < 0.90 && (elapsed_secs % 0.30) < 0.15 {
+                (255, 0, 0)
+            } else {
+                (0, 0, 0)
+            }
+        }
+        LedMode::Static(r, g, b) => (r, g, b),
+    }
+}
+
+fn write_rgb_sysfs(rgb: (u8, u8, u8)) {
+    write_sysfs(LED_RED, &rgb.0.to_string());
+    write_sysfs(LED_GREEN, &rgb.1.to_string());
+    write_sysfs(LED_BLUE, &rgb.2.to_string());
+}
+
+pub struct RgbLed {
+    shared: Arc<(Mutex<LedShared>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
 
 impl RgbLed {
     pub fn init() -> Self {
         write_sysfs("/sys/class/leds/red/trigger", "none");
         write_sysfs("/sys/class/leds/green/trigger", "none");
         write_sysfs("/sys/class/leds/blue/trigger", "none");
-        let led = Self;
-        led.set_rgb(0, 0, 0);
-        led
+        write_rgb_sysfs((0, 0, 0));
+
+        let shared = Arc::new((
+            Mutex::new(LedShared {
+                mode: LedMode::Idle,
+                mode_started: Instant::now(),
+                pulse_until: None,
+                pulse_rgb: (220, 220, 220),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let thread = {
+            let shared_c = shared.clone();
+            std::thread::Builder::new()
+                .name("n6p-led".to_string())
+                .spawn(move || {
+                    let mut last_written: Option<(u8, u8, u8)> = None;
+                    let (lock, cv) = &*shared_c;
+                    loop {
+                        let (mode, started, pulse_until, pulse_rgb) = {
+                            let mut st = lock.lock().unwrap();
+                            loop {
+                                if st.shutdown {
+                                    write_rgb_sysfs((0, 0, 0));
+                                    return;
+                                }
+                                let pulsing = st
+                                    .pulse_until
+                                    .map(|u| Instant::now() < u)
+                                    .unwrap_or(false);
+                                if !pulsing {
+                                    st.pulse_until = None;
+                                }
+                                let settled = matches!(st.mode, LedMode::Idle | LedMode::Static(_, _, _));
+                                if settled && !pulsing {
+                                    let target = match st.mode {
+                                        LedMode::Static(r, g, b) => (r, g, b),
+                                        _ => (0, 0, 0),
+                                    };
+                                    drop(st);
+                                    if last_written != Some(target) {
+                                        write_rgb_sysfs(target);
+                                        last_written = Some(target);
+                                    }
+                                    st = lock.lock().unwrap();
+                                    let still_pulsing = st
+                                        .pulse_until
+                                        .map(|u| Instant::now() < u)
+                                        .unwrap_or(false);
+                                    let still_settled =
+                                        matches!(st.mode, LedMode::Idle | LedMode::Static(_, _, _));
+                                    if !st.shutdown && still_settled && !still_pulsing {
+                                        st = cv.wait(st).unwrap();
+                                    }
+                                    continue;
+                                }
+                                break (st.mode, st.mode_started, st.pulse_until, st.pulse_rgb);
+                            }
+                        };
+
+                        let now = Instant::now();
+                        let rgb = if pulse_until.map(|u| now < u).unwrap_or(false) {
+                            pulse_rgb
+                        } else {
+                            let elapsed = now.saturating_duration_since(started).as_secs_f32();
+                            if mode == LedMode::Error && elapsed >= 0.90 {
+                                let mut st = lock.lock().unwrap();
+                                if st.mode == LedMode::Error && st.mode_started == started {
+                                    st.mode = LedMode::Idle;
+                                }
+                                (0, 0, 0)
+                            } else {
+                                compute_led_rgb(mode, elapsed)
+                            }
+                        };
+
+                        if last_written != Some(rgb) {
+                            write_rgb_sysfs(rgb);
+                            last_written = Some(rgb);
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                })
+                .ok()
+        };
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let thread = None;
+
+        Self { shared, thread }
+    }
+
+    fn set_mode(&self, next: LedMode) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        if st.mode != next {
+            st.mode = next;
+            st.mode_started = Instant::now();
+            cv.notify_all();
+        }
     }
 
     pub fn set_rgb(&self, r: u8, g: u8, b: u8) {
-        write_sysfs(LED_RED, &r.to_string());
-        write_sysfs(LED_GREEN, &g.to_string());
-        write_sysfs(LED_BLUE, &b.to_string());
+        if r == 0 && g == 0 && b == 0 {
+            self.set_mode(LedMode::Idle);
+        } else {
+            self.set_mode(LedMode::Static(r, g, b));
+        }
+    }
+
+    pub fn pulse(&self, duration_ms: u64) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        let until = Instant::now() + Duration::from_millis(duration_ms);
+        if st.pulse_until.map(|cur| until > cur).unwrap_or(true) {
+            st.pulse_until = Some(until);
+        }
+        st.pulse_rgb = (220, 220, 220);
+        cv.notify_all();
     }
 
     pub fn set_for_state(&self, state: IndicatorState) {
-        match state {
-            IndicatorState::Idle => self.set_rgb(0, 0, 0),
-            IndicatorState::Connecting => self.set_rgb(0, 48, 128),
-            IndicatorState::Listen => self.set_rgb(0, 180, 255),
-            IndicatorState::Think => self.set_rgb(255, 140, 0),
-            IndicatorState::Speak(lv) => self.set_rgb(0, 80 + lv / 2, 255),
-            IndicatorState::Muted => self.set_rgb(160, 0, 0),
-            IndicatorState::Error => self.set_rgb(255, 0, 0),
-            IndicatorState::Volume(_) => {}
+        let next = match state {
+            IndicatorState::Idle => LedMode::Idle,
+            IndicatorState::Connecting => LedMode::Connecting,
+            IndicatorState::Listen => LedMode::Listen,
+            IndicatorState::Think => LedMode::Think,
+            IndicatorState::Speak(_) => LedMode::Speak,
+            IndicatorState::Muted => LedMode::Muted,
+            IndicatorState::Error => LedMode::Error,
+            IndicatorState::Volume(_) => return,
+        };
+        self.set_mode(next);
+    }
+}
+
+impl Drop for RgbLed {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        {
+            let mut st = lock.lock().unwrap();
+            st.shutdown = true;
+            cv.notify_all();
         }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        write_rgb_sysfs((0, 0, 0));
     }
 }
 

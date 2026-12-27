@@ -4,10 +4,12 @@ mod config;
 mod fb;
 mod hw;
 
-use a2ui::{render_card, render_standby_frame, render_status_frame, IndicatorState, RenderedCard};
+use a2ui::{
+    extract_sun_times, render_card, render_standby_frame, IndicatorState, RenderedCard, SunTimes,
+};
 use anyhow::Result;
 use audio::AudioIo;
-use config::{server_to_ws_url, Config};
+use config::{server_to_ws_url, Config, ThemeMode};
 use fb::FbDisplay;
 use futures_util::{SinkExt, StreamExt};
 use hw::{spawn_input_reader, BatteryGuard, InputEvent, RgbLed};
@@ -48,16 +50,16 @@ struct AppUi {
     fb: FbDisplay,
     led: RgbLed,
     card: Option<CardState>,
+    last_standby_envelope: Option<Value>,
+    last_standby_minute: i64,
+    manually_blanked: bool,
     muted: bool,
     indicator: IndicatorState,
     active_brightness: u8,
     standby_brightness: u8,
+    theme_mode: ThemeMode,
     tz_offset_secs: i64,
-    last_standby_minute: i64,
-    last_eq_paint: Instant,
-    last_activity: Instant,
-    volume_overlay_until: Option<Instant>,
-    idle_secs: u64,
+    sun_times: SunTimes,
 }
 
 impl AppUi {
@@ -69,78 +71,84 @@ impl AppUi {
         self.fb.height()
     }
 
-    fn wake(&mut self, brightness: u8) {
-        self.last_activity = Instant::now();
+    fn sync_led(&self) {
+        if self.muted {
+            self.led.set_for_state(IndicatorState::Muted);
+        } else {
+            self.led.set_for_state(self.indicator);
+        }
+    }
+
+    fn show_indicator(&mut self, state: IndicatorState) {
+        self.indicator = state;
+        self.sync_led();
+    }
+
+    fn show_standby(&mut self) {
+        let now_ms = now_unix_ms();
+        self.last_standby_minute = (now_ms / 1000 + self.tz_offset_secs).div_euclid(60);
+        if self.manually_blanked {
+            return;
+        }
+        self.fb.set_brightness(self.standby_brightness);
         if self.fb.is_blanked() {
             self.fb.set_blank(false);
         }
-        self.fb.set_brightness(brightness);
-    }
-
-    fn show_standby(&mut self, bat_pct: Option<u8>, charging: bool, online: bool) {
-        let now_ms = now_unix_ms();
-        self.last_standby_minute = (now_ms / 1000 + self.tz_offset_secs) / 60;
-        self.indicator = IndicatorState::Idle;
-        self.led.set_for_state(IndicatorState::Idle);
-        if !self.fb.is_blanked() {
-            self.fb.set_brightness(self.standby_brightness);
-        }
-        let frame = render_standby_frame(
-            self.w(),
-            self.h(),
-            now_ms,
-            self.tz_offset_secs,
-            bat_pct,
-            charging,
-            online,
-        );
+        let frame = self
+            .last_standby_envelope
+            .as_ref()
+            .and_then(|env| {
+                render_card(
+                    self.w(),
+                    self.h(),
+                    env,
+                    now_ms,
+                    self.theme_mode,
+                    self.tz_offset_secs,
+                    self.sun_times,
+                )
+            })
+            .map(|r| r.canvas)
+            .unwrap_or_else(|| {
+                render_standby_frame(
+                    self.w(),
+                    self.h(),
+                    now_ms,
+                    self.theme_mode,
+                    self.tz_offset_secs,
+                    self.sun_times,
+                )
+            });
         self.fb.present(&frame);
-    }
-
-    fn show_indicator(&mut self, state: IndicatorState, bat_pct: Option<u8>, charging: bool, online: bool) {
-        if state == IndicatorState::Idle {
-            self.show_standby(bat_pct, charging, online);
-            return;
-        }
-        if matches!(state, IndicatorState::Speak(_)) {
-            if self.last_eq_paint.elapsed() < Duration::from_millis(120) {
-                self.indicator = state;
-                return;
-            }
-            self.last_eq_paint = Instant::now();
-        }
-        self.indicator = state;
-        self.led.set_for_state(state);
-        self.wake(self.active_brightness);
-        let frame = render_status_frame(self.w(), self.h(), state);
-        self.fb.present(&frame);
-    }
-
-    fn restore(&mut self, bat_pct: Option<u8>, charging: bool, online: bool) {
-        if self.muted {
-            self.show_indicator(IndicatorState::Muted, bat_pct, charging, online);
-            return;
-        }
-        if let Some(cs) = self.card.as_ref() {
-            let expired = cs.expires_at.map(|e| Instant::now() >= e).unwrap_or(false);
-            if !expired {
-                self.indicator = IndicatorState::Idle;
-                self.led.set_for_state(IndicatorState::Idle);
-                self.last_activity = Instant::now();
-                if self.fb.is_blanked() {
-                    self.fb.set_blank(false);
-                }
-                self.fb.set_brightness(self.active_brightness);
-                self.fb.present(&cs.rendered.canvas);
-                return;
-            }
-            self.card = None;
-        }
-        self.show_standby(bat_pct, charging, online);
     }
 
     fn set_card(&mut self, envelope: Value) -> bool {
-        let Some(rendered) = render_card(self.w(), self.h(), &envelope, now_unix_ms()) else {
+        if let Some(sun) = extract_sun_times(&envelope) {
+            self.sun_times = sun;
+        }
+        let kind = envelope.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == "standby" {
+            self.last_standby_envelope = Some(envelope);
+            let active_non_expired = self
+                .card
+                .as_ref()
+                .map(|cs| cs.expires_at.map(|e| Instant::now() < e).unwrap_or(true))
+                .unwrap_or(false);
+            if !active_non_expired {
+                self.card = None;
+                self.show_standby();
+            }
+            return true;
+        }
+        let Some(rendered) = render_card(
+            self.w(),
+            self.h(),
+            &envelope,
+            now_unix_ms(),
+            self.theme_mode,
+            self.tz_offset_secs,
+            self.sun_times,
+        ) else {
             return false;
         };
         let expires_at = if !rendered.sticky && rendered.ttl_secs > 0 {
@@ -148,18 +156,19 @@ impl AppUi {
         } else {
             None
         };
-        let target_bri = if rendered.kind == "standby" {
-            self.standby_brightness
-        } else {
-            self.active_brightness
-        };
         tracing::info!(
-            "card shown: kind={} sticky={} ttl={}",
+            "card shown: kind={} sticky={} ttl={} size={}x{}",
             rendered.kind,
             rendered.sticky,
-            rendered.ttl_secs
+            rendered.ttl_secs,
+            rendered.canvas.w,
+            rendered.canvas.h
         );
-        self.wake(target_bri);
+        self.manually_blanked = false;
+        self.fb.set_brightness(self.active_brightness);
+        if self.fb.is_blanked() {
+            self.fb.set_blank(false);
+        }
         self.fb.present(&rendered.canvas);
         self.card = Some(CardState {
             envelope,
@@ -169,51 +178,41 @@ impl AppUi {
         true
     }
 
-    fn clear_card(&mut self, bat_pct: Option<u8>, charging: bool, online: bool) {
+    fn clear_card(&mut self) {
         self.card = None;
-        self.restore(bat_pct, charging, online);
+        self.show_standby();
     }
 
-    fn tick(&mut self, voice_active: bool, bat_pct: Option<u8>, charging: bool, online: bool) {
-        if let Some(until) = self.volume_overlay_until {
-            if Instant::now() >= until {
-                self.volume_overlay_until = None;
-                self.restore(bat_pct, charging, online);
-                return;
-            }
-        }
+    fn tick(&mut self) {
         let w = self.w();
         let h = self.h();
         let blanked = self.fb.is_blanked();
         if let Some(cs) = self.card.as_mut() {
             if let Some(exp) = cs.expires_at {
                 if Instant::now() >= exp {
-                    self.card = None;
-                    self.restore(bat_pct, charging, online);
+                    self.clear_card();
                     return;
                 }
             }
             if cs.rendered.countdown && !blanked {
-                if let Some(re) = render_card(w, h, &cs.envelope, now_unix_ms()) {
+                if let Some(re) = render_card(
+                    w,
+                    h,
+                    &cs.envelope,
+                    now_unix_ms(),
+                    self.theme_mode,
+                    self.tz_offset_secs,
+                    self.sun_times,
+                ) {
                     self.fb.present(&re.canvas);
                     cs.rendered = re;
                 }
             }
-        } else if !voice_active && !self.muted && !blanked {
-            let now_min = (now_unix_ms() / 1000 + self.tz_offset_secs) / 60;
+        } else if !self.manually_blanked && self.last_standby_envelope.is_none() {
+            let now_min = (now_unix_ms() / 1000 + self.tz_offset_secs).div_euclid(60);
             if now_min != self.last_standby_minute {
-                self.show_standby(bat_pct, charging, online);
+                self.show_standby();
             }
-        }
-
-        if !voice_active
-            && self.idle_secs > 0
-            && !self.fb.is_blanked()
-            && self.card.is_none()
-            && !self.muted
-            && self.last_activity.elapsed() >= Duration::from_secs(self.idle_secs)
-        {
-            self.fb.set_blank(true);
         }
     }
 }
@@ -287,7 +286,6 @@ async fn run_voice_session(
     let cancel = Arc::new(AtomicBool::new(false));
     let mut ready = false;
     let mut tts_speaking = false;
-    let mut turn_card_shown = false;
     let mut end_pending = false;
     let mut last_activity = Instant::now();
     let mut mic_interval = tokio::time::interval(Duration::from_millis(20));
@@ -302,9 +300,7 @@ async fn run_voice_session(
                         tts_speaking = false;
                         end_pending = false;
                         let _ = ws_tx.send(Message::Text(r#"{"type":"interrupt"}"#.into())).await;
-                        if !turn_card_shown {
-                            let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
-                        }
+                        let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
                         last_activity = Instant::now();
                     }
                     Some(VoiceCmd::Stop) | None => {
@@ -346,15 +342,12 @@ async fn run_voice_session(
                 match msg {
                     Message::Binary(pcm) => {
                         tts_speaking = true;
-                        let show_eq = !turn_card_shown;
                         let out_tx_c = out_tx.clone();
                         let cancel_c = cancel.clone();
                         let gain = cfg.speaker_gain;
                         let mut a = audio_slot.lock().await;
                         let _ = a.push_pcm24k_mono(&pcm, gain, &cancel_c, |lv| {
-                            if show_eq {
-                                let _ = out_tx_c.send(VoiceOut::State(IndicatorState::Speak(lv)));
-                            }
+                            let _ = out_tx_c.send(VoiceOut::State(IndicatorState::Speak(lv)));
                         });
                     }
                     Message::Text(raw) => {
@@ -363,17 +356,15 @@ async fn run_voice_session(
                             "ready" => {
                                 ready = true;
                                 cancel.store(false, Ordering::Relaxed);
-                                if !turn_card_shown {
-                                    let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
-                                }
+                                let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
                             }
                             "speech_started" | "transcript_interim" => {
-                                if !tts_speaking && !turn_card_shown {
+                                if !tts_speaking {
                                     let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
                                 }
                             }
                             "transcript_final" => {
-                                if !tts_speaking && !turn_card_shown {
+                                if !tts_speaking {
                                     let _ = out_tx.send(VoiceOut::State(IndicatorState::Think));
                                 }
                             }
@@ -381,9 +372,7 @@ async fn run_voice_session(
                                 cancel.store(false, Ordering::Relaxed);
                                 tts_speaking = true;
                                 audio_slot.lock().await.stop_rx();
-                                if !turn_card_shown {
-                                    let _ = out_tx.send(VoiceOut::State(IndicatorState::Speak(0)));
-                                }
+                                let _ = out_tx.send(VoiceOut::State(IndicatorState::Speak(0)));
                             }
                             "tts_end" => {
                                 tts_speaking = false;
@@ -395,16 +384,12 @@ async fn run_voice_session(
                                     a.finish_tx();
                                 }
                                 let _ = a.start_rx();
-                                if !turn_card_shown {
-                                    let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
-                                }
+                                let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
                             }
                             "show_card" => {
-                                turn_card_shown = true;
                                 let _ = out_tx.send(VoiceOut::ShowCard(frame));
                             }
                             "clear_card" => {
-                                turn_card_shown = false;
                                 let _ = out_tx.send(VoiceOut::ClearCard);
                             }
                             "end_session" => end_pending = true,
@@ -415,9 +400,7 @@ async fn run_voice_session(
                                     break;
                                 }
                                 let _ = audio_slot.lock().await.start_rx();
-                                if !turn_card_shown {
-                                    let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
-                                }
+                                let _ = out_tx.send(VoiceOut::State(IndicatorState::Listen));
                             }
                             "error" => {
                                 warn!("voice error: {}", frame);
@@ -457,40 +440,40 @@ async fn main() -> Result<()> {
 
     let mut cfg = Config::load();
     info!(
-        "starting mayphus-nexus6p node_id={} server={} gain={} brightness={}/{} bat={}..{}% idle={}s",
+        "starting mayphus-nexus6p node_id={} server={} gain={} brightness={} bat={}..{}% rotation={} theme={:?}",
         cfg.node_id,
         cfg.server_url,
         cfg.speaker_gain,
         cfg.brightness,
-        cfg.standby_brightness,
         cfg.bat_min,
         cfg.bat_max,
-        cfg.display_idle_secs
+        cfg.rotation.as_degrees(),
+        cfg.theme
     );
 
-    let fb = FbDisplay::open("/dev/graphics/fb0", cfg.brightness)?;
+    let fb = FbDisplay::open("/dev/graphics/fb0", cfg.brightness, cfg.rotation)?;
     let led = RgbLed::init();
     let audio = Arc::new(tokio::sync::Mutex::new(AudioIo::init()?));
     let bat = BatteryGuard::new(cfg.bat_min, cfg.bat_max);
-    let mut cur_bat = bat.enforce();
-    let mesh_online = Arc::new(AtomicBool::new(false));
+    let _ = bat.enforce();
 
     let mut ui = AppUi {
         fb,
         led,
         card: None,
+        last_standby_envelope: None,
+        last_standby_minute: -1,
+        manually_blanked: false,
         muted: false,
         indicator: IndicatorState::Idle,
         active_brightness: cfg.brightness,
         standby_brightness: cfg.standby_brightness,
+        theme_mode: cfg.theme,
         tz_offset_secs: cfg.tz_offset_secs,
-        last_standby_minute: -1,
-        last_eq_paint: Instant::now() - Duration::from_secs(1),
-        last_activity: Instant::now(),
-        volume_overlay_until: None,
-        idle_secs: cfg.display_idle_secs,
+        sun_times: SunTimes::default(),
     };
-    ui.show_standby(cur_bat.capacity, cur_bat.charging_enabled == Some(true), false);
+    ui.sync_led();
+    ui.show_standby();
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     spawn_input_reader(input_tx);
@@ -500,7 +483,8 @@ async fn main() -> Result<()> {
 
     let (mesh_in_tx, mut mesh_in_rx) = mpsc::unbounded_channel::<(String, mpsc::UnboundedSender<String>)>();
     let mesh_cfg = cfg.clone();
-    let mesh_online_c = mesh_online.clone();
+    let log_w = ui.w();
+    let log_h = ui.h();
     tokio::spawn(async move {
         let reg = json!({
             "type": "node.register",
@@ -512,14 +496,14 @@ async fn main() -> Result<()> {
             "tools": [
                 {
                     "name": "display_show_card",
-                    "description": "Show a native OLED-rendered A2UI v1.0 card on Nexus 6P (1440x2560).",
+                    "description": format!("Show a native OLED-rendered A2UI v1.0 card on Nexus 6P ({log_w}x{log_h}, solar auto theme)."),
                     "gated": false,
                     "voice": false,
-                    "parameters": { "type": "object", "properties": { "kind": { "type": "string" }, "a2ui": { "type": "object" }, "sticky": { "type": "boolean" }, "ttlSecs": { "type": "number" } }, "required": ["a2ui"] }
+                    "parameters": { "type": "object", "properties": { "kind": { "type": "string" }, "a2ui": { "type": "object" }, "weather": { "type": "object" }, "sticky": { "type": "boolean" }, "ttlSecs": { "type": "number" } }, "required": ["a2ui"] }
                 },
                 {
                     "name": "display_clear_card",
-                    "description": "Clear the active card and return the OLED display to standby clock.",
+                    "description": "Clear the active card and return the OLED display to the always-on Solar standby screen.",
                     "gated": false,
                     "voice": false,
                     "parameters": { "type": "object", "properties": {} }
@@ -533,7 +517,7 @@ async fn main() -> Result<()> {
                 },
                 {
                     "name": "device_status",
-                    "description": "Read Nexus 6P battery, display, and audio status.",
+                    "description": "Read Nexus 6P battery, display, rotation, and audio status.",
                     "gated": false,
                     "voice": false,
                     "parameters": { "type": "object", "properties": {} }
@@ -549,7 +533,6 @@ async fn main() -> Result<()> {
             };
             match tokio_tungstenite::connect_async(req).await {
                 Ok((ws, _)) => {
-                    mesh_online_c.store(true, Ordering::Relaxed);
                     info!("mesh ws connected: {}/mesh/ws", mesh_cfg.server_url.trim_end_matches('/'));
                     let (mut tx, mut rx) = ws.split();
                     let _ = tx.send(Message::Text(reg.to_string().into())).await;
@@ -581,11 +564,9 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    mesh_online_c.store(false, Ordering::Relaxed);
                     warn!("mesh ws disconnected; reconnecting");
                 }
                 Err(e) => {
-                    mesh_online_c.store(false, Ordering::Relaxed);
                     warn!("mesh ws connect failed: {e}");
                 }
             }
@@ -603,21 +584,20 @@ async fn main() -> Result<()> {
                 break;
             }
             _ = tick_1s.tick() => {
-                let online = mesh_online.load(Ordering::Relaxed);
-                ui.tick(voice_cmd_tx.is_some(), cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                ui.tick();
             }
             _ = bat_tick.tick() => {
-                cur_bat = bat.enforce();
+                let _ = bat.enforce();
             }
             Some(vo) = voice_out_rx.recv() => {
-                let online = mesh_online.load(Ordering::Relaxed);
                 match vo {
-                    VoiceOut::State(s) => ui.show_indicator(s, cur_bat.capacity, cur_bat.charging_enabled == Some(true), online),
+                    VoiceOut::State(s) => ui.show_indicator(s),
                     VoiceOut::ShowCard(env) => { let _ = ui.set_card(env); }
-                    VoiceOut::ClearCard => ui.clear_card(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online),
+                    VoiceOut::ClearCard => ui.clear_card(),
                     VoiceOut::Ended => {
                         voice_cmd_tx = None;
-                        ui.restore(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                        ui.indicator = IndicatorState::Idle;
+                        ui.sync_led();
                     }
                 }
             }
@@ -629,7 +609,6 @@ async fn main() -> Result<()> {
                 let call_id = msg.get("callId").and_then(Value::as_str).unwrap_or("");
                 let tool = msg.get("toolName").and_then(Value::as_str).unwrap_or("");
                 let args = msg.get("args").cloned().unwrap_or(Value::Null);
-                let online = mesh_online.load(Ordering::Relaxed);
                 let reply = match tool {
                     "display_show_card" => {
                         if ui.set_card(args) {
@@ -639,7 +618,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     "display_clear_card" => {
-                        ui.clear_card(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                        ui.clear_card();
                         json!({ "type": "tool.result", "callId": call_id, "ok": true, "output": "Cleared card" })
                     }
                     "led_set" => {
@@ -650,7 +629,7 @@ async fn main() -> Result<()> {
                         json!({ "type": "tool.result", "callId": call_id, "ok": true, "output": format!("LED set to ({r},{g},{b})") })
                     }
                     "device_status" => {
-                        cur_bat = bat.read();
+                        let cur_bat = bat.read();
                         json!({
                             "type": "tool.result",
                             "callId": call_id,
@@ -659,6 +638,10 @@ async fn main() -> Result<()> {
                                 "battery": cur_bat,
                                 "muted": ui.muted,
                                 "blanked": ui.fb.is_blanked(),
+                                "width": ui.w(),
+                                "height": ui.h(),
+                                "rotation": cfg.rotation.as_degrees(),
+                                "theme": format!("{:?}", cfg.theme).to_lowercase(),
                                 "speakerGain": cfg.speaker_gain,
                                 "voiceActive": voice_cmd_tx.is_some(),
                             }
@@ -669,19 +652,24 @@ async fn main() -> Result<()> {
                 let _ = reply_tx.send(reply.to_string());
             }
             Some(ev) = input_rx.recv() => {
-                let online = mesh_online.load(Ordering::Relaxed);
                 info!("input: {:?}", ev);
                 match ev {
                     InputEvent::ProximityNear => {
-                        ui.wake(ui.standby_brightness);
-                        ui.restore(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                        // Headless mode: ignore proximity sensor so screen stays off.
                     }
                     InputEvent::PowerLong => {
-                        let next_blank = !ui.fb.is_blanked();
-                        ui.fb.set_blank(next_blank);
-                        if !next_blank {
-                            ui.last_activity = Instant::now();
-                            ui.restore(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                        if ui.manually_blanked || ui.fb.is_blanked() {
+                            ui.manually_blanked = false;
+                            if let Some(cs) = ui.card.as_ref() {
+                                ui.fb.set_brightness(ui.active_brightness);
+                                ui.fb.set_blank(false);
+                                ui.fb.present(&cs.rendered.canvas);
+                            } else {
+                                ui.show_standby();
+                            }
+                        } else {
+                            ui.manually_blanked = true;
+                            ui.fb.set_blank(true);
                         }
                     }
                     InputEvent::FingerprintTap => {
@@ -690,29 +678,22 @@ async fn main() -> Result<()> {
                             if let Some(tx) = voice_cmd_tx.take() {
                                 let _ = tx.send(VoiceCmd::Stop);
                             }
-                            ui.show_indicator(IndicatorState::Muted, cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
-                        } else {
-                            ui.restore(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                            ui.indicator = IndicatorState::Idle;
                         }
+                        ui.sync_led();
                     }
                     InputEvent::VolumeUp => {
                         cfg.speaker_gain = (cfg.speaker_gain + 2).min(20);
                         audio.lock().await.set_gain(cfg.speaker_gain);
-                        ui.volume_overlay_until = Some(Instant::now() + Duration::from_millis(1600));
-                        ui.show_indicator(IndicatorState::Volume(cfg.speaker_gain), cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                        ui.led.pulse(80);
                     }
                     InputEvent::VolumeDown => {
                         cfg.speaker_gain = cfg.speaker_gain.saturating_sub(2).max(4);
                         audio.lock().await.set_gain(cfg.speaker_gain);
-                        ui.volume_overlay_until = Some(Instant::now() + Duration::from_millis(1600));
-                        ui.show_indicator(IndicatorState::Volume(cfg.speaker_gain), cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
+                        ui.led.pulse(80);
                     }
                     InputEvent::PowerShort => {
-                        if ui.fb.is_blanked() {
-                            ui.wake(ui.active_brightness);
-                            ui.restore(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
-                            continue;
-                        }
+                        ui.led.pulse(120);
                         if let Some(tx) = voice_cmd_tx.as_ref() {
                             if matches!(ui.indicator, IndicatorState::Speak(_)) {
                                 let _ = tx.send(VoiceCmd::Interrupt);
@@ -731,34 +712,17 @@ async fn main() -> Result<()> {
                         }
                     }
                     InputEvent::Tap { x, y } => {
+                        // Headless mode: taps never trigger voice; only explicit card buttons when screen is on.
                         if ui.fb.is_blanked() {
-                            ui.wake(ui.active_brightness);
-                            ui.restore(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
                             continue;
                         }
+                        let (lx, ly) = ui.fb.map_touch(x, y);
                         if let Some(cs) = ui.card.as_ref() {
-                            if let Some(btn) = cs.rendered.buttons.iter().find(|b| b.contains(x, y)) {
+                            if let Some(btn) = cs.rendered.buttons.iter().find(|b| b.contains(lx, ly)) {
                                 if btn.action_name == "dismiss" {
-                                    ui.clear_card(cur_bat.capacity, cur_bat.charging_enabled == Some(true), online);
-                                    continue;
+                                    ui.clear_card();
                                 }
                             }
-                        }
-                        if let Some(tx) = voice_cmd_tx.as_ref() {
-                            if matches!(ui.indicator, IndicatorState::Speak(_)) {
-                                let _ = tx.send(VoiceCmd::Interrupt);
-                            } else {
-                                let _ = tx.send(VoiceCmd::Stop);
-                            }
-                        } else if !ui.muted {
-                            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-                            voice_cmd_tx = Some(cmd_tx);
-                            tokio::spawn(run_voice_session(
-                                cfg.clone(),
-                                audio.clone(),
-                                voice_out_tx.clone(),
-                                cmd_rx,
-                            ));
                         }
                     }
                 }
