@@ -303,6 +303,9 @@ pub(super) async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
+    if let Some(ref home_city) = state.config.weather_city {
+        instructions.push_str(&format!("\n- Home city: {home_city}\n"));
+    }
     if let Some(info) = active_media {
         instructions.push_str(&format!(
             "\n- Active TV media on {}: {} \"{}\"\n",

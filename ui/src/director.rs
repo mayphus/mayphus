@@ -91,10 +91,10 @@ fn strip_edge_punct(s: &str) -> String {
 pub fn should_skip_visual_director(user_text: &str, assistant_text: &str) -> bool {
     let u = strip_edge_punct(user_text);
     let a = strip_edge_punct(assistant_text);
-    if u.is_empty() && a.is_empty() {
+    if u.is_empty() {
         return true;
     }
-    if u.is_empty() && SKIP_EXACT_PHRASES.contains(&a.as_str()) {
+    if u.is_empty() && a.is_empty() {
         return true;
     }
     if SKIP_EXACT_PHRASES.contains(&u.as_str()) {
@@ -108,19 +108,24 @@ pub fn looks_like_weather_query(user_text: &str) -> bool {
     WEATHER_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-fn extract_weather_city(user_text: &str) -> Option<String> {
-    let trimmed = user_text.trim();
-    if let Some(known) = [
+fn extract_known_weather_city(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    [
         "hangzhou", "杭州", "beijing", "北京", "shanghai", "上海", "shenzhen", "深圳",
         "guangzhou", "广州", "chengdu", "成都", "hong kong", "香港", "taipei", "台北",
         "tokyo", "东京", "singapore", "新加坡", "san francisco", "new york", "london",
     ]
     .into_iter()
-    .find(|c| trimmed.to_lowercase().contains(c))
-    {
-        return Some(known.to_string());
+    .find(|c| lower.contains(c))
+    .map(String::from)
+}
+
+fn extract_weather_city(user_text: &str) -> Option<String> {
+    let trimmed = user_text.trim();
+    if let Some(known) = extract_known_weather_city(trimmed) {
+        return Some(known);
     }
-    // Check simple English "in <City>" phrase.
+    // Check simple English "in <City>" phrase, rejecting languages and filler words.
     let lower = trimmed.to_ascii_lowercase();
     if let Some(idx) = lower.find(" in ") {
         let rest = trimmed[idx + 4..].trim();
@@ -138,7 +143,34 @@ fn extract_weather_city(user_text: &str) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        if !cleaned.is_empty() {
+        let first_word = cleaned
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let blocked = matches!(
+            first_word.as_str(),
+            "" | "english"
+                | "chinese"
+                | "mandarin"
+                | "japanese"
+                | "korean"
+                | "french"
+                | "spanish"
+                | "german"
+                | "the"
+                | "my"
+                | "our"
+                | "here"
+                | "there"
+                | "room"
+                | "bedroom"
+                | "living"
+                | "kitchen"
+                | "house"
+                | "home"
+        );
+        if !blocked {
             return Some(cleaned);
         }
     }
@@ -258,12 +290,16 @@ pub fn spawn_visual_director_with_flag(
         if looks_like_weather_query(&user_text) {
             let city = extract_weather_city(&user_text)
                 .or_else(|| extract_weather_city(&assistant_text))
+                .or_else(|| state.config.weather_city.clone())
                 .or_else(|| {
                     state
                         .store
                         .list_active_memories_for_voice(10)
                         .ok()
-                        .and_then(|mems| mems.into_iter().find_map(|m| extract_weather_city(&m)))
+                        .and_then(|mems| {
+                            mems.into_iter()
+                                .find_map(|m| extract_known_weather_city(&m))
+                        })
                 });
             if let Some(city) = city {
                 let wx_res = match mayphus_skills::weather::fetch_weather(&state.http, &city).await {
@@ -457,6 +493,11 @@ mod tests {
         assert!(!looks_like_weather_query("cat"));
 
         assert_eq!(extract_weather_city("What's the weather?"), None);
+        assert_eq!(
+            extract_weather_city("User prefers Mayphus to speak in English."),
+            None
+        );
+        assert!(should_skip_visual_director("", "In Hangzhou, it's clear."));
         assert_eq!(extract_weather_city("Weather in Tokyo tomorrow?").as_deref(), Some("tokyo"));
         assert_eq!(extract_weather_city("上海今天几度").as_deref(), Some("上海"));
         assert_eq!(

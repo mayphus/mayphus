@@ -19,8 +19,8 @@ const MAX_AGENT_STEPS: usize = 6;
 const AGENT_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const AGENT_STEP_MAX_TIMEOUT_SECS: u64 = 12;
 const MAX_TOOL_OUTPUT_CHARS: usize = 6000;
-const HA_CONTEXT_CACHE_TTL: Duration = Duration::from_secs(600);
-const HA_CONTEXT_MAX_CHARS: usize = 1500;
+const HA_CONTEXT_CACHE_TTL: Duration = Duration::from_secs(60);
+const HA_CONTEXT_MAX_CHARS: usize = 2400;
 const HA_GETLIVECONTEXT_TOOL: &str = "mcp_homeassistant_homeassistant__getlivecontext";
 const MEDIA_LIBRARY_CACHE_TTL: Duration = Duration::from_secs(600);
 const MEDIA_LIBRARY_MAX_CHARS: usize = 800;
@@ -116,6 +116,7 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
         domain: String,
         area: String,
         state: String,
+        unit: String,
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut cur: Option<Entry> = None;
@@ -142,6 +143,11 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
                 e.area = rest.trim().to_string();
             } else if let Some(rest) = trimmed.strip_prefix("state:") {
                 e.state = rest
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("unit_of_measurement:") {
+                e.unit = rest
                     .trim()
                     .trim_matches(|c| c == '\'' || c == '"')
                     .to_string();
@@ -173,7 +179,11 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
             meta.push(format!("area={}", e.area));
         }
         if !e.state.is_empty() {
-            meta.push(format!("state={}", e.state));
+            if !e.unit.is_empty() {
+                meta.push(format!("state={}{}", e.state, e.unit));
+            } else {
+                meta.push(format!("state={}", e.state));
+            }
         }
         let line = if meta.is_empty() {
             format!("- {}\n", e.name)
@@ -278,20 +288,36 @@ async fn get_cached_media_library(
     Some(compact)
 }
 
+fn is_ha_action_suffix(name: &str) -> Option<&'static str> {
+    if !name.starts_with("mcp_homeassistant_") {
+        return None;
+    }
+    if name.ends_with("__hassturnon") {
+        Some("turn_on")
+    } else if name.ends_with("__hassturnoff") {
+        Some("turn_off")
+    } else if name.ends_with("__hasslightset") {
+        Some("light_set")
+    } else if name.ends_with("__hasssetposition") {
+        Some("set_position")
+    } else if name.contains("__hassclimate") {
+        Some("climate")
+    } else {
+        None
+    }
+}
+
 fn is_deterministic_action_tool(name: &str, args: &Value) -> bool {
-    if matches!(
-        name,
-        "mcp_homeassistant_intent__hassturnon"
-            | "mcp_homeassistant_intent__hassturnoff"
-            | "mcp_homeassistant_intent__hasslightset"
-            | "mcp_homeassistant_intent__hasssetposition"
-            | "ui_show"
-            | "display_show_card"
-            | "display_clear_card"
-            | "media_play"
-            | "memory_write"
-            | "memory_forget"
-    ) || name.starts_with("mcp_homeassistant_intent__hassclimate")
+    if is_ha_action_suffix(name).is_some()
+        || matches!(
+            name,
+            "ui_show"
+                | "display_show_card"
+                | "display_clear_card"
+                | "media_play"
+                | "memory_write"
+                | "memory_forget"
+        )
     {
         return true;
     }
@@ -324,72 +350,74 @@ fn build_fast_action_reply(batch: &[(String, Value, Value)]) -> String {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let part = match name.as_str() {
-            "mcp_homeassistant_intent__hassturnon" => {
-                entity.map(|n| format!("{n} turned on.")).unwrap_or_else(|| "Turned on.".into())
-            }
-            "mcp_homeassistant_intent__hassturnoff" => {
-                entity.map(|n| format!("{n} turned off.")).unwrap_or_else(|| "Turned off.".into())
-            }
-            "mcp_homeassistant_intent__hasslightset" => {
-                entity.map(|n| format!("Updated {n}.")).unwrap_or_else(|| "Light updated.".into())
-            }
-            "mcp_homeassistant_intent__hasssetposition" => {
-                entity.map(|n| format!("Adjusted {n}.")).unwrap_or_else(|| "Position updated.".into())
-            }
-            n if n.starts_with("mcp_homeassistant_intent__hassclimate") => {
-                entity.map(|e| format!("Adjusted {e}.")).unwrap_or_else(|| "Climate updated.".into())
-            }
-            "ui_show" => args
-                .get("title")
-                .or_else(|| args.get("imageQuery"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|t| format!("Showing {t}."))
-                .unwrap_or_else(|| "Displayed.".into()),
-            "display_show_card" => "Displayed.".into(),
-            "display_clear_card" => "Cleared display.".into(),
-            "media_play" => res
-                .get("output")
-                .unwrap_or(res)
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|t| format!("Playing {t}."))
-                .unwrap_or_else(|| "Playing.".into()),
-            "media_control" => {
-                let act = args.get("action").and_then(Value::as_str).unwrap_or("done");
-                format!("Media {act}.")
-            }
-            "timer" => {
-                let act = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                let label = res
-                    .get("output")
-                    .unwrap_or(res)
-                    .pointer("/timer/label")
-                    .or_else(|| args.get("label"))
+        let part = match is_ha_action_suffix(name.as_str()) {
+            Some("turn_on") => entity
+                .map(|n| format!("{n} turned on."))
+                .unwrap_or_else(|| "Turned on.".into()),
+            Some("turn_off") => entity
+                .map(|n| format!("{n} turned off."))
+                .unwrap_or_else(|| "Turned off.".into()),
+            Some("light_set") => entity
+                .map(|n| format!("Updated {n}."))
+                .unwrap_or_else(|| "Light updated.".into()),
+            Some("set_position") => entity
+                .map(|n| format!("Adjusted {n}."))
+                .unwrap_or_else(|| "Position updated.".into()),
+            Some("climate") => entity
+                .map(|e| format!("Adjusted {e}."))
+                .unwrap_or_else(|| "Climate updated.".into()),
+            _ => match name.as_str() {
+                "ui_show" => args
+                    .get("title")
+                    .or_else(|| args.get("imageQuery"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                match act.as_str() {
-                    "set" => label
-                        .map(|l| format!("Timer set: {l}."))
-                        .unwrap_or_else(|| "Timer set.".into()),
-                    "cancel" => "Timer cancelled.".into(),
-                    "snooze" => "Timer snoozed.".into(),
-                    _ => "Done.".into(),
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("Showing {t}."))
+                    .unwrap_or_else(|| "Displayed.".into()),
+                "display_show_card" => "Displayed.".into(),
+                "display_clear_card" => "Cleared display.".into(),
+                "media_play" => res
+                    .get("output")
+                    .unwrap_or(res)
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("Playing {t}."))
+                    .unwrap_or_else(|| "Playing.".into()),
+                "media_control" => {
+                    let act = args.get("action").and_then(Value::as_str).unwrap_or("done");
+                    format!("Media {act}.")
                 }
-            }
-            "memory_write" => "Saved to memory.".into(),
-            "memory_forget" => "Updated memory.".into(),
-            _ => "Done.".into(),
+                "timer" => {
+                    let act = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let label = res
+                        .get("output")
+                        .unwrap_or(res)
+                        .pointer("/timer/label")
+                        .or_else(|| args.get("label"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match act.as_str() {
+                        "set" => label
+                            .map(|l| format!("Timer set: {l}."))
+                            .unwrap_or_else(|| "Timer set.".into()),
+                        "cancel" => "Timer cancelled.".into(),
+                        "snooze" => "Timer snoozed.".into(),
+                        _ => "Done.".into(),
+                    }
+                }
+                "memory_write" => "Saved to memory.".into(),
+                "memory_forget" => "Updated memory.".into(),
+                _ => "Done.".into(),
+            },
         };
         parts.push(part);
     }
@@ -492,7 +520,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         if has_ha_context_tool {
             if let Some(ha_ctx) = get_cached_ha_context(state, &tool_owners).await {
                 system.push_str(&format!(
-                    "\nHome Assistant entities (use exact names directly without calling getlivecontext unless a tool call fails; if only one active device matches the user's request e.g. 'the light', control it directly without asking which one):\n{ha_ctx}"
+                    "\nHome Assistant entities (CRITICAL: always pass the EXACT verbatim entity name from this list, e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp', and omit 'area' when using an exact entity name; if an entity call fails, retry once with the exact verbatim name. If only one active device matches e.g. 'the light', control it directly without asking which one. When asked to show/display home or device status, call ui_show with real metrics like temperature/humidity/PM2.5 and device items from this list—never output markdown bullets):\n{ha_ctx}"
                 ));
             } else {
                 system.push_str(
@@ -691,6 +719,8 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                         if call.name == "media_play" {
                             invalidate_media_cache = true;
                         }
+                    } else if is_ha_action_suffix(&call.name).is_some() {
+                        invalidate_ha_cache = true;
                     }
                     if !is_deterministic_action_tool(&call.name, &call.args) {
                         all_fast_exit = false;
@@ -1059,7 +1089,7 @@ mod tests {
             "ok": true,
             "output": {
                 "ok": true,
-                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
+                "text": "{\"result\": \"Live Context: overview\\n- names: A1MINI Chamber light\\n  domain: light\\n  state: unavailable\\n- names: TP-Link IR lamp\\n  domain: switch\\n  state: unknown\\n- names: CPU temp\\n  domain: sensor\\n  state: '33.0'\\n  attributes:\\n    unit_of_measurement: °C\\n- names: Desk lamp Light\\n  domain: light\\n  state: 'on'\\n  areas: Second Bedroom\\n- names: Air Purifier\\n  domain: fan\\n  state: 'off'\\n  areas: Bedroom\\n\"}"
             }
         });
         let compact = compact_ha_live_context(&raw).expect("compact");
@@ -1067,7 +1097,19 @@ mod tests {
         assert_eq!(lines.len(), 3, "unavailable/unknown entities must be filtered out: {lines:?}");
         assert_eq!(lines[0], "- Desk lamp Light (light, area=Second Bedroom, state=on)");
         assert_eq!(lines[1], "- Air Purifier (fan, area=Bedroom, state=off)");
-        assert_eq!(lines[2], "- CPU temp (sensor, state=33.0)");
+        assert_eq!(lines[2], "- CPU temp (sensor, state=33.0°C)");
+        assert!(is_deterministic_action_tool(
+            "mcp_homeassistant_light__hasslightset",
+            &json!({ "name": "Desk lamp Light", "brightness": 80 })
+        ));
+        assert_eq!(
+            build_fast_action_reply(&[(
+                "mcp_homeassistant_light__hasslightset".into(),
+                json!({ "name": "Desk lamp Light" }),
+                json!({ "ok": true })
+            )]),
+            "Updated Desk lamp Light."
+        );
     }
 
     #[test]

@@ -104,11 +104,11 @@ pub use mayphus::types::url_encode_component;
 pub fn weather_tool_decl() -> Value {
     json!({
         "name": "weather",
-        "description": "Get live weather (Celsius), humidity, wind, and today/tomorrow forecast for a city, and display the live weather card on screen. Always call this tool for weather queries.",
+        "description": "Get live weather (Celsius), humidity, wind, and today/tomorrow forecast for a city, and display the live weather card on screen. Always call this tool for weather queries. Omit `city` to use the configured home city.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "city": { "type": "STRING", "description": "City name (e.g. Hangzhou, Tokyo; use city from memory if known)" }
+                "city": { "type": "STRING", "description": "Optional city name (e.g. Hangzhou, Tokyo; defaults to configured home city)" }
             }
         }
     })
@@ -348,7 +348,8 @@ impl mayphus::node::Skill for WeatherSkill {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from);
+            .map(String::from)
+            .or_else(|| state.config.weather_city.clone());
         Box::pin(async move {
             let Some(city) = city else {
                 return json!({
@@ -379,11 +380,28 @@ mod tests {
         let store = std::sync::Arc::new(mayphus::store::NodeStore::open(&dir).expect("store"));
         let mut cfg = mayphus::config::NodeConfig::from_env();
         cfg.data_dir = dir.clone();
+        cfg.weather_city = None;
         let state = mayphus::node::AppState::new(cfg, store);
         let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res["ok"], false);
         assert!(res["error"].as_str().unwrap_or("").contains("city is required"));
+    }
+
+    #[tokio::test]
+    async fn weather_skill_uses_configured_home_city_fallback() {
+        weather_cache_put("test-home-city-xyz", json!({ "ok": true, "temperature_c": 12.0 }));
+        let dir = std::env::temp_dir().join(format!("mayphus-weather-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(mayphus::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = mayphus::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.weather_city = Some("test-home-city-xyz".into());
+        let state = mayphus::node::AppState::new(cfg, store);
+        let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["temperature_c"], json!(12.0));
     }
 
     #[test]
