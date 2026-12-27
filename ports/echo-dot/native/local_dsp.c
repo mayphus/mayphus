@@ -25,6 +25,7 @@
 #define LD_C_SOUND         343.0f
 #define LD_PLAYBACK_GAIN   16.0f  /* +24 dB fixed gain after DTLN-aec */
 #define LD_PREROLL_HOPS    20u    /* 20 * 16 ms = 320 ms wake preroll */
+#define LD_WAKE_RMS_HOPS   50u    /* 50 * 16 ms = 800 ms pre-AGC RMS window */
 
 static const int g_beam_deg[LOCAL_DSP_NUM_BEAMS] = {330, 30, 90, 150, 210, 270};
 
@@ -566,6 +567,9 @@ struct local_dsp_ctx {
     int16_t wake_preroll[LOCAL_DSP_NUM_BEAMS][LD_PREROLL_HOPS][LOCAL_DSP_HOP];
     uint32_t preroll_idx;
     uint32_t preroll_count;
+    float wake_raw_rms[LOCAL_DSP_NUM_BEAMS][LD_WAKE_RMS_HOPS];
+    uint32_t wake_rms_idx;
+    uint32_t wake_rms_count;
 
     /* Shared silent-path AGC */
     struct ld_agc active_agc;
@@ -726,12 +730,28 @@ void local_dsp_free(struct local_dsp_ctx *ctx) {
     free(ctx);
 }
 
+static uint32_t local_dsp_wake_rms_ppm(const struct local_dsp_ctx *ctx, int stream_idx,
+                                       float noise_rms) {
+    if (stream_idx < 0 || stream_idx >= (int)LOCAL_DSP_NUM_BEAMS) stream_idx = 0;
+    uint32_t n = ctx->wake_rms_count < LD_WAKE_RMS_HOPS ? ctx->wake_rms_count : LD_WAKE_RMS_HOPS;
+    float peak = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        float v = ctx->wake_raw_rms[stream_idx][i];
+        if (v > peak) peak = v;
+    }
+    float sig = (peak > noise_rms) ? (peak - noise_rms) : (peak * 0.25f);
+    if (sig < 0.0f) sig = 0.0f;
+    if (sig > 1.0f) sig = 1.0f;
+    return (uint32_t)(sig * 1000000.0f + 0.5f);
+}
+
 static int local_dsp_emit_wake(struct local_dsp_ctx *ctx, int win_b, const char *kw,
                                int handoff_beam_state) {
     char msg[200];
     const char *fallback_kw = ctx->pryon ? "ALEXA" : "COMPUTER";
-    snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s\n",
-             win_b, g_beam_deg[win_b], (kw && kw[0]) ? kw : fallback_kw);
+    uint32_t rms_ppm = local_dsp_wake_rms_ppm(ctx, win_b, ctx->wake_agc[win_b].noise_rms);
+    snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s rms=%u\n",
+             win_b, g_beam_deg[win_b], (kw && kw[0]) ? kw : fallback_kw, rms_ppm);
     emit_err_line(ctx, msg);
 
     uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
@@ -743,6 +763,8 @@ static int local_dsp_emit_wake(struct local_dsp_ctx *ctx, int win_b, const char 
     }
     ctx->preroll_count = 0;
     ctx->preroll_idx = 0;
+    ctx->wake_rms_count = 0;
+    ctx->wake_rms_idx = 0;
     if (handoff_beam_state) {
         ctx->sil_hpf = ctx->wake_hpf[win_b];
         ctx->active_agc = ctx->wake_agc[win_b];
@@ -777,8 +799,10 @@ static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, int stream_idx,
     if (woke) {
         char msg[200];
         const char *fallback_kw = ctx->pryon ? "ALEXA" : "COMPUTER";
-        snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s\n",
-                 best_beam, g_beam_deg[best_beam], hit_kw[0] ? hit_kw : fallback_kw);
+        float noise = ref_playing ? 0.0f : ctx->active_agc.noise_rms;
+        uint32_t rms_ppm = local_dsp_wake_rms_ppm(ctx, stream_idx, noise);
+        snprintf(msg, sizeof(msg), "WAKE 250 beam=%d deg=%d kw=%s rms=%u\n",
+                 best_beam, g_beam_deg[best_beam], hit_kw[0] ? hit_kw : fallback_kw, rms_ppm);
         emit_err_line(ctx, msg);
 
         uint32_t start = (ctx->preroll_idx + LD_PREROLL_HOPS - ctx->preroll_count) % LD_PREROLL_HOPS;
@@ -790,6 +814,8 @@ static int local_dsp_feed_wake(struct local_dsp_ctx *ctx, int stream_idx,
         }
         ctx->preroll_count = 0;
         ctx->preroll_idx = 0;
+        ctx->wake_rms_count = 0;
+        ctx->wake_rms_idx = 0;
         ctx->state_active = 1;
         ctx->last_beam = best_beam;
     }
@@ -882,6 +908,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                 float hp_beam[LOCAL_DSP_HOP];
                 int16_t *slot = ctx->wake_preroll[b][ctx->preroll_idx];
                 ld_hpf4_process(&ctx->wake_hpf[b], beams[b], hp_beam);
+                ctx->wake_raw_rms[b][ctx->wake_rms_idx] = rms_f32(hp_beam, LOCAL_DSP_HOP);
                 ld_agc_process_i16(&ctx->wake_agc[b], hp_beam, slot);
                 pryon_kws_set_playback(ctx->pryon, b, 0);
                 char kw_b[64];
@@ -895,6 +922,8 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                     }
                 }
             }
+            ctx->wake_rms_idx = (ctx->wake_rms_idx + 1u) % LD_WAKE_RMS_HOPS;
+            if (ctx->wake_rms_count < LD_WAKE_RMS_HOPS) ctx->wake_rms_count++;
             out_rms = rms_i16(ctx->wake_preroll[best_beam][ctx->preroll_idx], LOCAL_DSP_HOP);
             ctx->preroll_idx = (ctx->preroll_idx + 1u) % LD_PREROLL_HOPS;
             if (ctx->preroll_count < LD_PREROLL_HOPS) ctx->preroll_count++;
@@ -910,6 +939,9 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
             float hp_beam[LOCAL_DSP_HOP];
             select_silent_beam(ctx, beams, best_beam, sel_beam);
             ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
+            ctx->wake_raw_rms[0][ctx->wake_rms_idx] = rms_f32(hp_beam, LOCAL_DSP_HOP);
+            ctx->wake_rms_idx = (ctx->wake_rms_idx + 1u) % LD_WAKE_RMS_HOPS;
+            if (ctx->wake_rms_count < LD_WAKE_RMS_HOPS) ctx->wake_rms_count++;
             ld_agc_process_i16(&ctx->active_agc, hp_beam, slot);
             out_rms = rms_i16(slot, LOCAL_DSP_HOP);
 
@@ -919,6 +951,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         }
     } else {
         int16_t pcm_i16[LOCAL_DSP_HOP];
+        float wake_pb_rms = 0.0f;
         if (!ref_playing) {
             /* Silent ACTIVE: bypass PBFDAF + DTLN-aec so soft/far-field voices stay crisp */
             ctx->aec_bypassed = 1;
@@ -931,6 +964,7 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
             float hp_beam[LOCAL_DSP_HOP];
             select_silent_beam(ctx, beams, best_beam, sel_beam);
             ld_hpf4_process(&ctx->sil_hpf, sel_beam, hp_beam);
+            wake_pb_rms = rms_f32(hp_beam, LOCAL_DSP_HOP);
             ld_agc_process_i16(&ctx->active_agc, hp_beam, pcm_i16);
         } else {
             /* Playback active: 7-ch PBFDAF -> 6-beam BF -> DTLN-aec -> +24 dB soft limiter */
@@ -948,8 +982,10 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
             if (ctx->dtln_m && ctx->dtln_s) {
                 float dtln_out[LOCAL_DSP_HOP];
                 dtln_process_256(ctx->dtln_m, ctx->dtln_s, beams[best_beam], ref_hop, dtln_out);
+                wake_pb_rms = rms_f32(dtln_out, LOCAL_DSP_HOP);
                 soft_limit_i16(dtln_out, pcm_i16, LOCAL_DSP_HOP, LD_PLAYBACK_GAIN);
             } else {
+                wake_pb_rms = rms_f32(beams[best_beam], LOCAL_DSP_HOP);
                 soft_limit_i16(beams[best_beam], pcm_i16, LOCAL_DSP_HOP, LD_PLAYBACK_GAIN);
             }
         }
@@ -959,6 +995,9 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
         if (!ctx->state_active) {
             if (ctx->pryon) {
                 int sidx = (pryon_kws_num_streams(ctx->pryon) > best_beam) ? best_beam : 0;
+                ctx->wake_raw_rms[sidx][ctx->wake_rms_idx] = wake_pb_rms;
+                ctx->wake_rms_idx = (ctx->wake_rms_idx + 1u) % LD_WAKE_RMS_HOPS;
+                if (ctx->wake_rms_count < LD_WAKE_RMS_HOPS) ctx->wake_rms_count++;
                 if (local_dsp_feed_wake(ctx, sidx, pcm_i16, best_beam, ref_playing) != 0) {
                     return -1;
                 }

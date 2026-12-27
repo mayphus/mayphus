@@ -1,5 +1,6 @@
 mod dsp;
 mod session;
+mod wake_arb;
 
 use crate::led::{
     init_led, led_ring_volume_frame, parse_doa_beam, set_led, spawn_led_animator, update_led_state,
@@ -71,6 +72,7 @@ enum EdgeTrigger {
     ToggleButton,
     WakeWord {
         beam: Option<u8>,
+        rms: u32,
         handoff_stderr: Option<tokio::io::Lines<BufReader<tokio::process::ChildStderr>>>,
     },
     WakeExited(u64),
@@ -187,6 +189,7 @@ async fn spawn_wake_watcher(
                         woke = true;
                         let _ = tx.send(EdgeTrigger::WakeWord {
                             beam: parse_doa_beam(&line),
+                            rms: wake_arb::parse_wake_rms(&line),
                             handoff_stderr: Some(lines),
                         });
                         break;
@@ -211,6 +214,7 @@ async fn spawn_wake_watcher(
                     woke = true;
                     let _ = tx.send(EdgeTrigger::WakeWord {
                         beam: parse_doa_beam(&line),
+                        rms: wake_arb::parse_wake_rms(&line),
                         handoff_stderr: None,
                     });
                     break;
@@ -369,6 +373,7 @@ pub async fn watch_edge_io(listen_addr: &str) {
     }
 
     let (trig_tx, mut trig_rx) = tokio::sync::mpsc::unbounded_channel::<EdgeTrigger>();
+    let wake_arbiter = wake_arb::WakeArbiter::start().await;
 
     if !evdev_path.trim().is_empty() {
         let key_filter: Option<u16> = std::env::var("MAYPHUS_EVDEV_KEY_CODE")
@@ -543,7 +548,7 @@ pub async fn watch_edge_io(listen_addr: &str) {
                     });
                 }
             }
-            EdgeTrigger::WakeWord { beam, handoff_stderr } => {
+            EdgeTrigger::WakeWord { beam, rms, handoff_stderr } => {
                 wake_gen = wake_gen.wrapping_add(1);
                 let handoff_child = if handoff_stderr.is_some() {
                     wake_child.take()
@@ -561,6 +566,28 @@ pub async fn watch_edge_io(listen_addr: &str) {
                         update_led_state(&current_led, "muted");
                     }
                     continue;
+                }
+                match wake_arbiter.arbitrate(rms).await {
+                    wake_arb::WakeDecision::Won => {
+                        info!("wake arbitration won (rms={rms})");
+                    }
+                    wake_arb::WakeDecision::Lost { winner, winner_rms } => {
+                        info!(
+                            "wake arbitration lost to {winner} (their_rms={winner_rms} vs my_rms={rms}); yielding"
+                        );
+                        if let Some(mut c) = handoff_child {
+                            let _ = c.kill().await;
+                            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), c.wait()).await;
+                        }
+                        update_led_state(&current_led, "idle");
+                        let gen = wake_gen;
+                        let tx_restart = trig_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            let _ = tx_restart.send(EdgeTrigger::RestartWake(gen));
+                        });
+                        continue;
+                    }
                 }
                 if let Ok(mut g) = doa_beam.lock() {
                     *g = beam;

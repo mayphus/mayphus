@@ -1,11 +1,27 @@
-use mayphus_skills::weather::{fetch_weather, fetch_weather_by_coords};
-use reqwest::Client;
 use serde_json::{json, Value};
-use std::sync::{OnceLock, RwLock};
+#[cfg(feature = "server")]
+use std::sync::{Mutex, OnceLock, RwLock};
 
+#[cfg(feature = "server")]
+use crate::weather::{fetch_weather, fetch_weather_by_coords};
+#[cfg(feature = "server")]
+use mayphus::display::spawn_display_forward;
+#[cfg(feature = "server")]
+use mayphus::node::AppState;
+
+#[cfg(feature = "server")]
 static ORIGIN_LONLAT: OnceLock<RwLock<String>> = OnceLock::new();
+#[cfg(feature = "server")]
 static AMAP_KEY: OnceLock<RwLock<String>> = OnceLock::new();
+#[cfg(feature = "server")]
+static ACTIVE_TRIP: OnceLock<Mutex<Option<ActiveTrip>>> = OnceLock::new();
 
+#[cfg(feature = "server")]
+fn trip_slot() -> &'static Mutex<Option<ActiveTrip>> {
+    ACTIVE_TRIP.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(feature = "server")]
 pub fn set_origin_lonlat(val: &str) {
     let slot = ORIGIN_LONLAT.get_or_init(|| RwLock::new(String::new()));
     if let Ok(mut g) = slot.write() {
@@ -13,6 +29,7 @@ pub fn set_origin_lonlat(val: &str) {
     }
 }
 
+#[cfg(feature = "server")]
 pub fn get_origin_lonlat() -> String {
     let cached = ORIGIN_LONLAT
         .get_or_init(|| RwLock::new(String::new()))
@@ -25,6 +42,7 @@ pub fn get_origin_lonlat() -> String {
     std::env::var("MAYPHUS_ORIGIN_LONLAT").unwrap_or_default()
 }
 
+#[cfg(feature = "server")]
 pub fn set_amap_key(val: &str) {
     let slot = AMAP_KEY.get_or_init(|| RwLock::new(String::new()));
     if let Ok(mut g) = slot.write() {
@@ -32,6 +50,7 @@ pub fn set_amap_key(val: &str) {
     }
 }
 
+#[cfg(feature = "server")]
 pub fn get_amap_key() -> String {
     let cached = AMAP_KEY
         .get_or_init(|| RwLock::new(String::new()))
@@ -44,6 +63,51 @@ pub fn get_amap_key() -> String {
     std::env::var("MAYPHUS_AMAP_KEY").unwrap_or_default()
 }
 
+#[cfg(feature = "server")]
+pub fn is_configured() -> bool {
+    !get_amap_key().trim().is_empty()
+}
+
+#[cfg(feature = "server")]
+pub fn set_active_trip(trip: Option<ActiveTrip>) {
+    if let Ok(mut guard) = trip_slot().lock() {
+        *guard = trip;
+    }
+}
+
+#[cfg(feature = "server")]
+pub fn has_active_trip() -> bool {
+    trip_slot()
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+pub fn navigate_tool_decl() -> Value {
+    json!({
+        "name": "navigate",
+        "voice": false,
+        "description": "Driving navigation and location: plan a route (ETA, distance, traffic lights, turn steps, destination weather via Amap when MAYPHUS_AMAP_KEY is set), check active trip status, stop active navigation, or look up current GPS location.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "Operation: 'plan' (start/plan a route; default when destination is given), 'status' (live progress on active trip), 'stop' (cancel active navigation and clear nav card), or 'location' (current GPS coordinates and street address)"
+                },
+                "destination": {
+                    "type": "STRING",
+                    "description": "Destination address, place name, or 'lon,lat' (for action='plan')"
+                },
+                "origin": {
+                    "type": "STRING",
+                    "description": "Optional origin address or 'lon,lat' (leave empty to use live GPS or configured default city)"
+                }
+            }
+        }
+    })
+}
+
 pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let r = 6_371_000.0_f64;
     let dlat = (lat2 - lat1).to_radians();
@@ -53,7 +117,7 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
 }
 
-fn parse_lon_lat(raw: &str) -> Option<(f64, f64)> {
+pub fn parse_lon_lat(raw: &str) -> Option<(f64, f64)> {
     let (a, b) = raw.split_once(',')?;
     let lon = a.trim().parse::<f64>().ok()?;
     let lat = b.trim().parse::<f64>().ok()?;
@@ -104,33 +168,13 @@ pub fn wgs84_to_gcj02(lat: f64, lon: f64) -> (f64, f64) {
     (lat + dlat, lon + dlon)
 }
 
-async fn amap_regeo_city(client: &Client, key: &str, gcj_lonlat: &str) -> Option<String> {
-    let body: Value = client
-        .get("https://restapi.amap.com/v3/geocode/regeo")
-        .query(&[("key", key), ("location", gcj_lonlat)])
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let city = body.pointer("/regeocode/addressComponent/city");
-    if let Some(s) = city.and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        return Some(s.to_string());
-    }
-    body.pointer("/regeocode/addressComponent/province")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
 #[derive(Debug, Clone, PartialEq)]
-struct ResolvedPlace {
-    lon: f64,
-    lat: f64,
-    name: String,
-    city: String,
-    address: String,
+pub struct ResolvedPlace {
+    pub lon: f64,
+    pub lat: f64,
+    pub name: String,
+    pub city: String,
+    pub address: String,
 }
 
 fn non_empty_str(v: Option<&Value>) -> String {
@@ -154,7 +198,7 @@ fn normalize_place_text(s: &str) -> String {
         .collect()
 }
 
-fn poi_strongly_matches(query: &str, poi_name: &str) -> bool {
+pub fn poi_strongly_matches(query: &str, poi_name: &str) -> bool {
     let nq = normalize_place_text(query);
     if nq.is_empty() {
         return false;
@@ -163,7 +207,7 @@ fn poi_strongly_matches(query: &str, poi_name: &str) -> bool {
     np.contains(&nq)
 }
 
-fn parse_amap_poi(poi: &Value) -> Option<ResolvedPlace> {
+pub fn parse_amap_poi(poi: &Value) -> Option<ResolvedPlace> {
     let loc = poi.get("location").and_then(|v| v.as_str())?;
     let (lon, lat) = parse_lon_lat(loc)?;
     let name = non_empty_str(poi.get("name"));
@@ -181,7 +225,7 @@ fn parse_amap_poi(poi: &Value) -> Option<ResolvedPlace> {
     })
 }
 
-fn pick_best_poi(query: &str, pois: &[Value], require_strong: bool) -> Option<ResolvedPlace> {
+pub fn pick_best_poi(query: &str, pois: &[Value], require_strong: bool) -> Option<ResolvedPlace> {
     let parsed: Vec<ResolvedPlace> = pois.iter().filter_map(parse_amap_poi).collect();
     if let Some(m) = parsed
         .iter()
@@ -198,12 +242,10 @@ fn pick_best_poi(query: &str, pois: &[Value], require_strong: bool) -> Option<Re
 }
 
 fn strip_admin_suffix(s: &str) -> &str {
-    s.trim()
-        .trim_end_matches('市')
-        .trim_end_matches('省')
+    s.trim().trim_end_matches('市').trim_end_matches('省')
 }
 
-fn format_destination_label(
+pub fn format_destination_label(
     query: &str,
     resolved: &ResolvedPlace,
     origin_city: Option<&str>,
@@ -253,8 +295,170 @@ fn scale_eta_min(initial_eta_min: u32, total_distance_m: f64, remaining_m: f64) 
     scaled.max(1)
 }
 
+#[derive(Debug, Clone)]
+pub struct RouteStep {
+    pub instruction: String,
+    pub end_lat: f64,
+    pub end_lon: f64,
+    pub distance_m: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveTrip {
+    pub destination: String,
+    pub steps: Vec<RouteStep>,
+    pub current_step: usize,
+    pub last_announced_step: Option<usize>,
+    pub initial_eta_min: u32,
+    pub eta_min: u32,
+    pub total_distance_m: f64,
+    pub remaining_m: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TripEvent {
+    Quiet,
+    Approaching {
+        step_idx: usize,
+        distance_m: f64,
+        instruction: String,
+    },
+    Advance {
+        step_idx: usize,
+        instruction: String,
+    },
+    OffRoute {
+        distance_m: f64,
+    },
+    Arrived {
+        destination: String,
+    },
+}
+
+pub fn update_trip(trip: &mut ActiveTrip, cur_lat: f64, cur_lon: f64) -> TripEvent {
+    const CAPTURE_RADIUS_M: f64 = 60.0;
+
+    if trip.current_step >= trip.steps.len() {
+        trip.remaining_m = 0.0;
+        trip.eta_min = 0;
+        return TripEvent::Arrived {
+            destination: trip.destination.clone(),
+        };
+    }
+
+    let step = &trip.steps[trip.current_step];
+    let dist_to_end = haversine_m(cur_lat, cur_lon, step.end_lat, step.end_lon);
+    let tail_m: f64 = trip.steps[trip.current_step + 1..]
+        .iter()
+        .map(|s| s.distance_m)
+        .sum();
+    trip.remaining_m = dist_to_end + tail_m;
+    trip.eta_min = scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
+
+    if dist_to_end <= CAPTURE_RADIUS_M {
+        let next_idx = trip.current_step + 1;
+        trip.current_step = next_idx;
+        trip.last_announced_step = None;
+        if next_idx >= trip.steps.len() {
+            trip.remaining_m = 0.0;
+            trip.eta_min = 0;
+            return TripEvent::Arrived {
+                destination: trip.destination.clone(),
+            };
+        }
+        trip.remaining_m = trip.steps[next_idx..].iter().map(|s| s.distance_m).sum();
+        trip.eta_min = scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
+        return TripEvent::Advance {
+            step_idx: next_idx,
+            instruction: trip.steps[next_idx].instruction.clone(),
+        };
+    }
+
+    // Lookahead catch-up if a turn endpoint was skipped (e.g. GPS jitter or ramp).
+    let lookahead_end = (trip.current_step + 4).min(trip.steps.len());
+    for k in (trip.current_step + 1)..lookahead_end {
+        let s = &trip.steps[k];
+        if haversine_m(cur_lat, cur_lon, s.end_lat, s.end_lon) <= CAPTURE_RADIUS_M {
+            let next_idx = k + 1;
+            trip.current_step = next_idx;
+            trip.last_announced_step = None;
+            if next_idx >= trip.steps.len() {
+                trip.remaining_m = 0.0;
+                trip.eta_min = 0;
+                return TripEvent::Arrived {
+                    destination: trip.destination.clone(),
+                };
+            }
+            trip.remaining_m = trip.steps[next_idx..].iter().map(|st| st.distance_m).sum();
+            trip.eta_min =
+                scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
+            return TripEvent::Advance {
+                step_idx: next_idx,
+                instruction: trip.steps[next_idx].instruction.clone(),
+            };
+        }
+    }
+
+    let margin = (step.distance_m * 0.25).clamp(250.0, 1000.0);
+    if step.distance_m > 0.0 && dist_to_end > step.distance_m + margin {
+        return TripEvent::OffRoute {
+            distance_m: dist_to_end - step.distance_m,
+        };
+    }
+
+    if dist_to_end <= 350.0 && trip.last_announced_step != Some(trip.current_step) {
+        trip.last_announced_step = Some(trip.current_step);
+        return TripEvent::Approaching {
+            step_idx: trip.current_step,
+            distance_m: dist_to_end,
+            instruction: step.instruction.clone(),
+        };
+    }
+
+    TripEvent::Quiet
+}
+
+pub fn fallback_cue(ev: &TripEvent) -> Option<String> {
+    match ev {
+        TripEvent::Quiet => None,
+        TripEvent::Approaching {
+            distance_m,
+            instruction,
+            ..
+        } => {
+            let rounded = ((distance_m / 50.0).round() * 50.0).max(50.0) as u32;
+            Some(format!("In about {rounded} meters, {instruction}."))
+        }
+        TripEvent::Advance { instruction, .. } => Some(format!("Next: {instruction}.")),
+        TripEvent::OffRoute { .. } => Some("You appear off route. Say reroute to update.".into()),
+        TripEvent::Arrived { destination } => Some(format!("You've arrived at {destination}.")),
+    }
+}
+
+#[cfg(feature = "server")]
+async fn amap_regeo_city(client: &reqwest::Client, key: &str, gcj_lonlat: &str) -> Option<String> {
+    let body: Value = client
+        .get("https://restapi.amap.com/v3/geocode/regeo")
+        .query(&[("key", key), ("location", gcj_lonlat)])
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let city = body.pointer("/regeocode/addressComponent/city");
+    if let Some(s) = city.and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    body.pointer("/regeocode/addressComponent/province")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+#[cfg(feature = "server")]
 async fn amap_place_search(
-    client: &Client,
+    client: &reqwest::Client,
     key: &str,
     query: &str,
     city_hint: Option<&str>,
@@ -280,8 +484,9 @@ async fn amap_place_search(
     pick_best_poi(query, pois, require_strong)
 }
 
+#[cfg(feature = "server")]
 async fn amap_geocode_geo(
-    client: &Client,
+    client: &reqwest::Client,
     key: &str,
     address: &str,
     city_hint: Option<&str>,
@@ -329,8 +534,9 @@ async fn amap_geocode_geo(
     })
 }
 
+#[cfg(feature = "server")]
 async fn amap_geocode(
-    client: &Client,
+    client: &reqwest::Client,
     key: &str,
     address: &str,
     city_hint: Option<&str>,
@@ -345,8 +551,8 @@ async fn amap_geocode(
             address: String::new(),
         });
     }
-    // Try strong local POI match first so generic local places (e.g. "星巴克") stay in-city,
-    // while cross-city queries (e.g. "长沙学院", "湖北武穴") fall through to nationwide search.
+    // Try strong local POI match first so generic local places stay in-city,
+    // while cross-city queries fall through to nationwide search.
     if city_hint.is_some() {
         if let Some(place) = amap_place_search(client, key, address, city_hint, true).await {
             return Ok(place);
@@ -367,8 +573,9 @@ async fn amap_geocode(
     }
 }
 
+#[cfg(feature = "server")]
 pub async fn plan_trip(
-    client: &Client,
+    client: &reqwest::Client,
     origin: &str,
     destination: &str,
     amap_key: &str,
@@ -379,11 +586,10 @@ pub async fn plan_trip(
     }
     let key = amap_key.trim();
     if !key.is_empty() {
-        let orig_str = if origin.trim().is_empty() {
-            "Hangzhou"
-        } else {
-            origin.trim()
-        };
+        let orig_str = origin.trim();
+        if orig_str.is_empty() {
+            return Err("origin is required when live GPS or MAYPHUS_WEATHER_CITY is not set".into());
+        }
         let orig_place = amap_geocode(client, key, orig_str, None).await?;
         let orig_param = format!("{:.6},{:.6}", orig_place.lon, orig_place.lat);
         let city_hint = amap_regeo_city(client, key, &orig_param).await;
@@ -490,6 +696,7 @@ pub async fn plan_trip(
         set_active_trip(Some(active));
         return Ok(json!({
             "ok": true,
+            "active": true,
             "provider": "amap",
             "origin": orig_str,
             "destination": display_dest,
@@ -508,6 +715,7 @@ pub async fn plan_trip(
     let weather = fetch_weather(client, dest).await.ok();
     Ok(json!({
         "ok": true,
+        "active": false,
         "provider": "fallback",
         "destination": dest,
         "summary": "Set MAYPHUS_AMAP_KEY for live driving ETA & traffic.",
@@ -516,388 +724,9 @@ pub async fn plan_trip(
     }))
 }
 
-fn turn_arrow(instruction: &str) -> &'static str {
-    let low = instruction.to_ascii_lowercase();
-    if instruction.contains("掉头") || low.contains("u-turn") {
-        "↺"
-    } else if instruction.contains("左") || low.contains("left") {
-        "↰"
-    } else if instruction.contains("右") || low.contains("right") {
-        "↱"
-    } else if instruction.contains("到达") || low.contains("arrive") {
-        "◎"
-    } else {
-        "↑"
-    }
-}
-
-pub fn build_nav_card(res: &Value) -> Value {
-    let data = res.get("result").unwrap_or(res);
-    let dest = data
-        .get("destination")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Route");
-    let eta = data.get("eta_min").and_then(|v| v.as_u64());
-    let active = data.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
-    let first_step = data
-        .get("next_steps")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let arrow = turn_arrow(first_step);
-    let step_dist = data.get("step_distance_m").and_then(|v| v.as_u64());
-    let title = if let Some(d) = step_dist {
-        if d >= 1000 {
-            format!("{arrow}  {:.1} km", d as f64 / 1000.0)
-        } else {
-            format!("{arrow}  {d} m")
-        }
-    } else if let Some(m) = eta {
-        format!("{arrow}  {dest} · {}", format_eta(m))
-    } else {
-        dest.to_string()
-    };
-    let body = if !first_step.is_empty() && step_dist.is_some() {
-        first_step.to_string()
-    } else {
-        data.get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let mut items = Vec::new();
-    if step_dist.is_some() {
-        if let Some(m) = eta {
-            let rem = data
-                .get("remaining_km")
-                .and_then(|v| v.as_f64())
-                .map(|k| format!("{k:.1} km · "))
-                .unwrap_or_default();
-            items.push(format!("{rem}~{} to {dest}", format_eta(m)));
-        }
-    } else if let Some(steps) = data.get("next_steps").and_then(|v| v.as_array()) {
-        for s in steps.iter().take(2) {
-            if let Some(txt) = s.as_str() {
-                if !txt.trim().is_empty() {
-                    items.push(txt.to_string());
-                }
-            }
-        }
-    }
-    if let Some(w) = data.get("weather") {
-        if let (Some(cond), Some(t)) = (
-            w.get("condition").and_then(|v| v.as_str()),
-            w.get("temperature_c").and_then(|v| v.as_f64()),
-        ) {
-            items.push(format!("Destination: {cond} {t:.0}°C"));
-        }
-    }
-    build_nav_surface(&title, &body, &items, active)
-}
-
-fn build_nav_surface(title: &str, body: &str, items: &[String], active: bool) -> Value {
-    let accent = "#34D399";
-    let mut components = vec![json!({
-        "id": "title",
-        "component": "Text",
-        "text": title,
-        "variant": "hero",
-        "color": "#FFFFFF"
-    })];
-    let mut root_children = vec!["title".to_string()];
-    if !body.trim().is_empty() {
-        components.push(json!({
-            "id": "body",
-            "component": "Text",
-            "text": body,
-            "variant": "h2",
-            "color": "#D1D5DB"
-        }));
-        root_children.push("body".to_string());
-    }
-    for (i, line) in items.iter().take(6).enumerate() {
-        let id = format!("it{i}");
-        components.push(json!({
-            "id": id,
-            "component": "Text",
-            "text": line,
-            "variant": "body",
-            "color": "#9CA3AF"
-        }));
-        root_children.push(id);
-    }
-    if active {
-        components.push(json!({
-            "id": "btn_stop",
-            "component": "Button",
-            "label": "Stop",
-            "variant": "danger",
-            "action": { "name": "copilot_stop", "context": {} }
-        }));
-        components.push(json!({
-            "id": "actions",
-            "component": "Row",
-            "children": ["btn_stop"],
-            "gap": "md",
-            "wrap": false
-        }));
-        root_children.push("actions".to_string());
-    }
-    components.push(json!({
-        "id": "root",
-        "component": "Column",
-        "children": root_children,
-        "gap": "md"
-    }));
-
-    json!({
-        "type": "show_card",
-        "kind": "nav",
-        "sticky": active,
-        "ttlSecs": if active { 0 } else { 10 },
-        "a2ui": mayphus_ui::a2ui::a2ui_surface(accent, "root", components)
-    })
-}
-
-pub fn copilot_tool_decls() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "copilot_trip",
-            "description": "Plan a driving trip: ETA, distance, traffic lights, next steps, and destination weather (uses Amap when MAYPHUS_AMAP_KEY is set). Live GPS origin is filled in automatically. Shows a minimal glanceable A2UI nav card.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "destination": { "type": "STRING", "description": "Destination address, place, or 'lon,lat'" },
-                    "origin": { "type": "STRING", "description": "Optional origin address or 'lon,lat' (leave empty to use live GPS)" }
-                },
-                "required": ["destination"]
-            }
-        }),
-        json!({
-            "name": "get_location",
-            "description": "Get the user's current live GPS location (coordinates and street address via Amap when configured).",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-        json!({
-            "name": "copilot_status",
-            "description": "Check live progress on the active driving trip using current GPS and return an updated nav card.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-        json!({
-            "name": "copilot_stop",
-            "description": "Cancel active driving navigation and clear the nav card back to pure black.",
-            "parameters": { "type": "OBJECT", "properties": {} }
-        }),
-    ]
-}
-
-pub fn copilot_tool_executor() -> mayphus::node::ToolExecutor {
-    let http = Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| Client::new());
-    std::sync::Arc::new(move |name, args| {
-        let http = http.clone();
-        Box::pin(async move {
-            match name.as_str() {
-                "copilot_trip" => {
-                    let dest = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
-                    let origin_arg = args.get("origin").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let live_gps = get_origin_lonlat();
-                    let use_live = origin_arg.is_empty()
-                        || matches!(
-                            origin_arg.to_ascii_lowercase().as_str(),
-                            "current" | "here" | "my location" | "current location" | "gps"
-                        )
-                        || (!live_gps.trim().is_empty() && origin_arg.contains(','));
-                    let origin = if use_live && !live_gps.trim().is_empty() {
-                        live_gps
-                    } else {
-                        origin_arg.to_string()
-                    };
-                    let amap_key = get_amap_key();
-                    let r = plan_trip(&http, &origin, dest, &amap_key).await?;
-                    let card = build_nav_card(&r);
-                    Ok(json!({ "ok": true, "result": r, "a2uiCard": card }))
-                }
-                "get_location" => {
-                    let origin = get_origin_lonlat();
-                    let amap_key = get_amap_key();
-                    let r = describe_location(&http, &origin, &amap_key).await?;
-                    Ok(json!({ "ok": true, "result": r }))
-                }
-                "copilot_status" => {
-                    let origin = get_origin_lonlat();
-                    let r = check_active_trip_status(&origin)?;
-                    let card = build_nav_card(&r);
-                    Ok(json!({ "ok": true, "result": r, "a2uiCard": card }))
-                }
-                "copilot_stop" => {
-                    set_active_trip(None);
-                    Ok(json!({ "ok": true, "active": false, "clearCard": true }))
-                }
-                other => Err(format!("Unknown copilot tool: {other}")),
-            }
-        })
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct RouteStep {
-    pub instruction: String,
-    pub end_lat: f64,
-    pub end_lon: f64,
-    pub distance_m: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ActiveTrip {
-    pub destination: String,
-    pub steps: Vec<RouteStep>,
-    pub current_step: usize,
-    pub last_announced_step: Option<usize>,
-    pub initial_eta_min: u32,
-    pub eta_min: u32,
-    pub total_distance_m: f64,
-    pub remaining_m: f64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TripEvent {
-    Quiet,
-    Approaching {
-        step_idx: usize,
-        distance_m: f64,
-        instruction: String,
-    },
-    Advance {
-        step_idx: usize,
-        instruction: String,
-    },
-    OffRoute {
-        distance_m: f64,
-    },
-    Arrived {
-        destination: String,
-    },
-}
-
-static ACTIVE_TRIP: std::sync::OnceLock<std::sync::Mutex<Option<ActiveTrip>>> =
-    std::sync::OnceLock::new();
-
-fn trip_slot() -> &'static std::sync::Mutex<Option<ActiveTrip>> {
-    ACTIVE_TRIP.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-pub fn set_active_trip(trip: Option<ActiveTrip>) {
-    if let Ok(mut guard) = trip_slot().lock() {
-        *guard = trip;
-    }
-}
-
-pub fn update_trip(trip: &mut ActiveTrip, cur_lat: f64, cur_lon: f64) -> TripEvent {
-    const CAPTURE_RADIUS_M: f64 = 60.0;
-
-    if trip.current_step >= trip.steps.len() {
-        trip.remaining_m = 0.0;
-        trip.eta_min = 0;
-        return TripEvent::Arrived {
-            destination: trip.destination.clone(),
-        };
-    }
-
-    let step = &trip.steps[trip.current_step];
-    let dist_to_end = haversine_m(cur_lat, cur_lon, step.end_lat, step.end_lon);
-    let tail_m: f64 = trip.steps[trip.current_step + 1..]
-        .iter()
-        .map(|s| s.distance_m)
-        .sum();
-    trip.remaining_m = dist_to_end + tail_m;
-    trip.eta_min = scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
-
-    if dist_to_end <= CAPTURE_RADIUS_M {
-        let next_idx = trip.current_step + 1;
-        trip.current_step = next_idx;
-        trip.last_announced_step = None;
-        if next_idx >= trip.steps.len() {
-            trip.remaining_m = 0.0;
-            trip.eta_min = 0;
-            return TripEvent::Arrived {
-                destination: trip.destination.clone(),
-            };
-        }
-        trip.remaining_m = trip.steps[next_idx..].iter().map(|s| s.distance_m).sum();
-        trip.eta_min = scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
-        return TripEvent::Advance {
-            step_idx: next_idx,
-            instruction: trip.steps[next_idx].instruction.clone(),
-        };
-    }
-
-    // Lookahead catch-up if a turn endpoint was skipped (e.g. GPS jitter or ramp).
-    let lookahead_end = (trip.current_step + 4).min(trip.steps.len());
-    for k in (trip.current_step + 1)..lookahead_end {
-        let s = &trip.steps[k];
-        if haversine_m(cur_lat, cur_lon, s.end_lat, s.end_lon) <= CAPTURE_RADIUS_M {
-            let next_idx = k + 1;
-            trip.current_step = next_idx;
-            trip.last_announced_step = None;
-            if next_idx >= trip.steps.len() {
-                trip.remaining_m = 0.0;
-                trip.eta_min = 0;
-                return TripEvent::Arrived {
-                    destination: trip.destination.clone(),
-                };
-            }
-            trip.remaining_m = trip.steps[next_idx..].iter().map(|st| st.distance_m).sum();
-            trip.eta_min =
-                scale_eta_min(trip.initial_eta_min, trip.total_distance_m, trip.remaining_m);
-            return TripEvent::Advance {
-                step_idx: next_idx,
-                instruction: trip.steps[next_idx].instruction.clone(),
-            };
-        }
-    }
-
-    let margin = (step.distance_m * 0.25).clamp(250.0, 1000.0);
-    if step.distance_m > 0.0 && dist_to_end > step.distance_m + margin {
-        return TripEvent::OffRoute {
-            distance_m: dist_to_end - step.distance_m,
-        };
-    }
-
-    if dist_to_end <= 350.0 && trip.last_announced_step != Some(trip.current_step) {
-        trip.last_announced_step = Some(trip.current_step);
-        return TripEvent::Approaching {
-            step_idx: trip.current_step,
-            distance_m: dist_to_end,
-            instruction: step.instruction.clone(),
-        };
-    }
-
-    TripEvent::Quiet
-}
-
-pub fn fallback_cue(ev: &TripEvent) -> Option<String> {
-    match ev {
-        TripEvent::Quiet => None,
-        TripEvent::Approaching {
-            distance_m,
-            instruction,
-            ..
-        } => {
-            let rounded = ((distance_m / 50.0).round() * 50.0).max(50.0) as u32;
-            Some(format!("In about {rounded} meters, {instruction}."))
-        }
-        TripEvent::Advance { instruction, .. } => Some(format!("Next: {instruction}.")),
-        TripEvent::OffRoute { .. } => Some("You appear off route. Say reroute to update.".into()),
-        TripEvent::Arrived { destination } => Some(format!("You've arrived at {destination}.")),
-    }
-}
-
+#[cfg(feature = "server")]
 pub async fn describe_location(
-    client: &Client,
+    client: &reqwest::Client,
     origin_lonlat: &str,
     amap_key: &str,
 ) -> Result<Value, String> {
@@ -932,6 +761,32 @@ pub async fn describe_location(
     }))
 }
 
+#[cfg(feature = "server")]
+pub fn active_trip_snapshot() -> Value {
+    let Ok(guard) = trip_slot().lock() else {
+        return json!({ "ok": false, "error": "trip lock poisoned" });
+    };
+    let Some(trip) = guard.as_ref() else {
+        return json!({ "ok": true, "active": false, "summary": "No active trip." });
+    };
+    let rem_km = (trip.remaining_m / 100.0).round() / 10.0;
+    let next_instr = trip
+        .steps
+        .get(trip.current_step)
+        .map(|s| s.instruction.clone())
+        .unwrap_or_default();
+    json!({
+        "ok": true,
+        "active": true,
+        "destination": trip.destination,
+        "remaining_km": rem_km,
+        "eta_min": trip.eta_min,
+        "summary": format!("{rem_km:.1} km left"),
+        "next_steps": if next_instr.is_empty() { vec![] } else { vec![next_instr] },
+    })
+}
+
+#[cfg(feature = "server")]
 pub fn check_active_trip_status(origin_lonlat: &str) -> Result<Value, String> {
     let mut guard = trip_slot().lock().map_err(|_| "trip lock poisoned")?;
     let Some(trip) = guard.as_mut() else {
@@ -971,11 +826,218 @@ pub fn check_active_trip_status(origin_lonlat: &str) -> Result<Value, String> {
     }))
 }
 
-pub fn has_active_trip() -> bool {
-    trip_slot()
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false)
+#[cfg(feature = "server")]
+pub fn record_location_fix(lon_lat: &str) -> Option<Value> {
+    let trimmed = lon_lat.trim();
+    if trimmed.is_empty() || parse_lon_lat(trimmed).is_none() {
+        return None;
+    }
+    set_origin_lonlat(trimmed);
+    if has_active_trip() {
+        check_active_trip_status(trimmed).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "server")]
+pub struct NavigationSkill;
+
+#[cfg(feature = "server")]
+impl mayphus::node::Skill for NavigationSkill {
+    fn tool_decls(&self) -> Vec<Value> {
+        vec![navigate_tool_decl()]
+    }
+
+    fn handles(&self, tool_name: &str) -> bool {
+        tool_name == "navigate"
+    }
+
+    fn execute(
+        &self,
+        state: &AppState,
+        _tool_name: &str,
+        args: &Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
+        let state = state.clone();
+        let args = args.clone();
+        Box::pin(async move { execute_navigate_tool(&state, &args).await })
+    }
+
+    fn routes(&self) -> axum::Router<AppState> {
+        routes()
+    }
+}
+
+#[cfg(feature = "server")]
+pub async fn execute_navigate_tool(state: &AppState, args: &Value) -> Value {
+    let dest = args
+        .get("destination")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let action = match raw_action.as_deref() {
+        Some(a) => a,
+        None if !dest.is_empty() => "plan",
+        None => "status",
+    };
+
+    match action {
+        "plan" | "start" | "trip" | "route" => {
+            let origin_arg = args
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let live_gps = get_origin_lonlat();
+            let use_live = origin_arg.is_empty()
+                || matches!(
+                    origin_arg.to_ascii_lowercase().as_str(),
+                    "current" | "here" | "my location" | "current location" | "gps"
+                )
+                || (!live_gps.trim().is_empty() && origin_arg.contains(','));
+            let origin = if use_live && !live_gps.trim().is_empty() {
+                live_gps
+            } else if !origin_arg.is_empty()
+                && !matches!(
+                    origin_arg.to_ascii_lowercase().as_str(),
+                    "current" | "here" | "my location" | "current location" | "gps"
+                )
+            {
+                origin_arg.to_string()
+            } else {
+                state.config.weather_city.clone().unwrap_or_default()
+            };
+            let amap_key = get_amap_key();
+            match plan_trip(&state.http, &origin, dest, &amap_key).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "location" | "where" => {
+            let origin = get_origin_lonlat();
+            let amap_key = get_amap_key();
+            match describe_location(&state.http, &origin, &amap_key).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "status" => {
+            let origin = get_origin_lonlat();
+            if origin.trim().is_empty() {
+                active_trip_snapshot()
+            } else {
+                match check_active_trip_status(&origin) {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+        }
+        "stop" | "cancel" => {
+            set_active_trip(None);
+            json!({ "ok": true, "active": false, "clearCard": true })
+        }
+        other => json!({
+            "ok": false,
+            "error": format!("unknown navigate action '{other}' (use plan, status, stop, or location)")
+        }),
+    }
+}
+
+#[cfg(feature = "server")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocationPushRequest {
+    pub lon_lat: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+#[cfg(feature = "server")]
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route("/api/navigation/status", axum::routing::get(handle_nav_status))
+        .route(
+            "/api/navigation/location",
+            axum::routing::post(handle_nav_location),
+        )
+        .route("/api/navigation/stop", axum::routing::post(handle_nav_stop))
+}
+
+#[cfg(feature = "server")]
+async fn handle_nav_status() -> impl axum::response::IntoResponse {
+    use axum::{http::StatusCode, Json};
+    let mut snap = active_trip_snapshot();
+    if let Some(obj) = snap.as_object_mut() {
+        let origin = get_origin_lonlat();
+        if !origin.is_empty() {
+            obj.insert("origin".into(), json!(origin));
+        }
+        obj.insert("configured".into(), json!(is_configured()));
+    }
+    (StatusCode::OK, Json(snap))
+}
+
+#[cfg(feature = "server")]
+async fn handle_nav_location(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(req): axum::Json<LocationPushRequest>,
+) -> impl axum::response::IntoResponse {
+    use axum::{http::StatusCode, response::IntoResponse, Json};
+    let lon_lat = if let Some(raw) = req.lon_lat.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        raw.to_string()
+    } else if let (Some(lat), Some(lon)) = (req.lat, req.lon) {
+        format!("{lon:.6},{lat:.6}")
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "lonLat or lat+lon is required" })),
+        )
+            .into_response();
+    };
+    if parse_lon_lat(&lon_lat).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid coordinates; expected 'lon,lat'" })),
+        )
+            .into_response();
+    }
+    let status = record_location_fix(&lon_lat);
+    let mut out = json!({
+        "ok": true,
+        "active": has_active_trip(),
+        "origin": lon_lat,
+    });
+    if let Some(st) = status {
+        if let Some(cue) = st.get("cue").cloned().filter(|v| !v.is_null()) {
+            out["cue"] = cue;
+        }
+        if let Some(card) = state.ui.build_tool_card("navigate", &st) {
+            spawn_display_forward(&state, "display_show_card", card.clone());
+            out["card"] = card;
+        }
+        out["status"] = st;
+    }
+    (StatusCode::OK, Json(out)).into_response()
+}
+
+#[cfg(feature = "server")]
+async fn handle_nav_stop(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    use axum::{http::StatusCode, Json};
+    set_active_trip(None);
+    spawn_display_forward(&state, "display_clear_card", json!({}));
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "active": false, "clearCard": true })),
+    )
 }
 
 #[cfg(test)]
@@ -1034,10 +1096,16 @@ mod tests {
         assert_eq!(update_trip(&mut trip, 30.2482, 120.1600), TripEvent::Quiet);
 
         // Drift >750 m from step 0 end -> OffRoute (margin clamped at 250 m)
-        assert!(matches!(update_trip(&mut trip, 30.2400, 120.1600), TripEvent::OffRoute { .. }));
+        assert!(matches!(
+            update_trip(&mut trip, 30.2400, 120.1600),
+            TripEvent::OffRoute { .. }
+        ));
 
         // Reach step 0 end -> Advance to step 1
-        assert!(matches!(update_trip(&mut trip, 30.2500, 120.1600), TripEvent::Advance { step_idx: 1, .. }));
+        assert!(matches!(
+            update_trip(&mut trip, 30.2500, 120.1600),
+            TripEvent::Advance { step_idx: 1, .. }
+        ));
 
         // Reach step 1 end -> Arrived (ETA becomes 0)
         let ev_arr = update_trip(&mut trip, 30.2550, 120.1600);
@@ -1083,7 +1151,10 @@ mod tests {
             city: "杭州市".into(),
             address: "".into(),
         };
-        assert_eq!(format_destination_label("西湖", &same_city, Some("杭州市")), "西湖");
+        assert_eq!(
+            format_destination_label("西湖", &same_city, Some("杭州市")),
+            "西湖"
+        );
 
         let cross_city = ResolvedPlace {
             lon: 113.03,
@@ -1151,44 +1222,56 @@ mod tests {
         assert!(trip.eta_min < 10 && trip.eta_min >= 1);
     }
 
-    #[test]
-    fn builds_nav_card_from_wrapped_trip_result() {
-        let wrapped = json!({
-            "ok": true,
-            "result": {
-                "destination": "West Lake",
-                "eta_min": 18,
-                "summary": "7.4 km · ~18 min · 6 lights",
-                "next_steps": ["Head south on Moganshan Rd", "Turn right after gas station"],
-                "weather": { "condition": "Overcast", "temperature_c": 3.0 }
-            }
-        });
-        let card = build_nav_card(&wrapped);
-        assert_eq!(card["type"], "show_card");
-        assert_eq!(card["kind"], "nav");
-        assert_eq!(card["sticky"], true);
-        assert!(card.get("title").is_none());
-        assert_eq!(card["a2ui"]["version"], "1.0");
-        let comps = card
-            .pointer("/a2ui/createSurface/components")
-            .and_then(Value::as_array)
-            .unwrap();
-        assert!(comps.iter().any(|c| c["id"] == "title" && c["component"] == "Text" && c["text"] == "↑  West Lake · 18 min"));
-        assert!(comps.iter().any(|c| c["id"] == "it2"));
-        assert!(comps
-            .iter()
-            .any(|c| c["component"] == "Button" && c["action"]["name"] == "copilot_stop"));
-        assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");
-        assert_eq!(turn_arrow("左转"), "↰");
-        assert_eq!(turn_arrow("掉头"), "↺");
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn navigation_skill_stop_and_status_work() {
+        use mayphus::node::Skill;
 
-        let idle = build_nav_surface("Station", "Summary", &[], false);
-        assert_eq!(idle["sticky"], false);
-        assert!(!idle
-            .pointer("/a2ui/createSurface/components")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .any(|c| c["component"] == "Button" && c["action"]["name"] == "copilot_stop"));
+        let dir =
+            std::env::temp_dir().join(format!("mayphus-nav-skill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store =
+            std::sync::Arc::new(mayphus::store::NodeStore::open(&dir).expect("store"));
+        let mut cfg = mayphus::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        let state = mayphus::node::AppState::new(cfg, store);
+
+        set_active_trip(None);
+        let st = NavigationSkill
+            .execute(&state, "navigate", &json!({ "action": "status" }))
+            .await;
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["active"], false);
+
+        set_active_trip(Some(ActiveTrip {
+            destination: "West Lake".into(),
+            steps: vec![RouteStep {
+                instruction: "Head north".into(),
+                end_lat: 30.26,
+                end_lon: 120.16,
+                distance_m: 500.0,
+            }],
+            current_step: 0,
+            last_announced_step: None,
+            initial_eta_min: 4,
+            eta_min: 4,
+            total_distance_m: 500.0,
+            remaining_m: 500.0,
+        }));
+        assert!(has_active_trip());
+
+        let stop = NavigationSkill
+            .execute(&state, "navigate", &json!({ "action": "stop" }))
+            .await;
+        assert_eq!(stop["ok"], true);
+        assert_eq!(stop["active"], false);
+        assert_eq!(stop["clearCard"], true);
+        assert!(!has_active_trip());
+
+        let bad = NavigationSkill
+            .execute(&state, "navigate", &json!({ "action": "bogus" }))
+            .await;
+        assert_eq!(bad["ok"], false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

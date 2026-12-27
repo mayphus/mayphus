@@ -72,12 +72,12 @@ final class FlavorBridge {
             Consumer<String> onCue,
             BooleanSupplier isCoreReady,
             BiConsumer<Boolean, Boolean> onCallState) {
-        if (localCoreStarted && NativeCore.isCopilotEnabled()) {
+        if (localCoreStarted && NativeCore.isNavigationConfigured()) {
             locationHelper = new LocationCopilotHelper(ctx, onCard, onCue, isCoreReady);
             locationHelper.start();
         } else {
             locationHelper = null;
-            Log.i(TAG, "LocationCopilotHelper disabled (copilot feature off)");
+            Log.i(TAG, "LocationCopilotHelper disabled (AMAP_KEY not configured)");
         }
         telephonyHelper = new TelephonyHelper(
                 ctx,

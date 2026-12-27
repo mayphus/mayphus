@@ -8,6 +8,7 @@ source "$ECHO_DOT_ADB_ROOT/../../ops/adb-common.sh"
 _pre_adb_host="${ADB_HOST-}"
 _pre_echo_serial="${ECHO_DOT_SERIAL-}"
 _pre_echo_wifi="${ECHO_DOT_WIFI_ADDR-}"
+_pre_device_name="${DEVICE_NAME-}"
 
 if [ -f "$ECHO_DOT_ADB_ROOT/config/device.env" ]; then
   # shellcheck disable=SC1091
@@ -23,6 +24,10 @@ fi
 [ -n "$_pre_adb_host" ] && ADB_HOST="$_pre_adb_host" || true
 [ -n "$_pre_echo_serial" ] && ECHO_DOT_SERIAL="$_pre_echo_serial" || true
 [ -n "$_pre_echo_wifi" ] && ECHO_DOT_WIFI_ADDR="$_pre_echo_wifi" || true
+if [ -n "$_pre_device_name" ]; then
+  DEVICE_NAME="$_pre_device_name"
+  export ECHO_DOT_EXPLICIT_DEVICE_NAME=1
+fi
 
 echo_dot_select_adb() {
   if [ -n "${ECHO_DOT_SERIAL:-}" ]; then

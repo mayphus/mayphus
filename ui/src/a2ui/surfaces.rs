@@ -386,7 +386,16 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
             "lowC": day.get("low_c").cloned().unwrap_or(Value::Null),
             "highC": day.get("high_c").cloned().unwrap_or(Value::Null),
             "rainProbPct": day.get("rain_prob_pct").cloned().unwrap_or(Value::Null),
+            "sunrise": day.get("sunrise").cloned().unwrap_or(Value::Null),
+            "sunset": day.get("sunset").cloned().unwrap_or(Value::Null),
         }))
+    };
+    let sun_pair = match (
+        data.pointer("/today/sunrise").and_then(Value::as_str).and_then(parse_hhmm_mins),
+        data.pointer("/today/sunset").and_then(Value::as_str).and_then(parse_hhmm_mins),
+    ) {
+        (Some((_, sr)), Some((_, ss))) => Some(json!({ "sunrise": sr, "sunset": ss })),
+        _ => None,
     };
     let weather_meta = json!({
         "location": location,
@@ -400,14 +409,18 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
         "tomorrow": forecast_day("/tomorrow"),
     });
 
-    Some(json!({
+    let mut env = json!({
         "type": "show_card",
         "kind": "weather",
         "sticky": false,
         "ttlSecs": 25,
         "weather": weather_meta,
         "a2ui": a2ui_surface(accent, "root", components)
-    }))
+    });
+    if let Some(sun) = sun_pair {
+        env["sun"] = sun;
+    }
+    Some(env)
 }
 
 pub fn build_timer_surface(
@@ -550,6 +563,35 @@ pub fn build_notice_surface(
     })
 }
 
+pub fn parse_hhmm_mins(raw: &str) -> Option<(u16, String)> {
+    let trimmed = raw.trim();
+    let time_part = trimmed.rsplit('T').next().unwrap_or(trimmed);
+    let mut parts = time_part.split(':');
+    let h: u16 = parts.next()?.trim().parse().ok()?;
+    let m: u16 = parts.next()?.trim().chars().take(2).collect::<String>().parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h * 60 + m, format!("{h:02}:{m:02}")))
+}
+
+pub fn solar_theme_from_weather(now_mins: u16, weather: Option<&Value>) -> (&'static str, String, String) {
+    let sr = weather
+        .and_then(|w| w.pointer("/today/sunrise").and_then(Value::as_str))
+        .and_then(parse_hhmm_mins)
+        .unwrap_or_else(|| (390, "06:30".to_string()));
+    let ss = weather
+        .and_then(|w| w.pointer("/today/sunset").and_then(Value::as_str))
+        .and_then(parse_hhmm_mins)
+        .unwrap_or_else(|| (1110, "18:30".to_string()));
+    let theme = if now_mins >= sr.0 && now_mins < ss.0 {
+        "light"
+    } else {
+        "dark"
+    };
+    (theme, sr.1, ss.1)
+}
+
 pub fn build_standby_surface(
     unix_secs: i64,
     tz_offset_secs: i64,
@@ -662,13 +704,150 @@ pub fn build_standby_surface_for_persona(
     let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
     components.push(comp_column_aligned("root", root_refs, "sm", Some("center")));
 
+    let now_mins = (hour * 60 + min).clamp(0, 1439) as u16;
+    let (theme, sunrise, sunset) = solar_theme_from_weather(now_mins, weather);
+
     json!({
         "type": "show_card",
         "kind": "standby",
         "sticky": true,
         "ttlSecs": 0,
+        "theme": theme,
+        "sun": { "sunrise": sunrise, "sunset": sunset },
         "a2ui": a2ui_surface(&accent, "root", components)
     })
+}
+
+fn turn_arrow(instruction: &str) -> &'static str {
+    let low = instruction.to_ascii_lowercase();
+    if instruction.contains("掉头") || low.contains("u-turn") {
+        "↺"
+    } else if instruction.contains("左") || low.contains("left") {
+        "↰"
+    } else if instruction.contains("右") || low.contains("right") {
+        "↱"
+    } else if instruction.contains("到达") || low.contains("arrive") {
+        "◎"
+    } else {
+        "↑"
+    }
+}
+
+fn format_nav_eta(mins: u64) -> String {
+    if mins >= 60 {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        format!("{mins} min")
+    }
+}
+
+fn build_nav_surface_parts(title: &str, body: &str, items: &[String], active: bool) -> Value {
+    let accent = "#34D399";
+    let mut components = vec![comp_text("title", title, "hero", Some("#FFFFFF"))];
+    let mut root_children = vec!["title".to_string()];
+    if !body.trim().is_empty() {
+        components.push(comp_text("body", body, "h2", Some("#D1D5DB")));
+        root_children.push("body".to_string());
+    }
+    for (i, line) in items.iter().take(6).enumerate() {
+        let id = format!("it{i}");
+        components.push(comp_text(&id, line, "body", Some("#9CA3AF")));
+        root_children.push(id);
+    }
+    if active {
+        components.push(comp_button(
+            "btn_stop",
+            "Stop",
+            "danger",
+            "navigate",
+            json!({ "action": "stop" }),
+        ));
+        components.push(comp_row("actions", vec!["btn_stop"], "md", false));
+        root_children.push("actions".to_string());
+    }
+    let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
+    components.push(comp_column("root", root_refs, "md"));
+
+    json!({
+        "type": "show_card",
+        "kind": "nav",
+        "sticky": active,
+        "ttlSecs": if active { 0 } else { 10 },
+        "a2ui": a2ui_surface(accent, "root", components)
+    })
+}
+
+/// Build an A2UI v1.0 navigation card from a `navigate` skill tool result.
+pub fn build_nav_surface(res: &Value) -> Option<Value> {
+    let data = res.get("result").unwrap_or(res);
+    let dest = data
+        .get("destination")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let eta = data.get("eta_min").and_then(Value::as_u64);
+    let active = data.get("active").and_then(Value::as_bool).unwrap_or(true);
+    let first_step = data
+        .get("next_steps")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let arrow = turn_arrow(first_step);
+    let step_dist = data.get("step_distance_m").and_then(Value::as_u64);
+    let title = if let Some(d) = step_dist {
+        if d >= 1000 {
+            format!("{arrow}  {:.1} km", d as f64 / 1000.0)
+        } else {
+            format!("{arrow}  {d} m")
+        }
+    } else if let Some(m) = eta {
+        format!("{arrow}  {dest} · {}", format_nav_eta(m))
+    } else {
+        dest.to_string()
+    };
+    let body = if !first_step.is_empty() && step_dist.is_some() {
+        first_step.to_string()
+    } else {
+        data.get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut items = Vec::new();
+    if step_dist.is_some() {
+        if let Some(m) = eta {
+            let rem = data
+                .get("remaining_km")
+                .and_then(Value::as_f64)
+                .map(|k| format!("{k:.1} km · "))
+                .unwrap_or_default();
+            items.push(format!("{rem}~{} to {dest}", format_nav_eta(m)));
+        }
+    } else if let Some(steps) = data.get("next_steps").and_then(Value::as_array) {
+        for s in steps.iter().take(2) {
+            if let Some(txt) = s.as_str() {
+                if !txt.trim().is_empty() {
+                    items.push(txt.to_string());
+                }
+            }
+        }
+    }
+    if let Some(w) = data.get("weather") {
+        if let (Some(cond), Some(t)) = (
+            w.get("condition").and_then(Value::as_str),
+            w.get("temperature_c").and_then(Value::as_f64),
+        ) {
+            items.push(format!("Destination: {cond} {t:.0}°C"));
+        }
+    }
+    Some(build_nav_surface_parts(&title, &body, &items, active))
 }
 
 #[cfg(test)]
@@ -785,6 +964,81 @@ mod tests {
         let dyn_center = build_dynamic_surface(&json!({ "title": "Centered", "align": "center" })).unwrap();
         let dc_root = a2ui_components(&dyn_center).unwrap().iter().find(|c| c["id"] == "root").unwrap();
         assert_eq!(dc_root["align"], "center");
+    }
+
+    #[test]
+    fn builds_nav_surface_and_stop_action() {
+        let wrapped = json!({
+            "ok": true,
+            "result": {
+                "destination": "West Lake",
+                "eta_min": 18,
+                "summary": "7.4 km · ~18 min · 6 lights",
+                "next_steps": ["Head south on Moganshan Rd", "Turn right after gas station"],
+                "weather": { "condition": "Overcast", "temperature_c": 3.0 }
+            }
+        });
+        let card = build_nav_surface(&wrapped).expect("nav card");
+        assert_eq!(card["type"], "show_card");
+        assert_eq!(card["kind"], "nav");
+        assert_eq!(card["sticky"], true);
+        assert_eq!(card["a2ui"]["version"], "1.0");
+        let comps = a2ui_components(&card).unwrap();
+        assert!(comps.iter().any(|c| c["id"] == "title" && c["component"] == "Text" && c["text"] == "↑  West Lake · 18 min"));
+        assert!(comps.iter().any(|c| c["id"] == "it2"));
+        assert!(comps.iter().any(|c| c["component"] == "Button"
+            && c["action"]["name"] == "navigate"
+            && c["action"]["context"]["action"] == "stop"));
+        assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");
+        assert_eq!(turn_arrow("左转"), "↰");
+        assert_eq!(turn_arrow("掉头"), "↺");
+
+        let idle = build_nav_surface_parts("Station", "Summary", &[], false);
+        assert_eq!(idle["sticky"], false);
+        assert!(!a2ui_components(&idle)
+            .unwrap()
+            .iter()
+            .any(|c| c["component"] == "Button" && c["action"]["name"] == "navigate"));
+
+        assert!(build_nav_surface(&json!({ "ok": true, "active": false })).is_none());
+    }
+
+    #[test]
+    fn solar_theme_follows_sunrise_sunset() {
+        let wx = json!({
+            "today": {
+                "sunrise": "2026-12-27T06:54",
+                "sunset": "2026-12-27T17:04"
+            }
+        });
+        assert_eq!(
+            solar_theme_from_weather(6 * 60 + 53, Some(&wx)),
+            ("dark", "06:54".into(), "17:04".into())
+        );
+        assert_eq!(
+            solar_theme_from_weather(6 * 60 + 54, Some(&wx)),
+            ("light", "06:54".into(), "17:04".into())
+        );
+        assert_eq!(
+            solar_theme_from_weather(17 * 60 + 3, Some(&wx)),
+            ("light", "06:54".into(), "17:04".into())
+        );
+        assert_eq!(
+            solar_theme_from_weather(17 * 60 + 4, Some(&wx)),
+            ("dark", "06:54".into(), "17:04".into())
+        );
+        // Fallback 06:30–18:30
+        assert_eq!(
+            solar_theme_from_weather(12 * 60, None),
+            ("light", "06:30".into(), "18:30".into())
+        );
+        assert_eq!(
+            solar_theme_from_weather(20 * 60, None),
+            ("dark", "06:30".into(), "18:30".into())
+        );
+        assert_eq!(parse_hhmm_mins("2026-12-27T07:05"), Some((425, "07:05".into())));
+        assert_eq!(parse_hhmm_mins("18:15"), Some((1095, "18:15".into())));
+        assert_eq!(parse_hhmm_mins("invalid"), None);
     }
 }
 

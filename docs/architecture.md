@@ -23,6 +23,7 @@ core/                 mayphus (personal agent & peer mesh kernel)
 personas/             git-tracked shared fleet persona definitions (*.json)
 
 skills/               mayphus-skills (built-in pluggable skills)
+  src/navigation.rs   driving route planning, turn tracking & /api/navigation/*
   src/timers.rs       schedule parsing, LocalTimerStore, /api/timers* & scheduler
   src/weather.rs      cached Open-Meteo weather & geocoding lookup
 

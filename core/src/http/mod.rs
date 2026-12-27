@@ -164,7 +164,9 @@ async fn handle_agent(
     }
     let res = crate::agent::run_agent_turn(&state, task).await;
     if res.ok {
-        if let Some(ref card) = res.a2ui_card {
+        if res.clear_card {
+            spawn_display_forward(&state, "display_clear_card", json!({}));
+        } else if let Some(ref card) = res.a2ui_card {
             spawn_display_forward(&state, "display_show_card", card.clone());
         }
         let _ = state.store.append_message("general", "user", task);
@@ -231,7 +233,10 @@ async fn handle_tool_call(
                 "steps": res.steps,
             })
         };
-        if let Some(card) = res.a2ui_card {
+        if res.clear_card {
+            spawn_display_forward(&state, "display_clear_card", json!({}));
+            out["clearCard"] = json!(true);
+        } else if let Some(card) = res.a2ui_card {
             spawn_display_forward(&state, "display_show_card", card.clone());
             out["a2uiCard"] = card;
         }
@@ -291,7 +296,9 @@ async fn handle_tool_call(
             .await
     };
     if res.get("ok").and_then(Value::as_bool) == Some(true) {
-        if let Some(card) = state.ui.build_tool_card(tool, &res) {
+        if res.get("clearCard").and_then(Value::as_bool) == Some(true) {
+            spawn_display_forward(&state, "display_clear_card", json!({}));
+        } else if let Some(card) = state.ui.build_tool_card(tool, &res) {
             spawn_display_forward(&state, "display_show_card", card);
         }
     }

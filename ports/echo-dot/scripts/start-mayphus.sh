@@ -309,6 +309,11 @@ if [ -x /system/bin/iptables ]; then
   for cidr in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do
     /system/bin/iptables -C INPUT -s "$cidr" -p tcp --dport 9123 -j ACCEPT >/dev/null 2>&1 || \
       /system/bin/iptables -I INPUT 1 -s "$cidr" -p tcp --dport 9123 -j ACCEPT >/dev/null 2>&1 || true
+    WAKE_ARB_PORT="${MAYPHUS_WAKE_ARB_PORT:-9124}"
+    if [ "$WAKE_ARB_PORT" != "0" ]; then
+      /system/bin/iptables -C INPUT -s "$cidr" -p udp --dport "$WAKE_ARB_PORT" -j ACCEPT >/dev/null 2>&1 || \
+        /system/bin/iptables -I INPUT 1 -s "$cidr" -p udp --dport "$WAKE_ARB_PORT" -j ACCEPT >/dev/null 2>&1 || true
+    fi
     if [ "$LOCK_ADB_TS" -eq 1 ]; then
       while /system/bin/iptables -D INPUT -s "$cidr" -p tcp --dport 5555 -j ACCEPT >/dev/null 2>&1; do :; done
     else

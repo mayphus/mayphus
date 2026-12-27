@@ -41,6 +41,8 @@ pub struct AgentResult {
     pub steps: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a2ui_card: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_card: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -93,6 +95,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             reply: String::new(),
             steps: vec![],
             a2ui_card: None,
+            clear_card: false,
             error: Some("task is required".into()),
         };
     }
@@ -109,6 +112,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 reply: reply.into(),
                 steps: vec![json!({ "tool": "context_reset", "ok": true })],
                 a2ui_card: None,
+                clear_card: false,
                 error: None,
             };
         }
@@ -123,6 +127,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
             reply: String::new(),
             steps: vec![],
             a2ui_card: None,
+            clear_card: false,
             error: Some("no backend text LLM configured".into()),
         };
     }
@@ -227,6 +232,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
     let mut messages = vec![json!({ "role": "user", "content": effective_task })];
     let mut steps = Vec::new();
     let mut last_card: Option<Value> = None;
+    let mut clear_card = false;
     let mut failed_calls: HashSet<(String, String)> = HashSet::new();
 
     for _ in 0..MAX_AGENT_STEPS {
@@ -244,6 +250,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                 reply: String::new(),
                 steps,
                 a2ui_card: last_card,
+                clear_card,
                 error: Some("agent timed out".into()),
             };
         }
@@ -270,6 +277,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                     reply: String::new(),
                     steps,
                     a2ui_card: last_card,
+                    clear_card,
                     error: Some(e),
                 };
             }
@@ -291,6 +299,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                     },
                     steps,
                     a2ui_card: last_card,
+                    clear_card,
                     error: None,
                 };
             }
@@ -323,8 +332,12 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
                     if !ok {
                         failed_calls.insert(key);
                     }
-                    if let Some(card) = state.ui.build_tool_card(&call.name, &res) {
+                    if ok && res.get("clearCard").and_then(Value::as_bool) == Some(true) {
+                        last_card = None;
+                        clear_card = true;
+                    } else if let Some(card) = state.ui.build_tool_card(&call.name, &res) {
                         last_card = Some(card);
+                        clear_card = false;
                     }
                     steps.push(json!({ "tool": call.name, "ok": ok }));
                     let mut content = res.to_string();
@@ -353,6 +366,7 @@ pub async fn run_agent_turn(state: &AppState, task: &str) -> AgentResult {
         reply: String::new(),
         steps,
         a2ui_card: last_card,
+        clear_card,
         error: Some("reached max reasoning steps before finishing".into()),
     }
 }

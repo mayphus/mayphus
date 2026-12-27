@@ -171,9 +171,12 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
     }
 
     for skill in &state.skills {
-        for t in skill.tool_decls() {
-            if let Some(name) = t.get("name").and_then(Value::as_str) {
-                if !EXCLUDED.contains(&name) && seen.insert(name.to_string()) {
+        for mut t in skill.tool_decls() {
+            if let Some(name) = t.get("name").and_then(Value::as_str).map(String::from) {
+                if !EXCLUDED.contains(&name.as_str()) && seen.insert(name) {
+                    if let Some(obj) = t.as_object_mut() {
+                        obj.remove("voice");
+                    }
                     decls.push(t);
                 }
             }

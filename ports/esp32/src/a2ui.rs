@@ -1008,7 +1008,6 @@ fn draw_block(
             (lines.len() as i32) * *line_h
         }
         Block::BadgeRow { rows, color, align, .. } => {
-            let pill_bg = ((color.0 / 5).max(18), (color.1 / 5).max(18), (color.2 / 5).max(22));
             let size = 14.0f32;
             let scaled = f.as_scaled(PxScale::from(size));
             let ascent = scaled.ascent().round() as i32;
@@ -1016,7 +1015,11 @@ fn draw_block(
             for (r_idx, (pills, row_w)) in rows.iter().enumerate() {
                 let mut x = aligned_x(box_x, container_w, *row_w, *align);
                 for (item, pw) in pills {
-                    canvas.fill_rounded_rect(x, cy, *pw, 24, 12, pill_bg);
+                    // Swiss rectilinear 1px hairline badge frame (zero rounded fill)
+                    canvas.fill_rect(x, cy, *pw, 1, *color);
+                    canvas.fill_rect(x, cy + 23, *pw, 1, *color);
+                    canvas.fill_rect(x, cy, 1, 24, *color);
+                    canvas.fill_rect(x + *pw - 1, cy, 1, 24, *color);
                     canvas.draw_text_line(f, item, size, x + 7, cy + 4 + ascent, *color);
                     x += *pw + 6;
                 }
@@ -1035,10 +1038,11 @@ fn draw_block(
             let pct_str = format!("{value}%");
             let pw = measure_width(f, &pct_str, size).ceil() as i32;
             canvas.draw_text_line(f, &pct_str, size, box_x + container_w - pw, y + ascent, *color);
-            canvas.fill_rounded_rect(box_x, y + 21, container_w, 7, 3, (0x27, 0x27, 0x2a));
+            // Swiss 2px rectilinear progress track
+            canvas.fill_rect(box_x, y + 23, container_w, 2, (0x30, 0x33, 0x3a));
             let fill_w = (container_w * (*value as i32)) / 100;
             if fill_w > 0 {
-                canvas.fill_rounded_rect(box_x, y + 21, fill_w.max(4), 7, 3, *color);
+                canvas.fill_rect(box_x, y + 23, fill_w.max(2), 2, *color);
             }
             30
         }

@@ -18,6 +18,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
   - `types.rs` — Portable shared types (`TimerRecord`, `url_encode_component`, `normalize_tool_schema`).
 - `personas/` — Git-tracked fleet-wide shared persona JSON definitions embedded into `mayphus::persona`.
 - `skills/` (`mayphus-skills`) — Built-in agent skills depending one-way on `mayphus`:
+  - `navigation.rs` — Portable coordinate/route tracking + `NavigationSkill` (`navigate` tool + `/api/navigation/{status,location,stop}` routes, Amap driving routes & reverse geocoding).
   - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersSkill` (`/api/timers*` routes + scheduler).
   - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherSkill`.
 - `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
@@ -32,7 +33,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `media/` (`mayphus-media`) — Reusable `mpv` media playback (`lib.rs`), library scanning & progress resume (`library.rs`), HDMI CEC (`cec.rs`), and unified UI Stage yield/auto-resume (`stage.rs`) (depends only on `mayphus` with `default-features = false`; optional `media` feature on `cli`).
 - `cli/` (`mayphus-cli`, `mayphus` binary) — Lean CLI/daemon (`cmd/{ask,memory,persona,status,timers}.rs`, `init`, `doctor`, `mcp`) and local speaker playback (`speaker.rs`). Features: `web-ui` + `mcp` (default), `media`, `edge`, `eval-memory`.
 - `ops/` — Parameterized deploy/backup/HIL scripts plus shared `ops/adb-common.sh` transport/hub-fallback helpers used by `ports/{android,echo-dot}/scripts/adb.sh`.
-- `ports/android/` — Shared Rust JNI (`jni/`, `mayphus-android` → `libmayphus_android.so`, `arm64-v8a` with rolling `{data_dir}/core.log` and optional `copilot` feature) + shared Java core (`common/`) + 3 APK flavors (`flavors/appliance/` for Mi 8 headless `org.mayphus.node` + `native/mayphus-hw.c`, `flavors/phone/` for non-root `org.mayphus.app`, `flavors/tv/` for Android TV `org.mayphus.tv` with `LEANBACK_LAUNCHER` and D-pad controls).
+- `ports/android/` — Shared Rust JNI (`jni/`, `mayphus-android` → `libmayphus_android.so`, `arm64-v8a` with rolling `{data_dir}/core.log`) + shared Java core (`common/`) + 3 APK flavors (`flavors/appliance/` for Mi 8 headless `org.mayphus.node` + `native/mayphus-hw.c`, `flavors/phone/` for non-root `org.mayphus.app`, `flavors/tv/` for Android TV `org.mayphus.tv` with `LEANBACK_LAUNCHER` and D-pad controls).
 - `ports/echo-dot/` — `edge/` (`mayphus-edge`, Rust audio/evdev/LED-ring bridge for `cli --features edge`), ARMv7 cross-build (`--no-default-features --features edge`), `native/mayphus-echo-audio.c` + `native/audio_out.c` + `native/local_dsp.c` + `native/dtln_aec.c` + `native/pryon_kws.c` + `native/sherpa_kws.c` (9-ch PBFDAF + 6-beam BF + SpeechAgc + NEON INT8 `DTLN-aec-256` + `MAYPHUS_KWS=pryon|sherpa` KWS, 6-beam parallel Pryon default), `native/mixer_backend.c` (stock reference), `native/ntp.c`, and Fire OS runtime scripts.
 - `ports/esp32/` — Generic ESP32-S3 thin client (`ws://`/`wss://` to any `server_url` for `/voice/stream` Gemini Live + `/mesh/ws`, native device-side A2UI v1.0 240×240 renderer with embedded CJK+Latin font, JPEG/PNG decoding, and local countdowns; zero dependency on server crates or `pb62`).
 

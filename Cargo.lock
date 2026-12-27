@@ -734,7 +734,6 @@ dependencies = [
  "mayphus-skills",
  "mayphus-ui",
  "mayphus-voice",
- "reqwest",
  "serde_json",
  "tokio",
  "tracing",
@@ -840,6 +839,18 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+]
+
+[[package]]
+name = "mayphus-web-wasm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "mayphus",
+ "mayphus-skills",
+ "mayphus-ui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

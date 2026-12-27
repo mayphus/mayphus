@@ -619,7 +619,12 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                         + (row.len().saturating_sub(1) as i32) * pill_gap_x;
                     let mut px_x = cx - rw / 2;
                     for (txt, pw) in row {
-                        canvas.fill_rounded_rect(px_x, y, *pw, pill_h, pill_h / 2, (0x1e, 0x29, 0x3b));
+                        // Swiss rectilinear hairline badge frame (zero rounded pill fill)
+                        let bdr = (2.0 * unit).round().max(1.0) as i32;
+                        canvas.fill_rect(px_x, y, *pw, bdr, *color);
+                        canvas.fill_rect(px_x, y + pill_h - bdr, *pw, bdr, *color);
+                        canvas.fill_rect(px_x, y, bdr, pill_h, *color);
+                        canvas.fill_rect(px_x + *pw - bdr, y, bdr, pill_h, *color);
                         canvas.draw_text_centered(
                             txt,
                             px_x + pw / 2,
@@ -641,11 +646,13 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                 let pct_txt = format!("{value}%");
                 let ptw = measure_text(&pct_txt, lp);
                 canvas.draw_text(&pct_txt, pad_x + inner_w - ptw, y, lp, *color);
-                let by = y + (66.0 * unit) as i32;
-                let bh = (28.0 * unit) as i32;
-                canvas.fill_rounded_rect(pad_x, by, inner_w, bh, bh / 2, (0x1e, 0x29, 0x3b));
-                let fw = ((inner_w as f32 * (*value as f32 / 100.0)) as i32).max(bh);
-                canvas.fill_rounded_rect(pad_x, by, fw.min(inner_w), bh, bh / 2, *color);
+                let by = y + (72.0 * unit) as i32;
+                let bh = (6.0 * unit).round().max(2.0) as i32;
+                canvas.fill_rect(pad_x, by, inner_w, bh, (0x30, 0x33, 0x3a));
+                let fw = (inner_w as f32 * (*value as f32 / 100.0)) as i32;
+                if fw > 0 {
+                    canvas.fill_rect(pad_x, by, fw.max(bh).min(inner_w), bh, *color);
+                }
                 y += (110.0 * unit) as i32;
             }
             Elem::ListItem { title, subtitle, trailing, color } => {
@@ -663,7 +670,7 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                 }
             }
             Elem::Divider => {
-                canvas.fill_rect(pad_x + (120.0 * unit) as i32, y + 4, inner_w - (240.0 * unit) as i32, 3, (0x27, 0x27, 0x2a));
+                canvas.fill_rect(pad_x, y + 4, inner_w, 2, (0x27, 0x27, 0x2a));
                 y += (10.0 * unit) as i32;
             }
             Elem::Image { img, max_h } => {
@@ -675,7 +682,7 @@ pub fn render_card(w: usize, h: usize, envelope: &Value, now_ms: i64) -> Option<
                     .clamp((360.0 * unit) as i32, inner_w);
                 let bh = (120.0 * unit) as i32;
                 let bx = cx - bw / 2;
-                canvas.fill_rounded_rect(bx, y, bw, bh, bh / 2, *accent);
+                canvas.fill_rect(bx, y, bw, bh, *accent);
                 canvas.draw_text_centered(label, cx, y + (32.0 * unit) as i32, 52.0 * unit, (0x00, 0x00, 0x00));
                 buttons.push(TouchButton {
                     x: bx,

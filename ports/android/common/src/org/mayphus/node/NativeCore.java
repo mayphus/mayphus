@@ -17,5 +17,5 @@ public final class NativeCore {
 
     public static native boolean hasActiveTrip();
 
-    public static native boolean isCopilotEnabled();
+    public static native boolean isNavigationConfigured();
 }

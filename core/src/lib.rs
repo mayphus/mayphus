@@ -10,6 +10,7 @@ pub mod display;
 pub mod http;
 #[cfg(feature = "server")]
 pub mod llm;
+pub mod memory;
 #[cfg(feature = "server")]
 pub mod mesh;
 #[cfg(feature = "server")]

@@ -48,6 +48,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ "${ECHO_DOT_EXPLICIT_DEVICE_NAME:-0}" != "1" ]; then
+  EXISTING_NODE_ID="$(dot_adb shell 'sed -n "s/^MAYPHUS_NODE_ID=//p" /data/local/mayphus/node.env 2>/dev/null | head -n 1' 2>/dev/null | tr -d '\r\n' || true)"
+  if [ -n "$EXISTING_NODE_ID" ]; then
+    DEVICE_NAME="$EXISTING_NODE_ID"
+    echo "[echo-dot] preserving existing MAYPHUS_NODE_ID=$DEVICE_NAME"
+  fi
+fi
+
 KWS_ENGINE="${MAYPHUS_KWS:-pryon}"
 cat > "$TMP_ENV" <<EOF
 MAYPHUS_NODE_ID=${DEVICE_NAME}

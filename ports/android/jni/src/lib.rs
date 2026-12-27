@@ -1,32 +1,3 @@
-#[cfg(feature = "copilot")]
-mod copilot;
-
-#[cfg(not(feature = "copilot"))]
-mod copilot {
-    use mayphus::node::ToolExecutor;
-    use serde_json::{json, Value};
-
-    pub fn set_amap_key(_key: &str) {}
-    pub fn set_origin_lonlat(_val: &str) {}
-    pub fn has_active_trip() -> bool {
-        false
-    }
-    pub fn check_active_trip_status(_origin: &str) -> Result<Value, String> {
-        Err("copilot feature disabled".into())
-    }
-    pub fn build_nav_card(_status: &Value) -> Value {
-        json!({})
-    }
-    pub fn copilot_tool_decls() -> Vec<Value> {
-        vec![]
-    }
-    pub fn copilot_tool_executor() -> ToolExecutor {
-        std::sync::Arc::new(|name, _| {
-            Box::pin(async move { Err(format!("Unknown local tool: {name}")) })
-        })
-    }
-}
-
 use jni::objects::{JClass, JString};
 use jni::sys::jboolean;
 use jni::JNIEnv;
@@ -83,7 +54,6 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .map(|s| s.into())
         .unwrap_or_else(|_| "/data/local/tmp/mayphus".into());
     init_android_logging(Path::new(&data_dir));
-    tracing::info!("mayphus-android core starting (copilot={})", cfg!(feature = "copilot"));
     let api_key: String = env
         .get_string(&api_key)
         .map(|s| s.into())
@@ -105,8 +75,12 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .map(|s| s.into())
         .unwrap_or_default();
     if !amap_key.trim().is_empty() {
-        copilot::set_amap_key(amap_key.trim());
+        mayphus_skills::navigation::set_amap_key(amap_key.trim());
     }
+    tracing::info!(
+        "mayphus-android core starting (navigation_configured={})",
+        mayphus_skills::navigation::is_configured()
+    );
 
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -142,8 +116,8 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         rt.block_on(async move {
             let _ = run_node_with_options(NodeRunOptions {
                 config: cfg,
-                local_tools: copilot::copilot_tool_decls(),
-                tool_executor: Some(copilot::copilot_tool_executor()),
+                local_tools: vec![],
+                tool_executor: None,
                 display: None,
                 ui: Some(mayphus_ui::hooks()),
                 skills: mayphus_skills::default_skills(),
@@ -166,18 +140,12 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_setLocation<'local>(
         .get_string(&lon_lat)
         .map(|s| s.into())
         .unwrap_or_default();
-    let trimmed = val.trim();
-    if !trimmed.is_empty() {
-        copilot::set_origin_lonlat(trimmed);
-        if copilot::has_active_trip() {
-            if let Ok(status) = copilot::check_active_trip_status(trimmed) {
-                let card = copilot::build_nav_card(&status);
-                let cue = status.get("cue").cloned().unwrap_or(serde_json::Value::Null);
-                let payload = serde_json::json!({ "card": card, "cue": cue }).to_string();
-                if let Ok(jstr) = env.new_string(payload) {
-                    return jstr.into_raw();
-                }
-            }
+    if let Some(status) = mayphus_skills::navigation::record_location_fix(&val) {
+        let card = mayphus_ui::a2ui::build_nav_surface(&status).unwrap_or(serde_json::Value::Null);
+        let cue = status.get("cue").cloned().unwrap_or(serde_json::Value::Null);
+        let payload = serde_json::json!({ "card": card, "cue": cue }).to_string();
+        if let Ok(jstr) = env.new_string(payload) {
+            return jstr.into_raw();
         }
     }
     env.new_string("")
@@ -190,7 +158,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_hasActiveTrip(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    if copilot::has_active_trip() {
+    if mayphus_skills::navigation::has_active_trip() {
         1
     } else {
         0
@@ -198,11 +166,11 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_hasActiveTrip(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mayphus_node_NativeCore_isCopilotEnabled(
+pub extern "system" fn Java_org_mayphus_node_NativeCore_isNavigationConfigured(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    if cfg!(feature = "copilot") {
+    if mayphus_skills::navigation::is_configured() {
         1
     } else {
         0

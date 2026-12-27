@@ -53,6 +53,9 @@ mod hooks {
                     false,
                 ));
             }
+            if name == "navigate" {
+                return crate::a2ui::build_nav_surface(res);
+            }
             if name != "weather" {
                 return None;
             }
@@ -248,6 +251,22 @@ mod tests {
         assert_eq!(card["kind"], "weather");
         assert_eq!(card["a2ui"]["version"], "1.0");
         assert!(card.get("title").is_none());
+
+        let nav = hooks
+            .build_tool_card(
+                "navigate",
+                &json!({
+                    "ok": true,
+                    "active": true,
+                    "destination": "West Lake",
+                    "eta_min": 12,
+                    "summary": "5.0 km · ~12 min · 4 lights",
+                    "next_steps": ["Turn right"]
+                }),
+            )
+            .expect("nav card");
+        assert_eq!(nav["kind"], "nav");
+        assert_eq!(nav["sticky"], true);
         let comps = card
             .pointer("/a2ui/createSurface/components")
             .and_then(serde_json::Value::as_array)

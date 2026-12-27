@@ -23,6 +23,9 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             if let Some(card) = res.a2ui_card {
                 out["card"] = card;
             }
+            if res.clear_card {
+                out["clearCard"] = json!(true);
+            }
             if let Some(err) = res.error {
                 out["error"] = json!(err);
             }
@@ -71,13 +74,15 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             }
         }
         other => {
-            let mut res = state.invoke_tool(None, other, context, None).await;
-            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                if other == "copilot_stop" {
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.entry("clearCard").or_insert_with(|| json!(true));
-                    }
-                } else if let Some(card) = state.ui.build_tool_card(other, &res) {
+            let mut res = if let Some(skill) = state.skills.iter().find(|s| s.handles(other)) {
+                skill.execute(state, other, context).await
+            } else {
+                state.invoke_tool(None, other, context, None).await
+            };
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && res.get("clearCard").and_then(|v| v.as_bool()) != Some(true)
+            {
+                if let Some(card) = state.ui.build_tool_card(other, &res) {
                     if let Some(obj) = res.as_object_mut() {
                         obj.entry("card").or_insert(card);
                     }
