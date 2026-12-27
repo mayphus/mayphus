@@ -257,7 +257,7 @@ pub(super) async fn emit_tts_audio_chunk(
                     String::new()
                 }
             };
-            if !early_u.is_empty() && !state.ui.looks_like_weather_query(&early_u) {
+            if !early_u.is_empty() {
                 turn.early_director_fired = true;
                 state.ui.spawn_visual_director(
                     state.clone(),
