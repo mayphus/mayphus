@@ -559,6 +559,9 @@ async fn handle_tool_done(
             entry["summary"] = json!(s.trim());
         }
     }
+    if name == "delegate" && res.get("deduplicated").and_then(Value::as_bool) != Some(true) {
+        turn.record_delegate_done(&res);
+    }
     if name == "delegate" && should_suppress_media_duck_restore_delegate_result(&res) {
         media_duck.suppress_media_restore();
     }

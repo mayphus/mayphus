@@ -180,6 +180,7 @@ pub(super) async fn execute_live_tool(
                     "ok": true,
                     "summary": res.reply,
                     "steps": res.steps,
+                    "note": "Done. Briefly confirm to the user; do not call delegate again for this request.",
                 })
             } else {
                 json!({

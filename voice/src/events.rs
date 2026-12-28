@@ -69,6 +69,9 @@ pub(super) async fn handle_qwen_event(ev: &Value, ctx: &mut EventCtx<'_>) -> Eve
         "conversation.item.input_audio_transcription.completed" => {
             if let Some(txt) = ev.get("transcript").and_then(Value::as_str) {
                 if !txt.trim().is_empty() {
+                    if ctx.turn.user_buf.trim().is_empty() {
+                        ctx.turn.last_delegate = None;
+                    }
                     if !ctx.turn.user_buf.is_empty() {
                         ctx.turn.user_buf.push(' ');
                     }
@@ -133,6 +136,7 @@ pub(super) async fn handle_qwen_event(ev: &Value, ctx: &mut EventCtx<'_>) -> Eve
                 }
                 spawn_voice_tool_call(
                     ctx.state,
+                    ctx.turn,
                     ctx.c_tx,
                     ctx.media_duck,
                     ctx.pending_camera,
@@ -285,6 +289,7 @@ pub(super) async fn handle_gemini_event(ev: &Value, ctx: &mut EventCtx<'_>) -> E
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
             spawn_voice_tool_call(
                 ctx.state,
+                ctx.turn,
                 ctx.c_tx,
                 ctx.media_duck,
                 ctx.pending_camera,
@@ -326,6 +331,9 @@ pub(super) async fn handle_gemini_event(ev: &Value, ctx: &mut EventCtx<'_>) -> E
         .pointer("/inputTranscription/text")
         .and_then(|v| v.as_str())
     {
+        if !txt.trim().is_empty() && ctx.turn.user_buf.trim().is_empty() {
+            ctx.turn.last_delegate = None;
+        }
         ctx.turn.user_buf.push_str(txt);
         if !txt.trim().is_empty() {
             ctx.turn.has_activity = true;

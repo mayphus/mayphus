@@ -23,6 +23,7 @@ static ACTIVE_MEDIA_KIND: Mutex<Option<&'static str>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_PATH: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_COLLECTION: Mutex<Option<String>> = Mutex::const_new(None);
 static ACTIVE_MEDIA_POS: Mutex<(f64, f64)> = Mutex::const_new((0.0, 0.0));
+static ACTIVE_MEDIA_STARTED_MS: Mutex<i64> = Mutex::const_new(0);
 
 pub async fn is_video_playing() -> bool {
     ACTIVE_MEDIA_PID.lock().await.is_some()
@@ -116,6 +117,22 @@ async fn try_switch_running_mpv(
     if *ACTIVE_MEDIA_KIND.lock().await != Some(media_kind) {
         return false;
     }
+    if ACTIVE_MEDIA_PATH.lock().await.as_deref() == Some(url) {
+        let started = *ACTIVE_MEDIA_STARTED_MS.lock().await;
+        if started > 0 && now_unix_ms().saturating_sub(started) < 8_000 {
+            return true;
+        }
+        if mpv_ipc_timeout(
+            json!(["set_property", "pause", false]),
+            Duration::from_millis(250),
+            Duration::from_millis(400),
+        )
+        .await
+        .is_ok()
+        {
+            return true;
+        }
+    }
     if mpv_ipc(json!(["loadfile", url, "replace"])).await.is_err() {
         return false;
     }
@@ -139,6 +156,7 @@ async fn try_switch_running_mpv(
     *ACTIVE_MEDIA_PATH.lock().await = Some(url.to_string());
     *ACTIVE_MEDIA_COLLECTION.lock().await = collection_key.clone();
     *ACTIVE_MEDIA_POS.lock().await = (eff_start, 0.0);
+    *ACTIVE_MEDIA_STARTED_MS.lock().await = now_unix_ms();
     record_media_progress(
         url,
         &display_title,
@@ -243,6 +261,7 @@ pub async fn play_media_url_full(
         .to_string();
 
     *ACTIVE_MEDIA_PID.lock().await = pid;
+    *ACTIVE_MEDIA_STARTED_MS.lock().await = now_unix_ms();
     *ACTIVE_MEDIA_TITLE.lock().await = Some(display_title.clone());
     *ACTIVE_MEDIA_KIND.lock().await = Some(media_kind);
     *ACTIVE_MEDIA_PATH.lock().await = Some(url.to_string());
@@ -263,6 +282,7 @@ pub async fn play_media_url_full(
                 *ACTIVE_MEDIA_PATH.lock().await = None;
                 *ACTIVE_MEDIA_COLLECTION.lock().await = None;
                 *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
+                *ACTIVE_MEDIA_STARTED_MS.lock().await = 0;
             }
             if !status.success() {
                 let log_tail = tokio::fs::read_to_string(MPV_LOG_PATH)
@@ -345,6 +365,7 @@ pub async fn play_media_url_full(
             let last_col = ACTIVE_MEDIA_COLLECTION.lock().await.take().or_else(|| bg_col.clone());
             let last_kind = ACTIVE_MEDIA_KIND.lock().await.take().unwrap_or(media_kind);
             *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
+            *ACTIVE_MEDIA_STARTED_MS.lock().await = 0;
             if matches!(exit_status, Ok(s) if s.success()) && (last_dur > 0.0 || last_pos > 0.0) {
                 record_media_progress(
                     &last_path,
@@ -605,6 +626,7 @@ async fn stop_mpv_process_only() {
     *ACTIVE_MEDIA_PATH.lock().await = None;
     *ACTIVE_MEDIA_COLLECTION.lock().await = None;
     *ACTIVE_MEDIA_POS.lock().await = (0.0, 0.0);
+    *ACTIVE_MEDIA_STARTED_MS.lock().await = 0;
     let _ = tokio::fs::remove_file(mpv_socket_path()).await;
 }
 
@@ -1076,5 +1098,24 @@ mod tests {
             .expect_err("unmatched query must fail fast when YouTube disabled");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(err.contains("YouTube search is disabled"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn try_switch_running_mpv_is_idempotent_during_startup_window() {
+        let test_path = "/tmp/mayphus-idempotent-test.mp4";
+        *ACTIVE_MEDIA_PID.lock().await = Some(999_999);
+        *ACTIVE_MEDIA_KIND.lock().await = Some("video");
+        *ACTIVE_MEDIA_PATH.lock().await = Some(test_path.to_string());
+        *ACTIVE_MEDIA_STARTED_MS.lock().await = now_unix_ms();
+
+        let started = std::time::Instant::now();
+        let ok = try_switch_running_mpv(test_path, Some("Test"), None, 0.0, "video").await;
+        assert!(ok, "repeat play of freshly launched file must return true immediately");
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        *ACTIVE_MEDIA_PID.lock().await = None;
+        *ACTIVE_MEDIA_KIND.lock().await = None;
+        *ACTIVE_MEDIA_PATH.lock().await = None;
+        *ACTIVE_MEDIA_STARTED_MS.lock().await = 0;
     }
 }

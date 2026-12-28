@@ -12,6 +12,42 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot, RwLock};
 
+const DUPLICATE_DELEGATE_WINDOW: Duration = Duration::from_secs(8);
+
+pub(super) fn delegate_tasks_duplicate(a: &str, b: &str) -> bool {
+    let normalize = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c) {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let na = normalize(a);
+    let nb = normalize(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let ta: std::collections::HashSet<&str> = na.split_whitespace().collect();
+    let tb: std::collections::HashSet<&str> = nb.split_whitespace().collect();
+    if ta.len() >= 2 && tb.len() >= 2 {
+        let inter = ta.intersection(&tb).count();
+        let union = ta.union(&tb).count();
+        return union > 0 && inter * 3 >= union * 2;
+    }
+    false
+}
+
 pub(super) struct TurnState {
     pub(super) tts_started: bool,
     pub(super) has_activity: bool,
@@ -21,6 +57,7 @@ pub(super) struct TurnState {
     pub(super) user_buf: String,
     pub(super) assistant_buf: String,
     pub(super) pending_user_turn: Option<(String, tokio::time::Instant)>,
+    pub(super) last_delegate: Option<(String, tokio::time::Instant, Option<Value>)>,
 }
 
 impl TurnState {
@@ -34,6 +71,7 @@ impl TurnState {
             user_buf: String::new(),
             assistant_buf: String::new(),
             pending_user_turn: None,
+            last_delegate: None,
         }
     }
 
@@ -48,6 +86,47 @@ impl TurnState {
         self.director_fired = false;
         self.assistant_buf.clear();
         self.tts_started = false;
+    }
+
+    pub(super) fn check_duplicate_delegate(&self, task: &str) -> Option<Value> {
+        let (prev_task, started_at, cached_res) = self.last_delegate.as_ref()?;
+        if tokio::time::Instant::now().saturating_duration_since(*started_at)
+            >= DUPLICATE_DELEGATE_WINDOW
+        {
+            return None;
+        }
+        if !delegate_tasks_duplicate(prev_task, task) {
+            return None;
+        }
+        let mut out = cached_res.clone().unwrap_or_else(|| {
+            json!({
+                "ok": true,
+                "summary": "Already running the same request.",
+            })
+        });
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("deduplicated".into(), json!(true));
+            obj.insert(
+                "note".into(),
+                json!("Already handled; do not call delegate again for this request."),
+            );
+        }
+        Some(out)
+    }
+
+    pub(super) fn record_delegate_start(&mut self, task: &str) {
+        self.last_delegate = Some((task.trim().to_string(), tokio::time::Instant::now(), None));
+    }
+
+    pub(super) fn record_delegate_done(&mut self, res: &Value) {
+        if res.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some((_, ts, cached)) = self.last_delegate.as_mut() {
+                *ts = tokio::time::Instant::now();
+                *cached = Some(res.clone());
+            }
+        } else {
+            self.last_delegate = None;
+        }
     }
 }
 
@@ -321,6 +400,7 @@ pub(super) async fn emit_tts_audio_chunk(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn spawn_voice_tool_call(
     state: &AppState,
+    turn: &mut TurnState,
     c_tx: &mut SplitSink<WebSocket, Message>,
     media_duck: &MediaDuckGuard,
     pending_camera: &PendingCameraMap,
@@ -332,6 +412,15 @@ pub(super) async fn spawn_voice_tool_call(
     name: String,
     args: Value,
 ) {
+    if name == "delegate" {
+        let task = args.get("task").and_then(Value::as_str).unwrap_or("");
+        if let Some(dup_res) = turn.check_duplicate_delegate(task) {
+            tracing::info!("voice tool call: deduplicated repeat delegate");
+            let _ = tool_done_tx.send((call_id, name, dup_res));
+            return;
+        }
+        turn.record_delegate_start(task);
+    }
     if should_suppress_media_duck_restore_tool(&name, &args) {
         media_duck.suppress_media_restore();
     }
@@ -445,5 +534,45 @@ mod tests {
         assert!(has_first_sentence_for_director(
             "This is a long continuous explanation without punctuation that keeps going past eighty five characters easily"
         ));
+    }
+
+    #[test]
+    fn deduplicates_repeat_delegate_tasks_without_blocking_distinct_tasks() {
+        assert!(delegate_tasks_duplicate(
+            "Turn off the light and play Sarah and Duck.",
+            "turn off the light and play sarah and duck"
+        ));
+        assert!(delegate_tasks_duplicate(
+            "Turn off the desk lamp and play Sarah and Duck",
+            "turn off desk lamp and play Sarah and Duck now"
+        ));
+        assert!(!delegate_tasks_duplicate(
+            "Turn off the light and play Sarah and Duck",
+            "Stop playing media"
+        ));
+        assert!(!delegate_tasks_duplicate("", ""));
+
+        let mut turn = TurnState::new();
+        assert!(turn.check_duplicate_delegate("Play Sarah and Duck").is_none());
+        turn.record_delegate_start("Play Sarah and Duck");
+        let inflight = turn
+            .check_duplicate_delegate("play sarah and duck")
+            .expect("in-flight duplicate");
+        assert_eq!(inflight["deduplicated"], true);
+        assert_eq!(inflight["ok"], true);
+
+        turn.record_delegate_done(&json!({ "ok": true, "summary": "Playing S02E22." }));
+        let done = turn
+            .check_duplicate_delegate("Play Sarah and Duck.")
+            .expect("completed duplicate");
+        assert_eq!(done["deduplicated"], true);
+        assert_eq!(done["summary"], "Playing S02E22.");
+
+        // Distinct tasks still run.
+        assert!(turn.check_duplicate_delegate("Turn on the desk lamp").is_none());
+
+        // Real failures clear the cache so retries are allowed.
+        turn.record_delegate_done(&json!({ "ok": false, "error": "timeout" }));
+        assert!(turn.check_duplicate_delegate("Play Sarah and Duck").is_none());
     }
 }
