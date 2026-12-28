@@ -56,6 +56,9 @@ mod hooks {
             if name == "navigate" {
                 return crate::a2ui::build_nav_surface(res);
             }
+            if name == "media_play" {
+                return crate::a2ui::build_now_playing_surface(res);
+            }
             if name != "weather" {
                 return None;
             }

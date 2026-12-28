@@ -2,6 +2,46 @@ use super::*;
 use mayphus_skills::timers::{format_local_hhmm, format_remaining};
 use mayphus::types::TimerRecord;
 
+const STARRY_BACKDROP_DATA_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjgwIDcyMCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJza3kiIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAlIiBzdG9wLWNvbG9yPSIjMGIxOTM4Ii8+PHN0b3Agb2Zmc2V0PSI1OCUiIHN0b3AtY29sb3I9IiMwNzEwMjQiLz48c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMwMjA1MGQiLz48L2xpbmVhckdyYWRpZW50PjxyYWRpYWxHcmFkaWVudCBpZD0iZ2xvdyIgY3g9Ijc0JSIgY3k9IjI4JSIgcj0iMzYlIj48c3RvcCBvZmZzZXQ9IjAlIiBzdG9wLWNvbG9yPSIjZmRlNjhhIiBzdG9wLW9wYWNpdHk9IjAuMzgiLz48c3RvcCBvZmZzZXQ9IjQ1JSIgc3RvcC1jb2xvcj0iIzYwYTVmYSIgc3RvcC1vcGFjaXR5PSIwLjEyIi8+PHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjMDcxMDI0IiBzdG9wLW9wYWNpdHk9IjAiLz48L3JhZGlhbEdyYWRpZW50PjxyYWRpYWxHcmFkaWVudCBpZD0ibmViIiBjeD0iMjYlIiBjeT0iMjIlIiByPSI0MCUiPjxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiMzYjgyZjYiIHN0b3Atb3BhY2l0eT0iMC4xNCIvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iIzA3MTAyNCIgc3RvcC1vcGFjaXR5PSIwIi8+PC9yYWRpYWxHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyODAiIGhlaWdodD0iNzIwIiBmaWxsPSJ1cmwoI3NreSkiLz48cmVjdCB3aWR0aD0iMTI4MCIgaGVpZ2h0PSI3MjAiIGZpbGw9InVybCgjbmViKSIvPjxyZWN0IHdpZHRoPSIxMjgwIiBoZWlnaHQ9IjcyMCIgZmlsbD0idXJsKCNnbG93KSIvPjxnIGZpbGw9IiNmOGZhZmMiPjxjaXJjbGUgY3g9IjExMCIgY3k9IjkwIiByPSIxLjYiIG9wYWNpdHk9IjAuOCIvPjxjaXJjbGUgY3g9IjIxMCIgY3k9IjE2MCIgcj0iMS4yIiBvcGFjaXR5PSIwLjYiLz48Y2lyY2xlIGN4PSIzMjAiIGN5PSI3MiIgcj0iMi4wIiBvcGFjaXR5PSIwLjg1Ii8+PGNpcmNsZSBjeD0iNDIwIiBjeT0iMTkwIiByPSIxLjMiIG9wYWNpdHk9IjAuNTUiLz48Y2lyY2xlIGN4PSI1MTAiIGN5PSIxMDQiIHI9IjEuOCIgb3BhY2l0eT0iMC43NSIvPjxjaXJjbGUgY3g9IjYzMCIgY3k9IjE0OCIgcj0iMS4yIiBvcGFjaXR5PSIwLjY1Ii8+PGNpcmNsZSBjeD0iNzQwIiBjeT0iNzgiIHI9IjEuOSIgb3BhY2l0eT0iMC44Ii8+PGNpcmNsZSBjeD0iODYwIiBjeT0iMTMyIiByPSIxLjQiIG9wYWNpdHk9IjAuNiIvPjxjaXJjbGUgY3g9IjEwOTAiIGN5PSIxMDUiIHI9IjIuMSIgb3BhY2l0eT0iMC44NSIvPjxjaXJjbGUgY3g9IjExODAiIGN5PSIxOTYiIHI9IjEuNSIgb3BhY2l0eT0iMC43Ii8+PGNpcmNsZSBjeD0iMTYwIiBjeT0iMjkwIiByPSIxLjQiIG9wYWNpdHk9IjAuNTUiLz48Y2lyY2xlIGN4PSIyOTAiIGN5PSIzNDAiIHI9IjEuOCIgb3BhY2l0eT0iMC42NSIvPjxjaXJjbGUgY3g9IjQ3MCIgY3k9IjMwNSIgcj0iMS4yIiBvcGFjaXR5PSIwLjUiLz48Y2lyY2xlIGN4PSI2MTAiIGN5PSIyODAiIHI9IjEuNSIgb3BhY2l0eT0iMC42Ii8+PGNpcmNsZSBjeD0iNzkwIiBjeT0iMzMwIiByPSIxLjMiIG9wYWNpdHk9IjAuNSIvPjxjaXJjbGUgY3g9IjEwMjAiIGN5PSIzNjAiIHI9IjEuNyIgb3BhY2l0eT0iMC42NSIvPjxjaXJjbGUgY3g9IjExNDAiIGN5PSIzMTAiIHI9IjEuMyIgb3BhY2l0eT0iMC41Ii8+PGNpcmNsZSBjeD0iODAiIGN5PSI0MjAiIHI9IjEuMiIgb3BhY2l0eT0iMC40Ii8+PGNpcmNsZSBjeD0iMzgwIiBjeT0iNDYwIiByPSIxLjQiIG9wYWNpdHk9IjAuNCIvPjxjaXJjbGUgY3g9IjY4MCIgY3k9IjQ0MCIgcj0iMS4xIiBvcGFjaXR5PSIwLjM1Ii8+PGNpcmNsZSBjeD0iOTIwIiBjeT0iNDcwIiByPSIxLjUiIG9wYWNpdHk9IjAuNCIvPjxjaXJjbGUgY3g9IjEyMTAiIGN5PSI0NTAiIHI9IjEuMiIgb3BhY2l0eT0iMC4zNSIvPjwvZz48ZyBmaWxsPSIjZmVmM2M3Ij48cGF0aCBkPSJNMjQ4IDExOGw0IDEzIDEzIDQtMTMgNC00IDEzLTQtMTMtMTMtNCAxMy00eiIgb3BhY2l0eT0iMC44OCIvPjxwYXRoIGQ9Ik01NjYgMTk2bDMgMTAgMTAgMy0xMCAzLTMgMTAtMy0xMC0xMC0zIDEwLTN6IiBvcGFjaXR5PSIwLjc4Ii8+PHBhdGggZD0iTTEwODYgMjQ4bDQuNSAxNCAxNCA0LjUtMTQgNC41LTQuNSAxNC00LjUtMTQtMTQtNC41IDE0LTQuNXoiIG9wYWNpdHk9IjAuOTIiLz48cGF0aCBkPSJNODE0IDE5OGwyLjUgOCA4IDIuNS04IDIuNS0yLjUgOC0yLjUtOC04LTIuNSA4LTIuNXoiIG9wYWNpdHk9IjAuNzIiLz48cGF0aCBkPSJNMTQyIDE5MmwyLjUgOCA4IDIuNS04IDIuNS0yLjUgOC0yLjUtOC04LTIuNSA4LTIuNXoiIG9wYWNpdHk9IjAuNjgiLz48L2c+PHBhdGggZD0iTTk1OCAxMzRhNjggNjggMCAxIDAgNTggMTAzIDU0IDU0IDAgMSAxLTU4LTEwM3oiIGZpbGw9IiNmZWYwOGEiLz48cGF0aCBkPSJNMCA2MjBxMjIwLTQ4IDQ4MC0xNnQ0NDAgMTIgMzYwLTM2djE0MEgweiIgZmlsbD0iIzA0MDgxMiIgb3BhY2l0eT0iMC45Ii8+PC9zdmc+";
+
+/// Build a sticky starry night-sky `backdrop` Now Playing card for audio playback.
+pub fn build_now_playing_surface(res: &Value) -> Option<Value> {
+    let data = res.get("output").or_else(|| res.get("result")).unwrap_or(res);
+    if data.get("mediaKind").and_then(Value::as_str) != Some("audio") {
+        return None;
+    }
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Music");
+    let parent_subtitle = data
+        .get("playing")
+        .and_then(Value::as_str)
+        .and_then(|p| p.rsplit('/').nth(1))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(title) && !s.eq_ignore_ascii_case("music"));
+    let subtitle = match parent_subtitle {
+        Some(folder) => format!("{folder} · Local Library"),
+        None => "Audio · Local Library".to_string(),
+    };
+    let mut card = build_dynamic_surface(&json!({
+        "kind": "music",
+        "layout": "backdrop",
+        "eyebrow": "NOW PLAYING",
+        "title": title,
+        "subtitle": subtitle,
+        "imageUrl": STARRY_BACKDROP_DATA_URI,
+        "accent": "#FCD34D",
+        "ttlSecs": 180
+    }))
+    .ok()?;
+    card["sticky"] = json!(true);
+    card["ttlSecs"] = json!(0);
+    Some(card)
+}
+
 pub fn build_picture_surface(
     title: &str,
     subtitle: &str,
@@ -1340,6 +1380,43 @@ mod tests {
         assert_eq!(full["layout"], "backdrop");
         assert_eq!(full["backdropUrl"], "https://example.com/shows.jpg");
         assert!(a2ui_components(&full)
+            .unwrap()
+            .iter()
+            .all(|c| c["component"] != "Image"));
+    }
+
+    #[test]
+    fn builds_now_playing_backdrop_only_for_audio() {
+        let video = json!({
+            "ok": true,
+            "output": {
+                "ok": true,
+                "mediaKind": "video",
+                "title": "Big Buck Bunny",
+                "playing": "/mnt/media/Videos/Big Buck Bunny.mp4"
+            }
+        });
+        assert!(build_now_playing_surface(&video).is_none());
+
+        let audio = json!({
+            "ok": true,
+            "output": {
+                "ok": true,
+                "mediaKind": "audio",
+                "title": "Twinkle Twinkle Little Star",
+                "playing": "/mnt/media/Music/Twinkle Twinkle Little Star/Twinkle Twinkle Little Star.mp3"
+            }
+        });
+        let card = build_now_playing_surface(&audio).expect("audio now playing card");
+        assert_eq!(card["kind"], "music");
+        assert_eq!(card["layout"], "backdrop");
+        assert_eq!(card["sticky"], true);
+        assert_eq!(card["ttlSecs"], 0);
+        assert!(card["backdropUrl"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("data:image/svg+xml;base64,"));
+        assert!(a2ui_components(&card)
             .unwrap()
             .iter()
             .all(|c| c["component"] != "Image"));

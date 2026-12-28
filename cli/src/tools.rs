@@ -191,7 +191,8 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                         }
                         "stop" => {
                             stop_local_media().await;
-                            Ok(json!({ "stopped": true }))
+                            display.clear_card();
+                            Ok(json!({ "stopped": true, "clearCard": true }))
                         }
                         "power_on" | "on" => hdmi_cec_power(true).await,
                         "power_off" | "off" | "standby" => {

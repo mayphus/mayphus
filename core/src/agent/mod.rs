@@ -960,7 +960,9 @@ pub async fn run_agent_turn_with_route(
                     if !is_deterministic_action_tool(&call.name, &call.args) {
                         all_fast_exit = false;
                     }
-                    if ok && res.get("clearCard").and_then(Value::as_bool) == Some(true) {
+                    let wants_clear = res.get("clearCard").and_then(Value::as_bool) == Some(true)
+                        || res.pointer("/output/clearCard").and_then(Value::as_bool) == Some(true);
+                    if ok && wants_clear {
                         last_card = None;
                         clear_card = true;
                     } else if let Some(card) = state.ui.build_tool_card(&call.name, &res) {
