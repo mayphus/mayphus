@@ -53,39 +53,6 @@ I built a self-hosted voice assistant in Rust so I could turn a pile of old hard
 - **Uses an API:** Full-duplex realtime voice currently uses Gemini Live or Qwen Realtime, because local end-to-end speech-to-speech latency and barge-in aren't good enough yet on 512 MB–4 GB edge hardware. Text/tool turns and dynamic card generation work with Gemini or any OpenAI-compatible endpoint (including local Ollama/vLLM).
 - **Still rough / experimental:** A few skills in the repo (such as timers and navigation) exist in code and pass basic tests, but I don't rely on them day-to-day yet.
 
-## Run It Locally
-
-No hardware required—just an OpenAI-compatible text LLM endpoint (OpenAI, DeepInfra, or local Ollama), plus an optional Gemini API key for realtime voice and dynamic visual cards:
-
-```sh
-cargo install --path cli
-mayphus init                       # writes ~/.mayphus/node.env (and auth.json)
-set -a && . ~/.mayphus/node.env && set +a
-mayphus                            # starts node daemon on :9123
-```
-
-Open the tokenized canvas URL printed by `mayphus init` (`http://127.0.0.1:9123/display?token=$MAYPHUS_ADMIN_TOKEN`), then try a query from another terminal:
-
-```sh
-mayphus ask "What's the weather in Hangzhou?"
-```
-
-To expose the node to Claude Desktop, Cursor, or another MCP client (`mayphus mcp` reads `MAYPHUS_ADMIN_TOKEN` from `~/.mayphus/node.env`):
-
-```json
-{
-  "mcpServers": {
-    "mayphus": {
-      "command": "mayphus",
-      "args": ["mcp"],
-      "env": {
-        "MAYPHUS_STATUS_URL": "http://127.0.0.1:9123"
-      }
-    }
-  }
-}
-```
-
 ## Docs & Credits
 
 [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [Deploy & Security](docs/deploy.md) · [License](LICENSE)
