@@ -55,21 +55,22 @@ I built a self-hosted voice assistant in Rust so I could turn a pile of old hard
 
 ## Run It Locally
 
-No hardware required. Run a node locally in under a minute:
+No hardware required—just an OpenAI-compatible text LLM endpoint (OpenAI, DeepInfra, or local Ollama), plus an optional Gemini API key for realtime voice and dynamic visual cards:
 
 ```sh
-cargo run -p mayphus-cli -- init   # creates ~/.mayphus/node.env
+cargo install --path cli
+mayphus init                       # writes ~/.mayphus/node.env (and auth.json)
 set -a && . ~/.mayphus/node.env && set +a
-cargo run -p mayphus-cli           # starts node daemon on :9123
+mayphus                            # starts node daemon on :9123
 ```
 
-Open `http://127.0.0.1:9123/display` for the canvas, then try a query from the CLI:
+Open the tokenized canvas URL printed by `mayphus init` (`http://127.0.0.1:9123/display?token=$MAYPHUS_ADMIN_TOKEN`), then try a query from another terminal:
 
 ```sh
-cargo run -p mayphus-cli -- ask "What's the weather in Hangzhou?"
+mayphus ask "What's the weather in Hangzhou?"
 ```
 
-To expose the node to Claude Desktop, Cursor, or another MCP client:
+To expose the node to Claude Desktop, Cursor, or another MCP client (`mayphus mcp` reads `MAYPHUS_ADMIN_TOKEN` from `~/.mayphus/node.env`):
 
 ```json
 {
