@@ -2,17 +2,19 @@
 
 I built a self-hosted voice assistant in Rust so I could turn a pile of old hardware—a 2016 Echo Dot, a 2015 Nexus 6P, a Raspberry Pi 4, an old Android phone, and a tiny ESP32-S3 board—into one home assistant that shares memory, voices, and screens.
 
-[Try it in your browser (WASM demo)](https://mayphus.org) · [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [MIT License](LICENSE)
+[Watch 47s Demo](https://youtu.be/GDTcG_DKajM) · [Try it in your browser (WASM demo)](https://mayphus.org) · [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [MIT License](LICENSE)
 
-<!-- Media slot: add real fleet photo or demo clip here before posting to HN -->
+[![Watch the 47-second Mayphus demo on YouTube](https://img.youtube.com/vi/GDTcG_DKajM/maxresdefault.jpg)](https://youtu.be/GDTcG_DKajM)
+
+*47-second unedited clip: talking to a repurposed 2016 Echo Dot 2 while an old Xiaomi Mi 8 and a 240×240 ESP32-S3 Cube update live `#000000` cards in sync (Jupiter → bedtime lullabies → Twinkle, Twinkle, Little Star), waving an SO-101 robotic arm via MCP, turning off the desk lamp through Home Assistant, and playing Twinkle, Twinkle, Little Star on the Raspberry Pi 4 living room TV with a starry Now Playing screen.*
 
 ## What It Actually Does
 
 - **Voice from any room, with barge-in:** Talk naturally to a repurposed Echo Dot (Amazon software stopped) or tap a screen, and interrupt mid-sentence. When multiple Echo Dots hear the wake word, they arbitrate over LAN UDP so only the closest one answers.
-- **Cards on nearby screens while it talks:** Ask for weather or look something up, and a clean card or real photo shows up on the TV, desk screen, or ESP32 while the voice answers. Idle screens stay calm—just a minimal clock following local sunrise/sunset (and pure black on the TV overnight).
-- **Smart home & local TV playback:** Control lights and switches through Home Assistant, or play local shows on the Raspberry Pi 4 via `mpv` (resumes where you left off, powers the TV via HDMI CEC, and ducks volume while you speak).
+- **Live cards on nearby screens while it talks:** As the assistant speaks, a fast visual director pushes `#000000` OLED cards (metrics, real photos, or dimmed full-bleed backdrops) simultaneously across the TV, desk phone, and ESP32—no "show on screen" command needed. Idle screens drop back to a calm pure-black clock (dimmed overnight on the TV).
+- **Smart home, MCP devices & local TV playback:** Control lights and switches through Home Assistant or any custom local stdio/HTTP MCP server (like the SO-101 robotic arm in the demo). Play local video or music on the Raspberry Pi 4 via `mpv`, with progress resume, HDMI CEC TV power, voice ducking, and a starry Now Playing backdrop for audio.
 - **Shared memory & voices across devices:** Notes live in SQLite and sync across nodes, with unused details fading out over time instead of dumping full chat history into prompts. Personas and voices (e.g., TARS, JARVIS, HAL 9000, or a plain neutral default) switch across the whole house at once.
-- **Optional MCP bridge:** Connect Claude Desktop, Cursor, or another MCP client via `mayphus mcp` to read memory, push cards to a screen, or call home tools.
+- **MCP in both directions:** Works as an MCP client (calling Home Assistant or custom hardware servers) and optionally as a stdio MCP server (`mayphus mcp`) so Claude Desktop, Cursor, or another client can read memory, push cards to a screen, or call home tools.
 
 ## Hardware It Runs On
 
@@ -49,7 +51,7 @@ I built a self-hosted voice assistant in Rust so I could turn a pile of old hard
 ## What's Local, What's Cloud, and What's Rough
 
 - **Runs locally:** 7-mic DSP, echo cancellation, wake-word detection, multi-room arbitration, SQLite memory and sync, screen rendering, `mpv` playback, HDMI CEC, and Home Assistant/MCP routing.
-- **Uses an API:** Full-duplex realtime voice currently uses Gemini Live or Qwen Realtime, because local end-to-end speech-to-speech latency and barge-in aren't good enough yet on 512 MB–4 GB edge hardware. Text/tool turns work with Gemini or any OpenAI-compatible endpoint (including local Ollama/vLLM).
+- **Uses an API:** Full-duplex realtime voice currently uses Gemini Live or Qwen Realtime, because local end-to-end speech-to-speech latency and barge-in aren't good enough yet on 512 MB–4 GB edge hardware. Text/tool turns and dynamic card generation work with Gemini or any OpenAI-compatible endpoint (including local Ollama/vLLM).
 - **Still rough / experimental:** A few skills in the repo (such as timers and navigation) exist in code and pass basic tests, but I don't rely on them day-to-day yet.
 
 ## Run It Locally
