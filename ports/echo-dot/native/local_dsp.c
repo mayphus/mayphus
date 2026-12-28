@@ -1018,12 +1018,14 @@ int local_dsp_process_hop(struct local_dsp_ctx *ctx, const uint8_t raw_hop[LOCAL
                              (double)ctx->hops * 0.016, out_rms, ctx->echo_floor, ref_dbfs, ctx->barge_streak);
                     emit_err_line(ctx, msg);
                 }
-                if (ctx->ref_active_hops > 22) {
-                    float thr = ctx->echo_floor * 4.0f;
-                    if (thr < 300.0f) thr = 300.0f;
+                if (ctx->ref_active_hops > 25) {
+                    float thr = ctx->echo_floor * 6.0f;
+                    if (thr < 1200.0f) thr = 1200.0f;
+                    float ref_thr = ref_rms * 32767.0f * 0.14f;
+                    if (ref_thr > thr) thr = ref_thr;
                     if (out_rms > thr) {
                         ctx->barge_streak++;
-                        if (ctx->barge_streak >= 6 && ((int64_t)ctx->hops - ctx->last_barge_hop) >= 94) {
+                        if (ctx->barge_streak >= 10 && ((int64_t)ctx->hops - ctx->last_barge_hop) >= 94) {
                             snprintf(msg, sizeof(msg),
                                      "[local-dsp] BARGE_IN voice out_rms=%.0f floor=%.0f thr=%.0f ref=%.1fdBFS t=%.2fs\n",
                                      out_rms, ctx->echo_floor, thr, ref_dbfs, (double)ctx->hops * 0.016);
