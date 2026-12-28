@@ -66,14 +66,22 @@ impl Drop for DmaBuf {
 }
 
 pub struct Display {
+    io: sys::esp_lcd_panel_io_handle_t,
     panel: sys::esp_lcd_panel_handle_t,
-    buf: DmaBuf,
+    bufs: [DmaBuf; 2],
+    buf_idx: usize,
     base_frame: Vec<u8>,
     indicator: IndicatorState,
     in_setup: bool,
     last_bg_rgb565: u16,
     last_non_bg: usize,
     last_lcd_err: i32,
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        let _ = self.wait_dma_done();
+    }
 }
 
 fn check_esp(err: sys::esp_err_t, what: &str) -> Result<()> {
@@ -197,10 +205,15 @@ impl Display {
                 "esp_lcd_panel_disp_on_off",
             )?;
 
-            let dma_buf = DmaBuf::alloc_u16(DMA_BUF_PIXELS)?;
+            let dma_bufs = [
+                DmaBuf::alloc_u16(DMA_BUF_PIXELS)?,
+                DmaBuf::alloc_u16(DMA_BUF_PIXELS)?,
+            ];
             let mut disp = Self {
+                io,
                 panel,
-                buf: dma_buf,
+                bufs: dma_bufs,
+                buf_idx: 0,
                 base_frame: vec![0u8; FRAME_RGB565_BYTES],
                 indicator: IndicatorState::Idle,
                 in_setup: false,
@@ -215,7 +228,7 @@ impl Display {
             std::thread::sleep(std::time::Duration::from_millis(20));
             sys::gpio_set_level(LCD_BACKLIGHT, 1);
             log::info!(
-                "LCD ready (DMA internal buf={}B, pclk=26MHz, boot bg={:04x}, non_bg={}, err={})",
+                "LCD ready (DMA internal bufs=2x{}B, pclk=26MHz, boot bg={:04x}, non_bg={}, err={})",
                 DMA_BUF_BYTES,
                 disp.last_bg_rgb565,
                 disp.last_non_bg,
@@ -268,6 +281,17 @@ impl Display {
         }
     }
 
+    /// Synchronously drain any in-flight SPI DMA transaction without sending SPI bytes.
+    fn wait_dma_done(&mut self) -> Result<()> {
+        let rc = unsafe { sys::esp_lcd_panel_io_tx_param(self.io, -1, ptr::null(), 0) };
+        if rc != sys::ESP_OK {
+            self.last_lcd_err = rc;
+            log::warn!("esp_lcd_panel_io_tx_param(drain) failed: {rc}");
+            anyhow::bail!("esp_lcd_panel_io_tx_param(drain) failed: {rc}");
+        }
+        Ok(())
+    }
+
     fn blit_full_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
         if rgb565_be.len() != FRAME_RGB565_BYTES {
             anyhow::bail!(
@@ -297,7 +321,9 @@ impl Display {
             let px_count = (rows * LCD_WIDTH) as usize;
             let byte_off = (off * LCD_WIDTH * 2) as usize;
             let slice = &rgb565_be[byte_off..byte_off + px_count * 2];
-            for (dst, pair) in self.buf.as_mut_slice()[..px_count]
+            let idx = self.buf_idx;
+            self.buf_idx ^= 1;
+            for (dst, pair) in self.bufs[idx].as_mut_slice()[..px_count]
                 .iter_mut()
                 .zip(slice.chunks_exact(2))
             {
@@ -310,7 +336,7 @@ impl Display {
                     y0 + off,
                     LCD_WIDTH,
                     y0 + off + rows,
-                    self.buf.as_ptr() as *const _,
+                    self.bufs[idx].as_ptr() as *const _,
                 )
             };
             if rc != sys::ESP_OK {
@@ -320,6 +346,7 @@ impl Display {
             }
             off += rows;
         }
+        self.wait_dma_done()?;
         self.last_lcd_err = 0;
         Ok(())
     }
@@ -344,7 +371,9 @@ impl Display {
                 px_count * 2
             );
         }
-        for (dst, pair) in self.buf.as_mut_slice()[..px_count]
+        let idx = self.buf_idx;
+        self.buf_idx ^= 1;
+        for (dst, pair) in self.bufs[idx].as_mut_slice()[..px_count]
             .iter_mut()
             .zip(rgb565_be.chunks_exact(2))
         {
@@ -357,7 +386,7 @@ impl Display {
                 y0,
                 x0 + w,
                 y0 + h,
-                self.buf.as_ptr() as *const _,
+                self.bufs[idx].as_ptr() as *const _,
             )
         };
         if rc != sys::ESP_OK {
@@ -365,6 +394,7 @@ impl Display {
             log::warn!("esp_lcd_panel_draw_bitmap(rect {x0},{y0} {w}x{h}) failed: {rc}");
             anyhow::bail!("esp_lcd_panel_draw_bitmap(rect) failed: {rc}");
         }
+        self.wait_dma_done()?;
         self.last_lcd_err = 0;
         Ok(())
     }
