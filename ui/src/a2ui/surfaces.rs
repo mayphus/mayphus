@@ -644,13 +644,6 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
             "sunset": day.get("sunset").cloned().unwrap_or(Value::Null),
         }))
     };
-    let sun_pair = match (
-        data.pointer("/today/sunrise").and_then(Value::as_str).and_then(parse_hhmm_mins),
-        data.pointer("/today/sunset").and_then(Value::as_str).and_then(parse_hhmm_mins),
-    ) {
-        (Some((_, sr)), Some((_, ss))) => Some(json!({ "sunrise": sr, "sunset": ss })),
-        _ => None,
-    };
     let weather_meta = json!({
         "location": location,
         "condition": cond,
@@ -663,18 +656,14 @@ pub fn build_weather_surface(res: &Value) -> Option<Value> {
         "tomorrow": forecast_day("/tomorrow"),
     });
 
-    let mut env = json!({
+    Some(json!({
         "type": "show_card",
         "kind": "weather",
         "sticky": false,
         "ttlSecs": 45,
         "weather": weather_meta,
         "a2ui": a2ui_surface(accent, "root", components)
-    });
-    if let Some(sun) = sun_pair {
-        env["sun"] = sun;
-    }
-    Some(env)
+    }))
 }
 
 pub fn build_timer_surface(
@@ -817,30 +806,6 @@ pub fn build_notice_surface(
     })
 }
 
-pub fn parse_hhmm_mins(raw: &str) -> Option<(u16, String)> {
-    let trimmed = raw.trim();
-    let time_part = trimmed.rsplit('T').next().unwrap_or(trimmed);
-    let mut parts = time_part.split(':');
-    let h: u16 = parts.next()?.trim().parse().ok()?;
-    let m: u16 = parts.next()?.trim().chars().take(2).collect::<String>().parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some((h * 60 + m, format!("{h:02}:{m:02}")))
-}
-
-pub fn sun_times_from_weather(weather: Option<&Value>) -> (String, String) {
-    let sr = weather
-        .and_then(|w| w.pointer("/today/sunrise").and_then(Value::as_str))
-        .and_then(parse_hhmm_mins)
-        .unwrap_or_else(|| (390, "06:30".to_string()));
-    let ss = weather
-        .and_then(|w| w.pointer("/today/sunset").and_then(Value::as_str))
-        .and_then(parse_hhmm_mins)
-        .unwrap_or_else(|| (1110, "18:30".to_string()));
-    (sr.1, ss.1)
-}
-
 pub fn build_standby_surface(
     unix_secs: i64,
     tz_offset_secs: i64,
@@ -953,14 +918,11 @@ pub fn build_standby_surface_for_persona(
     let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
     components.push(comp_column_aligned("root", root_refs, "sm", Some("center")));
 
-    let (sunrise, sunset) = sun_times_from_weather(weather);
-
     json!({
         "type": "show_card",
         "kind": "standby",
         "sticky": true,
         "ttlSecs": 0,
-        "sun": { "sunrise": sunrise, "sunset": sunset },
         "a2ui": a2ui_surface(&accent, "root", components)
     })
 }
@@ -1251,29 +1213,16 @@ mod tests {
     }
 
     #[test]
-    fn extracts_sun_times_and_standby_omits_theme() {
+    fn standby_omits_theme_and_sun_fields() {
         let wx = json!({
             "today": {
                 "sunrise": "2026-12-27T06:54",
                 "sunset": "2026-12-27T17:04"
             }
         });
-        assert_eq!(
-            sun_times_from_weather(Some(&wx)),
-            ("06:54".into(), "17:04".into())
-        );
-        // Fallback 06:30–18:30
-        assert_eq!(
-            sun_times_from_weather(None),
-            ("06:30".into(), "18:30".into())
-        );
         let sb = build_standby_surface(1_798_333_200, 28_800, Some(&wx));
         assert!(sb.get("theme").is_none());
-        assert_eq!(sb["sun"]["sunrise"], "06:54");
-        assert_eq!(sb["sun"]["sunset"], "17:04");
-        assert_eq!(parse_hhmm_mins("2026-12-27T07:05"), Some((425, "07:05".into())));
-        assert_eq!(parse_hhmm_mins("18:15"), Some((1095, "18:15".into())));
-        assert_eq!(parse_hhmm_mins("invalid"), None);
+        assert!(sb.get("sun").is_none());
     }
 
     #[test]
