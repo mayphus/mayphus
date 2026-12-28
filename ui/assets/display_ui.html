@@ -33,8 +33,23 @@
     transition: background-color 450ms ease, color 260ms ease;
   }
   body.mode-tv.is-idle { background: #000000; }
+  #backdrop {
+    position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden;
+    opacity: 0; transition: opacity 650ms ease;
+  }
+  #backdrop.visible { opacity: 1; }
+  #backdrop-img {
+    width: 100%; height: 100%; object-fit: cover;
+    opacity: 0.44; filter: saturate(0.92) contrast(1.06); transform: scale(1.03);
+  }
+  #backdrop::after {
+    content: ''; position: absolute; inset: 0;
+    background:
+      radial-gradient(ellipse at 65% 32%, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.72) 72%, #000000 100%),
+      linear-gradient(180deg, rgba(0, 0, 0, 0.34) 0%, rgba(0, 0, 0, 0.58) 55%, rgba(0, 0, 0, 0.88) 100%);
+  }
   #stage {
-    position: fixed; inset: 0;
+    position: fixed; inset: 0; z-index: 1;
     display: flex; flex-direction: column; align-items: center;
     padding: clamp(16px, 3vw, 48px);
     overflow-y: auto; scrollbar-width: none;
@@ -68,6 +83,11 @@
   .surface-split .metric-val { font-size: clamp(22px, 3vw, 38px); }
   .surface.surface-statement { width: 100%; max-width: 960px; margin: auto; text-align: center; }
   body.mode-tv .surface.surface-statement { max-width: 1120px; }
+  .surface.surface-backdrop {
+    width: 100%; max-width: 1040px; margin: auto;
+    text-shadow: 0 2px 18px rgba(0, 0, 0, 0.85);
+  }
+  body.mode-tv .surface.surface-backdrop { max-width: 1240px; }
   .surface-statement .h1 { font-size: clamp(32px, 5vw, 64px); line-height: 1.22; letter-spacing: -0.025em; }
   body.mode-tv .surface-statement .h1 { font-size: clamp(52px, 5.2vw, 80px); }
   .surface-statement .body { max-width: 780px; margin: 0 auto; }
@@ -223,6 +243,7 @@
 </style>
 </head>
 <body>
+  <div id="backdrop"><img id="backdrop-img" alt=""></div>
   <div id="stage"></div>
 <script>
 (function () {
@@ -232,6 +253,8 @@
   var isEmbed = params.get('embed') === '1';
   document.body.classList.add('mode-' + mode);
 
+  var backdrop = document.getElementById('backdrop');
+  var backdropImg = document.getElementById('backdrop-img');
   var stage = document.getElementById('stage');
   var cardTimer = null;
   var countdownTimer = null;
@@ -287,7 +310,27 @@
     shiftTimer = setInterval(apply, 15000);
   }
 
+  function setBackdrop(url) {
+    var next = url ? String(url) : '';
+    if (!next) {
+      backdrop.classList.remove('visible');
+      backdropImg.dataset.src = '';
+      return;
+    }
+    if (backdropImg.dataset.src === next) {
+      backdrop.classList.add('visible');
+      return;
+    }
+    backdropImg.dataset.src = next;
+    backdrop.classList.remove('visible');
+    backdropImg.onload = function () {
+      if (backdropImg.dataset.src === next) backdrop.classList.add('visible');
+    };
+    backdropImg.src = next;
+  }
+
   function showIdle() {
+    setBackdrop('');
     stage.textContent = '';
     document.body.classList.add('is-idle');
     if (isEmbed) {
@@ -510,6 +553,7 @@
     }
 
     activeCardId = envelope.cardId || null;
+    setBackdrop(envelope.backdropUrl || '');
     swapSurface(wrap, false);
     scheduleTtl(envelope);
   }
@@ -552,6 +596,7 @@
     if (p.subtitle) wrap.appendChild(el('div', 'pic-sub', p.subtitle));
 
     activeCardId = incomingId;
+    setBackdrop(envelope.backdropUrl || '');
     swapSurface(wrap, false);
     scheduleTtl(envelope);
   }
@@ -562,6 +607,11 @@
       return;
     }
     if (envelope.kind === 'standby' && !envelope.force && activeCardKind && activeCardKind !== 'standby' && Date.now() < activeCardUntilMs) {
+      return;
+    }
+    if (envelope.layout === 'backdrop' && envelope.backdropUrl && envelope.cardId && envelope.cardId === activeCardId && hadCard) {
+      setBackdrop(envelope.backdropUrl);
+      scheduleTtl(envelope);
       return;
     }
     var wasStandby = (activeCardKind === 'standby');
@@ -697,12 +747,14 @@
         return c && (c.component === 'ListItem' || c.component === 'Progress' || c.component === 'Metric');
       });
       if (envelope.layout === 'split') surfCls += ' surface-split';
+      else if (envelope.layout === 'backdrop') surfCls += ' surface-backdrop';
       else if (envelope.layout === 'statement') surfCls += ' surface-statement';
       else if (isWide) surfCls += ' surface-wide';
       var wrap = el('div', surfCls);
       wrap.appendChild(root);
       activeCardId = envelope.cardId || null;
       var instantSwap = (envelope.kind === 'standby' && wasStandby);
+      setBackdrop(envelope.backdropUrl || '');
       swapSurface(wrap, instantSwap);
     }
 

@@ -316,8 +316,9 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
     let mut components = Vec::new();
     let mut media_children: Vec<String> = Vec::new();
     let mut content_children: Vec<String> = Vec::new();
+    let want_backdrop = requested_layout == "backdrop";
 
-    if let Some(src) = image_url {
+    if let Some(src) = image_url.filter(|_| !want_backdrop) {
         let alt = if !title.is_empty() { title } else { &kind };
         components.push(comp_image("image", src, alt));
         media_children.push("image".into());
@@ -476,24 +477,41 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         }
     }
 
+    let use_backdrop = want_backdrop && !content_children.is_empty();
+    let backdrop_url = if use_backdrop { image_url } else { None };
+    if want_backdrop && !use_backdrop {
+        if let Some(src) = image_url {
+            let alt = if !title.is_empty() { title } else { &kind };
+            components.push(comp_image("image", src, alt));
+            media_children.push("image".into());
+        }
+    }
+
     let has_visual = !media_children.is_empty();
     let has_rich_text = !body.is_empty()
         || chart_svg.is_some()
         || !metric_ids.is_empty()
         || !item_ids.is_empty()
         || progress_count > 0;
-    let use_statement = requested_layout == "statement"
+    let use_statement = !use_backdrop
+        && requested_layout == "statement"
         && media_children.is_empty()
         && chart_svg.is_none()
         && metric_ids.is_empty()
         && item_ids.is_empty()
         && progress_count == 0;
-    let use_split = !use_statement
+    let use_split = !use_backdrop
+        && !use_statement
         && has_visual
         && !content_children.is_empty()
         && ((requested_layout == "split") || (requested_layout == "auto" && has_rich_text));
 
-    let effective_layout = if use_split {
+    let effective_layout = if use_backdrop {
+        let align = if has_rich_text { None } else { Some("center") };
+        let root_refs: Vec<&str> = content_children.iter().map(String::as_str).collect();
+        components.push(comp_column_aligned("root", root_refs, "md", align));
+        "backdrop"
+    } else if use_split {
         let media_refs: Vec<&str> = media_children.iter().map(String::as_str).collect();
         let content_refs: Vec<&str> = content_children.iter().map(String::as_str).collect();
         components.push(comp_column_aligned("media_col", media_refs, "sm", Some("center")));
@@ -533,6 +551,9 @@ pub fn build_dynamic_surface(args: &Value) -> Result<Value, String> {
         "ttlSecs": ttl_secs,
         "a2ui": a2ui_surface(&accent, "root", components)
     });
+    if let Some(src) = backdrop_url {
+        env["backdropUrl"] = json!(src);
+    }
     if let Some(cid) = args
         .get("cardId")
         .and_then(Value::as_str)
@@ -1294,6 +1315,34 @@ mod tests {
             .find(|c| c["id"] == "root")
             .expect("stmt root");
         assert_eq!(stmt_root["align"], "center");
+    }
+
+    #[test]
+    fn backdrop_layout_attaches_backdrop_url_and_keeps_layout_on_preview() {
+        let preview = build_dynamic_surface(&json!({
+            "layout": "backdrop",
+            "cardId": "bd-1",
+            "title": "Gentle Shows",
+            "items": [{ "title": "Sarah and Duck" }, { "title": "Bluey" }]
+        }))
+        .expect("backdrop preview");
+        assert_eq!(preview["layout"], "backdrop");
+        assert!(preview.get("backdropUrl").is_none());
+
+        let full = build_dynamic_surface(&json!({
+            "layout": "backdrop",
+            "cardId": "bd-1",
+            "title": "Gentle Shows",
+            "items": [{ "title": "Sarah and Duck" }, { "title": "Bluey" }],
+            "imageUrl": "https://example.com/shows.jpg"
+        }))
+        .expect("backdrop full");
+        assert_eq!(full["layout"], "backdrop");
+        assert_eq!(full["backdropUrl"], "https://example.com/shows.jpg");
+        assert!(a2ui_components(&full)
+            .unwrap()
+            .iter()
+            .all(|c| c["component"] != "Image"));
     }
 }
 

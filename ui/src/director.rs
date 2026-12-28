@@ -298,7 +298,11 @@ Return ONLY ONE valid JSON object (no markdown, no explanation):
    {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief caption>","accent":"#RRGGBB","ttlSecs":90}}
    For imaginative/creative/story scenes not found on Wikipedia, set "imageMode":"generate" and provide "prompt":"<vivid English visual description>".
 
-7) Adaptive structured slide (for informative/explanatory questions like "tell me about Jupiter", "discoveries from James Webb", or "how far is Voyager 1", prefer "layout":"split" pairing "imageQuery" — or "imagePrompt" for imaginative/story scenes — with 2-3 concise metrics or items/body facts matching the assistant's speech; include "chart" for deterministic line/bar charts; when evolving the current slide, output the full updated slide):
+7) Adaptive structured slide — choose the best visual mode:
+   - "layout":"split" + "imageQuery" (real Wikipedia photo): real-world subjects, science, places, animals, history, tech (e.g. Jupiter, James Webb, Voyager 1).
+   - "layout":"backdrop" + "imagePrompt" (moody dark-background editorial illustration, NO text): recommendations, cartoons/movies/books, stories, recipes, travel ideas, lifestyle lists, or atmospheric concepts where a dimmed full-screen poster backdrop elevates the card (e.g. gentle toddler cartoons like Sarah and Duck / Bluey / Puffin Rock).
+   - "layout":"auto" (no image): numeric charts, operational status, or quick confirmations.
+   Pair with 2-3 concise metrics or items/body facts matching the assistant's speech; include "chart" for deterministic line/bar charts; when evolving the current slide, output the full updated slide:
    {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":90}}
 
 8) Minimal dark-mode SVG diagram (ONLY for architecture diagrams, clock faces, or geometry sketches):
