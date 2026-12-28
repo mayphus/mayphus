@@ -230,7 +230,7 @@ fn task_may_need_media(task: &str) -> bool {
     let lower = task.to_ascii_lowercase();
     const CUES: &[&str] = &[
         "play", "watch", "pause", "resume", "stop", "skip", "next", "previous", "tv", "video",
-        "movie", "show", "episode", "cartoon", "series", "music", "volume", "media", "mpv",
+        "movie", "episode", "cartoon", "series", "music", "volume", "media", "mpv",
         "播放", "暂停", "继续", "停止", "下一集", "上一集", "电视", "视频", "电影", "动画",
         "音乐", "声音", "音量",
     ];

@@ -272,6 +272,7 @@ The user should NEVER need to say "show on screen". Your job is to turn speech i
 {screen_block}{history_block}
 Principles:
 - Restraint: greetings, confirmations, trivial chit-chat -> "none" (or "keep" if the current slide is still being discussed).
+- Complete checklists: when the user asks a how-to or multi-step procedure, include the complete end-to-end steps (3-5 concise items) on the slide at once, even if the assistant is only partway through speaking.
 - Natural visual memory anchor: whenever the assistant mentions concrete real-world things, numbers, comparisons, steps, or memorable core ideas that ears can't easily hold, proactively put the best visual form on screen WITHOUT waiting for a command.
 - Living continuity: check "Current screen". If the user builds on, compares, translates, or simplifies what's on screen, output the full evolved "card" or "statement". If still discussing the same unchanged slide, return "keep".
 - Voice alignment: match the exact names, numbers, and thesis from "Assistant".
