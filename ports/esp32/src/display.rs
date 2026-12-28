@@ -70,7 +70,6 @@ pub struct Display {
     buf: DmaBuf,
     base_frame: Vec<u8>,
     indicator: IndicatorState,
-    is_light: bool,
     in_setup: bool,
     last_bg_rgb565: u16,
     last_non_bg: usize,
@@ -204,14 +203,13 @@ impl Display {
                 buf: dma_buf,
                 base_frame: vec![0u8; FRAME_RGB565_BYTES],
                 indicator: IndicatorState::Idle,
-                is_light: true,
                 in_setup: false,
                 last_bg_rgb565: 0,
                 last_non_bg: 0,
                 last_lcd_err: 0,
             };
-            let boot = crate::a2ui::render_standby_fallback(0, 28_800, disp.is_light);
-            if let Err(e) = disp.draw_base_frame(&boot, disp.is_light) {
+            let boot = crate::a2ui::render_standby_fallback(0, 28_800);
+            if let Err(e) = disp.draw_base_frame(&boot) {
                 log::warn!("boot frame blit failed: {e}");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -232,7 +230,7 @@ impl Display {
     }
 
     /// Blit a full 240x240 base frame (standby or active A2UI card) and preserve any active corner dot.
-    pub fn draw_base_frame(&mut self, rgb565_be: &[u8], is_light: bool) -> Result<()> {
+    pub fn draw_base_frame(&mut self, rgb565_be: &[u8]) -> Result<()> {
         if rgb565_be.len() != FRAME_RGB565_BYTES {
             anyhow::bail!(
                 "invalid RGB565 frame size: got {}, expected {}",
@@ -244,12 +242,10 @@ impl Display {
         self.last_bg_rgb565 = bg;
         self.last_non_bg = non_bg;
         self.base_frame.copy_from_slice(rgb565_be);
-        self.is_light = is_light;
         self.in_setup = false;
         self.blit_full_frame(rgb565_be)?;
         if !matches!(self.indicator, IndicatorState::Idle | IndicatorState::Setup) {
-            let patch =
-                crate::a2ui::render_dot_patch(&self.base_frame, self.indicator, self.is_light);
+            let patch = crate::a2ui::render_dot_patch(&self.base_frame, self.indicator);
             if let Err(e) = self.draw_rect_rgb565(DOT_X0, DOT_Y0, DOT_W, DOT_H, &patch) {
                 log::warn!("dot patch blit failed: {e}");
             }
@@ -257,15 +253,14 @@ impl Display {
         Ok(())
     }
 
-    pub fn show_setup(&mut self, is_light: bool) {
-        let frame = crate::a2ui::render_setup_frame(is_light);
+    pub fn show_setup(&mut self) {
+        let frame = crate::a2ui::render_setup_frame();
         if frame.len() == FRAME_RGB565_BYTES {
             let (bg, non_bg) = count_frame_stats(&frame);
             self.last_bg_rgb565 = bg;
             self.last_non_bg = non_bg;
             self.base_frame.copy_from_slice(&frame);
         }
-        self.is_light = is_light;
         self.in_setup = true;
         self.indicator = IndicatorState::Setup;
         if let Err(e) = self.blit_full_frame(&frame) {
@@ -378,7 +373,7 @@ impl Display {
     pub fn set_indicator(&mut self, state: IndicatorState) {
         if state == IndicatorState::Setup {
             if !self.in_setup {
-                self.show_setup(self.is_light);
+                self.show_setup();
             }
             return;
         }
@@ -393,7 +388,7 @@ impl Display {
         if self.indicator == qstate {
             return;
         }
-        let patch = crate::a2ui::render_dot_patch(&self.base_frame, qstate, self.is_light);
+        let patch = crate::a2ui::render_dot_patch(&self.base_frame, qstate);
         if let Err(e) = self.draw_rect_rgb565(DOT_X0, DOT_Y0, DOT_W, DOT_H, &patch) {
             log::warn!("set_indicator blit failed: {e}");
         }

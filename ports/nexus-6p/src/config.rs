@@ -36,24 +36,6 @@ impl Rotation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeMode {
-    Auto,
-    Light,
-    Dark,
-}
-
-impl ThemeMode {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server_url: String,
@@ -67,7 +49,6 @@ pub struct Config {
     pub bat_max: u8,
     pub tz_offset_secs: i64,
     pub rotation: Rotation,
-    pub theme: ThemeMode,
 }
 
 fn parse_env_file(path: &Path) -> HashMap<String, String> {
@@ -156,9 +137,6 @@ impl Config {
         let rotation = get_setting(&fm, &["ROTATION"])
             .and_then(|s| Rotation::parse(&s))
             .unwrap_or(Rotation::Deg90);
-        let theme = get_setting(&fm, &["THEME"])
-            .and_then(|s| ThemeMode::parse(&s))
-            .unwrap_or(ThemeMode::Auto);
 
         Self {
             server_url,
@@ -172,7 +150,6 @@ impl Config {
             bat_max,
             tz_offset_secs,
             rotation,
-            theme,
         }
     }
 }
@@ -240,11 +217,10 @@ mod tests {
         assert_eq!(cfg.bat_max, 60);
         assert_eq!(cfg.tz_offset_secs, 28_800);
         assert_eq!(cfg.rotation, Rotation::Deg90);
-        assert_eq!(cfg.theme, ThemeMode::Auto);
     }
 
     #[test]
-    fn parses_rotation_and_theme_modes() {
+    fn parses_rotation_modes() {
         assert_eq!(Rotation::parse("0"), Some(Rotation::Deg0));
         assert_eq!(Rotation::parse("90"), Some(Rotation::Deg90));
         assert_eq!(Rotation::parse("180"), Some(Rotation::Deg180));
@@ -254,10 +230,5 @@ mod tests {
         assert!(Rotation::Deg270.is_landscape());
         assert!(!Rotation::Deg0.is_landscape());
         assert!(!Rotation::Deg180.is_landscape());
-
-        assert_eq!(ThemeMode::parse("AUTO"), Some(ThemeMode::Auto));
-        assert_eq!(ThemeMode::parse("light"), Some(ThemeMode::Light));
-        assert_eq!(ThemeMode::parse("Dark"), Some(ThemeMode::Dark));
-        assert_eq!(ThemeMode::parse("oled"), None);
     }
 }

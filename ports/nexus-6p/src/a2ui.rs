@@ -1,4 +1,3 @@
-use crate::config::ThemeMode;
 use crate::fb::{measure_text, wrap_text, Canvas};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::Value;
@@ -20,49 +19,6 @@ pub enum IndicatorState {
     Volume(u8),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SunTimes {
-    pub sunrise_min: u16,
-    pub sunset_min: u16,
-}
-
-impl Default for SunTimes {
-    fn default() -> Self {
-        Self {
-            sunrise_min: 390, // 06:30
-            sunset_min: 1110, // 18:30
-        }
-    }
-}
-
-pub fn parse_hhmm_mins(raw: &str) -> Option<u16> {
-    let part = raw.trim().rsplit('T').next().unwrap_or(raw.trim());
-    let mut segs = part.split(':');
-    let h: u16 = segs.next()?.trim().parse().ok()?;
-    let m: u16 = segs.next()?.trim().parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(h * 60 + m)
-}
-
-pub fn extract_sun_times(envelope: &Value) -> Option<SunTimes> {
-    let sr = envelope
-        .pointer("/sun/sunrise")
-        .or_else(|| envelope.pointer("/weather/today/sunrise"))
-        .and_then(Value::as_str)
-        .and_then(parse_hhmm_mins)?;
-    let ss = envelope
-        .pointer("/sun/sunset")
-        .or_else(|| envelope.pointer("/weather/today/sunset"))
-        .and_then(Value::as_str)
-        .and_then(parse_hhmm_mins)?;
-    Some(SunTimes {
-        sunrise_min: sr,
-        sunset_min: ss,
-    })
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub bg: (u8, u8, u8),
@@ -77,81 +33,17 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub const LIGHT: Self = Self {
-        bg: (0xf5, 0xf3, 0xee),
-        surface: (0xea, 0xe7, 0xdf),
-        text: (0x11, 0x12, 0x14),
-        text2: (0x35, 0x38, 0x40),
-        muted: (0x58, 0x5b, 0x63),
-        line: (0xd5, 0xd3, 0xce),
-        line_strong: (0xa7, 0xa6, 0xa3),
-        btn_bg: (0x11, 0x12, 0x14),
-        btn_text: (0xf5, 0xf3, 0xee),
-    };
-
     pub const DARK: Self = Self {
-        bg: (0x0c, 0x0d, 0x10),
-        surface: (0x12, 0x14, 0x1a),
+        bg: (0x00, 0x00, 0x00),
+        surface: (0x0a, 0x0b, 0x0e),
         text: (0xf2, 0xf3, 0xf5),
         text2: (0xc8, 0xcb, 0xd2),
         muted: (0x8f, 0x93, 0x9e),
         line: (0x2a, 0x2c, 0x31),
         line_strong: (0x54, 0x56, 0x5c),
         btn_bg: (0xf2, 0xf3, 0xf5),
-        btn_text: (0x0c, 0x0d, 0x10),
+        btn_text: (0x00, 0x00, 0x00),
     };
-
-    pub fn for_light(is_light: bool) -> &'static Self {
-        if is_light {
-            &Self::LIGHT
-        } else {
-            &Self::DARK
-        }
-    }
-}
-
-pub fn resolve_theme_is_light(
-    mode: ThemeMode,
-    now_ms: i64,
-    tz_offset_secs: i64,
-    sun: SunTimes,
-) -> bool {
-    match mode {
-        ThemeMode::Light => true,
-        ThemeMode::Dark => false,
-        ThemeMode::Auto => {
-            let local_secs = now_ms / 1000 + tz_offset_secs;
-            let mins = (local_secs.rem_euclid(86_400) / 60) as u16;
-            mins >= sun.sunrise_min && mins < sun.sunset_min
-        }
-    }
-}
-
-pub fn adapt_color(
-    rgb: (u8, u8, u8),
-    is_light: bool,
-    pal: &ThemePalette,
-) -> (u8, u8, u8) {
-    if !is_light {
-        return rgb;
-    }
-    match rgb {
-        (0xff, 0xff, 0xff)
-        | (0xf5, 0xf5, 0xf7)
-        | (0xe5, 0xe5, 0xea)
-        | (0xe5, 0xe7, 0xeb)
-        | (0xf1, 0xf5, 0xf9)
-        | (0xf8, 0xfa, 0xfc) => pal.text,
-        (0xd1, 0xd5, 0xdb) | (0xd1, 0xd1, 0xd6) | (0xe2, 0xe8, 0xf0) => pal.text2,
-        (0x9c, 0xa3, 0xaf) | (0xa1, 0xa1, 0xaa) | (0x8e, 0x8e, 0x93) | (0x94, 0xa3, 0xb8) => {
-            pal.muted
-        }
-        (r, g, b) => (
-            ((r as f32) * 0.72 + 16.0 * 0.28).round() as u8,
-            ((g as f32) * 0.72 + 18.0 * 0.28).round() as u8,
-            ((b as f32) * 0.72 + 22.0 * 0.28).round() as u8,
-        ),
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -321,12 +213,9 @@ pub fn render_standby_frame(
     w: usize,
     h: usize,
     now_ms: i64,
-    theme_mode: ThemeMode,
     tz_offset_secs: i64,
-    sun: SunTimes,
 ) -> Canvas {
-    let is_light = resolve_theme_is_light(theme_mode, now_ms, tz_offset_secs, sun);
-    let pal = ThemePalette::for_light(is_light);
+    let pal = &ThemePalette::DARK;
     let mut c = Canvas::new_filled(w, h, pal.bg);
     let unit = (w.min(h) as f32) / 1440.0;
     let cx = w as i32 / 2;
@@ -380,28 +269,12 @@ fn draw_line_thick(
     }
 }
 
-fn draw_weather_icon(canvas: &mut Canvas, cx: f32, cy: f32, size: f32, cond: &str, is_light: bool) {
+fn draw_weather_icon(canvas: &mut Canvas, cx: f32, cy: f32, size: f32, cond: &str) {
     let low = cond.to_ascii_lowercase();
-    let sun_col = if is_light {
-        (0xf5, 0x9e, 0x0b)
-    } else {
-        (0xfb, 0xbf, 0x24)
-    };
-    let cloud_col = if is_light {
-        (0x64, 0x74, 0x8b)
-    } else {
-        (0xcb, 0xd5, 0xe1)
-    };
-    let rain_col = if is_light {
-        (0x25, 0x63, 0xeb)
-    } else {
-        (0x60, 0xa5, 0xfa)
-    };
-    let snow_col = if is_light {
-        (0x47, 0x55, 0x69)
-    } else {
-        (0xe2, 0xe8, 0xf0)
-    };
+    let sun_col = (0xfb, 0xbf, 0x24);
+    let cloud_col = (0xcb, 0xd5, 0xe1);
+    let rain_col = (0x60, 0xa5, 0xfa);
+    let snow_col = (0xe2, 0xe8, 0xf0);
 
     let draw_sun = |c: &mut Canvas, scx: f32, scy: f32, sr: f32| {
         c.fill_circle(scx, scy, sr, sun_col);
@@ -464,7 +337,6 @@ fn render_weather_card(
     envelope: &Value,
     weather: &Value,
     pal: &ThemePalette,
-    is_light: bool,
 ) -> RenderedCard {
     let kind = envelope
         .get("kind")
@@ -526,7 +398,7 @@ fn render_weather_card(
     let icon_size = 240.0 * unit;
     let icon_cx = pad_x as f32 + icon_size * 0.50;
     let icon_cy = y0 as f32 + hero_block_h as f32 * 0.50;
-    draw_weather_icon(&mut canvas, icon_cx, icon_cy, icon_size, cond, is_light);
+    draw_weather_icon(&mut canvas, icon_cx, icon_cy, icon_size, cond);
 
     let temp_px = 310.0 * unit;
     let temp_x = pad_x + (icon_size * 1.18) as i32;
@@ -577,7 +449,6 @@ fn render_weather_card(
             row_y as f32 + icon_s * 0.45,
             icon_s,
             tmw_cond,
-            is_light,
         );
         let mut parts = vec!["Tomorrow".to_string()];
         if !tmw_cond.is_empty() {
@@ -655,7 +526,6 @@ struct CollectCtx<'a> {
     comp_map: &'a HashMap<&'a str, &'a Value>,
     accent: (u8, u8, u8),
     pal: &'a ThemePalette,
-    is_light: bool,
     is_standby: bool,
     countdown: bool,
     fire_at_ms: Option<i64>,
@@ -772,7 +642,6 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
                     .unwrap_or(default_color);
                 out.push(Elem::Text {
                     text,
@@ -789,7 +658,6 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
                     .unwrap_or(ctx.pal.text2);
                 out.push(Elem::BadgeRow {
                     items: vec![t],
@@ -805,7 +673,6 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
                     .unwrap_or(ctx.pal.text2);
                 let text = if lbl.is_empty() {
                     val.to_string()
@@ -826,7 +693,6 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
                     .unwrap_or(ctx.pal.text);
                 out.push(Elem::Progress {
                     label: label.to_string(),
@@ -849,7 +715,6 @@ fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, ctx.is_light, ctx.pal))
                     .unwrap_or(ctx.pal.text2);
                 out.push(Elem::ListItem {
                     title: title.to_string(),
@@ -928,15 +793,12 @@ pub fn render_card(
     h: usize,
     envelope: &Value,
     now_ms: i64,
-    theme_mode: ThemeMode,
     tz_offset_secs: i64,
-    sun: SunTimes,
 ) -> Option<RenderedCard> {
-    let is_light = resolve_theme_is_light(theme_mode, now_ms, tz_offset_secs, sun);
-    let pal = ThemePalette::for_light(is_light);
+    let pal = &ThemePalette::DARK;
 
     if let Some(weather) = envelope.get("weather").filter(|v| v.is_object()) {
-        return Some(render_weather_card(w, h, envelope, weather, pal, is_light));
+        return Some(render_weather_card(w, h, envelope, weather, pal));
     }
 
     let comps = envelope
@@ -951,12 +813,11 @@ pub fn render_card(
     let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
     let countdown = envelope.get("countdown").and_then(Value::as_bool).unwrap_or(false);
     let fire_at_ms = envelope.get("fireAtMs").and_then(Value::as_i64);
-    let raw_accent = envelope
+    let accent = envelope
         .pointer("/a2ui/createSurface/dataModel/accent")
         .and_then(Value::as_str)
         .and_then(parse_hex_rgb)
         .unwrap_or((0x38, 0xbd, 0xf8));
-    let accent = adapt_color(raw_accent, is_light, pal);
 
     let is_standby = kind == "standby";
     let unit = (w.min(h) as f32) / 1440.0;
@@ -981,7 +842,6 @@ pub fn render_card(
         comp_map: &comp_map,
         accent,
         pal,
-        is_light,
         is_standby,
         countdown,
         fire_at_ms,
@@ -1219,26 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn solar_theme_switches_day_and_night() {
-        let sun = SunTimes {
-            sunrise_min: 390,
-            sunset_min: 1110,
-        };
-        // 2026-12-27 01:00 UTC == 09:00 UTC+8 (day -> light)
-        let morning_ms = 1_798_333_200_000i64;
-        // 2026-12-27 14:00 UTC == 22:00 UTC+8 (night -> dark)
-        let night_ms = 1_798_380_000_000i64;
-        assert!(resolve_theme_is_light(ThemeMode::Auto, morning_ms, 28_800, sun));
-        assert!(!resolve_theme_is_light(ThemeMode::Auto, night_ms, 28_800, sun));
-        assert!(resolve_theme_is_light(ThemeMode::Light, night_ms, 28_800, sun));
-        assert!(!resolve_theme_is_light(ThemeMode::Dark, morning_ms, 28_800, sun));
-
-        assert_eq!(adapt_color((0xff, 0xff, 0xff), true, &ThemePalette::LIGHT), ThemePalette::LIGHT.text);
-        assert_eq!(adapt_color((0x6f, 0xa8, 0xdc), false, &ThemePalette::DARK), (0x6f, 0xa8, 0xdc));
-    }
-
-    #[test]
-    fn renders_landscape_weather_in_light_and_dark_themes() {
+    fn renders_landscape_weather_in_dark_oled() {
         let weather = json!({
             "kind": "weather",
             "sticky": false,
@@ -1254,18 +1095,11 @@ mod tests {
                 "tomorrow": { "condition": "Clear", "lowC": -2.0, "highC": 11.0 }
             }
         });
-        let extracted = extract_sun_times(&weather).expect("sun times");
-        assert_eq!(extracted.sunrise_min, 6 * 60 + 54);
-        assert_eq!(extracted.sunset_min, 17 * 60 + 4);
 
-        let light = render_card(1280, 720, &weather, 1_798_333_200_000, ThemeMode::Light, 28_800, extracted)
-            .expect("light weather");
-        assert_eq!(sample_px(&light.canvas, 0, 0), ThemePalette::LIGHT.bg);
-        assert!(light.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::LIGHT.text));
-
-        let dark = render_card(1280, 720, &weather, 1_798_380_000_000, ThemeMode::Dark, 28_800, extracted)
+        let dark = render_card(1280, 720, &weather, 1_798_380_000_000, 28_800)
             .expect("dark weather");
         assert_eq!(sample_px(&dark.canvas, 0, 0), ThemePalette::DARK.bg);
+        assert_eq!(ThemePalette::DARK.bg, (0, 0, 0));
         assert!(dark.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::DARK.text));
     }
 
@@ -1278,22 +1112,15 @@ mod tests {
     }
 
     #[test]
-    fn renders_standby_fallback_and_hub_standby_in_solar_themes() {
-        let sun = SunTimes::default();
+    fn renders_standby_fallback_and_hub_standby_in_dark_oled() {
         // 2026-12-27 01:34 UTC == 09:34 UTC+8
         let morning_ms = 1_798_335_240_000i64;
-        // 2026-12-27 14:00 UTC == 22:00 UTC+8
-        let night_ms = 1_798_380_000_000i64;
         let (t, d, _) = local_clock_parts(morning_ms, 28_800);
         assert_eq!(t, "09:34");
         assert_eq!(d, "Sun, Dec 27");
 
-        let light = render_standby_frame(1280, 720, morning_ms, ThemeMode::Auto, 28_800, sun);
-        assert_eq!(sample_px(&light, 0, 0), ThemePalette::LIGHT.bg);
-        assert!(light.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::LIGHT.text));
-
-        let dark = render_standby_frame(1280, 720, night_ms, ThemeMode::Auto, 28_800, sun);
-        assert_eq!(sample_px(&dark, 0, 0), ThemePalette::DARK.bg);
+        let dark = render_standby_frame(1280, 720, morning_ms, 28_800);
+        assert_eq!(sample_px(&dark, 0, 0), (0, 0, 0));
         assert!(dark.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::DARK.text));
 
         let hub_standby = json!({
@@ -1313,15 +1140,15 @@ mod tests {
                 }
             }
         });
-        let rendered = render_card(1280, 720, &hub_standby, morning_ms, ThemeMode::Auto, 28_800, sun)
+        let rendered = render_card(1280, 720, &hub_standby, morning_ms, 28_800)
             .expect("hub standby");
-        assert_eq!(sample_px(&rendered.canvas, 0, 0), ThemePalette::LIGHT.bg);
-        assert!(rendered.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == ThemePalette::LIGHT.text));
+        assert_eq!(sample_px(&rendered.canvas, 0, 0), (0, 0, 0));
+        assert!(rendered.canvas.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == (255, 255, 255)));
     }
 
     #[test]
     fn renders_valid_a2ui_card_and_rejects_invalid() {
-        assert!(render_card(640, 360, &json!({}), 0, ThemeMode::Light, 28_800, SunTimes::default()).is_none());
+        assert!(render_card(640, 360, &json!({}), 0, 28_800).is_none());
         let card = json!({
             "kind": "timer",
             "sticky": true,
@@ -1339,9 +1166,9 @@ mod tests {
                 }
             }
         });
-        let rendered = render_card(640, 360, &card, 0, ThemeMode::Light, 28_800, SunTimes::default())
+        let rendered = render_card(640, 360, &card, 0, 28_800)
             .expect("valid card");
-        assert_eq!(sample_px(&rendered.canvas, 0, 0), ThemePalette::LIGHT.bg);
+        assert_eq!(sample_px(&rendered.canvas, 0, 0), (0, 0, 0));
         assert_eq!(rendered.kind, "timer");
         assert!(rendered.sticky);
         assert!(rendered.countdown);

@@ -6,7 +6,6 @@ mod display;
 mod net;
 mod ws;
 
-use a2ui::{extract_explicit_theme_is_light, extract_sun_times, SunTimes};
 use anyhow::Result;
 use audio::{AudioIo, MIC_FRAME_SAMPLES};
 use board::{BUTTON_MUTE, BUTTON_PTT, BUTTON_UNMUTE};
@@ -74,8 +73,6 @@ struct CardState {
 struct UiState {
     active_card: Option<CardState>,
     last_standby: Option<Value>,
-    sun_times: SunTimes,
-    theme_is_light: bool,
     last_fallback_minute: i64,
 }
 
@@ -84,17 +81,8 @@ impl UiState {
         Self {
             active_card: None,
             last_standby: None,
-            sun_times: SunTimes::default(),
-            theme_is_light: true,
             last_fallback_minute: -1,
         }
-    }
-
-    fn resolve_is_light(&mut self, now_ms: i64) -> bool {
-        let is_light =
-            a2ui::resolve_theme_is_light(now_ms, TZ_OFFSET_SECS, self.sun_times, self.theme_is_light);
-        self.theme_is_light = is_light;
-        is_light
     }
 }
 
@@ -172,7 +160,7 @@ fn print_status(
         if mesh_connected { 1 } else { 0 },
         if muted { 1 } else { 0 },
         card_kind,
-        if ui.theme_is_light { "light" } else { "dark" },
+        "dark",
         bg_rgb565,
         non_bg,
         lcd_err,
@@ -184,29 +172,22 @@ fn print_status(
 
 fn show_standby(display: &mut Display, ui: &mut UiState) {
     let now_ms = now_unix_ms();
-    let is_light = ui.resolve_is_light(now_ms);
     ui.last_fallback_minute = (now_ms / 1000 + TZ_OFFSET_SECS).div_euclid(60);
     if let Some(env) = ui.last_standby.as_ref() {
-        if let Some(rendered) = a2ui::render_card(env, now_ms, is_light) {
-            if let Err(e) = display.draw_base_frame(&rendered.rgb565_be, is_light) {
+        if let Some(rendered) = a2ui::render_card(env, now_ms) {
+            if let Err(e) = display.draw_base_frame(&rendered.rgb565_be) {
                 write_usb_line(&format!("ERR;standby_blit={e}"));
             }
             return;
         }
     }
-    let fallback_frame = a2ui::render_standby_fallback(now_ms, TZ_OFFSET_SECS, is_light);
-    if let Err(e) = display.draw_base_frame(&fallback_frame, is_light) {
+    let fallback_frame = a2ui::render_standby_fallback(now_ms, TZ_OFFSET_SECS);
+    if let Err(e) = display.draw_base_frame(&fallback_frame) {
         write_usb_line(&format!("ERR;standby_blit={e}"));
     }
 }
 
 fn show_card(envelope: Value, display: &mut Display, ui: &mut UiState) -> bool {
-    if let Some(sun) = extract_sun_times(&envelope) {
-        ui.sun_times = sun;
-    }
-    if let Some(explicit) = extract_explicit_theme_is_light(&envelope) {
-        ui.theme_is_light = explicit;
-    }
     if envelope.get("keepAlive").and_then(Value::as_bool) == Some(true) {
         let ttl_secs = envelope
             .get("ttlSecs")
@@ -238,13 +219,12 @@ fn show_card(envelope: Value, display: &mut Display, ui: &mut UiState) -> bool {
     }
 
     let now_ms = now_unix_ms();
-    let is_light = ui.resolve_is_light(now_ms);
-    let Some(rendered) = a2ui::render_card(&envelope, now_ms, is_light) else {
+    let Some(rendered) = a2ui::render_card(&envelope, now_ms) else {
         log::warn!("invalid A2UI v1.0 card payload");
         write_usb_line("ERR;card=invalid_a2ui");
         return false;
     };
-    if let Err(e) = display.draw_base_frame(&rendered.rgb565_be, is_light) {
+    if let Err(e) = display.draw_base_frame(&rendered.rgb565_be) {
         log::warn!("display blit failed: {e}");
         write_usb_line(&format!("ERR;card=blit:{e}"));
         return false;
@@ -297,7 +277,7 @@ fn connect_mesh(cfg: &RuntimeConfig) -> Option<WsClient> {
         "tools": [
             {
                 "name": "display_show_card",
-                "description": "Show a native device-rendered A2UI v1.0 card on this 240x240 display (Solar Auto Theme).",
+                "description": "Show a native device-rendered A2UI v1.0 card on this 240x240 display (pure black OLED).",
                 "gated": false,
                 "voice": false,
                 "parameters": {
@@ -602,7 +582,7 @@ fn main() -> Result<()> {
                 ip = wh.ip.clone();
                 _wifi_handle = Some(wh);
                 if cfg.server_url.is_empty() {
-                    display.show_setup(ui.resolve_is_light(now_unix_ms()));
+                    display.show_setup();
                 } else {
                     show_standby(&mut display, &mut ui);
                     display.set_indicator(IndicatorState::Idle);
@@ -616,7 +596,7 @@ fn main() -> Result<()> {
         }
     } else {
         log::warn!("No Wi-Fi SSID configured; send 'SET ssid <name>' and 'SET pass <pw>' over USB");
-        display.show_setup(ui.resolve_is_light(now_unix_ms()));
+        display.show_setup();
     }
 
     let mut mesh_ws: Option<WsClient> = None;
@@ -683,7 +663,7 @@ fn main() -> Result<()> {
                                     mesh_ws = None;
                                     ui.active_card = None;
                                     ui.last_standby = None;
-                                    display.show_setup(ui.resolve_is_light(now_unix_ms()));
+                                    display.show_setup();
                                     write_usb_line("OK;cleared");
                                 }
                                 SerialCmd::Mic => match audio.sample_mic_level(600) {
@@ -812,10 +792,9 @@ fn main() -> Result<()> {
             clear_active_card(&mut display, &mut ui);
         } else if needs_refresh {
             let now_ms = now_unix_ms();
-            let is_light = ui.resolve_is_light(now_ms);
             if let Some(cs) = ui.active_card.as_mut() {
-                if let Some(rendered) = a2ui::render_card(&cs.card, now_ms, is_light) {
-                    let _ = display.draw_base_frame(&rendered.rgb565_be, is_light);
+                if let Some(rendered) = a2ui::render_card(&cs.card, now_ms) {
+                    let _ = display.draw_base_frame(&rendered.rgb565_be);
                 }
                 cs.last_refresh = Instant::now();
             }

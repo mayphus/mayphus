@@ -1,6 +1,5 @@
-//! Native device-side A2UI v1.0 renderer for 240x240 ST7789 displays with Solar Auto Theme
-//! (`#f5f3ee` warm cream daytime, `#0c0d10` dark nighttime), always-on standby idle, and a minimal
-//! top-right corner dot indicator composited over the cached base frame.
+//! Native device-side A2UI v1.0 renderer for 240x240 ST7789 displays in pure `#000000` dark mode,
+//! always-on standby idle, and a minimal top-right corner dot indicator composited over the cached base frame.
 //! Embeds subsetted Latin (SIL OFL 1.1) + CJK (Apache-2.0) TrueType fonts in Flash XIP (zero RAM copy),
 //! decodes JPEG/PNG images into PSRAM, and updates timer countdowns locally every second.
 
@@ -75,76 +74,6 @@ fn pick_font_and_gid<'a>(
     None
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SunTimes {
-    pub sunrise_min: u16,
-    pub sunset_min: u16,
-}
-
-impl Default for SunTimes {
-    fn default() -> Self {
-        Self {
-            sunrise_min: 390, // 06:30
-            sunset_min: 1110, // 18:30
-        }
-    }
-}
-
-pub fn parse_hhmm_mins(raw: &str) -> Option<u16> {
-    let part = raw.trim().rsplit('T').next().unwrap_or(raw.trim());
-    let mut segs = part.split(':');
-    let h: u16 = segs.next()?.trim().parse().ok()?;
-    let m: u16 = segs.next()?.trim().parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(h * 60 + m)
-}
-
-pub fn extract_sun_times(envelope: &Value) -> Option<SunTimes> {
-    let sr = envelope
-        .pointer("/sun/sunrise")
-        .or_else(|| envelope.pointer("/weather/today/sunrise"))
-        .and_then(Value::as_str)
-        .and_then(parse_hhmm_mins)?;
-    let ss = envelope
-        .pointer("/sun/sunset")
-        .or_else(|| envelope.pointer("/weather/today/sunset"))
-        .and_then(Value::as_str)
-        .and_then(parse_hhmm_mins)?;
-    Some(SunTimes {
-        sunrise_min: sr,
-        sunset_min: ss,
-    })
-}
-
-pub fn extract_explicit_theme_is_light(envelope: &Value) -> Option<bool> {
-    match envelope
-        .get("theme")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("light") => Some(true),
-        Some("dark") => Some(false),
-        _ => None,
-    }
-}
-
-pub fn resolve_theme_is_light(
-    now_ms: i64,
-    tz_offset_secs: i64,
-    sun: SunTimes,
-    fallback_is_light: bool,
-) -> bool {
-    if now_ms < SNTP_VALID_MS {
-        return fallback_is_light;
-    }
-    let local_secs = now_ms / 1000 + tz_offset_secs;
-    let mins = (local_secs.rem_euclid(86_400) / 60) as u16;
-    mins >= sun.sunrise_min && mins < sun.sunset_min
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub bg: (u8, u8, u8),
@@ -157,56 +86,15 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub const LIGHT: Self = Self {
-        bg: (0xf5, 0xf3, 0xee),
-        surface: (0xea, 0xe7, 0xdf),
-        text: (0x11, 0x12, 0x14),
-        text2: (0x35, 0x38, 0x40),
-        muted: (0x58, 0x5b, 0x63),
-        line: (0xd5, 0xd3, 0xce),
-        line_strong: (0xa7, 0xa6, 0xa3),
-    };
-
     pub const DARK: Self = Self {
-        bg: (0x0c, 0x0d, 0x10),
-        surface: (0x12, 0x14, 0x1a),
+        bg: (0x00, 0x00, 0x00),
+        surface: (0x0a, 0x0b, 0x0e),
         text: (0xf2, 0xf3, 0xf5),
         text2: (0xc8, 0xcb, 0xd2),
         muted: (0x8f, 0x93, 0x9e),
         line: (0x2a, 0x2c, 0x31),
         line_strong: (0x54, 0x56, 0x5c),
     };
-
-    pub fn for_light(is_light: bool) -> &'static Self {
-        if is_light {
-            &Self::LIGHT
-        } else {
-            &Self::DARK
-        }
-    }
-}
-
-pub fn adapt_color(rgb: (u8, u8, u8), is_light: bool, pal: &ThemePalette) -> (u8, u8, u8) {
-    if !is_light {
-        return rgb;
-    }
-    match rgb {
-        (0xff, 0xff, 0xff)
-        | (0xf5, 0xf5, 0xf7)
-        | (0xe5, 0xe5, 0xea)
-        | (0xe5, 0xe7, 0xeb)
-        | (0xf1, 0xf5, 0xf9)
-        | (0xf8, 0xfa, 0xfc) => pal.text,
-        (0xd1, 0xd5, 0xdb) | (0xd1, 0xd1, 0xd6) | (0xe2, 0xe8, 0xf0) => pal.text2,
-        (0x9c, 0xa3, 0xaf) | (0xa1, 0xa1, 0xaa) | (0x8e, 0x8e, 0x93) | (0x94, 0xa3, 0xb8) => {
-            pal.muted
-        }
-        (r, g, b) => (
-            ((r as f32) * 0.72 + 16.0 * 0.28).round() as u8,
-            ((g as f32) * 0.72 + 18.0 * 0.28).round() as u8,
-            ((b as f32) * 0.72 + 22.0 * 0.28).round() as u8,
-        ),
-    }
 }
 
 fn format_temp_c(t: f64) -> String {
@@ -661,28 +549,12 @@ fn load_a2ui_image(src: &str, bg: (u8, u8, u8)) -> Option<RgbImage> {
     None
 }
 
-fn draw_weather_icon(canvas: &mut Canvas, cx: f32, cy: f32, size: f32, cond: &str, is_light: bool) {
+fn draw_weather_icon(canvas: &mut Canvas, cx: f32, cy: f32, size: f32, cond: &str) {
     let low = cond.to_ascii_lowercase();
-    let sun_col = if is_light {
-        (0xf5, 0x9e, 0x0b)
-    } else {
-        (0xfb, 0xbf, 0x24)
-    };
-    let cloud_col = if is_light {
-        (0x64, 0x74, 0x8b)
-    } else {
-        (0xcb, 0xd5, 0xe1)
-    };
-    let rain_col = if is_light {
-        (0x25, 0x63, 0xeb)
-    } else {
-        (0x60, 0xa5, 0xfa)
-    };
-    let snow_col = if is_light {
-        (0x47, 0x55, 0x69)
-    } else {
-        (0xe2, 0xe8, 0xf0)
-    };
+    let sun_col = (0xfb, 0xbf, 0x24);
+    let cloud_col = (0xcb, 0xd5, 0xe1);
+    let rain_col = (0x60, 0xa5, 0xfa);
+    let snow_col = (0xe2, 0xe8, 0xf0);
 
     let draw_sun = |c: &mut Canvas, scx: f32, scy: f32, sr: f32| {
         c.fill_circle(scx, scy, sr, sun_col);
@@ -743,7 +615,6 @@ fn render_weather_card(
     envelope: &Value,
     weather: &Value,
     pal: &ThemePalette,
-    is_light: bool,
 ) -> RenderedCard {
     let kind = envelope
         .get("kind")
@@ -768,7 +639,7 @@ fn render_weather_card(
 
     // Compact 240x240 Swiss weather layout.
     let icon_size = 54.0f32;
-    draw_weather_icon(&mut canvas, PAD_X as f32 + 28.0, 52.0, icon_size, cond, is_light);
+    draw_weather_icon(&mut canvas, PAD_X as f32 + 28.0, 52.0, icon_size, cond);
     let temp_size = 56.0f32;
     let temp_ascent = f.ascent(temp_size);
     canvas.draw_text_line(f, &temp_str, temp_size, PAD_X + 70, 32 + temp_ascent, pal.text);
@@ -917,7 +788,6 @@ fn collect_component_blocks(
     comp_map: &HashMap<&str, &Value>,
     accent: (u8, u8, u8),
     pal: &ThemePalette,
-    is_light: bool,
     countdown: bool,
     fire_at_ms: Option<i64>,
     now_ms: i64,
@@ -934,7 +804,7 @@ fn collect_component_blocks(
                     if let Some(cid) = ch.as_str() {
                         if let Some(child_node) = comp_map.get(cid) {
                             collect_component_blocks(
-                                child_node, comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, col_align, out,
+                                child_node, comp_map, accent, pal, countdown, fire_at_ms, now_ms, col_align, out,
                             );
                         }
                     }
@@ -945,7 +815,7 @@ fn collect_component_blocks(
             if let Some(cid) = node.get("child").and_then(Value::as_str) {
                 if let Some(child_node) = comp_map.get(cid) {
                     collect_component_blocks(
-                        child_node, comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, cur_align, out,
+                        child_node, comp_map, accent, pal, countdown, fire_at_ms, now_ms, cur_align, out,
                     );
                 }
             }
@@ -999,7 +869,7 @@ fn collect_component_blocks(
             } else {
                 for k in kids {
                     collect_component_blocks(
-                        k, comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, row_align, out,
+                        k, comp_map, accent, pal, countdown, fire_at_ms, now_ms, row_align, out,
                     );
                 }
             }
@@ -1023,7 +893,6 @@ fn collect_component_blocks(
                 .get("color")
                 .and_then(Value::as_str)
                 .and_then(parse_hex_rgb)
-                .map(|rgb| adapt_color(rgb, is_light, pal))
                 .unwrap_or(match variant {
                     "caption" => pal.muted,
                     "h2" => pal.text2,
@@ -1052,7 +921,6 @@ fn collect_component_blocks(
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, is_light, pal))
                     .unwrap_or(accent);
                 out.push(RawBlock::BadgeRow {
                     items: vec![text.to_string()],
@@ -1069,7 +937,6 @@ fn collect_component_blocks(
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, is_light, pal))
                     .unwrap_or(accent);
                 let entry = if lbl.is_empty() { val.to_string() } else { format!("{lbl} {val}") };
                 out.push(RawBlock::BadgeRow {
@@ -1087,7 +954,6 @@ fn collect_component_blocks(
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, is_light, pal))
                     .unwrap_or(accent);
                 out.push(RawBlock::Progress {
                     label: lbl.to_string(),
@@ -1109,7 +975,6 @@ fn collect_component_blocks(
                     .get("color")
                     .and_then(Value::as_str)
                     .and_then(parse_hex_rgb)
-                    .map(|rgb| adapt_color(rgb, is_light, pal))
                     .unwrap_or(accent);
                 out.push(RawBlock::ListItem {
                     title: title.to_string(),
@@ -1296,15 +1161,15 @@ fn measure_total_height(blocks: &[Block], gap: i32) -> i32 {
 }
 
 /// Render an A2UI v1.0 `show_card` envelope directly on the ESP32-S3 into a 240x240 RGB565 frame.
-pub fn render_card(envelope: &Value, now_ms: i64, is_light: bool) -> Option<RenderedCard> {
+pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
     let f = fonts();
     if !f.is_loaded() {
         return None;
     }
-    let pal = ThemePalette::for_light(is_light);
+    let pal = &ThemePalette::DARK;
 
     if let Some(weather) = envelope.get("weather").filter(|v| v.is_object()) {
-        return Some(render_weather_card(f, envelope, weather, pal, is_light));
+        return Some(render_weather_card(f, envelope, weather, pal));
     }
 
     let comps = envelope
@@ -1319,12 +1184,11 @@ pub fn render_card(envelope: &Value, now_ms: i64, is_light: bool) -> Option<Rend
     let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
     let countdown = envelope.get("countdown").and_then(Value::as_bool).unwrap_or(false);
     let fire_at_ms = envelope.get("fireAtMs").and_then(Value::as_i64);
-    let raw_accent = envelope
+    let accent = envelope
         .pointer("/a2ui/createSurface/dataModel/accent")
         .and_then(Value::as_str)
         .and_then(parse_hex_rgb)
         .unwrap_or((0x3b, 0x82, 0xf6));
-    let accent = adapt_color(raw_accent, is_light, pal);
 
     let mut comp_map: HashMap<&str, &Value> = HashMap::with_capacity(comps.len());
     for c in comps {
@@ -1336,14 +1200,14 @@ pub fn render_card(envelope: &Value, now_ms: i64, is_light: bool) -> Option<Rend
     let mut raw_blocks = Vec::new();
     if let Some(root) = comp_map.get("root") {
         collect_component_blocks(
-            root, &comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
+            root, &comp_map, accent, pal, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
         );
     } else {
         for c in comps {
             let ct = c.get("component").and_then(Value::as_str).unwrap_or("");
             if !matches!(ct, "Column" | "Row" | "Card") {
                 collect_component_blocks(
-                    c, &comp_map, accent, pal, is_light, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
+                    c, &comp_map, accent, pal, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
                 );
             }
         }
@@ -1484,9 +1348,9 @@ fn draw_centered_text(canvas: &mut Canvas, f: &FontStack, text: &str, size: f32,
     canvas.draw_text_line(f, text, size, x, top_y + ascent, color);
 }
 
-/// Clean Solar-themed fallback idle screen before the hub pushes its first standby card.
-pub fn render_standby_fallback(now_ms: i64, tz_offset_secs: i64, is_light: bool) -> Vec<u8> {
-    let pal = ThemePalette::for_light(is_light);
+/// Clean pure-black fallback idle screen before the hub pushes its first standby card.
+pub fn render_standby_fallback(now_ms: i64, tz_offset_secs: i64) -> Vec<u8> {
+    let pal = &ThemePalette::DARK;
     let mut canvas = Canvas::new_filled(W, H, pal.bg);
     let f = fonts();
     if f.is_loaded() {
@@ -1504,15 +1368,11 @@ pub fn render_standby_fallback(now_ms: i64, tz_offset_secs: i64, is_light: bool)
 }
 
 /// Full-screen setup prompt used only when Wi-Fi or server URL is not yet configured.
-pub fn render_setup_frame(is_light: bool) -> Vec<u8> {
-    let pal = ThemePalette::for_light(is_light);
+pub fn render_setup_frame() -> Vec<u8> {
+    let pal = &ThemePalette::DARK;
     let mut canvas = Canvas::new_filled(W, H, pal.bg);
     let cx = (W as f32) * 0.5;
-    let accent = if is_light {
-        (0x02, 0x84, 0xc7)
-    } else {
-        (0x38, 0xbd, 0xf8)
-    };
+    let accent = (0x38, 0xbd, 0xf8);
     canvas.stroke_ring(cx, 96.0, 22.0, 3.0, pal.line_strong);
     canvas.fill_circle(cx, 96.0, 7.0, accent);
     let f = fonts();
@@ -1525,7 +1385,7 @@ pub fn render_setup_frame(is_light: bool) -> Vec<u8> {
 
 /// Render a minimal `28x28` top-right corner indicator dot composited directly over `base_frame`.
 /// Idle and Setup return the unmodified underlying pixels (zero dot).
-pub fn render_dot_patch(base_frame: &[u8], state: IndicatorState, is_light: bool) -> Vec<u8> {
+pub fn render_dot_patch(base_frame: &[u8], state: IndicatorState) -> Vec<u8> {
     let pw = DOT_W as usize;
     let ph = DOT_H as usize;
     let mut patch = Canvas {
@@ -1544,21 +1404,9 @@ pub fn render_dot_patch(base_frame: &[u8], state: IndicatorState, is_light: bool
 
     let cx = (pw as f32) * 0.5;
     let cy = (ph as f32) * 0.5;
-    let cyan = if is_light {
-        (0x02, 0x84, 0xc7)
-    } else {
-        (0x38, 0xbd, 0xf8)
-    };
-    let amber = if is_light {
-        (0xd9, 0x77, 0x06)
-    } else {
-        (0xf5, 0x9e, 0x0b)
-    };
-    let red = if is_light {
-        (0xdc, 0x26, 0x26)
-    } else {
-        (0xef, 0x44, 0x44)
-    };
+    let cyan = (0x38, 0xbd, 0xf8);
+    let amber = (0xf5, 0x9e, 0x0b);
+    let red = (0xef, 0x44, 0x44);
 
     match state {
         IndicatorState::Idle | IndicatorState::Setup => {}

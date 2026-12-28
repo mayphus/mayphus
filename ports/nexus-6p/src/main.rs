@@ -5,11 +5,11 @@ mod fb;
 mod hw;
 
 use a2ui::{
-    extract_sun_times, render_card, render_standby_frame, IndicatorState, RenderedCard, SunTimes,
+    render_card, render_standby_frame, IndicatorState, RenderedCard,
 };
 use anyhow::Result;
 use audio::AudioIo;
-use config::{server_to_ws_url, Config, ThemeMode};
+use config::{server_to_ws_url, Config};
 use fb::FbDisplay;
 use futures_util::{SinkExt, StreamExt};
 use hw::{spawn_input_reader, BatteryGuard, InputEvent, RgbLed};
@@ -57,9 +57,7 @@ struct AppUi {
     indicator: IndicatorState,
     active_brightness: u8,
     standby_brightness: u8,
-    theme_mode: ThemeMode,
     tz_offset_secs: i64,
-    sun_times: SunTimes,
 }
 
 impl AppUi {
@@ -97,35 +95,15 @@ impl AppUi {
         let frame = self
             .last_standby_envelope
             .as_ref()
-            .and_then(|env| {
-                render_card(
-                    self.w(),
-                    self.h(),
-                    env,
-                    now_ms,
-                    self.theme_mode,
-                    self.tz_offset_secs,
-                    self.sun_times,
-                )
-            })
+            .and_then(|env| render_card(self.w(), self.h(), env, now_ms, self.tz_offset_secs))
             .map(|r| r.canvas)
             .unwrap_or_else(|| {
-                render_standby_frame(
-                    self.w(),
-                    self.h(),
-                    now_ms,
-                    self.theme_mode,
-                    self.tz_offset_secs,
-                    self.sun_times,
-                )
+                render_standby_frame(self.w(), self.h(), now_ms, self.tz_offset_secs)
             });
         self.fb.present(&frame);
     }
 
     fn set_card(&mut self, envelope: Value) -> bool {
-        if let Some(sun) = extract_sun_times(&envelope) {
-            self.sun_times = sun;
-        }
         let kind = envelope.get("kind").and_then(Value::as_str).unwrap_or("");
         if kind == "standby" {
             self.last_standby_envelope = Some(envelope);
@@ -140,15 +118,7 @@ impl AppUi {
             }
             return true;
         }
-        let Some(rendered) = render_card(
-            self.w(),
-            self.h(),
-            &envelope,
-            now_unix_ms(),
-            self.theme_mode,
-            self.tz_offset_secs,
-            self.sun_times,
-        ) else {
+        let Some(rendered) = render_card(self.w(), self.h(), &envelope, now_unix_ms(), self.tz_offset_secs) else {
             return false;
         };
         let expires_at = if !rendered.sticky && rendered.ttl_secs > 0 {
@@ -195,15 +165,7 @@ impl AppUi {
                 }
             }
             if cs.rendered.countdown && !blanked {
-                if let Some(re) = render_card(
-                    w,
-                    h,
-                    &cs.envelope,
-                    now_unix_ms(),
-                    self.theme_mode,
-                    self.tz_offset_secs,
-                    self.sun_times,
-                ) {
+                if let Some(re) = render_card(w, h, &cs.envelope, now_unix_ms(), self.tz_offset_secs) {
                     self.fb.present(&re.canvas);
                     cs.rendered = re;
                 }
@@ -440,15 +402,14 @@ async fn main() -> Result<()> {
 
     let mut cfg = Config::load();
     info!(
-        "starting mayphus-nexus6p node_id={} server={} gain={} brightness={} bat={}..{}% rotation={} theme={:?}",
+        "starting mayphus-nexus6p node_id={} server={} gain={} brightness={} bat={}..{}% rotation={}",
         cfg.node_id,
         cfg.server_url,
         cfg.speaker_gain,
         cfg.brightness,
         cfg.bat_min,
         cfg.bat_max,
-        cfg.rotation.as_degrees(),
-        cfg.theme
+        cfg.rotation.as_degrees()
     );
 
     let fb = FbDisplay::open("/dev/graphics/fb0", cfg.brightness, cfg.rotation)?;
@@ -468,9 +429,7 @@ async fn main() -> Result<()> {
         indicator: IndicatorState::Idle,
         active_brightness: cfg.brightness,
         standby_brightness: cfg.standby_brightness,
-        theme_mode: cfg.theme,
         tz_offset_secs: cfg.tz_offset_secs,
-        sun_times: SunTimes::default(),
     };
     ui.sync_led();
     ui.show_standby();
@@ -496,14 +455,14 @@ async fn main() -> Result<()> {
             "tools": [
                 {
                     "name": "display_show_card",
-                    "description": format!("Show a native OLED-rendered A2UI v1.0 card on Nexus 6P ({log_w}x{log_h}, solar auto theme)."),
+                    "description": format!("Show a native OLED-rendered A2UI v1.0 card on Nexus 6P ({log_w}x{log_h}, pure black OLED)."),
                     "gated": false,
                     "voice": false,
                     "parameters": { "type": "object", "properties": { "kind": { "type": "string" }, "a2ui": { "type": "object" }, "weather": { "type": "object" }, "sticky": { "type": "boolean" }, "ttlSecs": { "type": "number" } }, "required": ["a2ui"] }
                 },
                 {
                     "name": "display_clear_card",
-                    "description": "Clear the active card and return the OLED display to the always-on Solar standby screen.",
+                    "description": "Clear the active card and return the OLED display to the always-on black standby screen.",
                     "gated": false,
                     "voice": false,
                     "parameters": { "type": "object", "properties": {} }
@@ -649,7 +608,7 @@ async fn main() -> Result<()> {
                                 "width": ui.w(),
                                 "height": ui.h(),
                                 "rotation": cfg.rotation.as_degrees(),
-                                "theme": format!("{:?}", cfg.theme).to_lowercase(),
+                                "theme": "dark",
                                 "speakerGain": cfg.speaker_gain,
                                 "voiceActive": voice_cmd_tx.is_some(),
                             }

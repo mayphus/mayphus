@@ -22,24 +22,7 @@
     --danger-ink: #fca5a5;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
-  :root[data-theme="light"] {
-    --bg: #f5f3ee;
-    --surface: #eae7df;
-    --text: #111214;
-    --text-2: #353840;
-    --muted: #585b63;
-    --subtle: rgba(17, 18, 20, 0.04);
-    --line: rgba(17, 18, 20, 0.14);
-    --line-strong: rgba(17, 18, 20, 0.34);
-    --btn-bg: transparent;
-    --btn-border: rgba(17, 18, 20, 0.34);
-    --btn-hover: rgba(17, 18, 20, 0.06);
-    --danger-bg: rgba(220, 38, 38, 0.09);
-    --danger-border: rgba(220, 38, 38, 0.38);
-    --danger-ink: #b91c1c;
-  }
   body.mode-tv { --line: rgba(255, 255, 255, 0.18); }
-  :root[data-theme="light"] body.mode-tv { --line: rgba(17, 18, 20, 0.20); }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
@@ -129,7 +112,6 @@
   .divider { height: 1px; width: 100%; background: var(--line); margin: 4px 0; }
   .img { max-width: 100%; max-height: 64vh; border-radius: 10px; object-fit: contain; border: 0; }
   .surface-standby .img { width: clamp(112px, 18vw, 180px); height: auto; border: 0; border-radius: 0; mix-blend-mode: lighten; }
-  :root[data-theme="light"] .surface-standby .img { background: #0e1014; border-radius: 0; padding: 8px 12px; mix-blend-mode: normal; }
   body.mode-tv .surface-standby .img { width: clamp(160px, 14vw, 240px); }
   .svg-wrap { width: 100%; display: flex; justify-content: center; align-items: center; }
   .svg-wrap svg { max-width: 100%; max-height: 50vh; height: auto; width: auto; }
@@ -247,8 +229,6 @@
   var params = new URLSearchParams(window.location.search || '');
   var mode = (params.get('mode') || 'web').toLowerCase();
   if (mode !== 'tv' && mode !== 'touch') mode = 'web';
-  var themeParam = (params.get('theme') || 'auto').toLowerCase();
-  if (themeParam !== 'light' && themeParam !== 'dark') themeParam = 'auto';
   var isEmbed = params.get('embed') === '1';
   document.body.classList.add('mode-' + mode);
 
@@ -278,45 +258,6 @@
     if (!sun || !sun.sunrise || !sun.sunset) return;
     try { localStorage.setItem('mayphus_sun', JSON.stringify({ sunrise: sun.sunrise, sunset: sun.sunset })); } catch (e) {}
   }
-
-  function resolveSolarTheme() {
-    if (themeParam === 'light' || themeParam === 'dark') return themeParam;
-    if (mode === 'tv') return 'dark';
-    var sun = loadSunTimes();
-    var sr = parseHhmmMins(sun.sunrise);
-    var ss = parseHhmmMins(sun.sunset);
-    if (sr === null) sr = 390;
-    if (ss === null) ss = 1110;
-    var now = new Date();
-    var mins = now.getHours() * 60 + now.getMinutes();
-    return (mins >= sr && mins < ss) ? 'light' : 'dark';
-  }
-
-  function applySolarTheme() {
-    document.documentElement.dataset.theme = resolveSolarTheme();
-  }
-
-  function adaptColor(raw) {
-    if (!raw || typeof raw !== 'string') return null;
-    if (document.documentElement.dataset.theme !== 'light') return raw;
-    var low = raw.trim().toLowerCase();
-    if (low === '#ffffff' || low === '#fff' || low === '#f5f5f7' || low === '#e5e5ea' || low === '#e5e7eb') return null;
-    if (low === '#d1d5db' || low === '#d1d1d6') return 'var(--text-2)';
-    if (low === '#9ca3af' || low === '#a1a1aa' || low === '#8e8e93') return 'var(--muted)';
-    var m = /^#([0-9a-f]{6})$/.exec(low);
-    if (!m) return raw;
-    var r = parseInt(m[1].slice(0, 2), 16);
-    var g = parseInt(m[1].slice(2, 4), 16);
-    var b = parseInt(m[1].slice(4, 6), 16);
-    // Deepen bright chromatic accents ~28% toward #101216 for crisp light-mode contrast
-    r = Math.round(r * 0.72 + 16 * 0.28);
-    g = Math.round(g * 0.72 + 18 * 0.28);
-    b = Math.round(b * 0.72 + 22 * 0.28);
-    return 'rgb(' + r + ',' + g + ',' + b + ')';
-  }
-
-  applySolarTheme();
-  setInterval(applySolarTheme, 60000);
 
   var stage = document.getElementById('stage');
   var cardTimer = null;
@@ -548,8 +489,8 @@
 
   function renderWeather(envelope) {
     var w = envelope.weather;
-    if (envelope.sun) { saveSunTimes(envelope.sun); applySolarTheme(); }
-    var accent = adaptColor((envelope.a2ui && envelope.a2ui.createSurface && envelope.a2ui.createSurface.dataModel && envelope.a2ui.createSurface.dataModel.accent) || '#4E8FD9');
+    if (envelope.sun) saveSunTimes(envelope.sun);
+    var accent = (envelope.a2ui && envelope.a2ui.createSurface && envelope.a2ui.createSurface.dataModel && envelope.a2ui.createSurface.dataModel.accent) || '#4E8FD9';
 
     var wrap = el('div', 'surface wx-wrap');
     var main = el('div', 'wx-main');
@@ -662,7 +603,7 @@
   }
 
   function renderA2UI(envelope) {
-    if (envelope.sun) { saveSunTimes(envelope.sun); applySolarTheme(); }
+    if (envelope.sun) saveSunTimes(envelope.sun);
     if (envelope.keepAlive && hadCard && activeCardKind && activeCardKind !== 'standby' && (!envelope.cardId || envelope.cardId === activeCardId)) {
       scheduleTtl(envelope);
       return;
@@ -711,8 +652,7 @@
       } else if (kind === 'Metric') {
         node = el('div', 'metric-tile');
         var mv = el('div', 'metric-val', def.value || '');
-        var mc = adaptColor(def.color);
-        if (mc) mv.style.color = mc;
+        if (def.color) mv.style.color = def.color;
         node.appendChild(mv);
         if (def.label) node.appendChild(el('div', 'metric-lbl', def.label));
       } else if (kind === 'ListItem') {
@@ -726,8 +666,7 @@
           if (def.trailing) lr.appendChild(el('div', 'list-trailing', def.trailing));
           if (def.badge) {
             var lb = el('span', 'badge', def.badge);
-            var lbc = adaptColor(def.color);
-            if (lbc) lb.style.color = lbc;
+            if (def.color) lb.style.color = def.color;
             lr.appendChild(lb);
           }
           node.appendChild(lr);
@@ -741,19 +680,16 @@
         var pt = el('div', 'prog-track');
         var pf = el('div', 'prog-fill');
         pf.style.width = pv + '%';
-        var pfc = adaptColor(def.color);
-        if (pfc) pf.style.background = pfc;
+        if (def.color) pf.style.background = def.color;
         pt.appendChild(pf);
         node.appendChild(ph);
         node.appendChild(pt);
       } else if (kind === 'Text') {
         node = el('div', def.variant || 'body', def.text || '');
-        var tc = adaptColor(def.color);
-        if (tc) node.style.color = tc;
+        if (def.color) node.style.color = def.color;
       } else if (kind === 'Badge') {
         node = el('span', 'badge', def.text || '');
-        var bc = adaptColor(def.color);
-        if (bc) node.style.color = bc;
+        if (def.color) node.style.color = def.color;
       } else if (kind === 'Divider') {
         node = el('div', 'divider');
       } else if (kind === 'Image') {
