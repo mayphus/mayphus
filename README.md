@@ -1,8 +1,8 @@
 # Mayphus
 
-I built a self-hosted voice assistant in Rust so I could turn a pile of old hardware—a 2016 Echo Dot, a 2015 Nexus 6P, a Raspberry Pi 4, an old Android phone, and a tiny ESP32-S3 board—into one home assistant that shares memory, voices, and screens.
+I built a self-hosted voice assistant in Rust so I could turn a pile of old hardware—a 2016 Echo Dot, a 2015 Nexus 6P, a Raspberry Pi 4, an old Android phone, and a tiny ESP32-S3 board—into one unified system that shares memory, voices, and screens.
 
-[Watch 47s Demo](https://youtu.be/GDTcG_DKajM) · [Try it in your browser (WASM demo)](https://mayphus.org) · [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [MIT License](LICENSE)
+[Watch 47s Demo](https://youtu.be/GDTcG_DKajM) · [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [MIT License](LICENSE)
 
 [![Watch the 47-second Mayphus demo on YouTube](https://img.youtube.com/vi/GDTcG_DKajM/maxresdefault.jpg)](https://youtu.be/GDTcG_DKajM)
 
@@ -24,7 +24,7 @@ I built a self-hosted voice assistant in Rust so I could turn a pile of old hard
 - **Raspberry Pi 4** ([media/](media/), [ops/](ops/)) — Full mesh peer running a fullscreen HDMI display + `mpv` local media player with progress resume, HDMI CEC TV power, and voice ducking.
 - **ESP32-S3 Cube** ([ports/esp32/](ports/esp32/)) — Standalone 240×240 thin client that attaches to any peer over WebSocket and renders the same JSON cards natively on-device over SPI DMA.
 - **Android APKs** ([ports/android/](ports/android/)) — Full mesh peer sharing the Rust JNI core + thin Java shell built directly with `aapt2`/`javac`/`d8` (no Gradle) in 3 flavors: headless appliance (Mi 8), normal non-root phone app, and Android TV.
-- **Browser WASM** ([ports/web/](ports/web/)) — The same Rust core, skills, and card builders compiled to a `643 KB` WebAssembly binary powering the isolated public demo at [mayphus.org](https://mayphus.org).
+- **Browser WASM** ([ports/web/](ports/web/)) — The same Rust core, skills, and card builders compiled to a `643 KB` WebAssembly binary for standalone browser sandboxes.
 
 ## How It Fits Together
 
@@ -42,7 +42,6 @@ I built a self-hosted voice assistant in Rust so I could turn a pile of old hard
 
    Optional side doors:
      • `mayphus mcp` — stdio bridge into any peer for Claude/Cursor
-     • mayphus.org   — isolated 643 KB WASM node (no link to home mesh)
 ```
 
 - **Peer mesh, no single master:** Full nodes (Linux, Pi 4, Echo Dot, Android) all run the same Rust core in `core/`, sync memory peer-to-peer, and route tool calls to whichever node owns the hardware. Thin clients (`Nexus 6P`, `ESP32-S3`) just connect to any node over WebSocket.
@@ -56,7 +55,7 @@ I built a self-hosted voice assistant in Rust so I could turn a pile of old hard
 
 ## Run It Locally
 
-No hardware required. You can try the isolated Rust/WASM build right now at **[mayphus.org](https://mayphus.org)**, or run a node locally in under a minute:
+No hardware required. Run a node locally in under a minute:
 
 ```sh
 cargo run -p mayphus-cli -- init   # creates ~/.mayphus/node.env
