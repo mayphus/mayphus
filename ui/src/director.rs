@@ -93,14 +93,37 @@ fn strip_edge_punct(s: &str) -> String {
 pub fn should_skip_visual_director(user_text: &str, assistant_text: &str) -> bool {
     let u = strip_edge_punct(user_text);
     let a = strip_edge_punct(assistant_text);
-    if u.is_empty() {
+    if u.is_empty() && a.is_empty() {
         return true;
     }
-    if u.is_empty() && a.is_empty() {
+    if u.is_empty() {
         return true;
     }
     if SKIP_EXACT_PHRASES.contains(&u.as_str()) {
         return true;
+    }
+    const CLOSING_FILLER_TOKENS: &[&str] = &[
+        "ok", "okay", "alright", "all", "right", "thanks", "thank", "you", "bye", "goodbye",
+        "see", "good", "night", "close", "stop", "never", "mind", "nevermind", "that's", "thats",
+        "done", "好的", "好", "行", "谢谢", "再见", "拜拜", "晚安", "关闭",
+    ];
+    const FAREWELL_TOKENS: &[&str] = &[
+        "bye", "goodbye", "night", "close", "再见", "拜拜", "晚安", "关闭",
+    ];
+    let tokens: Vec<&str> = u
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '.' | '。' | '!' | '！' | ';'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if (1..=3).contains(&tokens.len()) {
+        let all_closing = tokens.iter().all(|t| CLOSING_FILLER_TOKENS.contains(t));
+        let has_farewell = tokens.iter().any(|t| FAREWELL_TOKENS.contains(t))
+            || tokens
+                .windows(2)
+                .any(|w| w == ["see", "you"] || w == ["good", "night"]);
+        let all_skip = tokens.iter().all(|t| SKIP_EXACT_PHRASES.contains(t));
+        if (all_closing && has_farewell) || all_skip {
+            return true;
+        }
     }
     false
 }
@@ -265,15 +288,16 @@ Return ONLY ONE valid JSON object (no markdown, no explanation):
 
 4) Clear the screen back to black ("clear", "dismiss", "hide the display"):
    {{"action":"clear"}}
+   NEVER return "clear" for conversational goodbyes ("goodbye", "bye", "thanks") — ONLY when the user explicitly asks to clear, dismiss, or hide the display.
 
 5) Keynote statement slide (conceptual takeaways, quotes, punchy explanations, bilingual phrases, simplified rules):
    {{"action":"statement","eyebrow":"<1-2 word topic>","title":"<short punchy headline <= 12 words>","subtitle":"<brief supporting line>","accent":"#RRGGBB","ttlSecs":90}}
 
-6) Real photograph or AI illustration flashcard (concrete animals, places, objects, or imaginative scenes):
+6) Real photograph or AI illustration flashcard (ONLY for simple flashcard / "show me" requests like "cat", "dog", "show me an apple"):
    {{"action":"picture","imageMode":"photo","query":"<clean English Wikipedia noun phrase>","title":"<short clear label>","subtitle":"<brief caption>","accent":"#RRGGBB","ttlSecs":90}}
    For imaginative/creative/story scenes not found on Wikipedia, set "imageMode":"generate" and provide "prompt":"<vivid English visual description>".
 
-7) Adaptive structured slide (use "layout":"split" to pair a photo/illustration with facts on wide screens, or include "chart" for deterministic line/bar charts; when evolving the current slide, output the full updated slide):
+7) Adaptive structured slide (for informative/explanatory questions like "tell me about Jupiter", "discoveries from James Webb", or "how far is Voyager 1", prefer "layout":"split" pairing "imageQuery" — or "imagePrompt" for imaginative/story scenes — with 2-3 concise metrics or items/body facts matching the assistant's speech; include "chart" for deterministic line/bar charts; when evolving the current slide, output the full updated slide):
    {{"action":"card","kind":"info","layout":"auto","title":"...","subtitle":"...","body":"...","imageQuery":"<optional photo>","imagePrompt":"<optional AI illustration>","chart":{{"type":"line","unit":"°C","points":[{{"label":"Mon","value":12}}]}},"metrics":[{{"value":"...","label":"..."}}],"items":[{{"title":"...","subtitle":"...","trailing":"..."}}],"progress":[{{"label":"...","value":0}}],"badges":["..."],"accent":"#RRGGBB","ttlSecs":90}}
 
 8) Minimal dark-mode SVG diagram (ONLY for architecture diagrams, clock faces, or geometry sketches):
@@ -413,11 +437,13 @@ pub fn spawn_visual_director_with_flag(
             .to_ascii_lowercase();
         match action.as_str() {
             "keep" => {
-                if let Some(mut cur) = state.display.active_card() {
+                if let Some(cur) = state.display.active_card() {
                     if cur.get("kind").and_then(Value::as_str) != Some("standby") {
                         state.display.extend_active_ttl(90);
-                        cur["ttlSecs"] = json!(90);
-                        cur["keepAlive"] = json!(true);
+                        let mut ka = json!({ "type": "show_card", "keepAlive": true, "ttlSecs": 90 });
+                        if let Some(cid) = cur.get("cardId").and_then(Value::as_str) {
+                            ka["cardId"] = json!(cid);
+                        }
                         emitted.store(true, Ordering::Relaxed);
                         tracing::info!("visual director: keep alive active slide");
                         let st_bg = state.clone();
@@ -432,7 +458,7 @@ pub fn spawn_visual_director_with_flag(
                             let mut join_set = tokio::task::JoinSet::new();
                             for owner in owners {
                                 let st = st_bg.clone();
-                                let c = cur.clone();
+                                let c = ka.clone();
                                 join_set.spawn(async move {
                                     let _ = mayphus::mesh::call_peer_tool(
                                         &st,
@@ -686,9 +712,16 @@ mod tests {
         assert!(should_skip_visual_director("ok", "Got it."));
         assert!(should_skip_visual_director("Thanks!", "You're welcome."));
         assert!(should_skip_visual_director("Goodbye.", "Bye."));
+        assert!(should_skip_visual_director("Okay, goodbye.", "Goodbye."));
+        assert!(should_skip_visual_director("Alright, bye!", "Bye."));
+        assert!(should_skip_visual_director("Thanks, see you.", "See you."));
+        assert!(should_skip_visual_director("好的，再见", "再见。"));
+        assert!(should_skip_visual_director("close", "Goodbye."));
         assert!(should_skip_visual_director("好的", "好的。"));
         assert!(should_skip_visual_director("   ", ""));
 
+        assert!(!should_skip_visual_director("Show me a cat", "Here is a cat."));
+        assert!(!should_skip_visual_director("Jupiter", "Jupiter is a gas giant."));
         assert!(!should_skip_visual_director("cat", "That's a cat."));
         assert!(!should_skip_visual_director("猫", "这是猫。"));
         assert!(!should_skip_visual_director("What is photosynthesis?", "Plants convert light..."));

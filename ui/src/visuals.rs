@@ -10,8 +10,8 @@ pub const DEFAULT_IMAGE_GEN_MODEL: &str = "gemini-3.1-flash-image";
 const MAX_DOWNLOAD_BYTES: usize = 3 * 1024 * 1024;
 const MAX_DATA_URI_BYTES: usize = 120 * 1024;
 const MAX_GENERATED_DATA_URI_BYTES: usize = 450 * 1024;
-const THUMB_TARGET_PX: u32 = 480;
-const THUMB_COMPACT_PX: u32 = 320;
+const THUMB_TARGET_PX: u32 = 500;
+const THUMB_COMPACT_PX: u32 = 330;
 const ALLOWED_MIMES: &[&str] = &["image/jpeg", "image/png", "image/webp"];
 const SKIP_TITLE_TOKENS: &[&str] = &[
     "icon",
@@ -568,7 +568,7 @@ mod tests {
         });
         let parsed = parse_wikipedia_summary(&ok, "cat").expect("cat candidate");
         assert_eq!(parsed.alt, "Cat");
-        assert!(parsed.url.contains("/480px-Cat.jpg"));
+        assert!(parsed.url.contains("/500px-Cat.jpg"));
         assert!(parsed.fallback_url.as_deref().unwrap().contains("/330px-Cat.jpg"));
     }
 

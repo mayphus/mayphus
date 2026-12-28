@@ -281,6 +281,7 @@
 
   function resolveSolarTheme() {
     if (themeParam === 'light' || themeParam === 'dark') return themeParam;
+    if (mode === 'tv' || mode === 'touch') return 'dark';
     var sun = loadSunTimes();
     var sr = parseHhmmMins(sun.sunrise);
     var ss = parseHhmmMins(sun.sunset);

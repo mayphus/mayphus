@@ -207,6 +207,20 @@ fn show_card(envelope: Value, display: &mut Display, ui: &mut UiState) -> bool {
     if let Some(explicit) = extract_explicit_theme_is_light(&envelope) {
         ui.theme_is_light = explicit;
     }
+    if envelope.get("keepAlive").and_then(Value::as_bool) == Some(true) {
+        let ttl_secs = envelope
+            .get("ttlSecs")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+            .unwrap_or(25)
+            .clamp(10, 180);
+        if let Some(active) = ui.active_card.as_mut() {
+            if active.expires_at.is_some() {
+                active.expires_at = Some(Instant::now() + Duration::from_secs(ttl_secs));
+            }
+        }
+        write_usb_line(&format!("EVT;card=keep_alive;ttl={ttl_secs}"));
+        return true;
+    }
     let is_standby = envelope.get("kind").and_then(Value::as_str) == Some("standby");
     if is_standby {
         ui.last_standby = Some(envelope);

@@ -323,7 +323,9 @@ pub(super) async fn build_initial_voice_context(
         &local_time,
     );
     if let Some(home_city) = mayphus_skills::weather::resolve_default_city(state) {
-        instructions.push_str(&format!("\n- Home city: {home_city}\n"));
+        instructions.push_str(&format!(
+            "\n- Home city: {home_city}. For any weather, temperature, rain, or forecast question when no city is specified, ALWAYS use {home_city} (call `weather` or `delegate`—NEVER say you cannot access the user's location).\n"
+        ));
     }
     if let Some(info) = active_media {
         instructions.push_str(&format!(

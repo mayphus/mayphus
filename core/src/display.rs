@@ -64,6 +64,14 @@ impl DisplayHandle {
     }
 
     pub fn show_card(&self, mut card: Value) {
+        if card.get("keepAlive").and_then(Value::as_bool) == Some(true) {
+            let ttl_secs = card
+                .get("ttlSecs")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                .unwrap_or(25);
+            self.extend_active_ttl(ttl_secs);
+            return;
+        }
         let incoming_standby = card.get("kind").and_then(Value::as_str) == Some("standby");
         let force = card.get("force").and_then(Value::as_bool) == Some(true);
         if incoming_standby && !force {
@@ -544,6 +552,14 @@ mod tests {
         let ka = rx.try_recv().expect("keep_alive");
         assert_eq!(ka["type"], "keep_alive");
         assert_eq!(ka["ttlSecs"], 60);
+
+        // Slim keepAlive payload via show_card extends TTL without overwriting card or bumping gen.
+        disp.show_card(json!({ "keepAlive": true, "ttlSecs": 25 }));
+        assert_eq!(disp.generation(), gen_before);
+        let ka2 = rx.try_recv().expect("keep_alive via show_card");
+        assert_eq!(ka2["type"], "keep_alive");
+        assert_eq!(ka2["ttlSecs"], 25);
+        assert_eq!(disp.active_card().expect("active card")["cardId"], "c1");
 
         // Progressive replace with same cardId must not duplicate history.
         disp.show_card(json!({

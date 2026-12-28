@@ -212,6 +212,19 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                     }
                 }
                 "display_show_card" => {
+                    if args.get("keepAlive").and_then(Value::as_bool) == Some(true) {
+                        let ttl_secs = args
+                            .get("ttlSecs")
+                            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                            .unwrap_or(25)
+                            .clamp(10, 180);
+                        let extended = display.extend_active_ttl(ttl_secs);
+                        return Ok(json!({
+                            "ok": true,
+                            "keepAlive": true,
+                            "extended": extended
+                        }));
+                    }
                     if mayphus_ui::a2ui::a2ui_components(&args).is_none() {
                         return Err("a2ui v1.0 createSurface with components array required".into());
                     }

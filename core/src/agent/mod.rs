@@ -226,9 +226,33 @@ pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
     }
 }
 
+fn task_may_need_media(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "play", "watch", "pause", "resume", "stop", "skip", "next", "previous", "tv", "video",
+        "movie", "show", "episode", "cartoon", "series", "music", "volume", "media", "mpv",
+        "播放", "暂停", "继续", "停止", "下一集", "上一集", "电视", "视频", "电影", "动画",
+        "音乐", "声音", "音量",
+    ];
+    CUES.iter().any(|c| lower.contains(c))
+}
+
+fn task_may_need_ha(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "light", "lamp", "bulb", "bright", "dim", "turn on", "turn off", "switch", "fan",
+        "purifier", "ac", "aircon", "climate", "curtain", "blind", "plug", "sensor", "temp",
+        "humidity", "pm2.5", "home", "house", "room", "bedroom", "living", "status", "device",
+        "灯", "亮", "暗", "开", "关", "空调", "风扇", "净化", "窗帘", "插座", "传感器", "温度",
+        "湿度", "家里", "房间", "卧室", "客厅", "状态", "设备",
+    ];
+    CUES.iter().any(|c| lower.contains(c))
+}
+
 async fn get_cached_ha_context(
     state: &AppState,
     tool_owners: &std::collections::HashMap<String, String>,
+    allow_fetch: bool,
 ) -> Option<String> {
     {
         let cache = state.ha_context_cache.read().await;
@@ -237,6 +261,9 @@ async fn get_cached_ha_context(
                 return Some(compact.clone());
             }
         }
+    }
+    if !allow_fetch {
+        return None;
     }
     let res = tokio::time::timeout(
         Duration::from_secs(3),
@@ -284,6 +311,7 @@ pub(crate) fn compact_media_library(raw: &Value) -> Option<String> {
 async fn get_cached_media_library(
     state: &AppState,
     tool_owners: &std::collections::HashMap<String, String>,
+    allow_fetch: bool,
 ) -> Option<String> {
     {
         let cache = state.media_library_cache.read().await;
@@ -292,6 +320,9 @@ async fn get_cached_media_library(
                 return Some(compact.clone());
             }
         }
+    }
+    if !allow_fetch {
+        return None;
     }
     let res = tokio::time::timeout(
         Duration::from_secs(2),
@@ -621,6 +652,7 @@ pub async fn run_agent_turn_with_route(
          Complete requests accurately using available tools, chaining calls as needed. \
          ALWAYS call `weather` for weather, temperature, rain, or forecast queries so the live weather card is displayed (if the user omits a city, infer it from Memories when known; otherwise ask briefly and save it with `memory_write`). \
          Use `memory_search` when past context may help. \
+         Use `web_search` ONLY for live/real-time facts (today's news, current prices, sports scores, recent events). For stable general knowledge, science, geography, or comparisons (e.g. city population/climate), answer directly and call `ui_show` in step 1 without `web_search`. \
          When the answer involves multiple metrics, device states, schedules, lists, comparisons, or useful quick-action buttons, call ui_show to display a clean visual card alongside your brief spoken summary. Keep displays quiet for simple conversational replies. \
          For concrete topics/animals/places/objects with facts, combine `imageQuery` + `metrics`/`items`/`body` in `ui_show` so wide screens automatically render a crisp split visual+facts layout. \
          For creative, imaginary, or stylized illustrations ('draw/generate/imagine a cat astronaut'), pass `imagePrompt` in `ui_show` to generate a custom dark-background image. \
@@ -635,12 +667,36 @@ pub async fn run_agent_turn_with_route(
         && tools
             .iter()
             .any(|t| t.get("name").and_then(Value::as_str) == Some("media_control"));
-    if has_media_tools {
-        if let Some(lib) = get_cached_media_library(state, &tool_owners).await {
-            system.push_str(&format!(
-                "\nLocal TV media library (use exact title with media_play; do NOT invent unavailable titles): {lib}"
-            ));
-        }
+    let has_ha_context_tool = tools
+        .iter()
+        .any(|t| t.get("name").and_then(Value::as_str) == Some(HA_GETLIVECONTEXT_TOOL));
+    let has_mcp_tools = tools.iter().any(|t| {
+        t.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.starts_with("mcp_"))
+    });
+    let allow_media_fetch = has_media_tools && task_may_need_media(effective_task);
+    let allow_ha_fetch = has_mcp_tools && has_ha_context_tool && task_may_need_ha(effective_task);
+    let (media_lib, ha_ctx) = tokio::join!(
+        async {
+            if has_media_tools {
+                get_cached_media_library(state, &tool_owners, allow_media_fetch).await
+            } else {
+                None
+            }
+        },
+        async {
+            if has_mcp_tools && has_ha_context_tool {
+                get_cached_ha_context(state, &tool_owners, allow_ha_fetch).await
+            } else {
+                None
+            }
+        },
+    );
+    if let Some(lib) = media_lib {
+        system.push_str(&format!(
+            "\nLocal TV media library (use exact title with media_play; do NOT invent unavailable titles): {lib}"
+        ));
     }
     if !persona_block.is_empty() {
         system.push_str(&persona_block);
@@ -650,29 +706,16 @@ pub async fn run_agent_turn_with_route(
             "\nCurrent screen (evolve or replace cleanly if the user refers to what's on screen, e.g. 'simplify', 'translate', 'add X'):\n{screen}\n"
         ));
     }
-    let has_ha_context_tool = tools
-        .iter()
-        .any(|t| t.get("name").and_then(Value::as_str) == Some(HA_GETLIVECONTEXT_TOOL));
     let mut ha_ctx_injected = false;
-    if tools.iter().any(|t| {
-        t.get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n.starts_with("mcp_"))
-    }) {
-        if has_ha_context_tool {
-            if let Some(ha_ctx) = get_cached_ha_context(state, &tool_owners).await {
-                ha_ctx_injected = true;
-                system.push_str(&format!(
-                    "\nHome Assistant entities (live snapshot — do NOT call getlivecontext unless a tool call fails):\n\
-                     - CRITICAL: always pass the EXACT verbatim entity name from this list (e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp') and omit 'area' when using an exact entity name.\n\
-                     - For 'the light' (turn on/off/up/down/brighter/dim), ignore camera indicator light switches and control the active domain=light entity directly (never ask 'which light?'). For 'turn up'/'brighter' call hasslightset with brightness=100; for 'dim'/'turn down' use brightness=20.\n\
-                     - When asked to show/display home or device status, ALWAYS call ui_show in step 1 with concise sensor metrics (up to 4: e.g. Living Room Temp, Humidity, Bedroom Temp, PM2.5) and key device items (up to 5 clean short labels like 'Desk Lamp', 'Air Purifier' with room in subtitle and 'ON'/'OFF' in badge—never put domain names like 'light'/'fan'/'switch' in trailing, and never output markdown bullets).\n{ha_ctx}"
-                ));
-            } else {
-                system.push_str(
-                    "\nSmart-home: For lights (e.g. desk lamp), switches, or fans, if an entity's exact name/language is unknown or a direct turn-on/off fails, call `getlivecontext` first (e.g. with domain=\"light\") to inspect actual device names, then call the matching control tool with the exact name.",
-                );
-            }
+    if has_mcp_tools {
+        if let Some(ha_ctx) = ha_ctx {
+            ha_ctx_injected = true;
+            system.push_str(&format!(
+                "\nHome Assistant entities (live snapshot — do NOT call getlivecontext unless a tool call fails):\n\
+                 - CRITICAL: always pass the EXACT verbatim entity name from this list (e.g. 'Desk lamp Light', NEVER shorten to 'desk lamp') and omit 'area' when using an exact entity name.\n\
+                 - For 'the light' (turn on/off/up/down/brighter/dim), ignore camera indicator light switches and control the active domain=light entity directly (never ask 'which light?'). For 'turn up'/'brighter' call hasslightset with brightness=100; for 'dim'/'turn down' use brightness=20.\n\
+                 - When asked to show/display home or device status, ALWAYS call ui_show in step 1 with concise sensor metrics (up to 4: e.g. Living Room Temp, Humidity, Bedroom Temp, PM2.5) and key device items (up to 5 clean short labels like 'Desk Lamp', 'Air Purifier' with room in subtitle and 'ON'/'OFF' in badge—never put domain names like 'light'/'fan'/'switch' in trailing, and never output markdown bullets).\n{ha_ctx}"
+            ));
         } else {
             system.push_str(
                 "\nSmart-home: For lights (e.g. desk lamp), switches, or fans, if an entity's exact name/language is unknown or a direct turn-on/off fails, call `getlivecontext` first (e.g. with domain=\"light\") to inspect actual device names, then call the matching control tool with the exact name.",

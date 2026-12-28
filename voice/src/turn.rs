@@ -76,13 +76,13 @@ pub(super) fn should_fire_early_director(user_text: &str, is_weather: bool) -> b
 pub(super) fn has_first_sentence_for_director(assistant_buf: &str) -> bool {
     let trimmed = assistant_buf.trim();
     let len = trimmed.chars().count();
-    if len >= 85 {
+    if len >= 56 {
         return true;
     }
-    len >= 42
+    len >= 28
         && trimmed
             .chars()
-            .any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n'))
+            .any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n' | ';' | '；' | '—'))
 }
 
 fn resolve_turn_user_text(turn: &TurnState) -> String {
@@ -429,9 +429,13 @@ mod tests {
     #[test]
     fn mid_speech_director_triggers_after_first_sentence() {
         assert!(!has_first_sentence_for_director("Sure, let me"));
+        assert!(!has_first_sentence_for_director("Sure, one second."));
         assert!(!has_first_sentence_for_director("Yes."));
         assert!(!has_first_sentence_for_director("That's a great question!"));
         assert!(!has_first_sentence_for_director("好的，我来介绍一下。"));
+        assert!(has_first_sentence_for_director(
+            "It travels through the dark, over twenty-five billion kilometers"
+        ));
         assert!(has_first_sentence_for_director(
             "Airplanes fly because wings deflect air downward and create lift."
         ));

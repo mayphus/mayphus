@@ -1221,12 +1221,14 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     }
 
     client_reader.abort();
-    if let Some(mut cur) = state.display.active_card() {
+    if let Some(cur) = state.display.active_card() {
         let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
         if !matches!(kind, "standby" | "timer" | "nav" | "") {
             state.display.extend_active_ttl(25);
-            cur["ttlSecs"] = json!(25);
-            cur["keepAlive"] = json!(true);
+            let mut ka = json!({ "type": "show_card", "keepAlive": true, "ttlSecs": 25 });
+            if let Some(cid) = cur.get("cardId").and_then(Value::as_str) {
+                ka["cardId"] = json!(cid);
+            }
             let st_bg = state.clone();
             tokio::spawn(async move {
                 let owners = {
@@ -1239,7 +1241,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 let mut join_set = tokio::task::JoinSet::new();
                 for owner in owners {
                     let st = st_bg.clone();
-                    let c = cur.clone();
+                    let c = ka.clone();
                     join_set.spawn(async move {
                         let _ = mayphus::mesh::call_peer_tool(
                             &st,
