@@ -2,7 +2,7 @@
 
 Self-hosted Rust voice assistant turning old hardware into one peer mesh with shared memory, voices, and `#000000` screens.
 
-[47s Demo](https://youtu.be/GDTcG_DKajM) · [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [Deploy](docs/deploy.md) · [MIT License](LICENSE)
+[47s Demo](https://youtu.be/GDTcG_DKajM) · [Live Sandbox](https://mayphus.org) · [Architecture](docs/architecture.md) · [Hardware Ports](docs/ports.md) · [Card Format](docs/a2ui.md) · [Deploy](docs/deploy.md) · [MIT License](LICENSE)
 
 [![Watch the 47-second Mayphus demo on YouTube](https://img.youtube.com/vi/GDTcG_DKajM/maxresdefault.jpg)](https://youtu.be/GDTcG_DKajM)
 
@@ -26,7 +26,7 @@ Self-hosted Rust voice assistant turning old hardware into one peer mesh with sh
 | **Android** ([ports/android/](ports/android/)) | Full peer | Rust JNI + Java shell (no Gradle): Mi 8 headless, phone, and Android TV |
 | **Nexus 6P** ([ports/nexus-6p/](ports/nexus-6p/)) | Thin client | Android stopped; `3.3 MB` Rust daemon on `/dev/graphics/fb0` (2560×1440 OLED), `tinyalsa`, 45–60% charge cap |
 | **ESP32-S3 Cube** ([ports/esp32/](ports/esp32/)) | Thin client | WebSocket + native on-device 240×240 SPI DMA card renderer |
-| **Browser WASM** ([ports/web/](ports/web/)) | Sandbox | `643 KB` Rust core, skills, and card builders compiled to `wasm32` |
+| **Browser WASM** ([ports/web/](ports/web/)) | Sandbox | `643 KB` Rust core, skills, and card builders compiled to `wasm32` ([mayphus.org](https://mayphus.org)) |
 
 ## Architecture
 
