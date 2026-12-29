@@ -225,6 +225,9 @@ pub async fn play_media_url_full(
     } else {
         cmd.args([
             "--fs",
+            "--no-osc",
+            "--no-osd-bar",
+            "--osd-level=0",
             "--no-terminal",
             "--profile=fast",
             "--vo=gpu",
