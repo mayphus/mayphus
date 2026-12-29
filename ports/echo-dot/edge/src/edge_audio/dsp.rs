@@ -13,8 +13,8 @@ pub(super) fn echo_guard_duration() -> std::time::Duration {
 pub(super) fn pcm16_rms(bytes: &[u8]) -> u32 {
     let mut sum_sq: u64 = 0;
     let mut count: u64 = 0;
-    for chunk in bytes.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
+    for &chunk in bytes.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(chunk) as i64;
         sum_sq += (s * s) as u64;
         count += 1;
     }
