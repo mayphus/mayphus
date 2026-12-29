@@ -415,7 +415,7 @@ pub fn list_media_library_in(dirs: &[PathBuf]) -> Value {
                 subdirs.push((fname.to_string_lossy().to_string(), entry.path()));
             }
         }
-        subdirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        subdirs.sort_by_key(|a| a.0.to_lowercase());
         for (name, path) in subdirs {
             let mut files = Vec::new();
             collect_media_files(&path, &path, 0, &mut files);
