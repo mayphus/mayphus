@@ -20,6 +20,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `skills/` (`mayphus-skills`) — Built-in agent skills depending one-way on `mayphus`:
   - `navigation.rs` — Portable coordinate/route tracking + `NavigationSkill` (`navigate` tool + `/api/navigation/{status,location,stop}` routes, Amap driving routes & reverse geocoding).
   - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersSkill` (`/api/timers*` routes + scheduler).
+  - `triggers.rs` — Portable trigger rules + `TriggersSkill` (layered L0 reflex / L1 agent HA WebSocket & `/api/events` engine via `{data_dir}/triggers.json`; `/api/triggers*` routes).
   - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherSkill`.
 - `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
   - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `stream.rs` (WS coordinator & reconnect buffering), `session.rs`, `turn.rs`, `events.rs`, `tools.rs` (via `MeshToolFilter`), `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, `sip.rs` + `sip_codec.rs` (optional zero-Asterisk LAN SIP+RTP desk phone bridge via `MAYPHUS_SIP_BIND`), and `tts.rs` (cached server TTS).

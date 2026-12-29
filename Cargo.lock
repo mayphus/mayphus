@@ -800,11 +800,13 @@ name = "mayphus-skills"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "mayphus",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 
