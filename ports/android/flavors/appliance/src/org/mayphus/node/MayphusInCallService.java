@@ -5,6 +5,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.telecom.Call;
+import android.telecom.CallAudioState;
 import android.telecom.InCallService;
 import android.telecom.VideoProfile;
 import android.util.Log;
@@ -119,6 +120,7 @@ public final class MayphusInCallService extends InCallService {
         if (state == Call.STATE_ACTIVE) {
             if (!callActiveNotified) {
                 callActiveNotified = true;
+                forceEarpieceRoute();
                 scheduleMaxDurationHangup(call);
                 String purpose = "outbound".equals(activeDirection)
                         ? TelephonyHelper.consumePendingOutboundPurposeStatic()
@@ -132,6 +134,15 @@ public final class MayphusInCallService extends InCallService {
             }
         } else if (state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING) {
             clearActiveCallAndNotify();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void forceEarpieceRoute() {
+        try {
+            setAudioRoute(CallAudioState.ROUTE_EARPIECE);
+        } catch (Throwable err) {
+            Log.w(TAG, "setAudioRoute(ROUTE_EARPIECE) failed: " + err.getMessage());
         }
     }
 

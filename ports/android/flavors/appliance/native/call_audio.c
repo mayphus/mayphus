@@ -31,6 +31,18 @@
 #define TX_RING_BYTES       (256U * 1024U) /* ~8 seconds @ 16 kHz mono S16_LE */
 #define DEC_CTL_COUNT       9
 #define DEFAULT_DEC_VOL     84
+#define DEFAULT_RX_VOL      84
+
+static const char *const RX_VOL_CTLS[] = {
+  "RX0 Digital Volume",
+  "RX1 Digital Volume",
+  "RX2 Digital Volume",
+  "RX3 Digital Volume",
+  "RX4 Digital Volume",
+  "RX7 Digital Volume",
+  "RX8 Digital Volume",
+};
+#define RX_VOL_CTL_COUNT    (sizeof(RX_VOL_CTLS) / sizeof(RX_VOL_CTLS[0]))
 
 struct pcm_route {
   const char *dev_path;
@@ -63,6 +75,7 @@ struct call_session {
   const struct pcm_route *rx_route;
   const struct pcm_route *tx_route;
   int saved_dec_vol[DEC_CTL_COUNT];
+  int saved_rx_vol[RX_VOL_CTL_COUNT];
   volatile sig_atomic_t active;
   pthread_mutex_t send_mu;
   struct tx_ring tx;
@@ -249,6 +262,37 @@ static void restore_room_mics(const int saved_vol[DEC_CTL_COUNT]) {
     (void)tinymix_set_int1(ctl, v);
   }
   fprintf(stderr, "[call-audio] restored DEC0..DEC%d room mic volumes\n", DEC_CTL_COUNT - 1);
+}
+
+static void mute_local_speakers(int saved_rx_vol[RX_VOL_CTL_COUNT]) {
+  for (size_t i = 0; i < RX_VOL_CTL_COUNT; i++) {
+    saved_rx_vol[i] = tinymix_get_int1(RX_VOL_CTLS[i], DEFAULT_RX_VOL);
+    (void)tinymix_set_int1(RX_VOL_CTLS[i], 0);
+  }
+  (void)tinymix_set_int1("SmartPA Mute", 1);
+  fprintf(stderr, "[call-audio] muted local earpiece/speaker (RX Digital Volume=0, SmartPA Mute=1)\n");
+}
+
+static void reapply_local_mutes(void) {
+  char ctl[32];
+  for (int i = 0; i < DEC_CTL_COUNT; i++) {
+    snprintf(ctl, sizeof(ctl), "DEC%d Volume", i);
+    (void)tinymix_set_int1(ctl, 0);
+  }
+  for (size_t i = 0; i < RX_VOL_CTL_COUNT; i++) {
+    (void)tinymix_set_int1(RX_VOL_CTLS[i], 0);
+  }
+  (void)tinymix_set_int1("SmartPA Mute", 1);
+  fprintf(stderr, "[call-audio] re-applied local mic/speaker mutes\n");
+}
+
+static void restore_local_speakers(const int saved_rx_vol[RX_VOL_CTL_COUNT]) {
+  for (size_t i = 0; i < RX_VOL_CTL_COUNT; i++) {
+    int v = saved_rx_vol[i] > 0 ? saved_rx_vol[i] : DEFAULT_RX_VOL;
+    (void)tinymix_set_int1(RX_VOL_CTLS[i], v);
+  }
+  (void)tinymix_set_int1("SmartPA Mute", 0);
+  fprintf(stderr, "[call-audio] restored local earpiece/speaker (RX Digital Volume, SmartPA Mute=0)\n");
 }
 
 static void hw_params_any(struct snd_pcm_hw_params *params) {
@@ -501,6 +545,7 @@ static void run_call_session(int client_fd) {
 
   fprintf(stderr, "[call-audio] client connected, setting up incall DSP routes\n");
   mute_room_mics(s.saved_dec_vol);
+  mute_local_speakers(s.saved_rx_vol);
 
   s.cap_fd = open_pcm_with_fallback(
       RX_ROUTES, sizeof(RX_ROUTES) / sizeof(RX_ROUTES[0]), true, &s.rx_route);
@@ -511,6 +556,10 @@ static void run_call_session(int client_fd) {
     fprintf(stderr, "[call-audio] ERROR: neither RX nor TX PCM route could be opened\n");
     goto cleanup;
   }
+
+  /* Re-apply local mutes once after PCM routes open in case AudioHAL finished routing after STATE_ACTIVE. */
+  usleep(300000);
+  reapply_local_mutes();
 
   pthread_t rx_tid, tx_tid;
   bool rx_started = false;
@@ -563,6 +612,7 @@ cleanup:
   if (s.tx_route) {
     (void)tinymix_set_bool2(s.tx_route->mixer_ctl, false);
   }
+  restore_local_speakers(s.saved_rx_vol);
   restore_room_mics(s.saved_dec_vol);
   tx_ring_destroy(&s.tx);
   pthread_mutex_destroy(&s.send_mu);
@@ -601,6 +651,7 @@ static void *call_audio_server_fn(void *arg) {
 
   struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
   setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)tinymix_set_int1("SmartPA Mute", 0);
   fprintf(stderr, "[call-audio] listening on 127.0.0.1:%d\n", CALL_AUDIO_TCP_PORT);
 
   while (!g_daemon_running || *g_daemon_running) {

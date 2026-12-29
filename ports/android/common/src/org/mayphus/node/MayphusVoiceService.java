@@ -860,7 +860,7 @@ public final class MayphusVoiceService extends Service {
             String task = "你刚收到主人(" + sender + ")发来的一条手机短信，内容如下：\n"
                     + body + "\n\n"
                     + "请作为主人的个人助理直接处理这条短信（如需查询信息、操控家里设备、设提醒或查记忆请调用对应工具），"
-                    + "完成后务必调用 sms_send 给 " + sender + " 回复一条简明清晰的纯文本短信（不要用 Markdown 格式）。";
+                    + "完成后务必调用 sms_send 给 " + sender + " 回复一条纯文本短信：不要用 Markdown 格式，严格控制在 60 字以内（确保只占 1 条短信、不拆长短信）。";
             JSONObject payload = new JSONObject();
             payload.put("task", task);
             String targetUrl = localCoreStarted
