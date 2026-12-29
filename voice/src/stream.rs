@@ -553,11 +553,64 @@ async fn reconnect_gemini_while_buffering(
     }
 }
 
+fn should_auto_end_session_after_tool(name: &str, res: &Value) -> bool {
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    match name {
+        "media_play" => true,
+        "media_control" => {
+            let action = res
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            action.eq_ignore_ascii_case("resume")
+                || (action.eq_ignore_ascii_case("play_pause")
+                    && res.get("playing").and_then(Value::as_bool) == Some(true))
+        }
+        "delegate" => {
+            let Some(steps) = res.get("steps").and_then(Value::as_array) else {
+                return false;
+            };
+            let mut started_media = false;
+            for step in steps {
+                if step.get("ok").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let tool = step
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if tool.eq_ignore_ascii_case("media_play") {
+                    started_media = true;
+                } else if tool.eq_ignore_ascii_case("media_control") {
+                    let act = step
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if act.eq_ignore_ascii_case("resume") {
+                        started_media = true;
+                    } else if act.eq_ignore_ascii_case("pause") || act.eq_ignore_ascii_case("stop")
+                    {
+                        started_media = false;
+                    }
+                }
+            }
+            started_media
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_tool_done(
     state: &AppState,
     provider: VoiceProvider,
     has_camera: bool,
+    suppress_media_duck: bool,
     session: &mut LiveSession,
     c_tx: &mut SplitSink<WebSocket, Message>,
     g_out_tx: &mpsc::UnboundedSender<String>,
@@ -696,6 +749,15 @@ async fn handle_tool_done(
             let _ = c_tx
                 .send(Message::Text(
                     json!({ "type": "end_session", "reason": reason })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        } else if !suppress_media_duck && should_auto_end_session_after_tool(&name, &res) {
+            tracing::info!("voice session auto-ending after media playback tool: {name}");
+            let _ = c_tx
+                .send(Message::Text(
+                    json!({ "type": "end_session", "reason": "media_playing" })
                         .to_string()
                         .into(),
                 ))
@@ -1075,6 +1137,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                         &state,
                         provider,
                         has_camera,
+                        start_opts.suppress_media_duck,
                         &mut session,
                         &mut c_tx,
                         &g_out_tx,
@@ -1394,5 +1457,78 @@ mod tests {
         .unwrap();
         assert_eq!(blank.context_hint, None);
         assert_eq!(blank.initial_prompt, None);
+    }
+
+    #[test]
+    fn auto_ends_voice_session_only_when_media_starts_or_resumes() {
+        // Direct media_play
+        assert!(should_auto_end_session_after_tool(
+            "media_play",
+            &json!({ "ok": true, "title": "Movie" })
+        ));
+        assert!(!should_auto_end_session_after_tool(
+            "media_play",
+            &json!({ "ok": false, "error": "not found" })
+        ));
+
+        // Direct media_control
+        assert!(should_auto_end_session_after_tool(
+            "media_control",
+            &json!({ "ok": true, "action": "resume" })
+        ));
+        assert!(should_auto_end_session_after_tool(
+            "media_control",
+            &json!({ "ok": true, "action": "play_pause", "playing": true })
+        ));
+        assert!(!should_auto_end_session_after_tool(
+            "media_control",
+            &json!({ "ok": true, "action": "play_pause", "playing": false })
+        ));
+        for act in ["pause", "stop", "status", "volume_up"] {
+            assert!(!should_auto_end_session_after_tool(
+                "media_control",
+                &json!({ "ok": true, "action": act })
+            ));
+        }
+
+        // Delegate chains
+        assert!(should_auto_end_session_after_tool(
+            "delegate",
+            &json!({
+                "ok": true,
+                "steps": [{ "tool": "media_play", "ok": true }]
+            })
+        ));
+        assert!(!should_auto_end_session_after_tool(
+            "delegate",
+            &json!({
+                "ok": true,
+                "steps": [{ "tool": "media_play", "ok": false }]
+            })
+        ));
+        assert!(should_auto_end_session_after_tool(
+            "delegate",
+            &json!({
+                "ok": true,
+                "steps": [{ "tool": "media_control", "ok": true, "action": "resume" }]
+            })
+        ));
+        assert!(!should_auto_end_session_after_tool(
+            "delegate",
+            &json!({
+                "ok": true,
+                "steps": [
+                    { "tool": "media_play", "ok": true },
+                    { "tool": "media_control", "ok": true, "action": "pause" }
+                ]
+            })
+        ));
+        assert!(!should_auto_end_session_after_tool(
+            "delegate",
+            &json!({
+                "ok": true,
+                "steps": [{ "tool": "mcp_homeassistant_turn_on", "ok": true }]
+            })
+        ));
     }
 }

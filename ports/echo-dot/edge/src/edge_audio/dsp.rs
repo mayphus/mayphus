@@ -85,7 +85,7 @@ pub(super) fn voice_idle_timeout(has_wake: bool) -> Option<std::time::Duration> 
         }
     }
     if has_wake {
-        Some(std::time::Duration::from_secs(20))
+        Some(std::time::Duration::from_secs(12))
     } else {
         None
     }

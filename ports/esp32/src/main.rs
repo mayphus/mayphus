@@ -434,7 +434,7 @@ fn run_voice_session(
         last_ptt = ptt;
         last_mute = mute;
 
-        if last_activity.elapsed() > Duration::from_secs(20) {
+        if last_activity.elapsed() > Duration::from_secs(12) {
             write_usb_line("EVT;voice=idle_timeout");
             let _ = ws.send_text(r#"{"type":"stop"}"#);
             break;

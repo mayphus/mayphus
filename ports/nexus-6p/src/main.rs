@@ -273,7 +273,7 @@ async fn run_voice_session(
                 }
             }
             _ = mic_interval.tick(), if ready && !tts_speaking => {
-                if last_activity.elapsed() > Duration::from_secs(20) {
+                if last_activity.elapsed() > Duration::from_secs(12) {
                     let _ = ws_tx.send(Message::Text(r#"{"type":"stop"}"#.into())).await;
                     break;
                 }

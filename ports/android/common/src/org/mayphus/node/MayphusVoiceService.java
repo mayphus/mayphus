@@ -45,7 +45,7 @@ public final class MayphusVoiceService extends Service {
     private static final int NOTIF_ID = 1001;
     private static final int TCP_BUTTON_PORT = 9140;
     private static final int UDP_LED_PORT = 9141;
-    private static final long VOICE_IDLE_TIMEOUT_MS = 25_000L;
+    private static final long VOICE_IDLE_TIMEOUT_MS = 12_000L;
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object voiceLock = new Object();
