@@ -93,11 +93,7 @@ pub fn is_rejected_memory_candidate(note: &str) -> bool {
         "mayphus debugging",
         "wake word model",
     ];
-    if DEBUG_MARKERS.iter().any(|m| lower.contains(m)) {
-        return true;
-    }
-
-    false
+    DEBUG_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 fn split_tier_and_note(raw: &str) -> (String, String) {
