@@ -89,6 +89,10 @@ final class FlavorBridge {
         return "";
     }
 
+    boolean isPrimaryNumber(String number) {
+        return false;
+    }
+
     boolean hangupActiveCall() {
         return false;
     }

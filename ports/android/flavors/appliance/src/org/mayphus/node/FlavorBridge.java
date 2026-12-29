@@ -126,6 +126,11 @@ final class FlavorBridge {
         return TelephonyHelper.getPrimaryAllowedNumber();
     }
 
+    boolean isPrimaryNumber(String number) {
+        String primary = TelephonyHelper.getPrimaryAllowedNumber();
+        return !primary.isEmpty() && primary.equals(TelephonyHelper.normalizeNumber(number));
+    }
+
     boolean hangupActiveCall() {
         return MayphusInCallService.hangupActiveCall();
     }

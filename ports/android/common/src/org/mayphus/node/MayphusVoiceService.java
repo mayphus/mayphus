@@ -857,7 +857,10 @@ public final class MayphusVoiceService extends Service {
             smsAgentTimestamps.addLast(now);
         }
         try {
-            String task = "你刚收到主人(" + sender + ")发来的一条手机短信，内容如下：\n"
+            String senderLabel = flavor.isPrimaryNumber(sender)
+                    ? ("主人(" + sender + ")")
+                    : ("白名单联系人(" + sender + "，请结合记忆识别身份，例如主人的亲友)");
+            String task = "你刚收到" + senderLabel + "发来的一条手机短信，内容如下：\n"
                     + body + "\n\n"
                     + "请作为主人的个人助理直接处理这条短信（如需查询信息、操控家里设备、设提醒或查记忆请调用对应工具），"
                     + "完成后务必调用 sms_send 给 " + sender + " 回复一条纯文本短信：不要用 Markdown 格式，严格控制在 60 字以内（确保只占 1 条短信、不拆长短信）。";
@@ -1026,17 +1029,25 @@ public final class MayphusVoiceService extends Service {
 
             final String dir = (direction == null || direction.trim().isEmpty()) ? "inbound" : direction.trim();
             final String num = (number == null || number.trim().isEmpty()) ? flavor.primaryAllowedNumber() : number.trim();
+            final boolean isOwner = flavor.isPrimaryNumber(num);
             final String cleanPurpose = purpose == null ? "" : purpose.trim();
+            final String peerLabel = isOwner
+                    ? "owner"
+                    : ("whitelisted contact (not the owner; check your memories to identify who " + num + " is)");
 
             final String contextHint = "You are currently on a live cellular phone call via Xiaomi Mi 8 "
-                    + "(direction=" + dir + ", peer=" + num + ", owner). "
+                    + "(direction=" + dir + ", peer=" + num + ", " + peerLabel + "). "
                     + (cleanPurpose.isEmpty() ? "" : ("Outbound call purpose: " + cleanPurpose + ". "))
                     + "Speak concisely and naturally in Mandarin Chinese as the owner's personal assistant. "
                     + "You can use delegate or tools for home control, reminders, memory, weather, or search during the call. "
-                    + "When the conversation is complete or the owner says goodbye, call `end_session` to hang up the phone.";
+                    + "When the conversation is complete or the caller says goodbye, call `end_session` to hang up the phone.";
             final String initialPrompt = "outbound".equals(dir) && !cleanPurpose.isEmpty()
-                    ? "System event: Your owner just picked up your outbound phone call. State your purpose naturally and concisely in Chinese right now: " + cleanPurpose
-                    : "System event: Your owner just called you and the call is now connected. Greet them briefly and naturally in Chinese (e.g. '喂，我在，怎么了？').";
+                    ? (isOwner
+                        ? "System event: Your owner just picked up your outbound phone call. State your purpose naturally and concisely in Chinese right now: " + cleanPurpose
+                        : "System event: A whitelisted contact (" + num + ", check your memories to identify them) just picked up your outbound phone call. State your purpose naturally and concisely in Chinese right now: " + cleanPurpose)
+                    : (isOwner
+                        ? "System event: Your owner just called you and the call is now connected. Greet them briefly and naturally in Chinese (e.g. '喂，我在，怎么了？')."
+                        : "System event: A whitelisted contact (" + num + ", check your memories to identify them) just called you and the call is now connected. Greet them politely and naturally in Chinese.");
 
             try {
                 URI uri = !geminiApiKey.isEmpty()
