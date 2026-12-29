@@ -617,7 +617,15 @@ pub fn select_local_media_in(
     }
 
     if matches!(norm.as_str(), "music" | "song" | "songs") {
-        let pool: Vec<_> = files.iter().filter(|f| f.2 == "audio").collect();
+        let music_pool: Vec<_> = files
+            .iter()
+            .filter(|f| f.2 == "audio" && f.0.to_string_lossy().to_lowercase().contains("music"))
+            .collect();
+        let pool: Vec<_> = if !music_pool.is_empty() {
+            music_pool
+        } else {
+            files.iter().filter(|f| f.2 == "audio").collect()
+        };
         if pool.is_empty() {
             return None;
         }

@@ -845,6 +845,8 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
 
+    static TEST_MEDIA_LOCK: Mutex<()> = Mutex::const_new(());
+
     #[test]
     fn mpv_action_command_maps_known_actions() {
         assert_eq!(
@@ -1067,6 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn yielded_media_tracks_generation_and_clears_cleanly() {
+        let _guard = TEST_MEDIA_LOCK.lock().await;
         clear_yielded_media().await;
         assert!(!has_yielded_media().await);
         assert!(!yield_media_for_card(1).await);
@@ -1110,6 +1113,7 @@ mod tests {
 
     #[tokio::test]
     async fn try_switch_running_mpv_is_idempotent_during_startup_window() {
+        let _guard = TEST_MEDIA_LOCK.lock().await;
         let test_path = "/tmp/mayphus-idempotent-test.mp4";
         *ACTIVE_MEDIA_PID.lock().await = Some(999_999);
         *ACTIVE_MEDIA_KIND.lock().await = Some("video");
