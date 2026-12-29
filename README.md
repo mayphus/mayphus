@@ -26,7 +26,7 @@ Self-hosted Rust voice assistant turning old hardware into one peer mesh with sh
 | **Android** ([ports/android/](ports/android/)) | Full peer | Rust JNI + Java shell (no Gradle): Mi 8 headless, phone, and Android TV |
 | **Nexus 6P** ([ports/nexus-6p/](ports/nexus-6p/)) | Thin client | Android stopped; `3.3 MB` Rust daemon on `/dev/graphics/fb0` (2560×1440 OLED), `tinyalsa`, 45–60% charge cap |
 | **ESP32-S3 Cube** ([ports/esp32/](ports/esp32/)) | Thin client | WebSocket + native on-device 240×240 SPI DMA card renderer |
-| **Browser WASM** ([ports/web/](ports/web/)) | Sandbox | `643 KB` Rust core, skills, and card builders compiled to `wasm32` ([mayphus.org](https://mayphus.org)) |
+| **Browser WASM** ([ports/web/](ports/web/)) | Sandbox | `652 KB` Rust core, skills, and card builders compiled to `wasm32` ([mayphus.org](https://mayphus.org)) |
 
 ## Architecture
 
