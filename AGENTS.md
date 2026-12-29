@@ -22,7 +22,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
   - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersSkill` (`/api/timers*` routes + scheduler).
   - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherSkill`.
 - `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
-  - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `stream.rs` (WS coordinator & reconnect buffering), `session.rs`, `turn.rs`, `events.rs`, `tools.rs` (via `MeshToolFilter`), `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, and `tts.rs` (cached server TTS).
+  - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `stream.rs` (WS coordinator & reconnect buffering), `session.rs`, `turn.rs`, `events.rs`, `tools.rs` (via `MeshToolFilter`), `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, `sip.rs` + `sip_codec.rs` (optional zero-Asterisk LAN SIP+RTP desk phone bridge via `MAYPHUS_SIP_BIND`), and `tts.rs` (cached server TTS).
 - `ui/` (`mayphus-ui`) — Presentation & visual layer depending one-way on `mayphus`:
   - `a2ui/` (`mod.rs`, `surfaces.rs`, `art.rs`) — Portable A2UI v1.0 component builders (`a2ui_surface`, `createSurface` + flat components), weather/picture/dynamic/timer/notice/standby surfaces, procedural persona art, and SVG sanitization (compiles with `--no-default-features`). Contract: `docs/a2ui.md`.
   - `actions.rs` / `director.rs` / `standby.rs` / `visuals.rs` (`server` feature) — UI action dispatcher, dual-channel async Visual Director (early `tts_start` launch via fast Flash-Lite JSON), always-on standby loop with TV overnight dim, real photo fetcher/cache, and `DefaultUi` (`mayphus_ui::hooks()`).

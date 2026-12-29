@@ -207,6 +207,7 @@ async fn main() {
     };
     #[cfg(feature = "mcp")]
     mayphus_mcp::attach(&mut opts).await;
+    mayphus_voice::sip::attach(&mut opts);
 
     if let Err(err) = run_node_with_options(opts).await {
         eprintln!("mayphus fatal error: {err}");

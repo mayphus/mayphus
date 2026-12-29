@@ -3,6 +3,8 @@ mod events;
 pub mod gemini_live;
 pub mod qwen_realtime;
 mod session;
+pub mod sip;
+mod sip_codec;
 mod stream;
 mod tools;
 pub mod tts;
