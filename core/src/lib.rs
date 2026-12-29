@@ -29,7 +29,7 @@ mod server_run {
     use crate::config::NodeConfig;
     use crate::http::build_router_with_routes;
     use crate::node::{
-        run_peer_connectors, AppState, DisplayHandle, NoopUiHooks, Skill, ToolExecutor, UiHooks,
+        run_peer_connectors, AppState, DisplayHandle, Module, NoopUiHooks, ToolExecutor, UiHooks,
     };
     use crate::store::NodeStore;
     use crate::agent;
@@ -57,7 +57,7 @@ mod server_run {
         pub tool_executor: Option<ToolExecutor>,
         pub display: Option<DisplayHandle>,
         pub ui: Option<Arc<dyn UiHooks>>,
-        pub skills: Vec<Arc<dyn Skill>>,
+        pub modules: Vec<Arc<dyn Module>>,
         pub extra_public_routes: Vec<Router<AppState>>,
         pub extra_protected_routes: Vec<Router<AppState>>,
         pub on_start: Vec<NodeStartHook>,
@@ -71,7 +71,7 @@ mod server_run {
                 tool_executor: None,
                 display: None,
                 ui: None,
-                skills: vec![],
+                modules: vec![],
                 extra_public_routes: vec![],
                 extra_protected_routes: vec![],
                 on_start: vec![],
@@ -90,7 +90,7 @@ mod server_run {
             tool_executor,
             display,
             ui,
-            skills,
+            modules,
             extra_public_routes,
             extra_protected_routes,
             on_start,
@@ -105,7 +105,7 @@ mod server_run {
         state.tool_executor = tool_executor;
         state.display = display;
         state.ui = ui;
-        state.skills = skills;
+        state.modules = modules;
         state.shutdown_rx = shutdown_rx;
 
         let keep_msgs = 1000usize;
@@ -128,8 +128,8 @@ mod server_run {
 
         run_peer_connectors(state.clone()).await;
         agent::spawn_memory_maintenance_loop(state.clone());
-        for skill in &state.skills {
-            skill.on_start(state.clone());
+        for module in &state.modules {
+            module.on_start(state.clone());
         }
         for hook in on_start {
             hook(state.clone());

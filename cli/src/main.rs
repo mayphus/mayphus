@@ -193,18 +193,20 @@ async fn main() {
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
 
-    #[cfg_attr(not(any(feature = "mcp", feature = "sip")), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "mcp", feature = "sip", feature = "sense")), allow(unused_mut))]
     let mut opts = NodeRunOptions {
         config,
         local_tools: tools,
         tool_executor: exec,
         display: Some(display),
         ui: Some(mayphus_ui::hooks()),
-        skills: mayphus_skills::default_skills(),
+        modules: mayphus_tools::default_modules(),
         extra_public_routes: vec![],
         extra_protected_routes: vec![mayphus_voice::routes()],
         on_start: vec![mayphus_ui::standby_hook()],
     };
+    #[cfg(feature = "sense")]
+    mayphus_sense::attach(&mut opts);
     #[cfg(feature = "mcp")]
     mayphus_mcp::attach(&mut opts).await;
     #[cfg(feature = "sip")]

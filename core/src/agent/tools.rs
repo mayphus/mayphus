@@ -170,8 +170,8 @@ pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
         }
     }
 
-    for skill in &state.skills {
-        for mut t in skill.tool_decls() {
+    for module in &state.modules {
+        for mut t in module.tool_decls() {
             if let Some(name) = t.get("name").and_then(Value::as_str).map(String::from) {
                 if !EXCLUDED.contains(&name.as_str()) && seen.insert(name) {
                     if let Some(obj) = t.as_object_mut() {
@@ -363,8 +363,8 @@ pub async fn execute_core_tool(
             }
         }
         _ => {
-            if let Some(skill) = state.skills.iter().find(|s| s.handles(name)) {
-                return skill.execute(state, name, args).await;
+            if let Some(module) = state.modules.iter().find(|m| m.handles(name)) {
+                return module.execute(state, name, args).await;
             }
             let explicit_target = args
                 .get("targetNode")

@@ -80,11 +80,11 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         .map(|s| s.into())
         .unwrap_or_default();
     if !amap_key.trim().is_empty() {
-        mayphus_skills::navigation::set_amap_key(amap_key.trim());
+        mayphus_tools::navigation::set_amap_key(amap_key.trim());
     }
     tracing::info!(
         "mayphus-android core starting (navigation_configured={})",
-        mayphus_skills::navigation::is_configured()
+        mayphus_tools::navigation::is_configured()
     );
 
     std::thread::spawn(move || {
@@ -128,7 +128,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
                 tool_executor: None,
                 display: None,
                 ui: Some(mayphus_ui::hooks()),
-                skills: mayphus_skills::default_skills(),
+                modules: mayphus_tools::default_modules(),
                 extra_public_routes: vec![],
                 extra_protected_routes: vec![mayphus_voice::routes()],
                 on_start: vec![],
@@ -148,7 +148,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_setLocation<'local>(
         .get_string(&lon_lat)
         .map(|s| s.into())
         .unwrap_or_default();
-    if let Some(status) = mayphus_skills::navigation::record_location_fix(&val) {
+    if let Some(status) = mayphus_tools::navigation::record_location_fix(&val) {
         let card = mayphus_ui::a2ui::build_nav_surface(&status).unwrap_or(serde_json::Value::Null);
         let cue = status.get("cue").cloned().unwrap_or(serde_json::Value::Null);
         let payload = serde_json::json!({ "card": card, "cue": cue }).to_string();
@@ -166,7 +166,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_hasActiveTrip(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    if mayphus_skills::navigation::has_active_trip() {
+    if mayphus_tools::navigation::has_active_trip() {
         1
     } else {
         0
@@ -178,7 +178,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_isNavigationConfigured(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    if mayphus_skills::navigation::is_configured() {
+    if mayphus_tools::navigation::is_configured() {
         1
     } else {
         0

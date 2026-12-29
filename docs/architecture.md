@@ -14,7 +14,7 @@ core/                 mayphus (personal agent & peer mesh kernel)
   src/client.rs       shared NodeClient (used by cli & mcp server)
   src/config.rs       NodeConfig, env_bool/env_opt, civil_date_time
   src/display.rs      DisplayHandle & peer display forwarding
-  src/node.rs         AppState (with AppState::new), UiHooks & Skill traits
+  src/node.rs         AppState (with AppState::new), UiHooks & Module traits
   src/persona.rs      embedded personas/*.json catalog, param/voice helpers
   src/prompt.rs       persona, prompt builders & speaker output safety gates
   src/audio.rs        portable PCM16/WAV encoder
@@ -22,11 +22,16 @@ core/                 mayphus (personal agent & peer mesh kernel)
 
 personas/             git-tracked shared fleet persona definitions (*.json)
 
-skills/               mayphus-skills (built-in pluggable skills)
+tools/                mayphus-tools (built-in passive tool modules; no WS deps)
   src/navigation.rs   driving route planning, turn tracking & /api/navigation/*
   src/timers.rs       schedule parsing, LocalTimerStore, /api/timers* & scheduler
-  src/triggers/       mod.rs, rules.rs, engine.rs, ha_ws.rs (L0 reflex + L1/L2 HA WS sensory timeline, attention loop & /api/triggers*, /api/events)
   src/weather.rs      cached Open-Meteo weather & geocoding lookup
+
+sense/                mayphus-sense (proactive perception & event engine; optional `sense` feature)
+  src/lib.rs          public facade, portable trigger types & attach()
+  src/rules.rs        transition matching, quiet-hours & prompt builders
+  src/engine.rs       L0 reflex, L1 triage, L2 attention loop & /api/triggers*, /api/events
+  src/ha_ws.rs        Home Assistant WebSocket subscriber & reconnect loop
 
 voice/                mayphus-voice (realtime duplex voice & cached TTS)
   src/lib.rs          crate facade & routes() (/voice/stream, /api/voice/tts)
@@ -75,7 +80,7 @@ ports/
   esp32/              generic ESP32-S3 thin client (`/voice/stream` + native A2UI v1.0 240×240 renderer)
   nexus-6p/           bare-Linux aarch64 Nexus 6P daemon (direct `/dev/graphics/fb0` OLED + `libtinyalsa.so`)
   sip/                zero-Asterisk LAN SIP+RTP desk phone bridge (`lib.rs`, `proto.rs`, `bridge.rs`, `codec.rs`) over `/voice/stream`
-  web/                `wasm32-unknown-unknown` browser node (`core` + `skills` + `ui`, `default-features = false`)
+  web/                `wasm32-unknown-unknown` browser node (`core` + `tools` + `ui`, `default-features = false`)
 ops/                  parameterized deploy, backup, shared adb-common.sh & HIL scripts & Pi 4 kiosk
 examples/             generic env, systemd templates & YouTube Live bridge/overlay
 ```
@@ -86,7 +91,7 @@ examples/             generic env, systemd templates & YouTube Live bridge/overl
 - **Tiered living memory (`core/src/store/memory.rs`):** SQLite-backed memory with Ebbinghaus decay, FTS5 search, tombstone-based LWW sync across `memories`, `messages`, and `timers`, and sleep-time consolidation (`agent/consolidation.rs`).
 - **Dual-channel A2UI v1.0 visuals (`ui/`, [docs/a2ui.md](a2ui.md)):** The Visual Director launches early at `tts_start` via fast JSON LLM so minimal `#000000` A2UI v1.0 cards and real photos render while voice is still speaking. REST/MCP pushes (`POST /api/display/card`, `/api/display/clear`) await peer receipts and report `ok`, `visible`, `localSubscribers`, `subscribers`, and `mediaPlaying`. `core/` hooks into `ui/` strictly via the `UiHooks` trait (`NoopUiHooks` default).
 - **Lean voice toolset & safety gates (`voice/`, `core/src/prompt.rs`):** Default voice tools stay compact (≤ 12), shared tool assembly uses `core/src/agent/tools.rs::collect_mesh_tools`, and hard-coded speaker output gates (`phone_call_active`, default quiet hours `23:00–06:00`) guard audio playback without static per-user profiles.
-- **Proactive sensory triggers (`skills/src/triggers/`):** Combines zero-LLM L0 reflexes (debounce, cooldown, state preconditions), L1 rule-scoped agent triage, and an L2 coalesced/periodic rolling sensory timeline attention loop driven by Home Assistant WebSocket events and `/api/events`. Guarded by quiet hours, per-hour call/SMS budgets, and `NOOP` bias, while adding zero voice tools.
+- **Proactive sensory triggers (`sense/`):** Combines zero-LLM L0 reflexes (debounce, cooldown, state preconditions), L1 rule-scoped agent triage, and an L2 coalesced/periodic rolling sensory timeline attention loop driven by Home Assistant WebSocket events and `/api/events`. Guarded by quiet hours, per-hour call/SMS budgets, and `NOOP` bias, while adding zero voice tools.
 - **OpenAI-compatible & Gemini LLM adapters (`core/src/llm/`):** Supports Gemini (including `thoughtSignature` preservation across tool steps and transient transport retry) alongside OpenAI-compatible text endpoints.
 - **Single HTTP client & config surface (`core/src/client.rs`, `core/src/config.rs`):** `NodeClient` backs both `cli` and `mcp` server; cross-cutting env flags (`display_peer`, `automation_leader`, `standby_display`, `weather_city`, `display_mode`, `voice_dev_tools`, `duck_media`) are parsed once into `NodeConfig`.
 

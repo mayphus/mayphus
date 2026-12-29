@@ -51,9 +51,9 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                         let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                         let fire_ms = t.get("fireAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
                         let label = t.get("label").and_then(|v| v.as_str()).unwrap_or("");
-                        let at = mayphus_skills::timers::format_local_hhmm(fire_ms, tz);
+                        let at = mayphus_tools::timers::format_local_hhmm(fire_ms, tz);
                         let left = if status == "active" {
-                            mayphus_skills::timers::format_remaining(fire_ms - now)
+                            mayphus_tools::timers::format_remaining(fire_ms - now)
                         } else {
                             "-".into()
                         };
@@ -134,7 +134,7 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                 let k = t.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
                 let lbl = t.get("label").and_then(|v| v.as_str()).unwrap_or("");
                 let fire_ms = t.get("fireAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
-                let hhmm = mayphus_skills::timers::format_local_hhmm(
+                let hhmm = mayphus_tools::timers::format_local_hhmm(
                     fire_ms,
                     mayphus::config::tz_offset_secs(),
                 );

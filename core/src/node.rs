@@ -101,7 +101,7 @@ pub struct NoopUiHooks;
 
 impl UiHooks for NoopUiHooks {}
 
-pub trait Skill: Send + Sync {
+pub trait Module: Send + Sync {
     fn tool_decls(&self) -> Vec<Value>;
     fn handles(&self, tool_name: &str) -> bool;
     fn execute(
@@ -129,7 +129,7 @@ pub struct AppState {
     pub tool_executor: Option<ToolExecutor>,
     pub display: DisplayHandle,
     pub ui: Arc<dyn UiHooks>,
-    pub skills: Vec<Arc<dyn Skill>>,
+    pub modules: Vec<Arc<dyn Module>>,
     pub ha_context_cache: Arc<RwLock<Option<(std::time::Instant, String)>>>,
     pub media_library_cache: Arc<RwLock<Option<(std::time::Instant, String)>>>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -149,7 +149,7 @@ impl AppState {
             tool_executor: None,
             display: DisplayHandle::new(),
             ui: Arc::new(NoopUiHooks),
-            skills: Vec::new(),
+            modules: Vec::new(),
             ha_context_cache: Arc::new(RwLock::new(None)),
             media_library_cache: Arc::new(RwLock::new(None)),
             shutdown_rx: tokio::sync::watch::channel(false).1,

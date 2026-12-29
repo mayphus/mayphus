@@ -11,17 +11,18 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
   - `prompt.rs` — Default voice persona, prompt builders, `fnv1a_hex`, and hard-coded speaker output gates (`phone_call_active`, default quiet hours `23:00–06:00`). Compiles with and without `server` feature.
   - `llm/` (`mod.rs`, `memory.rs`) — OpenAI-compatible + Gemini text LLM tool-step adapter (with `thoughtSignature` preservation & 1-retry transient transport recovery), DashScope web search, and memory synthesis/consolidation.
   - `mesh/` (`mod.rs`, `routing.rs`, `sync.rs`) — HTTP/WS mesh, tool capability routing (`peer_has_feature`, `find_peers_with_feature`, `find_peers_with_tool`), and LWW sync (`memories`, `messages`, `timers`).
-  - `node.rs` — `AppState` (with `AppState::new`), `UiHooks` / `NoopUiHooks`, and `Skill` boundary decoupling `core/` from `ui/` and `skills/`.
+  - `node.rs` — `AppState` (with `AppState::new`), `UiHooks` / `NoopUiHooks`, and `Module` boundary decoupling `core/` from `ui/`, `tools/`, and `sense/`.
   - `http/` (`mod.rs`, `auth.rs`, `config.rs`, `memory.rs`, `persona.rs`, `sync.rs`) — Core REST/WS routes, Bearer/query auth middleware, `/api/config`, `/api/persona`, `/api/memory*`, `/api/sync/*`, and pluggable route extension (`build_router_with_routes`).
   - `audio.rs` — Portable PCM16/WAV encoder.
   - `store/` — SQLite living memory (tiered Ebbinghaus decay + FTS5 + tombstone sync), messages, timers, active persona watch channel.
   - `types.rs` — Portable shared types (`TimerRecord`, `url_encode_component`, `normalize_tool_schema`).
 - `personas/` — Git-tracked fleet-wide shared persona JSON definitions embedded into `mayphus::persona`.
-- `skills/` (`mayphus-skills`) — Built-in agent skills depending one-way on `mayphus`:
-  - `navigation.rs` — Portable coordinate/route tracking + `NavigationSkill` (`navigate` tool + `/api/navigation/{status,location,stop}` routes, Amap driving routes & reverse geocoding).
-  - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersSkill` (`/api/timers*` routes + scheduler).
-  - `triggers/` (`mod.rs`, `rules.rs`, `engine.rs`, `ha_ws.rs`) — Portable trigger rules & sanitized generic defaults + `TriggersSkill` (layered L0 reflex / L1 agent / L2 rolling sensory timeline attention loop via HA WebSocket & `/api/events`, configured by `{data_dir}/triggers.json`; `/api/triggers*` routes).
-  - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherSkill`.
+- `tools/` (`mayphus-tools`) — Built-in passive tool modules depending one-way on `mayphus` (no WebSocket deps; portable `--no-default-features` for WASM):
+  - `navigation.rs` — Portable coordinate/route tracking + `NavigationModule` (`navigate` tool + `/api/navigation/{status,location,stop}` routes, Amap driving routes & reverse geocoding).
+  - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersModule` (`/api/timers*` routes + scheduler).
+  - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherModule`.
+- `sense/` (`mayphus-sense`) — Proactive sensory trigger & attention loop crate depending one-way on `mayphus` (optional `sense` feature on `cli`, default on hub, omitted on Android, WASM, and headless `echo-dot`):
+  - `lib.rs`, `rules.rs`, `engine.rs`, `ha_ws.rs` — Generic trigger rules, L0 reflex / L1 triage / L2 rolling sensory timeline attention loop via HA WebSocket & `/api/events`, configured by `{data_dir}/triggers.json`, attached via `mayphus_sense::attach(&mut opts)` (`/api/triggers*` routes).
 - `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
   - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `stream.rs` (WS coordinator & reconnect buffering), `session.rs`, `turn.rs`, `events.rs`, `tools.rs` (via `MeshToolFilter`), `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, and `tts.rs` (cached server TTS).
 - `ui/` (`mayphus-ui`) — Presentation & visual layer depending one-way on `mayphus`:

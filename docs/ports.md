@@ -18,7 +18,7 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
   - `phone` (`org.mayphus.app`, `build/mayphus-phone.apk`) — Normal non-root Android phone app: standard `LAUNCHER` (no `HOME`, no telephony/SMS/camera/location permissions), full-screen `#000000` `/display?mode=touch` stage, minimal voice pill, and built-in Settings dialog.
   - `tv` (`org.mayphus.tv`, `build/mayphus-tv.apk`) — Non-root Android TV app: `LEANBACK_LAUNCHER` + `LAUNCHER`, `tv_banner`, `touchscreen required="false"`, `/display?mode=tv` stage, `FLAG_KEEP_SCREEN_ON`, and D-pad/remote controls (`OK`/`Enter`/`PlayPause`/`Search` toggle voice, `Menu`/`Settings`/`Info` open setup, `Back` dismisses active card or exits).
 - **Logging:** Rolling Rust core log at `{files_dir}/core.log` (512 KB startup cap).
-- **GPS location feed:** Navigation lives in the shared `NavigationSkill` (`skills/src/navigation.rs`, available on every node). On the `appliance` flavor, `LocationCopilotHelper` stays off unless `AMAP_KEY` (`MAYPHUS_AMAP_KEY`) is configured (`NativeCore.isNavigationConfigured()`) to avoid idle GPS battery drain, and any other device can push GPS fixes to `POST /api/navigation/location`.
+- **GPS location feed:** Navigation lives in the shared `NavigationModule` (`tools/src/navigation.rs`, available on every node). On the `appliance` flavor, `LocationCopilotHelper` stays off unless `AMAP_KEY` (`MAYPHUS_AMAP_KEY`) is configured (`NativeCore.isNavigationConfigured()`) to avoid idle GPS battery drain, and any other device can push GPS fixes to `POST /api/navigation/location`.
 - **Local overrides:** Put real device/hub LAN IPs in gitignored `ports/android/.env.local`. `ports/android/scripts/adb.sh` automatically falls back to `ADB_HOST=pb62` when local Wi-Fi ADB is blocked.
 - **Build & deploy:** `make -C ports/android build-all` builds all 3 APKs; `make deploy-android` deploys `appliance` to Mi 8; `make -C ports/android install-phone` / `install-tv` installs the non-root flavors via `adb install -r`.
 
@@ -44,7 +44,7 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
 - **Build & flash:** `make deploy-esp32` (runs locally if `espflash` is installed, or set `ESP_HOST=<ssh-host>` and `ESP_PORT=/dev/ttyACM2` in gitignored `ports/esp32/.env.local`; `FLASH=0` to build only).
 
 ## Browser WASM (`ports/web/` — `mayphus.org`)
-- **Role:** Isolated public browser node compiling `core`, `skills`, and `ui` (`default-features = false`) to a `643 KB` `wasm32-unknown-unknown` binary (`mayphus_core.wasm`) with zero connection to private home hardware.
+- **Role:** Isolated public browser node compiling `core`, `tools`, and `ui` (`default-features = false`) to a `643 KB` `wasm32-unknown-unknown` binary (`mayphus_core.wasm`) with zero connection to private home hardware.
 - **Capabilities:** Runs all 9 personas, tiered Ebbinghaus memory, timers, Open-Meteo weather cards, virtual room sandbox, and A2UI v1.0 generation locally in browser memory with snapshot/hydrate persistence.
 
 ## Acknowledgments

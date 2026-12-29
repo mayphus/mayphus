@@ -125,7 +125,7 @@ pub fn spawn_standby_loop(state: AppState) {
 
                     if need_push {
                         let weather = match city.as_deref() {
-                            Some(c) => mayphus_skills::weather::fetch_weather(&state.http, c)
+                            Some(c) => mayphus_tools::weather::fetch_weather(&state.http, c)
                                 .await
                                 .ok(),
                             None => None,

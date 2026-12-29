@@ -276,7 +276,7 @@ pub fn build_attention_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::triggers::{ReflexAction, TriggerFile, TriggerLayer};
+    use crate::{ReflexAction, TriggerFile, TriggerLayer};
 
     #[test]
     fn converts_ha_http_url_to_ws_url() {

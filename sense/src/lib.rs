@@ -5,19 +5,20 @@
 //! `{data_dir}/triggers.json`. Adds zero voice tools to keep the live voice toolset lean.
 
 mod rules;
-#[cfg(feature = "server")]
 mod engine;
-#[cfg(feature = "server")]
 mod ha_ws;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use rules::*;
-#[cfg(feature = "server")]
-pub use engine::{spawn_periodic_attention_loop, TriggerEngine, TriggersSkill};
-#[cfg(feature = "server")]
+pub use engine::{spawn_periodic_attention_loop, SenseModule, TriggerEngine};
 pub use ha_ws::spawn_ha_ws_loop;
+
+/// Attach the proactive sensory trigger and attention loop module to a node.
+pub fn attach(opts: &mut mayphus::NodeRunOptions) {
+    opts.modules.push(std::sync::Arc::new(SenseModule::new()));
+}
 
 fn default_true() -> bool {
     true

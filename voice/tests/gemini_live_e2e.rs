@@ -60,8 +60,8 @@ fn build_e2e_tools() -> Vec<Value> {
             }
         }),
     ];
-    for skill in mayphus_skills::default_skills() {
-        decls.extend(skill.tool_decls());
+    for module in mayphus_tools::default_modules() {
+        decls.extend(module.tool_decls());
     }
     decls
 }

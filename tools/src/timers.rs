@@ -399,10 +399,10 @@ pub fn spawn_timer_scheduler(state: AppState) {
 }
 
 #[cfg(feature = "server")]
-pub struct TimersSkill;
+pub struct TimersModule;
 
 #[cfg(feature = "server")]
-impl mayphus::node::Skill for TimersSkill {
+impl mayphus::node::Module for TimersModule {
     fn tool_decls(&self) -> Vec<Value> {
         vec![timer_tool_decl()]
     }

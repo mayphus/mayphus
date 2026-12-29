@@ -841,10 +841,10 @@ pub fn record_location_fix(lon_lat: &str) -> Option<Value> {
 }
 
 #[cfg(feature = "server")]
-pub struct NavigationSkill;
+pub struct NavigationModule;
 
 #[cfg(feature = "server")]
-impl mayphus::node::Skill for NavigationSkill {
+impl mayphus::node::Module for NavigationModule {
     fn tool_decls(&self) -> Vec<Value> {
         vec![navigate_tool_decl()]
     }
@@ -1225,7 +1225,7 @@ mod tests {
     #[cfg(feature = "server")]
     #[tokio::test]
     async fn navigation_skill_stop_and_status_work() {
-        use mayphus::node::Skill;
+        use mayphus::node::Module;
 
         let dir =
             std::env::temp_dir().join(format!("mayphus-nav-skill-{}", std::process::id()));
@@ -1237,7 +1237,7 @@ mod tests {
         let state = mayphus::node::AppState::new(cfg, store);
 
         set_active_trip(None);
-        let st = NavigationSkill
+        let st = NavigationModule
             .execute(&state, "navigate", &json!({ "action": "status" }))
             .await;
         assert_eq!(st["ok"], true);
@@ -1260,7 +1260,7 @@ mod tests {
         }));
         assert!(has_active_trip());
 
-        let stop = NavigationSkill
+        let stop = NavigationModule
             .execute(&state, "navigate", &json!({ "action": "stop" }))
             .await;
         assert_eq!(stop["ok"], true);
@@ -1268,7 +1268,7 @@ mod tests {
         assert_eq!(stop["clearCard"], true);
         assert!(!has_active_trip());
 
-        let bad = NavigationSkill
+        let bad = NavigationModule
             .execute(&state, "navigate", &json!({ "action": "bogus" }))
             .await;
         assert_eq!(bad["ok"], false);

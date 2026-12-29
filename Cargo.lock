@@ -731,7 +731,7 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "mayphus",
- "mayphus-skills",
+ "mayphus-tools",
  "mayphus-ui",
  "mayphus-voice",
  "serde_json",
@@ -748,8 +748,9 @@ dependencies = [
  "mayphus-edge",
  "mayphus-mcp",
  "mayphus-media",
+ "mayphus-sense",
  "mayphus-sip",
- "mayphus-skills",
+ "mayphus-tools",
  "mayphus-ui",
  "mayphus-voice",
  "reqwest",
@@ -797,6 +798,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mayphus-sense"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "mayphus",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "mayphus-sip"
 version = "0.1.0"
 dependencies = [
@@ -809,17 +824,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "mayphus-skills"
+name = "mayphus-tools"
 version = "0.1.0"
 dependencies = [
  "axum",
- "futures-util",
  "mayphus",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
  "tracing",
 ]
 
@@ -831,7 +844,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "mayphus",
- "mayphus-skills",
+ "mayphus-tools",
  "reqwest",
  "serde",
  "serde_json",
@@ -847,7 +860,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "mayphus",
- "mayphus-skills",
+ "mayphus-tools",
  "reqwest",
  "serde",
  "serde_json",
@@ -862,7 +875,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "mayphus",
- "mayphus-skills",
+ "mayphus-tools",
  "mayphus-ui",
  "serde",
  "serde_json",

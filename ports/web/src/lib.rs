@@ -11,10 +11,10 @@ use mayphus::prompt::{
     format_local_time,
 };
 use mayphus::types::{normalize_tool_schema, to_openai_tool_decls, TimerRecord};
-use mayphus_skills::timers::{
+use mayphus_tools::timers::{
     format_local_hhmm, format_remaining, parse_timer_schedule, timer_tool_decl, LocalTimerStore,
 };
-use mayphus_skills::weather::{
+use mayphus_tools::weather::{
     forecast_url, geocode_url, known_city_coords, parse_forecast_response, parse_geocode_response,
     weather_tool_decl,
 };

@@ -367,12 +367,12 @@ pub fn spawn_visual_director_with_flag(
                         })
                 });
             if let Some(city) = city {
-                let wx_res = match mayphus_skills::weather::fetch_weather(&state.http, &city).await {
+                let wx_res = match mayphus_tools::weather::fetch_weather(&state.http, &city).await {
                     Ok(wx) => Ok(wx),
                     Err(first_err) => {
                         tracing::debug!("visual director: weather fetch retry for '{city}': {first_err}");
                         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                        mayphus_skills::weather::fetch_weather(&state.http, &city).await
+                        mayphus_tools::weather::fetch_weather(&state.http, &city).await
                     }
                 };
                 match wx_res {

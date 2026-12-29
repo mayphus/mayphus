@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 jni = "0.21"
 mayphus = { path = "../../../core" }
-mayphus-skills = { path = "../../../skills" }
+mayphus-tools = { path = "../../../tools" }
 mayphus-ui = { path = "../../../ui" }
 mayphus-voice = { path = "../../../voice" }
 serde_json = { workspace = true }

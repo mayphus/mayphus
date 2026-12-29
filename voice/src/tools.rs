@@ -135,8 +135,8 @@ pub(super) async fn build_live_tools(
         }
     }
 
-    for skill in &state.skills {
-        for mut t in skill.tool_decls() {
+    for module in &state.modules {
+        for mut t in module.tool_decls() {
             let Some(name) = t.get("name").and_then(Value::as_str).map(String::from) else {
                 continue;
             };

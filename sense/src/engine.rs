@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
 };
 use mayphus::config::{civil_date_time, tz_offset_secs};
-use mayphus::node::{now_unix_ms, AppState, Skill};
+use mayphus::node::{now_unix_ms, AppState, Module};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -644,17 +644,17 @@ pub fn spawn_periodic_attention_loop(engine: Arc<TriggerEngine>, state: AppState
     });
 }
 
-pub struct TriggersSkill {
+pub struct SenseModule {
     engine: Arc<TriggerEngine>,
 }
 
-impl Default for TriggersSkill {
+impl Default for SenseModule {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TriggersSkill {
+impl SenseModule {
     pub fn new() -> Self {
         Self {
             engine: Arc::new(TriggerEngine::new()),
@@ -662,7 +662,7 @@ impl TriggersSkill {
     }
 }
 
-impl Skill for TriggersSkill {
+impl Module for SenseModule {
     fn tool_decls(&self) -> Vec<Value> {
         vec![]
     }
@@ -677,7 +677,7 @@ impl Skill for TriggersSkill {
         tool_name: &str,
         _args: &Value,
     ) -> Pin<Box<dyn Future<Output = Value> + Send>> {
-        let msg = format!("TriggersSkill does not handle tool '{tool_name}'");
+        let msg = format!("SenseModule does not handle tool '{tool_name}'");
         Box::pin(async move { json!({ "ok": false, "error": msg }) })
     }
 
@@ -778,7 +778,7 @@ impl Skill for TriggersSkill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::triggers::StateCondition;
+    use crate::StateCondition;
 
     #[tokio::test]
     async fn engine_fires_reflex_respects_cooldown_and_cancels_debounce() {

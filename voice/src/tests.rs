@@ -112,7 +112,7 @@ async fn default_voice_toolset_stays_lean() {
         .collect();
     let mut state = AppState::new(cfg, store);
     state.local_tools = Arc::new(std::sync::RwLock::new(local_mcp));
-    state.skills = mayphus_skills::default_skills();
+    state.modules = mayphus_tools::default_modules();
     let mut pi_tools = vec![
         json!({ "name": "media_play", "description": "Play", "parameters": {} }),
         json!({ "name": "media_control", "description": "Control", "parameters": {} }),
@@ -221,7 +221,7 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
         .collect();
     let mut state = AppState::new(cfg, store);
     state.local_tools = Arc::new(std::sync::RwLock::new(local_mcp));
-    state.skills = mayphus_skills::default_skills();
+    state.modules = mayphus_tools::default_modules();
     let (decls, _) = build_live_tools(&state, false).await;
     let mcp_names: Vec<&str> = decls
         .iter()
@@ -334,7 +334,7 @@ async fn qwen_voice_toolset_includes_web_search_and_stays_lean() {
     cfg.dashscope_api_key = "test-dashscope-key".into();
     cfg.llm_api_key = "test-dashscope-key".into();
     let mut state = AppState::new(cfg, store);
-    state.skills = mayphus_skills::default_skills();
+    state.modules = mayphus_tools::default_modules();
     let (decls, _) = build_live_tools(&state, false).await;
     let names: Vec<&str> = decls
         .iter()

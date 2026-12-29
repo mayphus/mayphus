@@ -323,7 +323,7 @@ pub(super) async fn build_initial_voice_context(
         &state.config.node_id,
         &local_time,
     );
-    if let Some(home_city) = mayphus_skills::weather::resolve_default_city(state) {
+    if let Some(home_city) = mayphus_tools::weather::resolve_default_city(state) {
         instructions.push_str(&format!(
             "\n- Home city: {home_city}. For any weather, temperature, rain, or forecast question when no city is specified, ALWAYS use {home_city} (call `weather` or `delegate`—NEVER say you cannot access the user's location).\n"
         ));
@@ -363,8 +363,8 @@ pub(super) async fn build_initial_voice_context(
             let now_ms = now_unix_ms();
             instructions.push_str("\n\nActive timers/alarms/reminders:\n");
             for t in active_timers.iter().take(10) {
-                let hhmm = mayphus_skills::timers::format_local_hhmm(t.fire_at_ms, tz_offset_secs);
-                let rem = mayphus_skills::timers::format_remaining(t.fire_at_ms - now_ms);
+                let hhmm = mayphus_tools::timers::format_local_hhmm(t.fire_at_ms, tz_offset_secs);
+                let rem = mayphus_tools::timers::format_remaining(t.fire_at_ms - now_ms);
                 instructions.push_str(&format!(
                     "- [{}] {} (at {hhmm}, {rem} left)\n",
                     t.kind, t.label

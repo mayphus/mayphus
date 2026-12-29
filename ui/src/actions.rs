@@ -74,8 +74,8 @@ pub async fn execute_a2ui_action(state: &AppState, name: &str, context: &Value) 
             }
         }
         other => {
-            let mut res = if let Some(skill) = state.skills.iter().find(|s| s.handles(other)) {
-                skill.execute(state, other, context).await
+            let mut res = if let Some(module) = state.modules.iter().find(|m| m.handles(other)) {
+                module.execute(state, other, context).await
             } else {
                 state.invoke_tool(None, other, context, None).await
             };

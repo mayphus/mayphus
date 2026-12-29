@@ -83,8 +83,8 @@ pub fn build_router_with_routes(
         .route("/api/tools/call", post(handle_tool_call))
         .route("/mesh/ws", get(handle_mesh_ws))
         .merge(state.ui.protected_routes());
-    for skill in &state.skills {
-        protected = protected.merge(skill.routes());
+    for module in &state.modules {
+        protected = protected.merge(module.routes());
     }
     for extra in extra_protected {
         protected = protected.merge(extra);
@@ -283,8 +283,8 @@ async fn handle_tool_call(
         .filter(|s| !s.is_empty())
         .is_none_or(|n| n == state.config.node_id);
     let res = if is_local_target {
-        if let Some(skill) = state.skills.iter().find(|s| s.handles(tool)) {
-            skill.execute(&state, tool, &args).await
+        if let Some(module) = state.modules.iter().find(|m| m.handles(tool)) {
+            module.execute(&state, tool, &args).await
         } else {
             state
                 .invoke_tool(req.node_id.as_deref(), tool, &args, None)

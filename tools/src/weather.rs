@@ -378,10 +378,10 @@ pub fn resolve_default_city(state: &mayphus::node::AppState) -> Option<String> {
 }
 
 #[cfg(feature = "server")]
-pub struct WeatherSkill;
+pub struct WeatherModule;
 
 #[cfg(feature = "server")]
-impl mayphus::node::Skill for WeatherSkill {
+impl mayphus::node::Module for WeatherModule {
     fn tool_decls(&self) -> Vec<Value> {
         vec![weather_tool_decl()]
     }
@@ -425,7 +425,7 @@ impl mayphus::node::Skill for WeatherSkill {
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
-    use mayphus::node::Skill;
+    use mayphus::node::Module;
 
     #[tokio::test]
     async fn weather_skill_rejects_missing_city() {
@@ -436,7 +436,7 @@ mod tests {
         cfg.data_dir = dir.clone();
         cfg.weather_city = None;
         let state = mayphus::node::AppState::new(cfg, store);
-        let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
+        let res = WeatherModule.execute(&state, "weather", &json!({})).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res["ok"], false);
         assert!(res["error"].as_str().unwrap_or("").contains("city is required"));
@@ -452,7 +452,7 @@ mod tests {
         cfg.data_dir = dir.clone();
         cfg.weather_city = Some("test-home-city-xyz".into());
         let state = mayphus::node::AppState::new(cfg, store);
-        let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
+        let res = WeatherModule.execute(&state, "weather", &json!({})).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res["ok"], true);
         assert_eq!(res["temperature_c"], json!(12.0));
@@ -473,7 +473,7 @@ mod tests {
         cfg.weather_city = None;
         let state = mayphus::node::AppState::new(cfg, store);
         assert_eq!(resolve_default_city(&state).as_deref(), Some("Hangzhou"));
-        let res = WeatherSkill.execute(&state, "weather", &json!({})).await;
+        let res = WeatherModule.execute(&state, "weather", &json!({})).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res["ok"], true);
         assert_eq!(res["location"], json!("Hangzhou, China"));
