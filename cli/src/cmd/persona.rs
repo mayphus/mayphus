@@ -8,6 +8,69 @@ Usage:
   mayphus persona tune --param key=val... [--json] [--url URL]
   mayphus persona reset [--json] [--url URL]";
 
+pub(crate) fn format_persona_list(body: &Value) -> String {
+    let active_id = body
+        .pointer("/active/id")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let active_name = body
+        .pointer("/active/name")
+        .and_then(Value::as_str)
+        .unwrap_or("Mayphus");
+    let active_voice = body
+        .pointer("/active/voice")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut out = format!("Active: {active_id} ({active_name}, voice={active_voice})\n");
+    if let Some(pobj) = body.pointer("/active/params").and_then(Value::as_object) {
+        if !pobj.is_empty() {
+            let pairs: Vec<String> = pobj
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                .collect();
+            out.push_str(&format!("Params: {}\n", pairs.join(", ")));
+        }
+    }
+    if let Some(list) = body.get("personas").and_then(Value::as_array) {
+        out.push('\n');
+        for p in list {
+            let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+            let voice = p.get("voice").and_then(Value::as_str).unwrap_or("");
+            let accent = p.get("accent").and_then(Value::as_str).unwrap_or("");
+            let mark = if id == active_id { "*" } else { " " };
+            out.push_str(&format!(
+                "{mark} {id:<10} {name:<14} voice={voice:<8} accent={accent}\n"
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn format_persona_switch(body: &Value) -> String {
+    let id = body
+        .pointer("/active/id")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let name = body
+        .pointer("/active/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let voice = body
+        .pointer("/active/voice")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let changed = body.get("changed").and_then(Value::as_bool).unwrap_or(false);
+    format!(
+        "{}: {id} ({name}, voice={voice})\n",
+        if changed {
+            "Switched persona"
+        } else {
+            "Persona unchanged"
+        }
+    )
+}
+
 pub async fn run_persona_cli(args: &[String]) -> Result<(), String> {
     let (rest, mut url) = extract_url_flags(args, PERSONA_USAGE)?;
     let first = rest.first().map(String::as_str).unwrap_or("list");
@@ -47,39 +110,7 @@ pub async fn run_persona_cli(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             return Ok(());
         }
-        let active_id = body
-            .pointer("/active/id")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        let active_name = body
-            .pointer("/active/name")
-            .and_then(Value::as_str)
-            .unwrap_or("Mayphus");
-        let active_voice = body
-            .pointer("/active/voice")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        println!("Active: {active_id} ({active_name}, voice={active_voice})");
-        if let Some(pobj) = body.pointer("/active/params").and_then(Value::as_object) {
-            if !pobj.is_empty() {
-                let pairs: Vec<String> = pobj
-                    .iter()
-                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
-                    .collect();
-                println!("Params: {}", pairs.join(", "));
-            }
-        }
-        if let Some(list) = body.get("personas").and_then(Value::as_array) {
-            println!();
-            for p in list {
-                let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-                let name = p.get("name").and_then(Value::as_str).unwrap_or("");
-                let voice = p.get("voice").and_then(Value::as_str).unwrap_or("");
-                let accent = p.get("accent").and_then(Value::as_str).unwrap_or("");
-                let mark = if id == active_id { "*" } else { " " };
-                println!("{mark} {id:<10} {name:<14} voice={voice:<8} accent={accent}");
-            }
-        }
+        print!("{}", format_persona_list(&body));
         return Ok(());
     }
 
@@ -153,26 +184,6 @@ pub async fn run_persona_cli(args: &[String]) -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
         return Ok(());
     }
-    let id = body
-        .pointer("/active/id")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
-    let name = body
-        .pointer("/active/name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let voice = body
-        .pointer("/active/voice")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let changed = body.get("changed").and_then(Value::as_bool).unwrap_or(false);
-    println!(
-        "{}: {id} ({name}, voice={voice})",
-        if changed {
-            "Switched persona"
-        } else {
-            "Persona unchanged"
-        }
-    );
+    print!("{}", format_persona_switch(&body));
     Ok(())
 }

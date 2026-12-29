@@ -7,8 +7,11 @@ use crate::board::{LCD_HEIGHT, LCD_WIDTH};
 use crate::display::IndicatorState;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use mayphus_a2ui_parse::{
+    format_countdown_compact, format_temp_c, local_clock_parts, parse_hex_rgb, parse_surface,
+    A2uiBlock, Align,
+};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::OnceLock;
 
@@ -95,11 +98,6 @@ impl ThemePalette {
         line: (0x2a, 0x2c, 0x31),
         line_strong: (0x54, 0x56, 0x5c),
     };
-}
-
-fn format_temp_c(t: f64) -> String {
-    let r = t.round() as i64;
-    format!("{r}°")
 }
 
 fn rgb_to_rgb565_be(r: u8, g: u8, b: u8) -> [u8; 2] {
@@ -322,26 +320,6 @@ impl Canvas {
     }
 }
 
-fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    let s = hex.trim().trim_start_matches('#');
-    let norm = if s.len() == 3 {
-        let mut out = String::with_capacity(6);
-        for ch in s.chars() {
-            out.push(ch);
-            out.push(ch);
-        }
-        out
-    } else if s.len() == 6 {
-        s.to_string()
-    } else {
-        return None;
-    };
-    let r = u8::from_str_radix(&norm[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&norm[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&norm[4..6], 16).ok()?;
-    Some((r, g, b))
-}
-
 fn measure_width(fs: &FontStack, text: &str, size: f32) -> f32 {
     let scale = PxScale::from(size);
     let mut w = 0.0f32;
@@ -395,48 +373,6 @@ fn wrap_lines(fs: &FontStack, text: &str, size: f32, max_w: f32, max_lines: usiz
         }
     }
     out
-}
-
-fn format_remaining(ms: i64) -> String {
-    let diff_sec = (ms.max(0) + 500) / 1000;
-    let h = diff_sec / 3600;
-    let m = (diff_sec % 3600) / 60;
-    let s = diff_sec % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
-}
-
-fn local_clock_parts(now_ms: i64, tz_offset_secs: i64) -> (String, String) {
-    const DOW: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MON: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let local_secs = now_ms / 1000 + tz_offset_secs;
-    let days = local_secs.div_euclid(86_400);
-    let sod = local_secs.rem_euclid(86_400);
-    let hh = sod / 3600;
-    let mm = (sod % 3600) / 60;
-    let (_year, month, day) = civil_from_days(days);
-    let dow = DOW[days.rem_euclid(7) as usize];
-    let mon = MON[(month.saturating_sub(1) as usize).min(11)];
-    (format!("{hh:02}:{mm:02}"), format!("{dow}, {mon} {day}"))
 }
 
 fn decode_image_bytes(bytes: &[u8], bg: (u8, u8, u8)) -> Option<RgbImage> {
@@ -702,22 +638,6 @@ fn render_weather_card(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Align {
-    Start,
-    Center,
-    End,
-}
-
-fn parse_align(raw: Option<&str>, fallback: Align) -> Align {
-    match raw.map(str::trim) {
-        Some("center") => Align::Center,
-        Some("end") => Align::End,
-        Some("start") => Align::Start,
-        _ => fallback,
-    }
-}
-
 #[inline]
 fn aligned_x(box_x: i32, container_w: i32, elem_w: i32, align: Align) -> i32 {
     match align {
@@ -783,211 +703,70 @@ fn block_width(b: &Block) -> i32 {
     }
 }
 
-fn collect_component_blocks(
-    node: &Value,
-    comp_map: &HashMap<&str, &Value>,
+fn blocks_to_raw(
+    blocks: Vec<A2uiBlock>,
     accent: (u8, u8, u8),
     pal: &ThemePalette,
     countdown: bool,
     fire_at_ms: Option<i64>,
     now_ms: i64,
-    cur_align: Align,
-    out: &mut Vec<RawBlock>,
-) {
-    let comp_type = node.get("component").and_then(Value::as_str).unwrap_or("");
-    let id = node.get("id").and_then(Value::as_str).unwrap_or("");
-    match comp_type {
-        "Column" => {
-            let col_align = parse_align(node.get("align").and_then(Value::as_str), cur_align);
-            if let Some(children) = node.get("children").and_then(Value::as_array) {
-                for ch in children {
-                    if let Some(cid) = ch.as_str() {
-                        if let Some(child_node) = comp_map.get(cid) {
-                            collect_component_blocks(
-                                child_node, comp_map, accent, pal, countdown, fire_at_ms, now_ms, col_align, out,
-                            );
-                        }
+) -> Vec<RawBlock> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            A2uiBlock::Text {
+                mut text,
+                variant,
+                color,
+                align,
+                is_headline,
+            } => {
+                if countdown && is_headline {
+                    if let Some(target_ms) = fire_at_ms {
+                        text = format_countdown_compact(target_ms - now_ms);
                     }
                 }
-            }
-        }
-        "Card" => {
-            if let Some(cid) = node.get("child").and_then(Value::as_str) {
-                if let Some(child_node) = comp_map.get(cid) {
-                    collect_component_blocks(
-                        child_node, comp_map, accent, pal, countdown, fire_at_ms, now_ms, cur_align, out,
-                    );
+                if text.is_empty() {
+                    continue;
                 }
-            }
-        }
-        "Row" => {
-            let row_align = parse_align(node.get("align").and_then(Value::as_str), cur_align);
-            let mut kids = Vec::new();
-            if let Some(children) = node.get("children").and_then(Value::as_array) {
-                for ch in children {
-                    if let Some(cid) = ch.as_str() {
-                        if let Some(child_node) = comp_map.get(cid) {
-                            kids.push(*child_node);
-                        }
-                    }
-                }
-            }
-            let all_pills = !kids.is_empty()
-                && kids.iter().all(|k| {
-                    matches!(
-                        k.get("component").and_then(Value::as_str),
-                        Some("Badge") | Some("Metric")
-                    )
-                });
-            if all_pills {
-                let mut items = Vec::new();
-                for k in kids {
-                    match k.get("component").and_then(Value::as_str).unwrap_or("") {
-                        "Badge" => {
-                            let text = k.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                            if !text.is_empty() && items.len() < 4 {
-                                items.push(text.to_string());
-                            }
-                        }
-                        "Metric" => {
-                            let val = k.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                            let lbl = k.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                            if !val.is_empty() && items.len() < 4 {
-                                items.push(if lbl.is_empty() {
-                                    val.to_string()
-                                } else {
-                                    format!("{lbl} {val}")
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !items.is_empty() {
-                    out.push(RawBlock::BadgeRow { items, color: accent, align: row_align });
-                }
-            } else {
-                for k in kids {
-                    collect_component_blocks(
-                        k, comp_map, accent, pal, countdown, fire_at_ms, now_ms, row_align, out,
-                    );
-                }
-            }
-        }
-        "Text" => {
-            let raw = node.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            let text = if countdown && id == "headline" {
-                if let Some(target_ms) = fire_at_ms {
-                    format_remaining(target_ms - now_ms)
-                } else {
-                    raw.to_string()
-                }
-            } else {
-                raw.to_string()
-            };
-            if text.is_empty() {
-                return;
-            }
-            let variant = node.get("variant").and_then(Value::as_str).unwrap_or("body");
-            let color = node
-                .get("color")
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .unwrap_or(match variant {
+                let col = color.unwrap_or(match variant.as_str() {
                     "caption" => pal.muted,
-                    "h2" => pal.text2,
-                    "body" => pal.text2,
+                    "h2" | "body" => pal.text2,
                     _ => pal.text,
                 });
-            out.push(RawBlock::Text {
-                text,
-                variant: variant.to_string(),
+                out.push(RawBlock::Text {
+                    text,
+                    variant,
+                    color: col,
+                    align,
+                });
+            }
+            A2uiBlock::Image { url, align } => out.push(RawBlock::Image { url, align }),
+            A2uiBlock::BadgeRow { items, color, align } => out.push(RawBlock::BadgeRow {
+                items,
+                color: color.unwrap_or(accent),
+                align,
+            }),
+            A2uiBlock::Progress { label, value, color } => out.push(RawBlock::Progress {
+                label,
+                value,
+                color: color.unwrap_or(accent),
+            }),
+            A2uiBlock::ListItem {
+                title,
+                trailing,
                 color,
-                align: cur_align,
-            });
+                ..
+            } => out.push(RawBlock::ListItem {
+                title,
+                trailing,
+                color: color.unwrap_or(accent),
+            }),
+            A2uiBlock::Divider => out.push(RawBlock::Divider),
+            A2uiBlock::Button { .. } => {}
         }
-        "Image" => {
-            if let Some(u) = node.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                out.push(RawBlock::Image {
-                    url: u.to_string(),
-                    align: cur_align,
-                });
-            }
-        }
-        "Badge" => {
-            let text = node.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if !text.is_empty() {
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(accent);
-                out.push(RawBlock::BadgeRow {
-                    items: vec![text.to_string()],
-                    color,
-                    align: cur_align,
-                });
-            }
-        }
-        "Metric" => {
-            let val = node.get("value").and_then(Value::as_str).unwrap_or("").trim();
-            let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
-            if !val.is_empty() {
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(accent);
-                let entry = if lbl.is_empty() { val.to_string() } else { format!("{lbl} {val}") };
-                out.push(RawBlock::BadgeRow {
-                    items: vec![entry],
-                    color,
-                    align: cur_align,
-                });
-            }
-        }
-        "Progress" => {
-            let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
-            if !lbl.is_empty() {
-                let val = node.get("value").and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
-                let col = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(accent);
-                out.push(RawBlock::Progress {
-                    label: lbl.to_string(),
-                    value: val,
-                    color: col,
-                });
-            }
-        }
-        "ListItem" => {
-            let title = node.get("title").and_then(Value::as_str).unwrap_or("").trim();
-            if !title.is_empty() {
-                let trailing = node
-                    .get("trailing")
-                    .or_else(|| node.get("badge"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let col = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(accent);
-                out.push(RawBlock::ListItem {
-                    title: title.to_string(),
-                    trailing: trailing.to_string(),
-                    color: col,
-                });
-            }
-        }
-        "Divider" => {
-            out.push(RawBlock::Divider);
-        }
-        _ => {}
     }
+    out
 }
 
 fn layout_badge_rows(f: &FontStack, items: &[String]) -> (Vec<(Vec<(String, i32)>, i32)>, i32) {
@@ -1172,46 +951,15 @@ pub fn render_card(envelope: &Value, now_ms: i64) -> Option<RenderedCard> {
         return Some(render_weather_card(f, envelope, weather, pal));
     }
 
-    let comps = envelope
-        .pointer("/a2ui/createSurface/components")
-        .and_then(Value::as_array)?;
-    let kind = envelope
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("notice")
-        .to_string();
-    let sticky = envelope.get("sticky").and_then(Value::as_bool).unwrap_or(false);
-    let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
-    let countdown = envelope.get("countdown").and_then(Value::as_bool).unwrap_or(false);
-    let fire_at_ms = envelope.get("fireAtMs").and_then(Value::as_i64);
-    let accent = envelope
-        .pointer("/a2ui/createSurface/dataModel/accent")
-        .and_then(Value::as_str)
-        .and_then(parse_hex_rgb)
-        .unwrap_or((0x3b, 0x82, 0xf6));
+    let parsed = parse_surface(envelope, (0x3b, 0x82, 0xf6), 4)?;
+    let kind = parsed.kind;
+    let sticky = parsed.sticky;
+    let ttl_secs = parsed.ttl_secs;
+    let countdown = parsed.countdown;
+    let fire_at_ms = parsed.fire_at_ms;
+    let accent = parsed.accent;
 
-    let mut comp_map: HashMap<&str, &Value> = HashMap::with_capacity(comps.len());
-    for c in comps {
-        if let Some(id) = c.get("id").and_then(Value::as_str) {
-            comp_map.insert(id, c);
-        }
-    }
-
-    let mut raw_blocks = Vec::new();
-    if let Some(root) = comp_map.get("root") {
-        collect_component_blocks(
-            root, &comp_map, accent, pal, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
-        );
-    } else {
-        for c in comps {
-            let ct = c.get("component").and_then(Value::as_str).unwrap_or("");
-            if !matches!(ct, "Column" | "Row" | "Card") {
-                collect_component_blocks(
-                    c, &comp_map, accent, pal, countdown, fire_at_ms, now_ms, Align::Start, &mut raw_blocks,
-                );
-            }
-        }
-    }
+    let raw_blocks = blocks_to_raw(parsed.blocks, accent, pal, countdown, fire_at_ms, now_ms);
 
     let mut images: Vec<Option<RgbImage>> = Vec::new();
     for rb in &raw_blocks {
@@ -1355,7 +1103,7 @@ pub fn render_standby_fallback(now_ms: i64, tz_offset_secs: i64) -> Vec<u8> {
     let f = fonts();
     if f.is_loaded() {
         if now_ms >= SNTP_VALID_MS {
-            let (time_str, date_str) = local_clock_parts(now_ms, tz_offset_secs);
+            let (time_str, date_str, _) = local_clock_parts(now_ms, tz_offset_secs);
             draw_centered_text(&mut canvas, f, "MAYPHUS", 15.0, 56, pal.muted);
             draw_centered_text(&mut canvas, f, &time_str, 54.0, 84, pal.text);
             draw_centered_text(&mut canvas, f, &date_str, 20.0, 152, pal.text2);

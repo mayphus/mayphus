@@ -19,6 +19,7 @@ base64 = "0.22"
 futures-util = "0.3"
 jpeg-decoder = { version = "0.3", default-features = false }
 libc = "0.2"
+mayphus-a2ui-parse = { path = "../a2ui-parse" }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

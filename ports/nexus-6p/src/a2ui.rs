@@ -1,7 +1,9 @@
 use crate::fb::{measure_text, wrap_text, Canvas};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use mayphus_a2ui_parse::{
+    format_countdown, format_temp_c, local_clock_parts, parse_surface, A2uiBlock,
+};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::io::Cursor;
 
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -80,26 +82,6 @@ struct RgbImage {
     data: Vec<u8>,
 }
 
-fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
-    let hex = s.trim().trim_start_matches('#');
-    let norm = if hex.len() == 3 {
-        let mut out = String::with_capacity(6);
-        for ch in hex.chars() {
-            out.push(ch);
-            out.push(ch);
-        }
-        out
-    } else if hex.len() == 6 {
-        hex.to_string()
-    } else {
-        return None;
-    };
-    let r = u8::from_str_radix(&norm[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&norm[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&norm[4..6], 16).ok()?;
-    Some((r, g, b))
-}
-
 fn decode_data_image(url: &str, bg: (u8, u8, u8)) -> Option<RgbImage> {
     let rest = url.strip_prefix("data:")?;
     let (meta, b64) = rest.split_once(";base64,")?;
@@ -164,45 +146,6 @@ fn decode_data_image(url: &str, bg: (u8, u8, u8)) -> Option<RgbImage> {
     }
 }
 
-fn format_temp_c(t: f64) -> String {
-    let r = t.round() as i64;
-    format!("{r}°")
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
-}
-
-fn local_clock_parts(now_ms: i64, tz_offset_secs: i64) -> (String, String, i64) {
-    const DOW: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MON: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let local_secs = now_ms / 1000 + tz_offset_secs;
-    let days = local_secs.div_euclid(86_400);
-    let sod = local_secs.rem_euclid(86_400);
-    let hh = sod / 3600;
-    let mm = (sod % 3600) / 60;
-    let (_year, month, day) = civil_from_days(days);
-    let dow = DOW[days.rem_euclid(7) as usize];
-    let mon = MON[(month.saturating_sub(1) as usize).min(11)];
-    (
-        format!("{hh:02}:{mm:02}"),
-        format!("{dow}, {mon} {day}"),
-        local_secs.div_euclid(60),
-    )
-}
-
 fn standby_shift_y(now_ms: i64, tz_offset_secs: i64, unit: f32) -> i32 {
     let local_secs = now_ms / 1000 + tz_offset_secs;
     let minute_idx = local_secs.div_euclid(60);
@@ -235,18 +178,6 @@ pub fn render_standby_frame(
     y += (clock_px * 1.05) as i32 + gap;
     c.draw_text_centered(&date_str, cx, y, date_px, pal.text2);
     c
-}
-
-fn format_countdown(ms_left: i64) -> String {
-    let secs = (ms_left.max(0) + 999) / 1000;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
 }
 
 fn draw_line_thick(
@@ -505,256 +436,99 @@ enum Elem {
     },
 }
 
-fn extract_text(node: &Value) -> String {
-    if let Some(s) = node.get("text").and_then(Value::as_str) {
-        return s.to_string();
-    }
-    if let Some(s) = node
-        .get("text")
-        .and_then(|v| v.get("literalString"))
-        .and_then(Value::as_str)
-    {
-        return s.to_string();
-    }
-    if let Some(s) = node.get("label").and_then(Value::as_str) {
-        return s.to_string();
-    }
-    String::new()
-}
-
-struct CollectCtx<'a> {
-    comp_map: &'a HashMap<&'a str, &'a Value>,
+fn blocks_to_elems(
+    blocks: Vec<A2uiBlock>,
     accent: (u8, u8, u8),
-    pal: &'a ThemePalette,
+    pal: &ThemePalette,
     is_standby: bool,
     countdown: bool,
     fire_at_ms: Option<i64>,
     now_ms: i64,
     unit: f32,
     img_max_h: i32,
-}
-
-fn collect_elements(node: &Value, ctx: &CollectCtx<'_>, out: &mut Vec<Elem>) {
-    let kind = node.get("component").and_then(Value::as_str).unwrap_or("");
-    let id = node.get("id").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        "Column" | "Card" => {
-            if let Some(children) = node.get("children").and_then(Value::as_array) {
-                for ch in children {
-                    if let Some(cid) = ch.as_str() {
-                        if let Some(target) = ctx.comp_map.get(cid) {
-                            collect_elements(target, ctx, out);
-                        }
-                    } else if ch.is_object() {
-                        collect_elements(ch, ctx, out);
+) -> Vec<Elem> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            A2uiBlock::Text {
+                mut text,
+                variant,
+                color,
+                is_headline,
+                ..
+            } => {
+                if countdown && is_headline {
+                    if let Some(fire) = fire_at_ms {
+                        text = format_countdown(fire - now_ms);
                     }
                 }
-            } else if let Some(cid) = node.get("child").and_then(Value::as_str) {
-                if let Some(target) = ctx.comp_map.get(cid) {
-                    collect_elements(target, ctx, out);
-                }
-            }
-        }
-        "Row" => {
-            let mut kids: Vec<&Value> = Vec::new();
-            if let Some(children) = node.get("children").and_then(Value::as_array) {
-                for ch in children {
-                    if let Some(cid) = ch.as_str() {
-                        if let Some(target) = ctx.comp_map.get(cid) {
-                            kids.push(*target);
-                        }
-                    } else if ch.is_object() {
-                        kids.push(ch);
-                    }
-                }
-            }
-            let all_pills = !kids.is_empty()
-                && kids.iter().all(|k| {
-                    matches!(
-                        k.get("component").and_then(Value::as_str),
-                        Some("Badge") | Some("Metric")
-                    )
-                });
-            if all_pills {
-                let mut items = Vec::new();
-                for k in kids {
-                    match k.get("component").and_then(Value::as_str).unwrap_or("") {
-                        "Badge" => {
-                            let t = k.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                            if !t.is_empty() {
-                                items.push(t.to_string());
-                            }
-                        }
-                        "Metric" => {
-                            let val = k.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                            let lbl = k.get("label").and_then(Value::as_str).unwrap_or("").trim();
-                            if !val.is_empty() {
-                                items.push(if lbl.is_empty() {
-                                    val.to_string()
-                                } else {
-                                    format!("{lbl} {val}")
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !items.is_empty() {
-                    out.push(Elem::BadgeRow {
-                        items,
-                        color: ctx.accent,
+                if !text.trim().is_empty() {
+                    let (px, default_color, center) = match variant.as_str() {
+                        "hero" => (
+                            if is_standby { 260.0 } else { 220.0 } * unit,
+                            pal.text,
+                            true,
+                        ),
+                        "display" | "h1" => (116.0 * unit, pal.text, true),
+                        "h2" => (68.0 * unit, pal.text2, true),
+                        "h3" => (56.0 * unit, accent, true),
+                        "caption" => (38.0 * unit, pal.muted, true),
+                        _ => (48.0 * unit, pal.text2, false),
+                    };
+                    out.push(Elem::Text {
+                        text,
+                        px,
+                        color: color.unwrap_or(default_color),
+                        center,
                     });
                 }
-            } else {
-                for k in kids {
-                    collect_elements(k, ctx, out);
-                }
             }
-        }
-        "Text" => {
-            let mut text = extract_text(node);
-            let variant = node
-                .get("variant")
-                .or_else(|| node.get("usageHint"))
-                .and_then(Value::as_str)
-                .unwrap_or("body");
-            if ctx.countdown {
-                if let Some(fire) = ctx.fire_at_ms {
-                    if id == "headline" || matches!(variant, "hero" | "h1" | "display") {
-                        text = format_countdown(fire - ctx.now_ms);
-                    }
-                }
-            }
-            if !text.trim().is_empty() {
-                let (px, default_color, center) = match variant {
-                    "hero" => (
-                        if ctx.is_standby { 260.0 } else { 220.0 } * ctx.unit,
-                        ctx.pal.text,
-                        true,
-                    ),
-                    "display" | "h1" => (116.0 * ctx.unit, ctx.pal.text, true),
-                    "h2" => (68.0 * ctx.unit, ctx.pal.text2, true),
-                    "h3" => (56.0 * ctx.unit, ctx.accent, true),
-                    "caption" => (38.0 * ctx.unit, ctx.pal.muted, true),
-                    _ => (48.0 * ctx.unit, ctx.pal.text2, false),
-                };
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(default_color);
-                out.push(Elem::Text {
-                    text,
-                    px,
-                    color,
-                    center,
-                });
-            }
-        }
-        "Badge" => {
-            let t = extract_text(node);
-            if !t.trim().is_empty() {
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.pal.text2);
+            A2uiBlock::BadgeRow { items, color, .. } => {
                 out.push(Elem::BadgeRow {
-                    items: vec![t],
-                    color,
+                    items,
+                    color: color.unwrap_or(if is_standby { pal.text2 } else { accent }),
                 });
             }
-        }
-        "Metric" => {
-            let val = node.get("value").and_then(Value::as_str).unwrap_or("").trim();
-            let lbl = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
-            if !val.is_empty() {
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.pal.text2);
-                let text = if lbl.is_empty() {
-                    val.to_string()
-                } else {
-                    format!("{lbl} {val}")
-                };
-                out.push(Elem::BadgeRow {
-                    items: vec![text],
-                    color,
-                });
-            }
-        }
-        "Progress" => {
-            let label = node.get("label").and_then(Value::as_str).unwrap_or("").trim();
-            if !label.is_empty() {
-                let value = node.get("value").and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.pal.text);
+            A2uiBlock::Progress { label, value, color } => {
                 out.push(Elem::Progress {
-                    label: label.to_string(),
+                    label,
                     value,
-                    color,
+                    color: color.unwrap_or(pal.text),
                 });
             }
-        }
-        "ListItem" => {
-            let title = node.get("title").and_then(Value::as_str).unwrap_or("").trim();
-            if !title.is_empty() {
-                let subtitle = node.get("subtitle").and_then(Value::as_str).unwrap_or("").trim();
-                let trailing = node
-                    .get("trailing")
-                    .or_else(|| node.get("badge"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let color = node
-                    .get("color")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgb)
-                    .unwrap_or(ctx.pal.text2);
+            A2uiBlock::ListItem {
+                title,
+                subtitle,
+                trailing,
+                color,
+            } => {
                 out.push(Elem::ListItem {
-                    title: title.to_string(),
-                    subtitle: subtitle.to_string(),
-                    trailing: trailing.to_string(),
-                    color,
+                    title,
+                    subtitle,
+                    trailing,
+                    color: color.unwrap_or(pal.text2),
                 });
             }
-        }
-        "Divider" => out.push(Elem::Divider),
-        "Image" => {
-            if let Some(url) = node.get("url").and_then(Value::as_str) {
-                if let Some(img) = decode_data_image(url, ctx.pal.bg) {
-                    out.push(Elem::Image {
-                        img,
-                        max_h: ctx.img_max_h,
-                    });
+            A2uiBlock::Divider => out.push(Elem::Divider),
+            A2uiBlock::Image { url, .. } => {
+                if let Some(img) = decode_data_image(&url, pal.bg) {
+                    out.push(Elem::Image { img, max_h: img_max_h });
                 }
             }
-        }
-        "Button" => {
-            let label = extract_text(node);
-            let action_name = node
-                .pointer("/action/name")
-                .and_then(Value::as_str)
-                .unwrap_or("tap")
-                .to_string();
-            let context = node
-                .pointer("/action/context")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let btn_label = if label.is_empty() { "OK".to_string() } else { label };
-            out.push(Elem::Button {
-                label: btn_label,
+            A2uiBlock::Button {
+                label,
                 action_name,
                 context,
-            });
+            } => {
+                out.push(Elem::Button {
+                    label,
+                    action_name,
+                    context,
+                });
+            }
         }
-        _ => {}
     }
+    out
 }
 
 fn layout_badge_rows(
@@ -801,23 +575,13 @@ pub fn render_card(
         return Some(render_weather_card(w, h, envelope, weather, pal));
     }
 
-    let comps = envelope
-        .pointer("/a2ui/createSurface/components")
-        .and_then(Value::as_array)?;
-    let kind = envelope
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("notice")
-        .to_string();
-    let sticky = envelope.get("sticky").and_then(Value::as_bool).unwrap_or(false);
-    let ttl_secs = envelope.get("ttlSecs").and_then(Value::as_u64).unwrap_or(25);
-    let countdown = envelope.get("countdown").and_then(Value::as_bool).unwrap_or(false);
-    let fire_at_ms = envelope.get("fireAtMs").and_then(Value::as_i64);
-    let accent = envelope
-        .pointer("/a2ui/createSurface/dataModel/accent")
-        .and_then(Value::as_str)
-        .and_then(parse_hex_rgb)
-        .unwrap_or((0x38, 0xbd, 0xf8));
+    let parsed = parse_surface(envelope, (0x38, 0xbd, 0xf8), usize::MAX)?;
+    let kind = parsed.kind;
+    let sticky = parsed.sticky;
+    let ttl_secs = parsed.ttl_secs;
+    let countdown = parsed.countdown;
+    let fire_at_ms = parsed.fire_at_ms;
+    let accent = parsed.accent;
 
     let is_standby = kind == "standby";
     let unit = (w.min(h) as f32) / 1440.0;
@@ -831,15 +595,8 @@ pub fn render_card(
         (h as f32 * 0.62) as i32
     };
 
-    let mut comp_map: HashMap<&str, &Value> = HashMap::with_capacity(comps.len());
-    for c in comps {
-        if let Some(id) = c.get("id").and_then(Value::as_str) {
-            comp_map.insert(id, c);
-        }
-    }
-
-    let ctx = CollectCtx {
-        comp_map: &comp_map,
+    let elems = blocks_to_elems(
+        parsed.blocks,
         accent,
         pal,
         is_standby,
@@ -848,18 +605,7 @@ pub fn render_card(
         now_ms,
         unit,
         img_max_h,
-    };
-    let mut elems = Vec::new();
-    if let Some(root) = comp_map.get("root") {
-        collect_elements(root, &ctx, &mut elems);
-    } else {
-        for c in comps {
-            let ct = c.get("component").and_then(Value::as_str).unwrap_or("");
-            if !matches!(ct, "Column" | "Row" | "Card") {
-                collect_elements(c, &ctx, &mut elems);
-            }
-        }
-    }
+    );
 
     let pill_px = 38.0 * unit;
     let pill_h = (74.0 * unit) as i32;

@@ -726,6 +726,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mayphus-a2ui-parse"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "mayphus-android"
 version = "0.1.0"
 dependencies = [

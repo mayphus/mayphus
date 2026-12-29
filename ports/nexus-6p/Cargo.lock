@@ -294,6 +294,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mayphus-a2ui-parse"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "mayphus-nexus6p"
 version = "0.1.0"
 dependencies = [
@@ -303,6 +310,7 @@ dependencies = [
  "futures-util",
  "jpeg-decoder",
  "libc",
+ "mayphus-a2ui-parse",
  "png",
  "serde",
  "serde_json",

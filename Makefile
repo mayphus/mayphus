@@ -21,6 +21,7 @@ test:
 	@cargo test -p mayphus-sense
 	@cargo test -p mayphus-voice
 	@cargo test -p mayphus-sip
+	@cargo test -p mayphus-a2ui-parse
 	@cargo test -p mayphus-ui --all-features
 	@cargo test -p mayphus-mcp
 	@cargo test -p mayphus-media

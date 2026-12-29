@@ -51,7 +51,6 @@ public final class MayphusVoiceService extends Service {
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
     private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
-    private final AtomicBoolean hubMeshReconnectScheduled = new AtomicBoolean(false);
     private final Object smsAgentLock = new Object();
     private final ArrayDeque<Long> smsAgentTimestamps = new ArrayDeque<>();
     private final FlavorBridge flavor = new FlavorBridge();
@@ -77,9 +76,7 @@ public final class MayphusVoiceService extends Service {
     private volatile boolean callVoiceMode = false;
     private ServerSocket tcpServer;
     private SimpleWebSocket meshWs;
-    private SimpleWebSocket hubMeshWs;
     private volatile long meshBackoffMs = 3_000L;
-    private volatile long hubMeshBackoffMs = 3_000L;
 
     private volatile SimpleWebSocket voiceWs;
     private volatile boolean voiceSpeaking = false;
@@ -148,7 +145,6 @@ public final class MayphusVoiceService extends Service {
             audio.applySpeakerVolume(audio.getTargetVolumePct(), true);
         }
         connectMesh();
-        connectHubMeshIfNeeded();
         sendLed("idle");
         Log.i(TAG, "Service started (flavor=" + FlavorBridge.displayName() + " nodeId=" + nodeId + " baseUrl=" + baseUrl + ")");
     }
@@ -199,10 +195,7 @@ public final class MayphusVoiceService extends Service {
             meshWs.close();
             meshWs = null;
         }
-        if (hubMeshWs != null) {
-            hubMeshWs.close();
-            hubMeshWs = null;
-        }
+        NativeCore.setToolHandler(null);
         if (tcpServer != null) {
             try {
                 tcpServer.close();
@@ -408,11 +401,13 @@ public final class MayphusVoiceService extends Service {
             meshWs = null;
             old.close();
         }
+        if (localCoreStarted) {
+            // Embedded Rust core owns the single mesh identity and dispatches tools via JNI.
+            return;
+        }
         loadConfig();
         try {
-            URI uri = localCoreStarted
-                    ? URI.create("ws://127.0.0.1:9123/mesh/ws")
-                    : toWsUri("/mesh/ws");
+            URI uri = toWsUri("/mesh/ws");
             SimpleWebSocket ws = new SimpleWebSocket(uri, authHeaders(), new SimpleWebSocket.Listener() {
                 @Override
                 public void onOpen() {
@@ -451,7 +446,7 @@ public final class MayphusVoiceService extends Service {
     }
 
     private void scheduleMeshReconnect() {
-        if (!running) return;
+        if (!running || localCoreStarted) return;
         if (!meshReconnectScheduled.compareAndSet(false, true)) return;
         long waitMs = meshBackoffMs;
         meshBackoffMs = Math.min(15_000L, Math.round(meshBackoffMs * 1.5));
@@ -465,76 +460,8 @@ public final class MayphusVoiceService extends Service {
         });
     }
 
-    private void connectHubMeshIfNeeded() {
-        if (!running || !localCoreStarted || !FlavorBridge.isAppliance() || isLoopbackBaseUrl(baseUrl)) {
-            return;
-        }
-        hubMeshReconnectScheduled.set(false);
-        SimpleWebSocket old = hubMeshWs;
-        if (old != null) {
-            hubMeshWs = null;
-            old.close();
-        }
-        try {
-            URI uri = toWsUri("/mesh/ws");
-            final AtomicReference<SimpleWebSocket> selfRef = new AtomicReference<>();
-            SimpleWebSocket ws = new SimpleWebSocket(uri, authHeaders(), new SimpleWebSocket.Listener() {
-                @Override
-                public void onOpen() {
-                    hubMeshBackoffMs = 3_000L;
-                    Log.i(TAG, "Hub mesh WS connected to " + uri);
-                    sendMeshRegistration(selfRef.get());
-                }
-
-                @Override
-                public void onText(String text) {
-                    handleMeshMessage(selfRef.get(), text);
-                }
-
-                @Override
-                public void onBinary(byte[] data) {
-                }
-
-                @Override
-                public void onClosed(int code, String reason) {
-                    Log.w(TAG, "Hub mesh WS closed (" + code + "): " + reason);
-                    scheduleHubMeshReconnect();
-                }
-
-                @Override
-                public void onError(Throwable error) {
-                    Log.w(TAG, "Hub mesh WS error: " + error.getMessage());
-                    scheduleHubMeshReconnect();
-                }
-            });
-            selfRef.set(ws);
-            hubMeshWs = ws;
-            ws.connectAsync();
-        } catch (Throwable err) {
-            Log.w(TAG, "Hub mesh connect error: " + err.getMessage());
-            scheduleHubMeshReconnect();
-        }
-    }
-
-    private void scheduleHubMeshReconnect() {
-        if (!running || !localCoreStarted || !FlavorBridge.isAppliance() || isLoopbackBaseUrl(baseUrl)) {
-            return;
-        }
-        if (!hubMeshReconnectScheduled.compareAndSet(false, true)) return;
-        long waitMs = hubMeshBackoffMs;
-        hubMeshBackoffMs = Math.min(15_000L, Math.round(hubMeshBackoffMs * 1.5));
-        executor.execute(() -> {
-            try {
-                Thread.sleep(waitMs);
-                if (running) connectHubMeshIfNeeded();
-            } catch (InterruptedException ignored) {
-                hubMeshReconnectScheduled.set(false);
-            }
-        });
-    }
-
-    private void sendMeshRegistration(SimpleWebSocket ws) {
-        if (ws == null || !ws.isOpen()) return;
+    private JSONObject buildLocalManifest() {
+        JSONObject manifest = new JSONObject();
         try {
             JSONArray caps = new JSONArray();
             caps.put("mic");
@@ -573,11 +500,25 @@ public final class MayphusVoiceService extends Service {
                     new String[]{},
                     new JSONObject()));
             flavor.appendCapabilitiesAndTools(caps, tools);
+            manifest.put("features", caps);
+            manifest.put("tools", tools);
+        } catch (Throwable err) {
+            Log.w(TAG, "Failed building local manifest: " + err.getMessage());
+        }
+        return manifest;
+    }
 
-            String regNodeId = localCoreStarted ? (nodeId + "-hw") : nodeId;
+    private void sendMeshRegistration(SimpleWebSocket ws) {
+        if (ws == null || !ws.isOpen()) return;
+        try {
+            JSONObject manifest = buildLocalManifest();
+            JSONArray caps = manifest.optJSONArray("features");
+            JSONArray tools = manifest.optJSONArray("tools");
+            if (caps == null) caps = new JSONArray();
+            if (tools == null) tools = new JSONArray();
             JSONObject reg = new JSONObject();
             reg.put("type", "node.register");
-            reg.put("nodeId", regNodeId);
+            reg.put("nodeId", nodeId);
             reg.put("displayName", FlavorBridge.displayName());
             reg.put("kind", FlavorBridge.nodeKind());
             reg.put("features", caps);
@@ -624,63 +565,83 @@ public final class MayphusVoiceService extends Service {
         }
     }
 
+    private String executeLocalToolJson(String toolName, JSONObject args) {
+        boolean ok = true;
+        String output;
+        try {
+            if ("speaker_speak".equals(toolName)) {
+                String text = args.optString("text", "").trim();
+                if (phoneCallActive) {
+                    ok = false;
+                    output = "Skipped: phone call active";
+                } else if (text.isEmpty()) {
+                    ok = false;
+                    output = "text is required";
+                } else {
+                    speakTts(text);
+                    output = "Spoke on " + nodeId;
+                }
+            } else if ("device_status".equals(toolName)) {
+                BatteryManager bm = getSystemService(BatteryManager.class);
+                int level = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
+                JSONObject st = new JSONObject();
+                st.put("nodeId", nodeId);
+                st.put("batteryPct", level);
+                st.put("voiceActive", voiceWs != null);
+                st.put("phoneCallActive", phoneCallActive);
+                st.put("ledState", currentLedState);
+                st.put("volumePct", audio.getSpeakerVolumePct());
+                st.put("wakeWord", false);
+                output = st.toString();
+            } else if ("speaker_volume".equals(toolName)) {
+                int pct = args.optInt("percent", audio.getTargetVolumePct());
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                audio.setTargetVolumePct(pct);
+                int appliedPct = audio.applySpeakerVolume(pct, true);
+                output = "Speaker volume set to " + appliedPct + "%";
+            } else if ("display_show_card".equals(toolName)) {
+                dispatchShowCard(args, !localCoreStarted);
+                output = "Shown card on " + nodeId;
+            } else if ("display_clear_card".equals(toolName)) {
+                dispatchClearCard(!localCoreStarted);
+                output = "Cleared card on " + nodeId;
+            } else {
+                String[] outcome = flavor.handleToolCall(toolName, args, this::sendLed);
+                if (outcome != null) {
+                    ok = "ok".equals(outcome[0]);
+                    output = outcome[1];
+                } else {
+                    ok = false;
+                    output = "Unknown tool: " + toolName;
+                }
+            }
+        } catch (Throwable err) {
+            ok = false;
+            output = err.getMessage() != null ? err.getMessage() : "tool error";
+        }
+        try {
+            JSONObject res = new JSONObject();
+            res.put("ok", ok);
+            if (ok) res.put("output", output);
+            else res.put("error", output);
+            return res.toString();
+        } catch (Throwable ignored) {
+            return "{\"ok\":false,\"error\":\"json encode failed\"}";
+        }
+    }
+
     private void handleToolCall(SimpleWebSocket ws, String callId, String toolName, JSONObject args) {
         executor.execute(() -> {
-            boolean ok = true;
-            String output;
+            String raw = executeLocalToolJson(toolName, args);
             try {
-                if ("speaker_speak".equals(toolName)) {
-                    String text = args.optString("text", "").trim();
-                    if (phoneCallActive) {
-                        ok = false;
-                        output = "Skipped: phone call active";
-                    } else if (text.isEmpty()) {
-                        ok = false;
-                        output = "text is required";
-                    } else {
-                        speakTts(text);
-                        output = "Spoke on " + nodeId;
-                    }
-                } else if ("device_status".equals(toolName)) {
-                    BatteryManager bm = getSystemService(BatteryManager.class);
-                    int level = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
-                    JSONObject st = new JSONObject();
-                    st.put("nodeId", nodeId);
-                    st.put("batteryPct", level);
-                    st.put("voiceActive", voiceWs != null);
-                    st.put("phoneCallActive", phoneCallActive);
-                    st.put("ledState", currentLedState);
-                    st.put("volumePct", audio.getSpeakerVolumePct());
-                    st.put("wakeWord", false);
-                    output = st.toString();
-                } else if ("speaker_volume".equals(toolName)) {
-                    int pct = args.optInt("percent", audio.getTargetVolumePct());
-                    if (pct < 0) pct = 0;
-                    if (pct > 100) pct = 100;
-                    audio.setTargetVolumePct(pct);
-                    int appliedPct = audio.applySpeakerVolume(pct, true);
-                    output = "Speaker volume set to " + appliedPct + "%";
-                } else if ("display_show_card".equals(toolName)) {
-                    dispatchShowCard(args, !localCoreStarted);
-                    output = "Shown card on " + nodeId;
-                } else if ("display_clear_card".equals(toolName)) {
-                    dispatchClearCard(!localCoreStarted);
-                    output = "Cleared card on " + nodeId;
-                } else {
-                    String[] outcome = flavor.handleToolCall(toolName, args, this::sendLed);
-                    if (outcome != null) {
-                        ok = "ok".equals(outcome[0]);
-                        output = outcome[1];
-                    } else {
-                        ok = false;
-                        output = "Unknown tool: " + toolName;
-                    }
-                }
-            } catch (Throwable err) {
-                ok = false;
-                output = err.getMessage() != null ? err.getMessage() : "tool error";
+                JSONObject res = new JSONObject(raw);
+                boolean ok = res.optBoolean("ok", false);
+                String output = ok ? res.optString("output", "") : res.optString("error", "tool error");
+                sendToolResult(ws, callId, ok, output);
+            } catch (Throwable ignored) {
+                sendToolResult(ws, callId, false, "tool error");
             }
-            sendToolResult(ws, callId, ok, output);
         });
     }
 
@@ -1249,6 +1210,18 @@ public final class MayphusVoiceService extends Service {
         }
         loadConfig();
         try {
+            JSONObject manifest = buildLocalManifest();
+            JSONArray features = manifest.optJSONArray("features");
+            JSONArray tools = manifest.optJSONArray("tools");
+            NativeCore.setToolHandler((toolName, argsJson) -> {
+                JSONObject args;
+                try {
+                    args = new JSONObject(argsJson != null && !argsJson.trim().isEmpty() ? argsJson : "{}");
+                } catch (Throwable ignored) {
+                    args = new JSONObject();
+                }
+                return executeLocalToolJson(toolName, args);
+            });
             NativeCore.start(
                     getFilesDir().getAbsolutePath(),
                     geminiApiKey,
@@ -1256,18 +1229,22 @@ public final class MayphusVoiceService extends Service {
                     baseUrl,
                     amapKey,
                     token,
-                    nodeId);
+                    nodeId,
+                    features != null ? features.toString() : "[]",
+                    tools != null ? tools.toString() : "[]");
             localCoreStarted = true;
             unregisterUserUnlockedReceiver();
-            Log.i(TAG, "Started embedded Rust core on 127.0.0.1:9123");
+            Log.i(TAG, "Started unified embedded Rust core on 127.0.0.1:9123");
             if (reconnectMesh) {
-                meshBackoffMs = 3_000L;
-                hubMeshBackoffMs = 3_000L;
-                executor.execute(this::connectMesh);
-                executor.execute(this::connectHubMeshIfNeeded);
+                SimpleWebSocket old = meshWs;
+                if (old != null) {
+                    meshWs = null;
+                    old.close();
+                }
             }
         } catch (Throwable err) {
             localCoreStarted = false;
+            NativeCore.setToolHandler(null);
             Log.w(TAG, "NativeCore.start failed: " + err.getMessage());
         }
     }

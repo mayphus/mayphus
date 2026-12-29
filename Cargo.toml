@@ -9,6 +9,7 @@ members = [
   "mcp",
   "media",
   "cli",
+  "ports/a2ui-parse",
   "ports/android/jni",
   "ports/echo-dot/edge",
   "ports/sip",

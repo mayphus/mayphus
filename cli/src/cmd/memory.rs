@@ -196,7 +196,7 @@ fn parse_memory_args(args: &[String]) -> Result<MemoryCmd, String> {
     }
 }
 
-fn format_memory_table(
+pub(crate) fn format_memory_table(
     records: &[MemoryRecord],
     show_all: bool,
     query: Option<&str>,

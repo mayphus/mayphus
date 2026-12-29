@@ -1,5 +1,5 @@
 use crate::cli::{extract_url_flags, now_ms, split_json_and_terms, CliClient};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const TIMERS_USAGE: &str = "\
 Usage:
@@ -7,6 +7,48 @@ Usage:
   mayphus timers set [--kind timer|alarm|reminder] [--in SEC|MINm] [--at HH:MM] [LABEL...] [--json] [--url URL]
   mayphus timers cancel [QUERY...] [--json] [--url URL]
   mayphus timers snooze [QUERY...] [--minutes N] [--json] [--url URL]";
+
+pub(crate) fn format_timers_table(timers: &[Value], now: i64, tz: i64) -> String {
+    if timers.is_empty() {
+        return "No active timers.\n".to_string();
+    }
+    let mut out = format!("{:<9} {:<9} {:<8} {:<10} LABEL\n", "KIND", "STATUS", "AT", "LEFT");
+    for t in timers {
+        let kind = t.get("kind").and_then(Value::as_str).unwrap_or("timer");
+        let status = t.get("status").and_then(Value::as_str).unwrap_or("?");
+        let fire_ms = t.get("fireAtMs").and_then(Value::as_i64).unwrap_or(0);
+        let label = t.get("label").and_then(Value::as_str).unwrap_or("");
+        let at = mayphus_tools::timers::format_local_hhmm(fire_ms, tz);
+        let left = if status == "active" {
+            mayphus_tools::timers::format_remaining(fire_ms - now)
+        } else {
+            "-".into()
+        };
+        out.push_str(&format!("{kind:<9} {status:<9} {at:<8} {left:<10} {label}\n"));
+    }
+    out
+}
+
+pub(crate) fn parse_in_duration(raw: &str) -> Result<(Option<u64>, Option<f64>), String> {
+    let v = raw.trim();
+    if let Some(m) = v.strip_suffix('m').or_else(|| v.strip_suffix('M')) {
+        let mins = m
+            .parse::<f64>()
+            .map_err(|_| format!("invalid duration '{v}'"))?;
+        Ok((None, Some(mins)))
+    } else if let Some(h) = v.strip_suffix('h').or_else(|| v.strip_suffix('H')) {
+        let hrs = h
+            .parse::<f64>()
+            .map_err(|_| format!("invalid duration '{v}'"))?;
+        Ok((None, Some(hrs * 60.0)))
+    } else {
+        let s = v.trim_end_matches(['s', 'S']);
+        let secs = s
+            .parse::<u64>()
+            .map_err(|_| format!("invalid duration '{v}'"))?;
+        Ok((Some(secs), None))
+    }
+}
 
 pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
     let (rest, mut url) = extract_url_flags(args, TIMERS_USAGE)?;
@@ -40,26 +82,10 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                if timers.is_empty() {
-                    println!("No active timers.");
-                } else {
-                    let now = now_ms();
-                    let tz = mayphus::config::tz_offset_secs();
-                    println!("{:<9} {:<9} {:<8} {:<10} LABEL", "KIND", "STATUS", "AT", "LEFT");
-                    for t in timers {
-                        let kind = t.get("kind").and_then(|v| v.as_str()).unwrap_or("timer");
-                        let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                        let fire_ms = t.get("fireAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let label = t.get("label").and_then(|v| v.as_str()).unwrap_or("");
-                        let at = mayphus_tools::timers::format_local_hhmm(fire_ms, tz);
-                        let left = if status == "active" {
-                            mayphus_tools::timers::format_remaining(fire_ms - now)
-                        } else {
-                            "-".into()
-                        };
-                        println!("{kind:<9} {status:<9} {at:<8} {left:<10} {label}");
-                    }
-                }
+                print!(
+                    "{}",
+                    format_timers_table(&timers, now_ms(), mayphus::config::tz_offset_secs())
+                );
             }
         }
         "set" => {
@@ -83,19 +109,9 @@ pub async fn run_timers_cli(args: &[String]) -> Result<(), String> {
                         let v = rest
                             .get(i + 1)
                             .ok_or_else(|| format!("missing --in\n{TIMERS_USAGE}"))?;
-                        if let Some(m) = v.strip_suffix('m').or_else(|| v.strip_suffix('M')) {
-                            in_minutes =
-                                Some(m.parse::<f64>().map_err(|_| format!("invalid --in '{v}'"))?);
-                        } else if let Some(h) = v.strip_suffix('h').or_else(|| v.strip_suffix('H')) {
-                            in_minutes = Some(
-                                h.parse::<f64>().map_err(|_| format!("invalid --in '{v}'"))?
-                                    * 60.0,
-                            );
-                        } else {
-                            let s = v.trim_end_matches(['s', 'S']);
-                            in_seconds =
-                                Some(s.parse::<u64>().map_err(|_| format!("invalid --in '{v}'"))?);
-                        }
+                        let (s, m) = parse_in_duration(v)?;
+                        in_seconds = s;
+                        in_minutes = m;
                         i += 2;
                     }
                     "--at" => {

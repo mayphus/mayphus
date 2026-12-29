@@ -538,50 +538,7 @@ async fn handle_slash(
         }
         "nodes" => {
             let body = client.get_json("/api/nodes").await?;
-            if let Some(self_node) = body.get("self") {
-                let id = self_node
-                    .get("nodeId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?");
-                let feats = self_node
-                    .get("features")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    })
-                    .unwrap_or_default();
-                println!("* {id:<14} [{feats}]");
-            }
-            if let Some(peers) = body.get("peers").and_then(Value::as_array) {
-                let mut rows: Vec<(String, String)> = peers
-                    .iter()
-                    .map(|p| {
-                        let id = p
-                            .get("nodeId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?")
-                            .to_string();
-                        let feats = p
-                            .get("features")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            })
-                            .unwrap_or_default();
-                        (id, feats)
-                    })
-                    .collect();
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                for (id, feats) in rows {
-                    println!("  {id:<14} [{feats}]");
-                }
-            }
+            print!("{}", crate::cmd::status::format_nodes_list(&body, now_ms()));
         }
         "memory" => {
             let (sub, arg) = match rest.split_once(char::is_whitespace) {
@@ -591,39 +548,28 @@ async fn handle_slash(
             match sub {
                 "" | "list" => {
                     let body = client.get_json("/api/memory").await?;
-                    let recs = body
+                    let recs: Vec<mayphus::memory::MemoryRecord> = body
                         .get("records")
-                        .and_then(Value::as_array)
                         .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_default();
-                    if recs.is_empty() {
-                        println!("No memories.");
-                    } else {
-                        for r in recs.iter().take(20) {
-                            let text = r.get("text").and_then(Value::as_str).unwrap_or("");
-                            println!("  · {text}");
-                        }
-                    }
+                    print!(
+                        "{}",
+                        crate::cmd::memory::format_memory_table(&recs, false, None, now_ms())
+                    );
                 }
                 "search" => {
-                    let q = arg.to_ascii_lowercase();
                     let body = client.get_json("/api/memory").await?;
-                    let recs = body
+                    let recs: Vec<mayphus::memory::MemoryRecord> = body
                         .get("records")
-                        .and_then(Value::as_array)
                         .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_default();
-                    let mut hits = 0usize;
-                    for r in recs {
-                        let text = r.get("text").and_then(Value::as_str).unwrap_or("");
-                        if q.is_empty() || text.to_ascii_lowercase().contains(&q) {
-                            println!("  · {text}");
-                            hits += 1;
-                        }
-                    }
-                    if hits == 0 {
-                        println!("No matching memories.");
-                    }
+                    let query = if arg.is_empty() { None } else { Some(arg) };
+                    print!(
+                        "{}",
+                        crate::cmd::memory::format_memory_table(&recs, true, query, now_ms())
+                    );
                 }
                 "add" => {
                     if arg.is_empty() {
@@ -667,19 +613,14 @@ async fn handle_slash(
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
-                    if timers.is_empty() {
-                        println!("No active timers.");
-                    } else {
-                        let now = now_ms();
-                        let tz = tz_offset_secs();
-                        for t in timers {
-                            let fire_ms = t.get("fireAtMs").and_then(Value::as_i64).unwrap_or(0);
-                            let label = t.get("label").and_then(Value::as_str).unwrap_or("");
-                            let at = mayphus_tools::timers::format_local_hhmm(fire_ms, tz);
-                            let left = mayphus_tools::timers::format_remaining(fire_ms - now);
-                            println!("  {at} ({left})  {label}");
-                        }
-                    }
+                    print!(
+                        "{}",
+                        crate::cmd::timers::format_timers_table(
+                            &timers,
+                            now_ms(),
+                            tz_offset_secs()
+                        )
+                    );
                 }
                 "set" => {
                     let Some((when, label)) = arg.split_once(char::is_whitespace) else {
@@ -689,16 +630,14 @@ async fn handle_slash(
                     let label = label.trim();
                     let payload = if when.contains(':') {
                         json!({ "kind": "reminder", "at": when, "label": label })
-                    } else if let Some(m) = when.strip_suffix('m').or_else(|| when.strip_suffix('M')) {
-                        let mins = m.parse::<f64>().map_err(|_| format!("invalid duration '{when}'"))?;
-                        json!({ "kind": "timer", "inMinutes": mins, "label": label })
-                    } else if let Some(h) = when.strip_suffix('h').or_else(|| when.strip_suffix('H')) {
-                        let hrs = h.parse::<f64>().map_err(|_| format!("invalid duration '{when}'"))?;
-                        json!({ "kind": "timer", "inMinutes": hrs * 60.0, "label": label })
                     } else {
-                        let s = when.trim_end_matches(['s', 'S']);
-                        let secs = s.parse::<u64>().map_err(|_| format!("invalid duration '{when}'"))?;
-                        json!({ "kind": "timer", "inSeconds": secs, "label": label })
+                        let (in_seconds, in_minutes) = crate::cmd::timers::parse_in_duration(when)?;
+                        json!({
+                            "kind": "timer",
+                            "inSeconds": in_seconds,
+                            "inMinutes": in_minutes,
+                            "label": label,
+                        })
                     };
                     let body = client.post_json("/api/timers", Some(&payload)).await?;
                     let fire_ms = body
@@ -726,19 +665,7 @@ async fn handle_slash(
             match sub {
                 "" | "list" => {
                     let body = client.get_json("/api/persona").await?;
-                    let active = body
-                        .pointer("/active/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("default");
-                    if let Some(list) = body.get("personas").and_then(Value::as_array) {
-                        for p in list {
-                            let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-                            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
-                            let voice = p.get("voice").and_then(Value::as_str).unwrap_or("");
-                            let mark = if id == active { "*" } else { " " };
-                            println!("{mark} {id:<10} {name:<14} {voice}");
-                        }
-                    }
+                    print!("{}", crate::cmd::persona::format_persona_list(&body));
                 }
                 "set" | "switch" => {
                     if arg.is_empty() {
@@ -747,15 +674,7 @@ async fn handle_slash(
                     let body = client
                         .post_json("/api/persona", Some(&json!({ "role": arg })))
                         .await?;
-                    let id = body
-                        .pointer("/active/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(arg);
-                    let voice = body
-                        .pointer("/active/voice")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    println!("Persona: {id} ({voice})");
+                    print!("{}", crate::cmd::persona::format_persona_switch(&body));
                 }
                 "reset" => {
                     let _ = client
