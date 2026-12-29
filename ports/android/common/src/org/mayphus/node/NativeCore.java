@@ -8,6 +8,7 @@ public final class NativeCore {
     public static native void start(
             String dataDir,
             String apiKey,
+            String llmApiKey,
             String peerUrl,
             String amapKey,
             String token,

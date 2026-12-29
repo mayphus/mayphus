@@ -228,6 +228,14 @@ pub async fn play_media_url_full(
             "--no-terminal",
             "--profile=fast",
             "--vo=gpu",
+        ]);
+        if std::env::var("WAYLAND_DISPLAY")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            cmd.arg("--gpu-context=wayland");
+        }
+        cmd.args([
             &hwdec_arg,
             &ytdl_fmt_arg,
             "--save-position-on-quit",

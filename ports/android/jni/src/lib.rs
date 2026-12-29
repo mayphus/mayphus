@@ -40,6 +40,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
     _class: JClass,
     data_dir: JString,
     api_key: JString,
+    llm_api_key: JString,
     peer_url: JString,
     amap_key: JString,
     token: JString,
@@ -56,6 +57,10 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
     init_android_logging(Path::new(&data_dir));
     let api_key: String = env
         .get_string(&api_key)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    let llm_api_key: String = env
+        .get_string(&llm_api_key)
         .map(|s| s.into())
         .unwrap_or_default();
     let peer_url: String = env
@@ -101,7 +106,10 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         cfg.listen_addr = "127.0.0.1:9123".into();
         cfg.data_dir = PathBuf::from(data_dir);
         if !api_key.trim().is_empty() {
-            cfg.gemini_api_key = api_key;
+            cfg.gemini_api_key = api_key.trim().into();
+        }
+        if !llm_api_key.trim().is_empty() {
+            cfg.llm_api_key = llm_api_key.trim().into();
         }
         if !token.trim().is_empty() {
             cfg.admin_token = token.trim().into();

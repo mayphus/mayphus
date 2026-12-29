@@ -60,6 +60,7 @@ public final class MayphusVoiceService extends Service {
     private volatile String token = "";
     private volatile String nodeId = FlavorBridge.defaultNodeId();
     private volatile String geminiApiKey = "";
+    private volatile String llmApiKey = "";
     private volatile String amapKey = "";
     private volatile String currentLedState = "idle";
 
@@ -249,6 +250,7 @@ public final class MayphusVoiceService extends Service {
         token = cfg.token;
         nodeId = cfg.nodeId;
         geminiApiKey = cfg.geminiApiKey;
+        llmApiKey = cfg.llmApiKey;
         amapKey = cfg.amapKey;
     }
 
@@ -987,6 +989,7 @@ public final class MayphusVoiceService extends Service {
             NativeCore.start(
                     getFilesDir().getAbsolutePath(),
                     geminiApiKey,
+                    llmApiKey,
                     baseUrl,
                     amapKey,
                     token,

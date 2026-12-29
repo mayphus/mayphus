@@ -276,13 +276,7 @@ pub fn mpv_hwdec() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if cfg!(target_os = "linux") {
-                "v4l2m2m,drm,v4l2m2m-copy,drm-copy,auto-safe".into()
-            } else {
-                "auto-safe".into()
-            }
-        })
+        .unwrap_or_else(|| "auto-safe".into())
 }
 
 fn path_ext_lower(path: &str) -> String {

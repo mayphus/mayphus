@@ -134,6 +134,7 @@ adb_install_apk "$ROOT_DIR/build/mayphus-node.apk"
 echo "[android] configuring permissions, black HOME, and enrollment..."
 CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-${PEERS:-http://127.0.0.1:9123}}"
 EXISTING_TOKEN="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^TOKEN=//p' | tr -d '\r\n')"
+EXISTING_LLM_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^LLM_API_KEY=//p' | tr -d '\r\n')"
 EXISTING_AMAP_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^AMAP_KEY=//p' | tr -d '\r\n')"
 AMAP_VAL="${MAYPHUS_AMAP_KEY:-${AMAP_KEY:-$EXISTING_AMAP_KEY}}"
 if [ -z "$EXISTING_TOKEN" ]; then
@@ -161,7 +162,17 @@ fi
 if [ -z "$GEMINI_KEY" ] && [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
   GEMINI_KEY="$(ssh "$ADB_HOST" 'python3 -c "import json,os; d=json.load(open(os.path.expanduser(\"~/.mayphus/auth.json\"))); print((d.get(\"google\") or d.get(\"gemini\") or {}).get(\"key\",\"\"))" 2>/dev/null || true')"
 fi
-CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nAMAP_KEY=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$AMAP_VAL" | base64 | tr -d '\r\n')"
+LLM_KEY="${MAYPHUS_LLM_API_KEY:-}"
+if [ -z "$LLM_KEY" ] && [ -f "$HOME/.mayphus/auth.json" ]; then
+  LLM_KEY="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("llm") or d.get("deepinfra") or {}).get("key",""))' "$HOME/.mayphus/auth.json" 2>/dev/null || true)"
+fi
+if [ -z "$LLM_KEY" ] && [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
+  LLM_KEY="$(ssh "$ADB_HOST" 'python3 -c "import json,os; d=json.load(open(os.path.expanduser(\"~/.mayphus/auth.json\"))); print((d.get(\"llm\") or d.get(\"deepinfra\") or {}).get(\"key\",\"\"))" 2>/dev/null || true')"
+fi
+if [ -z "$LLM_KEY" ]; then
+  LLM_KEY="$EXISTING_LLM_KEY"
+fi
+CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nLLM_API_KEY=%s\nAMAP_KEY=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$LLM_KEY" "$AMAP_VAL" | base64 | tr -d '\r\n')"
 
 adb_shell_stdin <<EOF
 set -e

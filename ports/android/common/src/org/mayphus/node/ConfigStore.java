@@ -19,18 +19,26 @@ public final class ConfigStore {
     public final String token;
     public final String nodeId;
     public final String geminiApiKey;
+    public final String llmApiKey;
     public final String amapKey;
 
-    public ConfigStore(String baseUrl, String token, String nodeId, String geminiApiKey, String amapKey) {
+    public ConfigStore(
+            String baseUrl,
+            String token,
+            String nodeId,
+            String geminiApiKey,
+            String llmApiKey,
+            String amapKey) {
         this.baseUrl = cleanBaseUrl(baseUrl);
         this.token = trim(token);
         this.nodeId = trim(nodeId);
         this.geminiApiKey = trim(geminiApiKey);
+        this.llmApiKey = trim(llmApiKey);
         this.amapKey = trim(amapKey);
     }
 
     public boolean isConfigured() {
-        return !token.isEmpty() || !geminiApiKey.isEmpty();
+        return !token.isEmpty() || !geminiApiKey.isEmpty() || !llmApiKey.isEmpty();
     }
 
     public static ConfigStore load(Context ctx, String defaultNodeId) {
@@ -38,6 +46,7 @@ public final class ConfigStore {
         String token = "";
         String nodeId = trim(defaultNodeId);
         String geminiApiKey = "";
+        String llmApiKey = "";
         String amapKey = "";
 
         boolean unlocked = isUserUnlocked(ctx);
@@ -59,18 +68,20 @@ public final class ConfigStore {
                 String t = props.getProperty("TOKEN");
                 String n = props.getProperty("NODE_ID");
                 String k = props.getProperty("GEMINI_API_KEY");
+                String l = props.getProperty("LLM_API_KEY");
                 String a = props.getProperty("AMAP_KEY");
                 if (u != null && !u.trim().isEmpty()) baseUrl = cleanBaseUrl(u);
                 if (t != null && !t.trim().isEmpty()) token = t.trim();
                 if (n != null && !n.trim().isEmpty()) nodeId = n.trim();
                 if (k != null && !k.trim().isEmpty()) geminiApiKey = k.trim();
+                if (l != null && !l.trim().isEmpty()) llmApiKey = l.trim();
                 if (a != null && !a.trim().isEmpty()) amapKey = a.trim();
                 break;
             } catch (Throwable err) {
                 Log.w(TAG, "Failed reading config " + f + ": " + err.getMessage());
             }
         }
-        return new ConfigStore(baseUrl, token, nodeId, geminiApiKey, amapKey);
+        return new ConfigStore(baseUrl, token, nodeId, geminiApiKey, llmApiKey, amapKey);
     }
 
     /** Writes plain KEY=VALUE lines so both Properties.load() and shell scripts parse cleanly. */
@@ -84,6 +95,7 @@ public final class ConfigStore {
         sb.append("TOKEN=").append(stripNewlines(cfg.token)).append('\n');
         sb.append("NODE_ID=").append(stripNewlines(cfg.nodeId)).append('\n');
         sb.append("GEMINI_API_KEY=").append(stripNewlines(cfg.geminiApiKey)).append('\n');
+        sb.append("LLM_API_KEY=").append(stripNewlines(cfg.llmApiKey)).append('\n');
         sb.append("AMAP_KEY=").append(stripNewlines(cfg.amapKey)).append('\n');
 
         File tmp = new File(dir, FILE_NAME + ".tmp");

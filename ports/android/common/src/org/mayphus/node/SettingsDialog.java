@@ -74,6 +74,7 @@ public final class SettingsDialog {
                             tokenInput.getText().toString(),
                             nodeId,
                             geminiInput.getText().toString(),
+                            existing.llmApiKey,
                             existing.amapKey);
                     try {
                         ConfigStore.save(activity, updated);
