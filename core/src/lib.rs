@@ -83,7 +83,34 @@ mod server_run {
         run_node_with_options(NodeRunOptions::new(config)).await
     }
 
-    pub async fn run_node_with_options(opts: NodeRunOptions) -> Result<(), String> {
+    pub struct EmbeddedNode {
+        pub addr: std::net::SocketAddr,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl EmbeddedNode {
+        pub async fn shutdown(self) {
+            let _ = self.shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.handle).await;
+        }
+    }
+
+    async fn boot_node(
+        opts: NodeRunOptions,
+        listen_override: Option<&str>,
+    ) -> Result<
+        (
+            std::net::SocketAddr,
+            tokio::net::TcpListener,
+            Router,
+            tokio::sync::watch::Sender<bool>,
+            tokio::sync::watch::Receiver<bool>,
+            Arc<NodeStore>,
+            NodeConfig,
+        ),
+        String,
+    > {
         let NodeRunOptions {
             config,
             local_tools,
@@ -95,6 +122,7 @@ mod server_run {
             extra_protected_routes,
             on_start,
         } = opts;
+        let bind_addr = listen_override.unwrap_or(&config.listen_addr);
         let store = Arc::new(NodeStore::open(&config.data_dir)?);
         let display = display.unwrap_or_default();
         let ui = ui.unwrap_or_else(|| Arc::new(NoopUiHooks));
@@ -106,7 +134,7 @@ mod server_run {
         state.display = display;
         state.ui = ui;
         state.modules = modules;
-        state.shutdown_rx = shutdown_rx;
+        state.shutdown_rx = shutdown_rx.clone();
 
         let keep_msgs = 1000usize;
         if let Err(err) = state.store.maintenance(keep_msgs) {
@@ -136,9 +164,53 @@ mod server_run {
         }
 
         let app = build_router_with_routes(state, extra_public_routes, extra_protected_routes);
-        let listener = tokio::net::TcpListener::bind(&config.listen_addr)
+        let listener = tokio::net::TcpListener::bind(bind_addr)
             .await
-            .map_err(|e| format!("bind {}: {e}", config.listen_addr))?;
+            .map_err(|e| format!("bind {bind_addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr {bind_addr}: {e}"))?;
+
+        Ok((
+            local_addr,
+            listener,
+            app,
+            shutdown_tx,
+            shutdown_rx,
+            shutdown_store,
+            config,
+        ))
+    }
+
+    pub async fn start_embedded_node(opts: NodeRunOptions) -> Result<EmbeddedNode, String> {
+        let (addr, listener, app, shutdown_tx, mut shutdown_rx, shutdown_store, config) =
+            boot_node(opts, Some("127.0.0.1:0")).await?;
+        info!(
+            "mayphus embedded node '{}' listening on {addr} (features: {:?})",
+            config.node_id, config.features
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            let _ = shutdown_store.checkpoint_wal();
+        });
+        Ok(EmbeddedNode {
+            addr,
+            shutdown_tx,
+            handle,
+        })
+    }
+
+    pub async fn run_node_with_options(opts: NodeRunOptions) -> Result<(), String> {
+        let (_, listener, app, shutdown_tx, _shutdown_rx, shutdown_store, config) =
+            boot_node(opts, None).await?;
 
         info!(
             "mayphus node '{}' listening on {} (features: {:?})",

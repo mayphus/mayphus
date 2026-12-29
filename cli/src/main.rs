@@ -12,13 +12,16 @@ use mayphus::{
     run_node_with_options, NodeRunOptions,
 };
 use serde_json::Value;
+use std::io::IsTerminal;
 use tools::tools_for_features;
 
 const USAGE: &str = "\
 Usage: mayphus [COMMAND]
 
 Commands:
-  serve, run                 Start the Mayphus node daemon (default)
+  (none, TTY)                Interactive chat (connects to hub or starts locally)
+  chat [--url URL]           Force interactive chat
+  serve, run                 Start the Mayphus node daemon (default when non-TTY)
   init                       Interactive setup wizard for ~/.mayphus/
   ask [--json] [--url URL] <TASK...> Run a task or question through the personal agent
   status [--json] [URL]      Show live fleet status
@@ -37,7 +40,30 @@ Commands:
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("serve") | Some("run") => {}
+        None => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                if let Err(err) = cmd::repl::run_repl_cli(&[]).await {
+                    eprintln!("mayphus error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
+        Some("chat") => {
+            if let Err(err) = cmd::repl::run_repl_cli(&args[1..]).await {
+                eprintln!("mayphus error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(a) if a == "--url" || a.starts_with("--url=") => {
+            if let Err(err) = cmd::repl::run_repl_cli(&args).await {
+                eprintln!("mayphus error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("serve") | Some("run") => {}
         Some("init") => {
             if let Err(err) = init::run_init_wizard() {
                 eprintln!("mayphus init error: {err}");
@@ -189,6 +215,17 @@ async fn main() {
         }
     }
 
+    let opts = build_node_options(config).await;
+
+    if let Err(err) = run_node_with_options(opts).await {
+        eprintln!("mayphus fatal error: {err}");
+        std::process::exit(1);
+    }
+    // Exit immediately after graceful WAL checkpoint so blocking evdev threads cannot hang shutdown.
+    std::process::exit(0);
+}
+
+pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
     let display = DisplayHandle::new();
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
@@ -211,12 +248,6 @@ async fn main() {
     mayphus_mcp::attach(&mut opts).await;
     #[cfg(feature = "sip")]
     mayphus_sip::attach(&mut opts);
-
-    if let Err(err) = run_node_with_options(opts).await {
-        eprintln!("mayphus fatal error: {err}");
-        std::process::exit(1);
-    }
-    // Exit immediately after graceful WAL checkpoint so blocking evdev threads cannot hang shutdown.
-    std::process::exit(0);
+    opts
 }
 
