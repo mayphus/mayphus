@@ -136,7 +136,9 @@ CORE_URL="${MAYPHUS_ANDROID_BASE_URL:-${PEERS:-http://127.0.0.1:9123}}"
 EXISTING_TOKEN="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^TOKEN=//p' | tr -d '\r\n')"
 EXISTING_LLM_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^LLM_API_KEY=//p' | tr -d '\r\n')"
 EXISTING_AMAP_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^AMAP_KEY=//p' | tr -d '\r\n')"
+EXISTING_WHITELIST="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^PHONE_WHITELIST=//p' | tr -d '\r\n')"
 AMAP_VAL="${MAYPHUS_AMAP_KEY:-${AMAP_KEY:-$EXISTING_AMAP_KEY}}"
+WHITELIST_VAL="${MAYPHUS_PHONE_WHITELIST:-${PHONE_WHITELIST:-$EXISTING_WHITELIST}}"
 if [ -z "$EXISTING_TOKEN" ]; then
   ENROLL_URL="${CORE_URL%/}/api/auth/enroll"
   if [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
@@ -172,7 +174,7 @@ fi
 if [ -z "$LLM_KEY" ]; then
   LLM_KEY="$EXISTING_LLM_KEY"
 fi
-CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nLLM_API_KEY=%s\nAMAP_KEY=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$LLM_KEY" "$AMAP_VAL" | base64 | tr -d '\r\n')"
+CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nLLM_API_KEY=%s\nAMAP_KEY=%s\nPHONE_WHITELIST=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$LLM_KEY" "$AMAP_VAL" "$WHITELIST_VAL" | base64 | tr -d '\r\n')"
 
 adb_shell_stdin <<EOF
 set -e
@@ -183,6 +185,7 @@ pm grant org.mayphus.node android.permission.ACCESS_FINE_LOCATION 2>/dev/null ||
 pm grant org.mayphus.node android.permission.CAMERA 2>/dev/null || true
 pm grant org.mayphus.node android.permission.READ_PHONE_STATE 2>/dev/null || true
 pm grant org.mayphus.node android.permission.CALL_PHONE 2>/dev/null || true
+pm grant org.mayphus.node android.permission.ANSWER_PHONE_CALLS 2>/dev/null || true
 pm grant org.mayphus.node android.permission.RECEIVE_SMS 2>/dev/null || true
 pm grant org.mayphus.node android.permission.READ_SMS 2>/dev/null || true
 pm grant org.mayphus.node android.permission.SEND_SMS 2>/dev/null || true
@@ -194,7 +197,7 @@ appops set org.mayphus.node SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow 2>/dev/n
 appops set org.mayphus.node SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION allow 2>/dev/null || true
 
 cmd role add-role-holder android.app.role.HOME org.mayphus.node >/dev/null 2>&1 || true
-cmd role add-role-holder android.app.role.DIALER com.android.dialer >/dev/null 2>&1 || true
+cmd role add-role-holder android.app.role.DIALER org.mayphus.node >/dev/null 2>&1 || true
 cmd package set-home-activity org.mayphus.node/.BlackHomeActivity >/dev/null 2>&1 || true
 cmd statusbar send-disable-flag statusbar-expansion quick-settings system-icons clock notification-icons >/dev/null 2>&1 || true
 

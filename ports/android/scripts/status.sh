@@ -188,8 +188,8 @@ if int(meta.get("crash_lines") or "0") > 0:
 if meta.get("home_activity") != "org.mayphus.node/.BlackHomeActivity":
     drift.append(f"HOME activity expected org.mayphus.node/.BlackHomeActivity, got {meta.get('home_activity')!r}")
 
-if "com.android.dialer" not in (meta.get("dialer_role") or ""):
-    drift.append(f"DIALER role expected com.android.dialer, got {meta.get('dialer_role')!r}")
+if "org.mayphus.node" not in (meta.get("dialer_role") or ""):
+    drift.append(f"DIALER role expected org.mayphus.node, got {meta.get('dialer_role')!r}")
 
 if not meta.get("hw_pid"):
     drift.append("mayphus-hw daemon is not running")

@@ -75,7 +75,8 @@ public final class SettingsDialog {
                             nodeId,
                             geminiInput.getText().toString(),
                             existing.llmApiKey,
-                            existing.amapKey);
+                            existing.amapKey,
+                            existing.phoneWhitelist);
                     try {
                         ConfigStore.save(activity, updated);
                         restartApp(activity);

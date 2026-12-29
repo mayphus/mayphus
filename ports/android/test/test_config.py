@@ -27,6 +27,7 @@ EXPECTED_PACKAGES = {
 }
 FORBIDDEN_NON_APPLIANCE_PERMS = {
     "android.permission.CALL_PHONE",
+    "android.permission.ANSWER_PHONE_CALLS",
     "android.permission.READ_SMS",
     "android.permission.SEND_SMS",
     "android.permission.RECEIVE_SMS",
@@ -136,7 +137,7 @@ class AndroidConfigTest(unittest.TestCase):
 
     def test_common_java_has_no_flavor_specific_coupling(self) -> None:
         forbidden = re.compile(
-            r"\b(R\.raw|TelephonyHelper|LocationCopilotHelper|CameraCaptureHelper|BlackHomeActivity)\b"
+            r"\b(R\.raw|TelephonyHelper|MayphusInCallService|LocationCopilotHelper|CameraCaptureHelper|BlackHomeActivity)\b"
         )
         common_src = ROOT / "common/src/org/mayphus/node"
         for java_file in sorted(common_src.glob("*.java")):

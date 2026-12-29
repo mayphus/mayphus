@@ -134,6 +134,23 @@ pub fn encode_qwen_tool_output_frames(call_id: &str, res: &Value) -> [String; 2]
     [item_frame, create_frame]
 }
 
+pub fn encode_qwen_text_prompt_frames(text: &str) -> [String; 2] {
+    let item_frame = json!({
+        "type": "conversation.item.create",
+        "item": {
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": text
+            }]
+        }
+    })
+    .to_string();
+    let create_frame = r#"{"type":"response.create"}"#.to_string();
+    [item_frame, create_frame]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +222,14 @@ mod tests {
         assert_eq!(v1["item"]["call_id"], "call_1");
         assert_eq!(v1["item"]["output"], r#"{"ok":true}"#);
         assert_eq!(v2["type"], "response.create");
+
+        let [p_item, p_resp] = encode_qwen_text_prompt_frames("Greet owner");
+        let pv1: Value = serde_json::from_str(&p_item).unwrap();
+        let pv2: Value = serde_json::from_str(&p_resp).unwrap();
+        assert_eq!(pv1["type"], "conversation.item.create");
+        assert_eq!(pv1["item"]["role"], "user");
+        assert_eq!(pv1["item"]["content"][0]["type"], "input_text");
+        assert_eq!(pv1["item"]["content"][0]["text"], "Greet owner");
+        assert_eq!(pv2["type"], "response.create");
     }
 }

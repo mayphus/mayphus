@@ -22,6 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "call_audio.h"
+
 #define LED_BRIGHTNESS_PATH "/sys/class/leds/white/brightness"
 #define LED_BLINK_PATH      "/sys/class/leds/white/blink"
 #define LED_TRIGGER_PATH    "/sys/class/leds/white/trigger"
@@ -489,9 +491,15 @@ int main(void) {
 
   init_led_hardware();
 
-  pthread_t led_tid, udp_tid;
+  pthread_t led_tid, udp_tid, call_tid;
+  bool call_started = false;
   pthread_create(&led_tid, NULL, led_thread_fn, NULL);
   pthread_create(&udp_tid, NULL, udp_thread_fn, NULL);
+  if (call_audio_start(&g_running, &call_tid) == 0) {
+    call_started = true;
+  } else {
+    fprintf(stderr, "[mayphus-hw] warning: failed to start call_audio server\n");
+  }
 
   int uinput_fd = open_uinput_passthrough();
 
@@ -578,6 +586,9 @@ int main(void) {
 
   pthread_join(led_tid, NULL);
   pthread_join(udp_tid, NULL);
+  if (call_started) {
+    pthread_join(call_tid, NULL);
+  }
   write_led_brightness(0);
   return 0;
 }

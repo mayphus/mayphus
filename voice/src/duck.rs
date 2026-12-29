@@ -126,6 +126,14 @@ pub(super) struct MediaDuckGuard {
 }
 
 impl MediaDuckGuard {
+    pub(super) fn noop() -> Self {
+        Self {
+            task: None,
+            state: None,
+            suppress_media: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
     pub(super) fn suppress_media_restore(&self) {
         self.suppress_media
             .store(true, std::sync::atomic::Ordering::Relaxed);

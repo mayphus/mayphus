@@ -114,6 +114,22 @@ final class FlavorBridge {
         }
     }
 
+    void configureWhitelist(String whitelist) {
+        TelephonyHelper.setWhitelist(whitelist);
+    }
+
+    boolean isNumberAllowed(String number) {
+        return TelephonyHelper.isNumberAllowedStatic(number);
+    }
+
+    String primaryAllowedNumber() {
+        return TelephonyHelper.getPrimaryAllowedNumber();
+    }
+
+    boolean hangupActiveCall() {
+        return MayphusInCallService.hangupActiveCall();
+    }
+
     void appendCapabilitiesAndTools(JSONArray caps, JSONArray tools) throws Exception {
         caps.put("led");
         caps.put("phone");
@@ -126,15 +142,27 @@ final class FlavorBridge {
                 new JSONObject().put("state", new JSONObject().put("type", "string"))));
         tools.put(MayphusVoiceService.makeTool(
                 "phone_call",
-                "Place a cellular phone call on Mi 8 to a phone number or contact name.",
-                new String[]{"to"},
-                new JSONObject().put("to", new JSONObject().put("type", "string"))));
+                "Place a cellular phone call from Mi 8 (restricted to whitelisted owner numbers; defaults to owner if 'to' is omitted). Provide 'purpose' so the AI states why it is calling when answered.",
+                new String[]{},
+                new JSONObject()
+                        .put("to", new JSONObject().put("type", "string").put("description", "Whitelisted phone number; omit to call owner"))
+                        .put("purpose", new JSONObject().put("type", "string").put("description", "Brief reason/message to speak when answered"))));
+        tools.put(MayphusVoiceService.makeTool(
+                "phone_hangup",
+                "Hang up the currently active cellular phone call on Mi 8.",
+                new String[]{},
+                new JSONObject()));
+        tools.put(MayphusVoiceService.makeTool(
+                "phone_dtmf",
+                "Send DTMF keypad digits (0-9, *, #) during an active cellular phone call on Mi 8.",
+                new String[]{"digits"},
+                new JSONObject().put("digits", new JSONObject().put("type", "string"))));
         tools.put(MayphusVoiceService.makeTool(
                 "sms_send",
-                "Send an SMS text message from Mi 8 to a phone number or contact name.",
-                new String[]{"to", "text"},
+                "Send an SMS text message from Mi 8 (restricted to whitelisted owner numbers; defaults to owner if 'to' is omitted).",
+                new String[]{"text"},
                 new JSONObject()
-                        .put("to", new JSONObject().put("type", "string"))
+                        .put("to", new JSONObject().put("type", "string").put("description", "Whitelisted phone number; omit to text owner"))
                         .put("text", new JSONObject().put("type", "string"))));
         tools.put(MayphusVoiceService.makeTool(
                 "sms_list",
@@ -151,10 +179,24 @@ final class FlavorBridge {
         }
         if ("phone_call".equals(toolName)) {
             String to = args.optString("to", "").trim();
+            String purpose = args.optString("purpose", "").trim();
             if (telephonyHelper == null) {
                 return new String[]{"err", "Telephony unavailable"};
             }
-            return new String[]{"ok", "Calling " + telephonyHelper.placeCall(to)};
+            return new String[]{"ok", "Calling " + telephonyHelper.placeCall(to, purpose)};
+        }
+        if ("phone_hangup".equals(toolName)) {
+            boolean hungUp = MayphusInCallService.hangupActiveCall();
+            return hungUp
+                    ? new String[]{"ok", "Hanging up active call"}
+                    : new String[]{"err", "No active call"};
+        }
+        if ("phone_dtmf".equals(toolName)) {
+            String digits = args.optString("digits", "").trim();
+            boolean sent = MayphusInCallService.sendDtmf(digits);
+            return sent
+                    ? new String[]{"ok", "Sending DTMF " + digits}
+                    : new String[]{"err", "No active call or empty digits"};
         }
         if ("sms_send".equals(toolName)) {
             String to = args.optString("to", "").trim();

@@ -20,9 +20,12 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -32,6 +35,12 @@ final class TelephonyHelper {
     private static final String SMS_INBOX_FILE = "sms_inbox.jsonl";
     private static final int MAX_STORED_SMS = 50;
     private static final long DEDUPE_WINDOW_MS = 10_000L;
+    private static final long OUTBOUND_PURPOSE_TTL_MS = 90_000L;
+
+    private static volatile Set<String> allowedNumbers = Collections.emptySet();
+    private static volatile String primaryAllowedNumber = "";
+    private static volatile String pendingOutboundPurpose = "";
+    private static volatile long pendingOutboundSetAtMs = 0L;
 
     interface CallStateHandler {
         void onCallStateChanged(int state, boolean active);
@@ -48,6 +57,90 @@ final class TelephonyHelper {
     TelephonyHelper(Context context, CallStateHandler handler) {
         this.context = context.getApplicationContext();
         this.handler = handler;
+    }
+
+    static String normalizeNumber(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == ' ' || c == '-' || c == '(' || c == ')' || c == '.') {
+                continue;
+            }
+            sb.append(c);
+        }
+        String clean = sb.toString();
+        if (clean.startsWith("+86") && clean.length() == 14 && clean.charAt(3) == '1') {
+            return clean.substring(3);
+        }
+        if (clean.startsWith("0086") && clean.length() == 15 && clean.charAt(4) == '1') {
+            return clean.substring(4);
+        }
+        if (clean.startsWith("86") && clean.length() == 13 && clean.charAt(2) == '1') {
+            return clean.substring(2);
+        }
+        return clean;
+    }
+
+    static void setWhitelist(String csv) {
+        Set<String> next = new LinkedHashSet<>();
+        String first = "";
+        if (csv != null && !csv.trim().isEmpty()) {
+            String[] parts = csv.split("[,;\\s]+");
+            for (String p : parts) {
+                String norm = normalizeNumber(p);
+                if (!norm.isEmpty()) {
+                    if (first.isEmpty()) {
+                        first = norm;
+                    }
+                    next.add(norm);
+                }
+            }
+        }
+        allowedNumbers = Collections.unmodifiableSet(next);
+        primaryAllowedNumber = first;
+        Log.i(TAG, "Telephony whitelist updated (count=" + next.size() + ", primary=" + first + ")");
+    }
+
+    static boolean isWhitelistLoaded() {
+        return !allowedNumbers.isEmpty();
+    }
+
+    static boolean isNumberAllowedStatic(String raw) {
+        Set<String> set = allowedNumbers;
+        if (set.isEmpty()) {
+            return false;
+        }
+        String norm = normalizeNumber(raw);
+        return !norm.isEmpty() && set.contains(norm);
+    }
+
+    static String getPrimaryAllowedNumber() {
+        return primaryAllowedNumber;
+    }
+
+    static void setPendingOutboundPurposeStatic(String purpose) {
+        pendingOutboundPurpose = purpose == null ? "" : purpose.trim();
+        pendingOutboundSetAtMs = System.currentTimeMillis();
+    }
+
+    static String consumePendingOutboundPurposeStatic() {
+        long ts = pendingOutboundSetAtMs;
+        String purpose = pendingOutboundPurpose;
+        pendingOutboundPurpose = "";
+        pendingOutboundSetAtMs = 0L;
+        if (purpose.isEmpty() || System.currentTimeMillis() - ts > OUTBOUND_PURPOSE_TTL_MS) {
+            return "";
+        }
+        return purpose;
+    }
+
+    private static boolean isOwnerAlias(String raw) {
+        if (raw == null) return true;
+        String t = raw.trim().toLowerCase(Locale.ROOT);
+        return t.isEmpty() || "owner".equals(t) || "me".equals(t) || "主人".equals(t) || "我".equals(t);
     }
 
     boolean isCallActive() {
@@ -177,25 +270,38 @@ final class TelephonyHelper {
         return "";
     }
 
-    String placeCall(String rawTarget) {
-        String number = resolveNumber(rawTarget);
+    String placeCall(String rawTarget, String purpose) {
+        String target = isOwnerAlias(rawTarget) ? getPrimaryAllowedNumber() : rawTarget;
+        String number = resolveNumber(target);
         if (number.isEmpty()) {
             throw new IllegalArgumentException("Could not resolve phone number for: " + rawTarget);
+        }
+        if (!isNumberAllowedStatic(number)) {
+            throw new SecurityException("Phone number not allowed by whitelist: " + number);
         }
         if (context.checkSelfPermission(Manifest.permission.CALL_PHONE)
                 != PackageManager.PERMISSION_GRANTED) {
             throw new SecurityException("CALL_PHONE permission not granted");
         }
-        Intent callIntent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number)));
+        String cleanPurpose = (purpose == null || purpose.trim().isEmpty())
+                ? "Assistant call"
+                : purpose.trim();
+        setPendingOutboundPurposeStatic(cleanPurpose);
+        String norm = normalizeNumber(number);
+        Intent callIntent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(norm)));
         callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(callIntent);
-        return number;
+        return norm;
     }
 
     String sendSms(String rawTarget, String body) {
-        String number = resolveNumber(rawTarget);
+        String target = isOwnerAlias(rawTarget) ? getPrimaryAllowedNumber() : rawTarget;
+        String number = resolveNumber(target);
         if (number.isEmpty()) {
             throw new IllegalArgumentException("Could not resolve phone number for: " + rawTarget);
+        }
+        if (!isNumberAllowedStatic(number)) {
+            throw new SecurityException("SMS recipient not allowed by whitelist: " + number);
         }
         String text = body == null ? "" : body.trim();
         if (text.isEmpty()) {
@@ -209,13 +315,14 @@ final class TelephonyHelper {
         if (smsManager == null) {
             throw new IllegalStateException("SmsManager unavailable");
         }
+        String norm = normalizeNumber(number);
         ArrayList<String> parts = smsManager.divideMessage(text);
         if (parts != null && parts.size() > 1) {
-            smsManager.sendMultipartTextMessage(number, null, parts, null, null);
+            smsManager.sendMultipartTextMessage(norm, null, parts, null, null);
         } else {
-            smsManager.sendTextMessage(number, null, text, null, null);
+            smsManager.sendTextMessage(norm, null, text, null, null);
         }
-        return number;
+        return norm;
     }
 
     @SuppressWarnings("deprecation")

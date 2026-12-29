@@ -78,6 +78,21 @@ final class FlavorBridge {
     void recordIncomingSms(String sender, String body, long timestampMs) {
     }
 
+    void configureWhitelist(String whitelist) {
+    }
+
+    boolean isNumberAllowed(String number) {
+        return false;
+    }
+
+    String primaryAllowedNumber() {
+        return "";
+    }
+
+    boolean hangupActiveCall() {
+        return false;
+    }
+
     void appendCapabilitiesAndTools(JSONArray caps, JSONArray tools) {
         caps.put("tv");
     }

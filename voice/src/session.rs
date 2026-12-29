@@ -246,6 +246,7 @@ pub(super) async fn finish_qwen_setup(
 pub(super) async fn build_initial_voice_context(
     state: &AppState,
     has_camera: bool,
+    context_hint: Option<&str>,
     pre_probed_media: Option<tokio::sync::oneshot::Receiver<Option<super::duck::ActiveMediaInfo>>>,
 ) -> (
     String,
@@ -401,6 +402,9 @@ pub(super) async fn build_initial_voice_context(
         has_smart_home,
         has_display,
     ));
+    if let Some(hint) = context_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        instructions.push_str(&format!("\n\nSession context:\n{hint}\n"));
+    }
     (
         instructions,
         tool_decls,

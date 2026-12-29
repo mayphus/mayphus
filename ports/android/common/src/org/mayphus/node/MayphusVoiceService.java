@@ -25,6 +25,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -50,6 +51,9 @@ public final class MayphusVoiceService extends Service {
     private final Object voiceLock = new Object();
     private final Object screenWlLock = new Object();
     private final AtomicBoolean meshReconnectScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean hubMeshReconnectScheduled = new AtomicBoolean(false);
+    private final Object smsAgentLock = new Object();
+    private final ArrayDeque<Long> smsAgentTimestamps = new ArrayDeque<>();
     private final FlavorBridge flavor = new FlavorBridge();
     private AudioEngine audio;
 
@@ -62,14 +66,20 @@ public final class MayphusVoiceService extends Service {
     private volatile String geminiApiKey = "";
     private volatile String llmApiKey = "";
     private volatile String amapKey = "";
+    private volatile String phoneWhitelist = "";
     private volatile String currentLedState = "idle";
+    private String lastSmsAgentKey = "";
+    private long lastSmsAgentAtMs = 0L;
 
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock screenWakeLock;
     private volatile boolean phoneCallActive = false;
+    private volatile boolean callVoiceMode = false;
     private ServerSocket tcpServer;
     private SimpleWebSocket meshWs;
+    private SimpleWebSocket hubMeshWs;
     private volatile long meshBackoffMs = 3_000L;
+    private volatile long hubMeshBackoffMs = 3_000L;
 
     private volatile SimpleWebSocket voiceWs;
     private volatile boolean voiceSpeaking = false;
@@ -138,6 +148,7 @@ public final class MayphusVoiceService extends Service {
             audio.applySpeakerVolume(audio.getTargetVolumePct(), true);
         }
         connectMesh();
+        connectHubMeshIfNeeded();
         sendLed("idle");
         Log.i(TAG, "Service started (flavor=" + FlavorBridge.displayName() + " nodeId=" + nodeId + " baseUrl=" + baseUrl + ")");
     }
@@ -161,6 +172,15 @@ public final class MayphusVoiceService extends Service {
                 final String body = intent.getStringExtra("body");
                 final long ts = intent.getLongExtra("timestamp", System.currentTimeMillis());
                 handleIncomingSms(sender, body, ts);
+            } else if ("call_active".equals(action)) {
+                final String number = intent.getStringExtra("number");
+                final String direction = intent.getStringExtra("direction");
+                final String purpose = intent.getStringExtra("purpose");
+                executor.execute(() -> startCallVoiceSession(number, direction, purpose));
+            } else if ("call_ended".equals(action)) {
+                if (callVoiceMode) {
+                    stopVoiceSession();
+                }
             }
         }
         return START_STICKY;
@@ -178,6 +198,10 @@ public final class MayphusVoiceService extends Service {
         if (meshWs != null) {
             meshWs.close();
             meshWs = null;
+        }
+        if (hubMeshWs != null) {
+            hubMeshWs.close();
+            hubMeshWs = null;
         }
         if (tcpServer != null) {
             try {
@@ -252,6 +276,14 @@ public final class MayphusVoiceService extends Service {
         geminiApiKey = cfg.geminiApiKey;
         llmApiKey = cfg.llmApiKey;
         amapKey = cfg.amapKey;
+        phoneWhitelist = cfg.phoneWhitelist;
+        flavor.configureWhitelist(phoneWhitelist);
+    }
+
+    private boolean isLoopbackBaseUrl(String url) {
+        if (url == null) return true;
+        String u = url.trim().toLowerCase();
+        return u.isEmpty() || u.contains("127.0.0.1:9123") || u.contains("localhost:9123");
     }
 
     private void broadcastVoiceState(String state) {
@@ -386,12 +418,12 @@ public final class MayphusVoiceService extends Service {
                 public void onOpen() {
                     meshBackoffMs = 3_000L;
                     Log.i(TAG, "Mesh WS connected to " + uri);
-                    sendMeshRegistration();
+                    sendMeshRegistration(meshWs);
                 }
 
                 @Override
                 public void onText(String text) {
-                    handleMeshMessage(text);
+                    handleMeshMessage(meshWs, text);
                 }
 
                 @Override
@@ -433,8 +465,75 @@ public final class MayphusVoiceService extends Service {
         });
     }
 
-    private void sendMeshRegistration() {
-        SimpleWebSocket ws = meshWs;
+    private void connectHubMeshIfNeeded() {
+        if (!running || !localCoreStarted || !FlavorBridge.isAppliance() || isLoopbackBaseUrl(baseUrl)) {
+            return;
+        }
+        hubMeshReconnectScheduled.set(false);
+        SimpleWebSocket old = hubMeshWs;
+        if (old != null) {
+            hubMeshWs = null;
+            old.close();
+        }
+        try {
+            URI uri = toWsUri("/mesh/ws");
+            final AtomicReference<SimpleWebSocket> selfRef = new AtomicReference<>();
+            SimpleWebSocket ws = new SimpleWebSocket(uri, authHeaders(), new SimpleWebSocket.Listener() {
+                @Override
+                public void onOpen() {
+                    hubMeshBackoffMs = 3_000L;
+                    Log.i(TAG, "Hub mesh WS connected to " + uri);
+                    sendMeshRegistration(selfRef.get());
+                }
+
+                @Override
+                public void onText(String text) {
+                    handleMeshMessage(selfRef.get(), text);
+                }
+
+                @Override
+                public void onBinary(byte[] data) {
+                }
+
+                @Override
+                public void onClosed(int code, String reason) {
+                    Log.w(TAG, "Hub mesh WS closed (" + code + "): " + reason);
+                    scheduleHubMeshReconnect();
+                }
+
+                @Override
+                public void onError(Throwable error) {
+                    Log.w(TAG, "Hub mesh WS error: " + error.getMessage());
+                    scheduleHubMeshReconnect();
+                }
+            });
+            selfRef.set(ws);
+            hubMeshWs = ws;
+            ws.connectAsync();
+        } catch (Throwable err) {
+            Log.w(TAG, "Hub mesh connect error: " + err.getMessage());
+            scheduleHubMeshReconnect();
+        }
+    }
+
+    private void scheduleHubMeshReconnect() {
+        if (!running || !localCoreStarted || !FlavorBridge.isAppliance() || isLoopbackBaseUrl(baseUrl)) {
+            return;
+        }
+        if (!hubMeshReconnectScheduled.compareAndSet(false, true)) return;
+        long waitMs = hubMeshBackoffMs;
+        hubMeshBackoffMs = Math.min(15_000L, Math.round(hubMeshBackoffMs * 1.5));
+        executor.execute(() -> {
+            try {
+                Thread.sleep(waitMs);
+                if (running) connectHubMeshIfNeeded();
+            } catch (InterruptedException ignored) {
+                hubMeshReconnectScheduled.set(false);
+            }
+        });
+    }
+
+    private void sendMeshRegistration(SimpleWebSocket ws) {
         if (ws == null || !ws.isOpen()) return;
         try {
             JSONArray caps = new JSONArray();
@@ -509,7 +608,7 @@ public final class MayphusVoiceService extends Service {
         return tool;
     }
 
-    private void handleMeshMessage(String raw) {
+    private void handleMeshMessage(SimpleWebSocket ws, String raw) {
         try {
             JSONObject frame = new JSONObject(raw);
             String type = frame.optString("type", "");
@@ -518,14 +617,14 @@ public final class MayphusVoiceService extends Service {
                 String toolName = frame.optString("toolName", "");
                 JSONObject args = frame.optJSONObject("args");
                 if (args == null) args = new JSONObject();
-                handleToolCall(callId, toolName, args);
+                handleToolCall(ws, callId, toolName, args);
             }
         } catch (Throwable err) {
             Log.w(TAG, "Mesh message parse error: " + err.getMessage());
         }
     }
 
-    private void handleToolCall(String callId, String toolName, JSONObject args) {
+    private void handleToolCall(SimpleWebSocket ws, String callId, String toolName, JSONObject args) {
         executor.execute(() -> {
             boolean ok = true;
             String output;
@@ -581,12 +680,11 @@ public final class MayphusVoiceService extends Service {
                 ok = false;
                 output = err.getMessage() != null ? err.getMessage() : "tool error";
             }
-            sendToolResult(callId, ok, output);
+            sendToolResult(ws, callId, ok, output);
         });
     }
 
-    private void sendToolResult(String callId, boolean ok, String output) {
-        SimpleWebSocket ws = meshWs;
+    private void sendToolResult(SimpleWebSocket ws, String callId, boolean ok, String output) {
         if (ws == null || !ws.isOpen()) return;
         try {
             JSONObject res = new JSONObject();
@@ -657,10 +755,12 @@ public final class MayphusVoiceService extends Service {
 
     private void handlePhoneCallState(boolean active, boolean ringing) {
         phoneCallActive = active;
-        Log.i(TAG, "Phone call state changed: active=" + active + " ringing=" + ringing);
+        Log.i(TAG, "Phone call state changed: active=" + active + " ringing=" + ringing + " callVoiceMode=" + callVoiceMode);
         if (active) {
-            stopVoiceSession();
-            sendLed(ringing ? "alert" : "idle");
+            if (!callVoiceMode) {
+                stopVoiceSession();
+                sendLed(ringing ? "alert" : "idle");
+            }
         } else if (voiceWs == null) {
             sendLed("idle");
         }
@@ -728,7 +828,49 @@ public final class MayphusVoiceService extends Service {
             } else {
                 Log.i(TAG, "Stored incoming SMS from " + cleanSender + " without waking screen (phone call active)");
             }
+            if (FlavorBridge.isAppliance() && flavor.isNumberAllowed(cleanSender)) {
+                dispatchAutonomousSmsAgent(cleanSender, cleanBody);
+            } else {
+                Log.i(TAG, "Ignoring non-whitelisted SMS sender for autonomous agent: " + cleanSender);
+            }
         });
+    }
+
+    private void dispatchAutonomousSmsAgent(String sender, String body) {
+        long now = System.currentTimeMillis();
+        String key = sender + "\n" + body;
+        synchronized (smsAgentLock) {
+            if (key.equals(lastSmsAgentKey) && (now - lastSmsAgentAtMs) < 10_000L) {
+                Log.i(TAG, "Deduplicated incoming SMS agent trigger from " + sender);
+                return;
+            }
+            long cutoff = now - 3_600_000L;
+            while (!smsAgentTimestamps.isEmpty() && smsAgentTimestamps.peekFirst() < cutoff) {
+                smsAgentTimestamps.pollFirst();
+            }
+            if (smsAgentTimestamps.size() >= 10) {
+                Log.w(TAG, "SMS agent hourly rate limit (10/h) reached; skipping " + sender);
+                return;
+            }
+            lastSmsAgentKey = key;
+            lastSmsAgentAtMs = now;
+            smsAgentTimestamps.addLast(now);
+        }
+        try {
+            String task = "你刚收到主人(" + sender + ")发来的一条手机短信，内容如下：\n"
+                    + body + "\n\n"
+                    + "请作为主人的个人助理直接处理这条短信（如需查询信息、操控家里设备、设提醒或查记忆请调用对应工具），"
+                    + "完成后务必调用 sms_send 给 " + sender + " 回复一条简明清晰的纯文本短信（不要用 Markdown 格式）。";
+            JSONObject payload = new JSONObject();
+            payload.put("task", task);
+            String targetUrl = localCoreStarted
+                    ? "http://127.0.0.1:9123/api/agent"
+                    : (baseUrl.replaceAll("/+$", "") + "/api/agent");
+            Log.i(TAG, "Triggering autonomous SMS agent for whitelisted sender " + sender);
+            postJson(targetUrl, payload);
+        } catch (Throwable err) {
+            Log.w(TAG, "dispatchAutonomousSmsAgent failed: " + err.getMessage());
+        }
     }
 
     private JSONObject buildSmsCard(String sender, String body) {
@@ -836,7 +978,11 @@ public final class MayphusVoiceService extends Service {
                 public void onBinary(byte[] data) {
                     SimpleWebSocket cur = selfRef.get();
                     if (cur == null || voiceWs != cur) return;
-                    audio.writePcmPlayback(data, true);
+                    if (callVoiceMode) {
+                        audio.writeCallTxPcm(data, audio.getTtsSampleRate());
+                    } else {
+                        audio.writePcmPlayback(data, true);
+                    }
                 }
 
                 @Override
@@ -862,6 +1008,104 @@ public final class MayphusVoiceService extends Service {
             Log.w(TAG, "startVoiceSession failed: " + err.getMessage());
             sendLed("error");
             stopVoiceSession();
+        }
+    }
+
+    private void startCallVoiceSession(String number, String direction, String purpose) {
+        synchronized (voiceLock) {
+            if (voiceWs != null) {
+                stopVoiceSession();
+            }
+            callVoiceMode = true;
+            phoneCallActive = true;
+            voiceSpeaking = false;
+            voiceEndSessionPending = false;
+            voiceLastActivityMs = System.currentTimeMillis();
+            audio.clearPrebufAndNotReady();
+            sendLed("connecting");
+
+            final String dir = (direction == null || direction.trim().isEmpty()) ? "inbound" : direction.trim();
+            final String num = (number == null || number.trim().isEmpty()) ? flavor.primaryAllowedNumber() : number.trim();
+            final String cleanPurpose = purpose == null ? "" : purpose.trim();
+
+            final String contextHint = "You are currently on a live cellular phone call via Xiaomi Mi 8 "
+                    + "(direction=" + dir + ", peer=" + num + ", owner). "
+                    + (cleanPurpose.isEmpty() ? "" : ("Outbound call purpose: " + cleanPurpose + ". "))
+                    + "Speak concisely and naturally in Mandarin Chinese as the owner's personal assistant. "
+                    + "You can use delegate or tools for home control, reminders, memory, weather, or search during the call. "
+                    + "When the conversation is complete or the owner says goodbye, call `end_session` to hang up the phone.";
+            final String initialPrompt = "outbound".equals(dir) && !cleanPurpose.isEmpty()
+                    ? "System event: Your owner just picked up your outbound phone call. State your purpose naturally and concisely in Chinese right now: " + cleanPurpose
+                    : "System event: Your owner just called you and the call is now connected. Greet them briefly and naturally in Chinese (e.g. '喂，我在，怎么了？').";
+
+            try {
+                URI uri = !geminiApiKey.isEmpty()
+                        ? URI.create("ws://127.0.0.1:9123/voice/stream")
+                        : toWsUri("/voice/stream");
+                Map<String, String> headers = authHeaders();
+                final AtomicReference<SimpleWebSocket> selfRef = new AtomicReference<>();
+                SimpleWebSocket ws = new SimpleWebSocket(uri, headers, new SimpleWebSocket.Listener() {
+                    @Override
+                    public void onOpen() {
+                        try {
+                            JSONObject start = new JSONObject();
+                            start.put("type", "start");
+                            start.put("mode", "duplex");
+                            start.put("threadId", "general");
+                            start.put("sampleRate", 16000);
+                            start.put("ttsSampleRate", 24000);
+                            start.put("vad", true);
+                            start.put("ambient", false);
+                            start.put("suppressMediaDuck", true);
+                            start.put("contextHint", contextHint);
+                            start.put("initialPrompt", initialPrompt);
+                            SimpleWebSocket cur = selfRef.get();
+                            if (cur != null && voiceWs == cur) cur.sendText(start.toString());
+                        } catch (Throwable ignored) {
+                        }
+                    }
+
+                    @Override
+                    public void onText(String text) {
+                        if (voiceWs != selfRef.get()) return;
+                        handleVoiceFrame(text);
+                    }
+
+                    @Override
+                    public void onBinary(byte[] data) {
+                        SimpleWebSocket cur = selfRef.get();
+                        if (cur == null || voiceWs != cur) return;
+                        if (callVoiceMode) {
+                            audio.writeCallTxPcm(data, audio.getTtsSampleRate());
+                        } else {
+                            audio.writePcmPlayback(data, true);
+                        }
+                    }
+
+                    @Override
+                    public void onClosed(int code, String reason) {
+                        if (voiceWs != selfRef.get()) return;
+                        stopVoiceSession();
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        if (voiceWs != selfRef.get()) return;
+                        Log.w(TAG, "Call voice WS error: " + error.getMessage());
+                        sendLed("error");
+                        stopVoiceSession();
+                    }
+                });
+                selfRef.set(ws);
+                voiceWs = ws;
+                ws.connectAsync();
+                audio.startCallBridge(() -> running && callVoiceMode, () -> voiceWs, this::stopVoiceSession);
+                Log.i(TAG, "Started call voice session (dir=" + dir + " peer=" + num + ")");
+            } catch (Throwable err) {
+                Log.w(TAG, "startCallVoiceSession failed: " + err.getMessage());
+                sendLed("error");
+                stopVoiceSession();
+            }
         }
     }
 
@@ -892,7 +1136,11 @@ public final class MayphusVoiceService extends Service {
                 voiceSpeaking = false;
                 if (frame.optBoolean("interrupted", false)) {
                     voiceEndSessionPending = false;
-                    audio.resetAudioTrack();
+                    if (callVoiceMode) {
+                        audio.flushCallTx();
+                    } else {
+                        audio.resetAudioTrack();
+                    }
                 }
                 if (voiceWs != null) sendLed("listening");
             } else if ("end_session".equals(type)) {
@@ -901,9 +1149,13 @@ public final class MayphusVoiceService extends Service {
                 voiceSpeaking = false;
                 syncLocationModeWithTrip();
                 if (voiceEndSessionPending) {
+                    boolean wasCall = callVoiceMode;
                     voiceEndSessionPending = false;
-                    Log.i(TAG, "Voice session closed by assistant (end_session)");
+                    Log.i(TAG, "Voice session closed by assistant (end_session, call=" + wasCall + ")");
                     stopVoiceSession();
+                    if (wasCall) {
+                        flavor.hangupActiveCall();
+                    }
                     return;
                 }
                 String err = frame.optString("error", "").trim();
@@ -999,7 +1251,9 @@ public final class MayphusVoiceService extends Service {
             Log.i(TAG, "Started embedded Rust core on 127.0.0.1:9123");
             if (reconnectMesh) {
                 meshBackoffMs = 3_000L;
+                hubMeshBackoffMs = 3_000L;
                 executor.execute(this::connectMesh);
+                executor.execute(this::connectHubMeshIfNeeded);
             }
         } catch (Throwable err) {
             localCoreStarted = false;
@@ -1105,6 +1359,7 @@ public final class MayphusVoiceService extends Service {
         synchronized (voiceLock) {
             voiceSpeaking = false;
             voiceEndSessionPending = false;
+            callVoiceMode = false;
             SimpleWebSocket ws = voiceWs;
             voiceWs = null;
             if (ws != null) {

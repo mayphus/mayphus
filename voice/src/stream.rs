@@ -3,7 +3,8 @@ use crate::events::{handle_gemini_event, handle_qwen_event, EventCtx, EventOutco
 use crate::gemini_live::DEFAULT_GEMINI_LIVE_WS;
 use crate::qwen_realtime::{
     build_qwen_realtime_url, build_qwen_session_update, encode_qwen_audio_commit_frame,
-    encode_qwen_image_frame, encode_qwen_pcm_frame, encode_qwen_tool_output_frames,
+    encode_qwen_image_frame, encode_qwen_pcm_frame, encode_qwen_text_prompt_frames,
+    encode_qwen_tool_output_frames,
 };
 use crate::session::{
     build_initial_voice_context, connect_and_setup_gemini, connect_qwen_ws, finish_gemini_setup,
@@ -210,21 +211,58 @@ struct LiveSession {
     tool_owners: Arc<HashMap<String, String>>,
     active_persona_id: String,
     active_voice: String,
+    context_hint: Option<String>,
 }
 
-async fn wait_for_start_frame(client_ws: &mut WebSocket) -> Option<bool> {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct StartOptions {
+    has_camera: bool,
+    context_hint: Option<String>,
+    initial_prompt: Option<String>,
+    suppress_media_duck: bool,
+}
+
+fn parse_start_options(frame: &Value) -> Option<StartOptions> {
+    if frame.get("type").and_then(Value::as_str) != Some("start") {
+        return None;
+    }
+    let has_camera = frame
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|c| c.as_str() == Some("camera")))
+        .unwrap_or(false);
+    let context_hint = frame
+        .get("contextHint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let initial_prompt = frame
+        .get("initialPrompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let suppress_media_duck = frame
+        .get("suppressMediaDuck")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(StartOptions {
+        has_camera,
+        context_hint,
+        initial_prompt,
+        suppress_media_duck,
+    })
+}
+
+async fn wait_for_start_frame(client_ws: &mut WebSocket) -> Option<StartOptions> {
     while let Some(Ok(msg)) = client_ws.next().await {
         let Message::Text(txt) = msg else { continue };
         let Ok(frame) = serde_json::from_str::<Value>(&txt) else {
             continue;
         };
-        if frame.get("type").and_then(|v| v.as_str()) == Some("start") {
-            let has_camera = frame
-                .get("capabilities")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().any(|c| c.as_str() == Some("camera")))
-                .unwrap_or(false);
-            return Some(has_camera);
+        if let Some(opts) = parse_start_options(&frame) {
+            return Some(opts);
         }
     }
     None
@@ -245,6 +283,7 @@ async fn connect_initial_session(
     state: &AppState,
     provider: VoiceProvider,
     has_camera: bool,
+    context_hint: Option<&str>,
     media_probe_rx: Option<oneshot::Receiver<Option<ActiveMediaInfo>>>,
 ) -> Option<(LiveSession, GeminiWs)> {
     match provider {
@@ -264,7 +303,7 @@ async fn connect_initial_session(
             );
             let (conn_res, (instructions, tool_decls, tool_owners, active_persona_id, active_voice)) = tokio::join!(
                 tokio::time::timeout(Duration::from_secs(15), connect_async(&url)),
-                build_initial_voice_context(state, has_camera, media_probe_rx),
+                build_initial_voice_context(state, has_camera, context_hint, media_probe_rx),
             );
             let initial_ws = match conn_res {
                 Ok(Ok((ws, _))) => ws,
@@ -318,6 +357,7 @@ async fn connect_initial_session(
                     tool_owners,
                     active_persona_id,
                     active_voice,
+                    context_hint: context_hint.map(String::from),
                 },
                 active_ws,
             ))
@@ -338,7 +378,7 @@ async fn connect_initial_session(
             );
             let (conn_res, (instructions, tool_decls, tool_owners, active_persona_id, active_voice)) = tokio::join!(
                 connect_qwen_ws(&url, &state.config.dashscope_api_key),
-                build_initial_voice_context(state, has_camera, media_probe_rx),
+                build_initial_voice_context(state, has_camera, context_hint, media_probe_rx),
             );
             let initial_ws = match conn_res {
                 Ok(ws) => ws,
@@ -371,6 +411,7 @@ async fn connect_initial_session(
                     tool_owners,
                     active_persona_id,
                     active_voice,
+                    context_hint: context_hint.map(String::from),
                 },
                 active_ws,
             ))
@@ -623,7 +664,13 @@ async fn handle_tool_done(
             match provider {
                 VoiceProvider::Qwen => {
                     let (new_instructions, new_tools, new_owners, pid, pv) =
-                        build_initial_voice_context(state, has_camera, None).await;
+                        build_initial_voice_context(
+                            state,
+                            has_camera,
+                            session.context_hint.as_deref(),
+                            None,
+                        )
+                        .await;
                     let upd = build_qwen_session_update(&pv, &new_instructions, &new_tools);
                     let _ = g_out_tx.send(upd.to_string());
                     session.instructions = new_instructions;
@@ -680,19 +727,32 @@ async fn handle_tool_done(
 }
 
 async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
-    let Some(has_camera) = wait_for_start_frame(&mut client_ws).await else {
+    let Some(start_opts) = wait_for_start_frame(&mut client_ws).await else {
         return;
     };
+    let has_camera = start_opts.has_camera;
 
-    let (media_duck, media_probe_rx) = MediaDuckGuard::start_with_probe(state.clone());
+    let (media_duck, media_probe_rx) = if start_opts.suppress_media_duck {
+        (MediaDuckGuard::noop(), None)
+    } else {
+        let (guard, rx) = MediaDuckGuard::start_with_probe(state.clone());
+        (guard, Some(rx))
+    };
     let provider = if state.config.uses_qwen_voice() {
         VoiceProvider::Qwen
     } else {
         VoiceProvider::Gemini
     };
 
-    let Some((mut session, mut active_ws)) =
-        connect_initial_session(&mut client_ws, &state, provider, has_camera, Some(media_probe_rx)).await
+    let Some((mut session, mut active_ws)) = connect_initial_session(
+        &mut client_ws,
+        &state,
+        provider,
+        has_camera,
+        start_opts.context_hint.as_deref(),
+        media_probe_rx,
+    )
+    .await
     else {
         return;
     };
@@ -733,6 +793,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     let mut active_persona_ts: i64 = persona_rx.borrow().updated_at_ms;
     let mut persona_reloads: u8 = 0;
     let mut pending_greeting: Option<(String, String)> = None;
+    let mut pending_initial_prompt: Option<String> = start_opts.initial_prompt.clone();
     let mut last_resumption_handle: Option<String> = None;
     let mut resume_attempts: u8 = 0;
     let mut pending_resume_pcm: VecDeque<Vec<u8>> = VecDeque::new();
@@ -740,6 +801,28 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
 
     loop {
         let (mut g_tx, mut g_rx) = active_ws.split();
+        if let Some(prompt) = pending_initial_prompt.take() {
+            match provider {
+                VoiceProvider::Gemini => {
+                    let frame = json!({
+                        "clientContent": {
+                            "turns": [{
+                                "role": "user",
+                                "parts": [{ "text": prompt }]
+                            }],
+                            "turnComplete": true
+                        }
+                    })
+                    .to_string();
+                    let _ = g_tx.send(TgMessage::Text(frame.into())).await;
+                }
+                VoiceProvider::Qwen => {
+                    for frame in encode_qwen_text_prompt_frames(&prompt) {
+                        let _ = g_tx.send(TgMessage::Text(frame.into())).await;
+                    }
+                }
+            }
+        }
         if let Some((pname, greeting)) = pending_greeting.take() {
             if provider == VoiceProvider::Gemini {
                 let prompt = if greeting.trim().is_empty() {
@@ -941,7 +1024,13 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                     }
                     active_persona_ts = cur.updated_at_ms;
                     let (new_instructions, new_tools, new_owners, new_persona_id, new_voice) =
-                        build_initial_voice_context(&state, has_camera, None).await;
+                        build_initial_voice_context(
+                            &state,
+                            has_camera,
+                            session.context_hint.as_deref(),
+                            None,
+                        )
+                        .await;
                     match provider {
                         VoiceProvider::Qwen => {
                             let upd = build_qwen_session_update(&new_voice, &new_instructions, &new_tools);
@@ -1112,7 +1201,13 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                 }
                 persona_reloads = persona_reloads.saturating_add(1);
                 let (new_instructions, new_tools, new_owners, new_persona_id, new_voice) =
-                    build_initial_voice_context(&state, has_camera, None).await;
+                    build_initial_voice_context(
+                        &state,
+                        has_camera,
+                        session.context_hint.as_deref(),
+                        None,
+                    )
+                    .await;
                 let (new_spec, new_active) = state.active_persona();
                 tracing::info!(
                     "reloading gemini live session for persona '{new_persona_id}' (voice={new_voice}, reload={persona_reloads}/{MAX_PERSONA_RELOADS})"
@@ -1262,4 +1357,42 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
     let _ = state.store.maintenance(1000);
     let turns = session_turns.read().await.clone();
     spawn_post_session_memory_synthesis(state, turns);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_start_options_defaults_and_call_fields() {
+        assert_eq!(parse_start_options(&json!({ "type": "ping" })), None);
+
+        let def = parse_start_options(&json!({ "type": "start" })).unwrap();
+        assert!(!def.has_camera);
+        assert_eq!(def.context_hint, None);
+        assert_eq!(def.initial_prompt, None);
+        assert!(!def.suppress_media_duck);
+
+        let full = parse_start_options(&json!({
+            "type": "start",
+            "capabilities": ["camera"],
+            "contextHint": "  Phone call mode  ",
+            "initialPrompt": "Say hello briefly.",
+            "suppressMediaDuck": true
+        }))
+        .unwrap();
+        assert!(full.has_camera);
+        assert_eq!(full.context_hint.as_deref(), Some("Phone call mode"));
+        assert_eq!(full.initial_prompt.as_deref(), Some("Say hello briefly."));
+        assert!(full.suppress_media_duck);
+
+        let blank = parse_start_options(&json!({
+            "type": "start",
+            "contextHint": "   ",
+            "initialPrompt": ""
+        }))
+        .unwrap();
+        assert_eq!(blank.context_hint, None);
+        assert_eq!(blank.initial_prompt, None);
+    }
 }

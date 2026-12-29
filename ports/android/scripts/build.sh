@@ -69,7 +69,10 @@ build_apk() {
 
   if [ "$flavor" = "appliance" ]; then
     echo "[android/build] compiling native mayphus-hw..."
-    "$NDK_CC" -O2 -Wall -Wextra -pthread -lm "$flavor_dir/native/mayphus-hw.c" -o "$BUILD_DIR/mayphus-hw"
+    "$NDK_CC" -O2 -Wall -Wextra -pthread -lm \
+      "$flavor_dir/native/mayphus-hw.c" \
+      "$flavor_dir/native/call_audio.c" \
+      -o "$BUILD_DIR/mayphus-hw"
   fi
 
   echo "[android/build][$flavor] compiling resources with aapt2..."
