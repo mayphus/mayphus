@@ -20,7 +20,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `skills/` (`mayphus-skills`) — Built-in agent skills depending one-way on `mayphus`:
   - `navigation.rs` — Portable coordinate/route tracking + `NavigationSkill` (`navigate` tool + `/api/navigation/{status,location,stop}` routes, Amap driving routes & reverse geocoding).
   - `timers.rs` — Portable schedule parsing + `LocalTimerStore`, `TimersSkill` (`/api/timers*` routes + scheduler).
-  - `triggers.rs` — Portable trigger rules + `TriggersSkill` (layered L0 reflex / L1 agent HA WebSocket & `/api/events` engine via `{data_dir}/triggers.json`; `/api/triggers*` routes).
+  - `triggers/` (`mod.rs`, `rules.rs`, `engine.rs`, `ha_ws.rs`) — Portable trigger rules & sanitized generic defaults + `TriggersSkill` (layered L0 reflex / L1 agent / L2 rolling sensory timeline attention loop via HA WebSocket & `/api/events`, configured by `{data_dir}/triggers.json`; `/api/triggers*` routes).
   - `weather.rs` — Cached Open-Meteo weather/geocoding + `WeatherSkill`.
 - `voice/` (`mayphus-voice`) — Realtime duplex voice channel depending one-way on `mayphus`:
   - `lib.rs` (`routes()` for `/voice/stream` & `/api/voice/tts`), `stream.rs` (WS coordinator & reconnect buffering), `session.rs`, `turn.rs`, `events.rs`, `tools.rs` (via `MeshToolFilter`), `duck.rs`, `gemini_live.rs`, `qwen_realtime.rs`, and `tts.rs` (cached server TTS).
@@ -36,7 +36,7 @@ Mayphus is a unified **Rust Personal Agent Core** monorepo:
 - `ops/` — Parameterized deploy/backup/HIL scripts plus shared `ops/adb-common.sh` transport/hub-fallback helpers used by `ports/{android,echo-dot}/scripts/adb.sh`.
 - `ports/android/` — Shared Rust JNI (`jni/`, `mayphus-android` → `libmayphus_android.so`, `arm64-v8a` with rolling `{data_dir}/core.log`) + shared Java core (`common/`) + 3 APK flavors (`flavors/appliance/` for Mi 8 headless `org.mayphus.node` + `native/mayphus-hw.c`, `flavors/phone/` for non-root `org.mayphus.app`, `flavors/tv/` for Android TV `org.mayphus.tv` with `LEANBACK_LAUNCHER` and D-pad controls).
 - `ports/echo-dot/` — `edge/` (`mayphus-edge`, Rust audio/evdev/LED-ring bridge for `cli --features edge`), ARMv7 cross-build (`--no-default-features --features edge`), `native/mayphus-echo-audio.c` + `native/audio_out.c` + `native/local_dsp.c` + `native/dtln_aec.c` + `native/pryon_kws.c` + `native/sherpa_kws.c` (9-ch PBFDAF + 6-beam BF + SpeechAgc + NEON INT8 `DTLN-aec-256` + `MAYPHUS_KWS=pryon|sherpa` KWS, 6-beam parallel Pryon default), `native/mixer_backend.c` (stock reference), `native/ntp.c`, and Fire OS runtime scripts.
-- `ports/sip/` — `mayphus-sip` (optional zero-Asterisk LAN SIP+RTP desk phone bridge via `MAYPHUS_SIP_BIND`, connecting to local `/voice/stream`; enabled by `cli`'s default `sip` feature and omitted on Android & headless `echo-dot`).
+- `ports/sip/` — `mayphus-sip` (optional zero-Asterisk LAN SIP+RTP desk phone bridge split into `lib.rs`, `proto.rs`, `bridge.rs`, `codec.rs`, enabled via `MAYPHUS_SIP_BIND` and connecting to local `/voice/stream`; included by `cli`'s default `sip` feature and omitted on Android & headless `echo-dot`).
 - `ports/esp32/` — Generic ESP32-S3 thin client (`ws://`/`wss://` to any `server_url` for `/voice/stream` Gemini Live + `/mesh/ws`, native device-side A2UI v1.0 240×240 renderer with embedded CJK+Latin font, JPEG/PNG decoding, and local countdowns; zero dependency on server crates or `pb62`).
 
 ## Verification & Deploy

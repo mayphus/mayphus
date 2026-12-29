@@ -12,7 +12,7 @@ Self-hosted Rust voice assistant turning old hardware into one peer mesh with sh
 
 - **Room voice with barge-in:** Interrupt mid-sentence; multiple Echo Dots elect the closest speaker over LAN UDP.
 - **Broadcast `#000000` cards:** Fast visual director broadcasts live cards, photos, and backdrops to every connected screen while talking (dimmed clock when idle).
-- **Devices & TV:** Home Assistant, custom local MCP servers (e.g., SO-101 arm), and Pi 4 `mpv` playback (resume, HDMI CEC, voice ducking, starry Now Playing screen).
+- **Devices, triggers & TV:** Home Assistant, custom local MCP servers (e.g., SO-101 arm), layered sensory triggers (L0 reflexes + rolling timeline agent attention loop), and Pi 4 `mpv` playback (resume, HDMI CEC, voice ducking, starry Now Playing screen).
 - **Shared memory & voices:** SQLite notes sync peer-to-peer with time decay; switch personas/voices house-wide (TARS, JARVIS, HAL 9000, or neutral default).
 - **Bidirectional MCP:** Calls external MCP servers and exposes `mayphus mcp` for Claude Desktop, Cursor, and other clients.
 
@@ -23,7 +23,8 @@ Self-hosted Rust voice assistant turning old hardware into one peer mesh with sh
 | **Linux Node** ([core/](core/), [cli/](cli/)) | Full peer | Rust daemon, SQLite memory, sync, MCP tools (`x86_64` / `arm64`) |
 | **Echo Dot 2** ([ports/echo-dot/](ports/echo-dot/)) | Full peer | Fire OS stopped; `116 KB` C/NEON 7-mic DSP + AEC + KWS + Rust wake arb (`512 MB RAM`) |
 | **Raspberry Pi 4** ([media/](media/), [ops/](ops/)) | Full peer | Fullscreen HDMI canvas + `mpv` + HDMI CEC + voice ducking |
-| **Android** ([ports/android/](ports/android/)) | Full peer | Rust JNI + Java shell (no Gradle): Mi 8 headless, phone, and Android TV |
+| **Android** ([ports/android/](ports/android/)) | Full peer | Rust JNI + Java shell (no Gradle): Mi 8 headless (incl. cellular calls/SMS), phone, and Android TV |
+| **SIP Desk Phone** ([ports/sip/](ports/sip/)) | Bridge | Zero-Asterisk pure-Rust LAN SIP+RTP server connecting VoIP handsets over `/voice/stream` |
 | **Nexus 6P** ([ports/nexus-6p/](ports/nexus-6p/)) | Thin client | Android stopped; `3.3 MB` Rust daemon on `/dev/graphics/fb0` (2560×1440 OLED), `tinyalsa`, 45–60% charge cap |
 | **ESP32-S3 Cube** ([ports/esp32/](ports/esp32/)) | Thin client | WebSocket + native on-device 240×240 SPI DMA card renderer |
 | **Browser WASM** ([ports/web/](ports/web/)) | Sandbox | `652 KB` Rust core, skills, and card builders compiled to `wasm32` ([mayphus.org](https://mayphus.org)) |

@@ -14,7 +14,7 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
 ## Android (`ports/android/` — `appliance`, `phone`, `tv`)
 - **Shared core:** One embedded Rust JNI core (`jni/`, `libmayphus_android.so`, `arm64-v8a`) and one common Java/WebView layer (`common/`), built via fast `aapt2 + javac + d8 + apksigner` (no Gradle).
 - **Three APK flavors** (wired at compile time via per-flavor `FlavorBridge.java`, zero reflection):
-  - `appliance` (default, `org.mayphus.node`, `build/mayphus-appliance.apk` + `build/mayphus-node.apk`) — Headless Xiaomi Mi 8 (`dipper`): `BlackHomeActivity` (`HOME`), `BootReceiver`, `SmsReceiver`, `TelephonyHelper`, `CameraCaptureHelper` (`camera_look`), `mayphus-hw.c`, and package/settings convergence under `flavors/appliance/config/`.
+  - `appliance` (default, `org.mayphus.node`, `build/mayphus-appliance.apk` + `build/mayphus-node.apk`) — Headless Xiaomi Mi 8 (`dipper`): `BlackHomeActivity` (`HOME`), `BootReceiver`, `SmsReceiver`, `TelephonyHelper`, `MayphusInCallService` + `call_audio.c` (full-duplex AI cellular calls with local earpiece/speaker muted), caller whitelist (`PHONE_WHITELIST` in gitignored `.env.local`), dual hub mesh registration (`mi8-hw`), `CameraCaptureHelper` (`camera_look`), `mayphus-hw.c`, and package/settings convergence under `flavors/appliance/config/`.
   - `phone` (`org.mayphus.app`, `build/mayphus-phone.apk`) — Normal non-root Android phone app: standard `LAUNCHER` (no `HOME`, no telephony/SMS/camera/location permissions), full-screen `#000000` `/display?mode=touch` stage, minimal voice pill, and built-in Settings dialog.
   - `tv` (`org.mayphus.tv`, `build/mayphus-tv.apk`) — Non-root Android TV app: `LEANBACK_LAUNCHER` + `LAUNCHER`, `tv_banner`, `touchscreen required="false"`, `/display?mode=tv` stage, `FLAG_KEEP_SCREEN_ON`, and D-pad/remote controls (`OK`/`Enter`/`PlayPause`/`Search` toggle voice, `Menu`/`Settings`/`Info` open setup, `Back` dismisses active card or exits).
 - **Logging:** Rolling Rust core log at `{files_dir}/core.log` (512 KB startup cap).
@@ -27,6 +27,11 @@ Mayphus runs a single Rust core across heterogeneous home hardware with thin pla
 - **Wake arbitration:** Multi-room speakers coordinate over LAN UDP multicast (`239.255.91.23:9124`, `edge/src/edge_audio/wake_arb.rs`) with a `220 ms` pre-AGC RMS election, active-session suppression, and a `1500 ms` post-win preemption grace window to prevent dual wake responses.
 - **Local overrides:** Put real device/hub LAN IPs in gitignored `ports/echo-dot/.env.local`.
 - **Deployment:** Attach USB (or configure `ECHO_DOT_WIFI_ADDR`) and run `make deploy-echo-dot`.
+
+## SIP Desk Phone (`ports/sip/`)
+- **Role:** Optional zero-Asterisk pure-Rust LAN SIP + RTP bridge connecting VoIP handsets (e.g. Yealink T19P E2) directly to the node's local `/voice/stream` endpoint (enabled when `MAYPHUS_SIP_BIND` is set; omitted on Android and headless `echo-dot`).
+- **Audio & signaling:** Handles `REGISTER`, `OPTIONS`, inbound/outbound `INVITE`, `CANCEL`, and `BYE` with G.711 PCMU/PCMA RTP bridging (`lib.rs`, `proto.rs`, `bridge.rs`, `codec.rs`), `*0` conversation reset, and LAN-only source IP filtering by default (`MAYPHUS_SIP_ALLOW_NON_LAN=1` overrides).
+- **Agent tools:** Registers `desk_phone_call` and `desk_phone_hangup` (`voice: false` to keep the live voice toolset lean).
 
 ## Bare-Linux OLED (`ports/nexus-6p/` — Nexus 6P `angler`)
 - **Role:** Standalone `3.3 MB` Rust `aarch64` daemon with Android services stopped (`Zygote`, `SurfaceFlinger`, `AudioServer`, `Telephony`).

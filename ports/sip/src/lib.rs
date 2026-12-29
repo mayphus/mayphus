@@ -1,37 +1,28 @@
 //! Pure-Rust, zero-Asterisk LAN SIP + RTP bridge connecting a desk phone (e.g. Yealink T19P E2)
 //! directly to Mayphus's local `/voice/stream` endpoint.
 
+mod bridge;
 mod codec;
+mod proto;
 
-use crate::codec::{
-    build_rtp_packet, decode_g711, downsample_pcm16_le_to_8k, encode_g711, parse_rtp_payload,
-    upsample_8k_to_16k_pcm16_le, G711Codec,
+use crate::bridge::{run_rtp_voice_bridge, BridgeEvent};
+use crate::codec::G711Codec;
+use crate::proto::{
+    build_request, build_response, build_sdp, ensure_tag, extract_sip_user,
+    extract_uri_angle_or_raw, is_allowed_sip_ip, parse_register_expires, parse_sdp_audio,
+    SipMessage,
 };
-use futures_util::{SinkExt, StreamExt};
 use mayphus::node::{AppState, ToolExecutor};
 use mayphus::NodeRunOptions;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{
-        client::IntoClientRequest,
-        http::header::{HeaderValue, AUTHORIZATION},
-        Message as TgMessage,
-    },
-};
 use tracing::{info, warn};
 
-const RTP_PACKET_SAMPLES: usize = 160; // 20 ms @ 8 kHz
-const MAX_TX_SAMPLES_8K: usize = 8 * 8000; // ~8 seconds bounded buffer
-const PREBUF_MAX_BYTES: usize = 64 * 1024;
-const MAX_CALL_DURATION: Duration = Duration::from_secs(10 * 60);
 const RING_TIMEOUT: Duration = Duration::from_secs(35);
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -109,18 +100,6 @@ fn detect_local_ipv4() -> Option<String> {
     match sock.local_addr().ok()?.ip() {
         IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4.to_string()),
         _ => None,
-    }
-}
-
-pub(crate) fn is_allowed_sip_ip(ip: IpAddr, allow_non_lan: bool) -> bool {
-    if allow_non_lan {
-        return true;
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local()
-        }
-        IpAddr::V6(v6) => v6.is_loopback(),
     }
 }
 
@@ -281,296 +260,6 @@ pub fn attach(opts: &mut NodeRunOptions) {
     }));
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SipMessage {
-    pub(crate) method: Option<String>,
-    pub(crate) request_uri: Option<String>,
-    pub(crate) status_code: Option<u16>,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: String,
-}
-
-impl SipMessage {
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
-        let (head, body) = if let Some(idx) = raw.find("\r\n\r\n") {
-            (&raw[..idx], &raw[idx + 4..])
-        } else if let Some(idx) = raw.find("\n\n") {
-            (&raw[..idx], &raw[idx + 2..])
-        } else {
-            (raw, "")
-        };
-        let mut lines = head.lines();
-        let start_line = lines.next()?.trim_end_matches('\r').to_string();
-        if start_line.is_empty() {
-            return None;
-        }
-        let mut parts = start_line.split_whitespace();
-        let first = parts.next()?;
-        let (method, request_uri, status_code) = if first.starts_with("SIP/") {
-            let code = parts.next()?.parse::<u16>().ok()?;
-            (None, None, Some(code))
-        } else {
-            let uri = parts.next()?.to_string();
-            (Some(first.to_ascii_uppercase()), Some(uri), None)
-        };
-        let mut headers = Vec::new();
-        for line in lines {
-            let line = line.trim_end_matches('\r');
-            if let Some((k, v)) = line.split_once(':') {
-                headers.push((k.trim().to_string(), v.trim().to_string()));
-            }
-        }
-        Some(Self {
-            method,
-            request_uri,
-            status_code,
-            headers,
-            body: body.to_string(),
-        })
-    }
-
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        let short = match name.to_ascii_lowercase().as_str() {
-            "via" => "v",
-            "from" => "f",
-            "to" => "t",
-            "call-id" => "i",
-            "contact" => "m",
-            "content-type" => "c",
-            "content-length" => "l",
-            _ => "",
-        };
-        self.headers
-            .iter()
-            .find(|(k, _)| {
-                k.eq_ignore_ascii_case(name)
-                    || (!short.is_empty() && k.eq_ignore_ascii_case(short))
-            })
-            .map(|(_, v)| v.as_str())
-    }
-
-    pub(crate) fn headers_named(&self, name: &str) -> Vec<&str> {
-        let short = if name.eq_ignore_ascii_case("via") {
-            "v"
-        } else {
-            ""
-        };
-        self.headers
-            .iter()
-            .filter(|(k, _)| {
-                k.eq_ignore_ascii_case(name)
-                    || (!short.is_empty() && k.eq_ignore_ascii_case(short))
-            })
-            .map(|(_, v)| v.as_str())
-            .collect()
-    }
-
-    fn cseq_num_and_method(&self) -> Option<(u32, String)> {
-        let cseq = self.header("CSeq")?;
-        let mut parts = cseq.split_whitespace();
-        let num = parts.next()?.parse::<u32>().ok()?;
-        let method = parts.next()?.to_ascii_uppercase();
-        Some((num, method))
-    }
-}
-
-fn extract_uri_angle_or_raw(value: &str) -> String {
-    let trimmed = value.trim();
-    if let (Some(s), Some(e)) = (trimmed.find('<'), trimmed.find('>')) {
-        if e > s + 1 {
-            return trimmed[s + 1..e].trim().to_string();
-        }
-    }
-    trimmed
-        .split(';')
-        .next()
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string()
-}
-
-fn extract_sip_user(uri: &str) -> String {
-    let no_scheme = uri
-        .strip_prefix("sip:")
-        .or_else(|| uri.strip_prefix("sips:"))
-        .or_else(|| uri.strip_prefix("SIP:"))
-        .unwrap_or(uri);
-    if let Some((user, _)) = no_scheme.split_once('@') {
-        user.trim().to_string()
-    } else {
-        String::new()
-    }
-}
-
-fn extract_param<'a>(header_val: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=");
-    for part in header_val.split(';').skip(1) {
-        let p = part.trim();
-        if p.len() >= needle.len() && p[..needle.len()].eq_ignore_ascii_case(&needle) {
-            return Some(p[needle.len()..].trim().trim_matches('"'));
-        }
-    }
-    None
-}
-
-fn ensure_tag(header_val: &str, tag: &str) -> String {
-    if extract_param(header_val, "tag").is_some() {
-        header_val.to_string()
-    } else {
-        format!("{header_val};tag={tag}")
-    }
-}
-
-fn parse_register_expires(msg: &SipMessage) -> u64 {
-    if let Some(contact) = msg.header("Contact") {
-        if let Some(exp) = extract_param(contact, "expires").and_then(|s| s.parse::<u64>().ok()) {
-            return exp;
-        }
-    }
-    msg.header("Expires")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(3600)
-}
-
-pub(crate) fn parse_sdp_audio(sdp: &str) -> Option<(Ipv4Addr, u16, G711Codec)> {
-    let mut ip: Option<Ipv4Addr> = None;
-    let mut port: Option<u16> = None;
-    let mut codec: Option<G711Codec> = None;
-    for raw_line in sdp.lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("c=IN IP4 ") {
-            if let Ok(parsed) = rest.trim().parse::<Ipv4Addr>() {
-                ip = Some(parsed);
-            }
-        } else if let Some(rest) = line.strip_prefix("m=audio ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 3 {
-                port = parts[0].parse::<u16>().ok();
-                for pt in &parts[2..] {
-                    match *pt {
-                        "0" => {
-                            codec = Some(G711Codec::Pcmu);
-                            break;
-                        }
-                        "8" if codec.is_none() => {
-                            codec = Some(G711Codec::Pcma);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    Some((ip?, port?, codec?))
-}
-
-pub(crate) fn build_sdp(adv_ip: &str, rtp_port: u16, codecs: &[G711Codec]) -> String {
-    let pts: Vec<String> = codecs.iter().map(|c| c.payload_type().to_string()).collect();
-    let mut out = format!(
-        "v=0\r\n\
-         o=mayphus 1 1 IN IP4 {adv_ip}\r\n\
-         s=Mayphus\r\n\
-         c=IN IP4 {adv_ip}\r\n\
-         t=0 0\r\n\
-         m=audio {rtp_port} RTP/AVP {}\r\n",
-        pts.join(" ")
-    );
-    for c in codecs {
-        out.push_str(&format!(
-            "a=rtpmap:{} {}/8000\r\n",
-            c.payload_type(),
-            c.sdp_name()
-        ));
-    }
-    out.push_str("a=ptime:20\r\na=sendrecv\r\n");
-    out
-}
-
-fn build_response(
-    req: &SipMessage,
-    code: u16,
-    reason: &str,
-    to_tag: Option<&str>,
-    contact: Option<&str>,
-    sdp_body: Option<&str>,
-) -> String {
-    let mut out = format!("SIP/2.0 {code} {reason}\r\n");
-    for via in req.headers_named("Via") {
-        out.push_str(&format!("Via: {via}\r\n"));
-    }
-    if let Some(from) = req.header("From") {
-        out.push_str(&format!("From: {from}\r\n"));
-    }
-    if let Some(to) = req.header("To") {
-        let to_line = match to_tag {
-            Some(tag) => ensure_tag(to, tag),
-            None => to.to_string(),
-        };
-        out.push_str(&format!("To: {to_line}\r\n"));
-    }
-    if let Some(cid) = req.header("Call-ID") {
-        out.push_str(&format!("Call-ID: {cid}\r\n"));
-    }
-    if let Some(cseq) = req.header("CSeq") {
-        out.push_str(&format!("CSeq: {cseq}\r\n"));
-    }
-    if let Some(c) = contact {
-        out.push_str(&format!("Contact: {c}\r\n"));
-    }
-    out.push_str("User-Agent: mayphus-sip/0.1\r\n");
-    if let Some(body) = sdp_body {
-        out.push_str("Content-Type: application/sdp\r\n");
-        out.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    } else {
-        out.push_str("Content-Length: 0\r\n\r\n");
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_request(
-    method: &str,
-    request_uri: &str,
-    via_branch: &str,
-    adv_ip: &str,
-    adv_port: u16,
-    from_hdr: &str,
-    to_hdr: &str,
-    call_id: &str,
-    cseq: u32,
-    contact: Option<&str>,
-    sdp_body: Option<&str>,
-) -> String {
-    let mut out = format!("{method} {request_uri} SIP/2.0\r\n");
-    out.push_str(&format!("Via: SIP/2.0/UDP {adv_ip}:{adv_port};rport;branch={via_branch}\r\n"));
-    out.push_str("Max-Forwards: 70\r\n");
-    out.push_str(&format!("From: {from_hdr}\r\n"));
-    out.push_str(&format!("To: {to_hdr}\r\n"));
-    out.push_str(&format!("Call-ID: {call_id}\r\n"));
-    out.push_str(&format!("CSeq: {cseq} {method}\r\n"));
-    if let Some(c) = contact {
-        out.push_str(&format!("Contact: {c}\r\n"));
-    }
-    out.push_str("User-Agent: mayphus-sip/0.1\r\n");
-    if let Some(body) = sdp_body {
-        out.push_str("Content-Type: application/sdp\r\n");
-        out.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    } else {
-        out.push_str("Content-Length: 0\r\n\r\n");
-    }
-    out
-}
-
-fn local_voice_ws_url(state: &AppState) -> String {
-    let port = state
-        .config
-        .listen_addr
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse::<u16>().ok())
-        .unwrap_or(9123);
-    format!("ws://127.0.0.1:{port}/voice/stream")
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallState {
     RingingOutbound,
@@ -592,11 +281,6 @@ struct ActiveCall {
     state: CallState,
 }
 
-enum BridgeEvent {
-    AiHungUp(String),
-    RingTimeout(String),
-}
-
 async fn send_sip_text(sock: &UdpSocket, addr: SocketAddr, msg: &str) {
     if let Err(err) = sock.send_to(msg.as_bytes(), addr).await {
         warn!("SIP UDP send to {addr} failed: {err}");
@@ -609,11 +293,11 @@ async fn run_sip_server(ctrl: Arc<SipController>, sock: Arc<UdpSocket>, state: A
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BridgeEvent>();
     let mut active_call: Option<ActiveCall> = None;
     let mut buf = vec![0u8; 8192];
-    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(ctrl.config.bind_addr.port());
-    let local_contact = format!(
-        "<sip:mayphus@{}:{local_port}>",
-        ctrl.config.advertise_ip
-    );
+    let local_port = sock
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(ctrl.config.bind_addr.port());
+    let local_contact = format!("<sip:mayphus@{}:{local_port}>", ctrl.config.advertise_ip);
 
     info!("SIP desk phone server listening on {}", ctrl.config.bind_addr);
 
@@ -1170,286 +854,9 @@ async fn handle_sip_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_rtp_voice_bridge(
-    state: AppState,
-    rtp_sock: Arc<UdpSocket>,
-    remote_rtp_addr: SocketAddr,
-    codec: G711Codec,
-    direction: String,
-    purpose: String,
-    mut cancel_rx: oneshot::Receiver<()>,
-    call_id: String,
-    ev_tx: mpsc::UnboundedSender<BridgeEvent>,
-) {
-    let ws_url = local_voice_ws_url(&state);
-    let mut req = match ws_url.into_client_request() {
-        Ok(r) => r,
-        Err(err) => {
-            warn!("SIP bridge invalid voice WS URL: {err}");
-            let _ = ev_tx.send(BridgeEvent::AiHungUp(call_id));
-            return;
-        }
-    };
-    let token = state.config.admin_token.trim();
-    if !token.is_empty() {
-        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-            req.headers_mut().insert(AUTHORIZATION, val);
-        }
-    }
-    let ws_stream = match tokio::time::timeout(Duration::from_secs(10), connect_async(req)).await {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(err)) => {
-            warn!("SIP bridge failed connecting to /voice/stream: {err}");
-            let _ = ev_tx.send(BridgeEvent::AiHungUp(call_id));
-            return;
-        }
-        Err(_) => {
-            warn!("SIP bridge timed out connecting to /voice/stream");
-            let _ = ev_tx.send(BridgeEvent::AiHungUp(call_id));
-            return;
-        }
-    };
-
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let context_hint = format!(
-        "You are currently on a live LAN SIP desk phone call (Yealink T19P E2, direction={direction}). \
-         {}Speak concisely and naturally in Mandarin Chinese. You can use tools or delegate for smart home, \
-         timers, memory, weather, or search. When the conversation is done or the user says goodbye, \
-         call `end_session` to hang up.",
-        if purpose.is_empty() {
-            String::new()
-        } else {
-            format!("Outbound call purpose: {purpose}. ")
-        }
-    );
-    let initial_prompt = match direction.as_str() {
-        "outbound" if !purpose.is_empty() => {
-            format!("System event: The user just picked up the desk phone you rang. State your purpose briefly and naturally in Chinese right now: {purpose}")
-        }
-        "inbound_reset" => {
-            "System event: The user dialed *0 on the desk phone to start a fresh conversation. Confirm briefly in Chinese that context has been reset and ask how you can help.".to_string()
-        }
-        _ => {
-            "System event: The user just picked up the desk phone handset to call you. Greet them briefly and naturally in Chinese (e.g. '喂，我在，有什么事？').".to_string()
-        }
-    };
-
-    let start_frame = json!({
-        "type": "start",
-        "mode": "duplex",
-        "threadId": "general",
-        "sampleRate": 16000,
-        "ttsSampleRate": 24000,
-        "vad": true,
-        "ambient": false,
-        "suppressMediaDuck": true,
-        "contextHint": context_hint,
-        "initialPrompt": initial_prompt,
-    });
-    if ws_tx
-        .send(TgMessage::Text(start_frame.to_string().into()))
-        .await
-        .is_err()
-    {
-        let _ = ev_tx.send(BridgeEvent::AiHungUp(call_id));
-        return;
-    }
-
-    let mut rtp_buf = vec![0u8; 2048];
-    let mut prev_rx_sample = 0i16;
-    let mut voice_ready = false;
-    let mut prebuf: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut prebuf_bytes = 0usize;
-    let mut tx_queue: VecDeque<i16> = VecDeque::new();
-    let mut tts_sample_rate = 24000u32;
-    let mut end_session_pending = false;
-    let mut ai_hung_up = false;
-
-    let mut pacer = tokio::time::interval(Duration::from_millis(20));
-    pacer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut rtp_seq = 1u16;
-    let mut rtp_ts = 0u32;
-    let rtp_ssrc = 0x4D50_4853u32; // "MPHS"
-    let deadline = tokio::time::Instant::now() + MAX_CALL_DURATION;
-
-    loop {
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                break;
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                info!("SIP call {call_id} reached max duration; ending");
-                ai_hung_up = true;
-                break;
-            }
-            _ = pacer.tick() => {
-                let mut payload = Vec::with_capacity(RTP_PACKET_SAMPLES);
-                if tx_queue.is_empty() {
-                    payload.resize(RTP_PACKET_SAMPLES, codec.silence_byte());
-                } else {
-                    let mut frame = [0i16; RTP_PACKET_SAMPLES];
-                    for slot in &mut frame {
-                        *slot = tx_queue.pop_front().unwrap_or(0);
-                    }
-                    payload.extend_from_slice(&encode_g711(codec, &frame));
-                }
-                let pkt = build_rtp_packet(codec.payload_type(), rtp_seq, rtp_ts, rtp_ssrc, &payload);
-                rtp_seq = rtp_seq.wrapping_add(1);
-                rtp_ts = rtp_ts.wrapping_add(RTP_PACKET_SAMPLES as u32);
-                let _ = rtp_sock.send_to(&pkt, remote_rtp_addr).await;
-            }
-            udp = rtp_sock.recv_from(&mut rtp_buf) => {
-                let Ok((n, _)) = udp else {
-                    continue;
-                };
-                let Some((pt, payload)) = parse_rtp_payload(&rtp_buf[..n]) else {
-                    continue;
-                };
-                if pt != codec.payload_type() || payload.is_empty() {
-                    continue;
-                }
-                let s8 = decode_g711(codec, payload);
-                let pcm16 = upsample_8k_to_16k_pcm16_le(&s8, &mut prev_rx_sample);
-                if !voice_ready {
-                    while prebuf_bytes + pcm16.len() > PREBUF_MAX_BYTES {
-                        if let Some(old) = prebuf.pop_front() {
-                            prebuf_bytes = prebuf_bytes.saturating_sub(old.len());
-                        } else {
-                            break;
-                        }
-                    }
-                    prebuf_bytes += pcm16.len();
-                    prebuf.push_back(pcm16);
-                } else if ws_tx.send(TgMessage::Binary(pcm16.into())).await.is_err() {
-                    ai_hung_up = true;
-                    break;
-                }
-            }
-            ws_msg = ws_rx.next() => {
-                match ws_msg {
-                    Some(Ok(TgMessage::Binary(pcm))) => {
-                        let s8 = downsample_pcm16_le_to_8k(&pcm, tts_sample_rate);
-                        let overflow = (tx_queue.len() + s8.len()).saturating_sub(MAX_TX_SAMPLES_8K);
-                        if overflow > 0 {
-                            let drop_n = overflow.min(tx_queue.len());
-                            tx_queue.drain(..drop_n);
-                        }
-                        tx_queue.extend(s8);
-                    }
-                    Some(Ok(TgMessage::Text(txt))) => {
-                        let Ok(frame) = serde_json::from_str::<Value>(&txt) else {
-                            continue;
-                        };
-                        match frame.get("type").and_then(Value::as_str).unwrap_or("") {
-                            "ready" => {
-                                voice_ready = true;
-                                while let Some(chunk) = prebuf.pop_front() {
-                                    prebuf_bytes = prebuf_bytes.saturating_sub(chunk.len());
-                                    if ws_tx.send(TgMessage::Binary(chunk.into())).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            "tts_start" => {
-                                tts_sample_rate = frame
-                                    .get("sampleRate")
-                                    .and_then(Value::as_u64)
-                                    .map(|v| v as u32)
-                                    .filter(|&sr| (8000..=48000).contains(&sr))
-                                    .unwrap_or(24000);
-                            }
-                            "tts_end" => {
-                                if frame.get("interrupted").and_then(Value::as_bool) == Some(true) {
-                                    end_session_pending = false;
-                                    tx_queue.clear();
-                                }
-                            }
-                            "end_session" => {
-                                end_session_pending = true;
-                            }
-                            "turn_done" => {
-                                if end_session_pending {
-                                    info!("SIP voice session closed by AI end_session");
-                                    ai_hung_up = true;
-                                    break;
-                                }
-                            }
-                            "error" => {
-                                warn!("SIP voice WS error frame: {frame}");
-                                ai_hung_up = true;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(Ok(TgMessage::Close(_))) | Some(Err(_)) | None => {
-                        ai_hung_up = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let _ = ws_tx
-        .send(TgMessage::Text(r#"{"type":"stop"}"#.into()))
-        .await;
-    let _ = ws_tx.close().await;
-    if ai_hung_up {
-        let _ = ev_tx.send(BridgeEvent::AiHungUp(call_id));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lan_ip_filter_allows_private_and_blocks_public() {
-        assert!(is_allowed_sip_ip("127.0.0.1".parse().unwrap(), false));
-        assert!(is_allowed_sip_ip("192.168.66.104".parse().unwrap(), false));
-        assert!(is_allowed_sip_ip("10.0.0.5".parse().unwrap(), false));
-        assert!(is_allowed_sip_ip("172.16.0.9".parse().unwrap(), false));
-        assert!(!is_allowed_sip_ip("8.8.8.8".parse().unwrap(), false));
-        assert!(is_allowed_sip_ip("8.8.8.8".parse().unwrap(), true));
-    }
-
-    #[test]
-    fn sdp_build_and_parse_roundtrip() {
-        let sdp_u = build_sdp("192.168.66.170", 40000, &[G711Codec::Pcmu, G711Codec::Pcma]);
-        assert_eq!(
-            parse_sdp_audio(&sdp_u),
-            Some((Ipv4Addr::new(192, 168, 66, 170), 40000, G711Codec::Pcmu))
-        );
-
-        let sdp_a = build_sdp("127.0.0.1", 50120, &[G711Codec::Pcma]);
-        assert_eq!(
-            parse_sdp_audio(&sdp_a),
-            Some((Ipv4Addr::new(127, 0, 0, 1), 50120, G711Codec::Pcma))
-        );
-
-        assert_eq!(parse_sdp_audio("v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 9000 RTP/AVP 18\r\n"), None);
-    }
-
-    #[test]
-    fn sip_header_and_contact_parsing() {
-        let raw = "REGISTER sip:192.168.66.170 SIP/2.0\r\n\
-                   Via: SIP/2.0/UDP 192.168.66.104:5060;branch=z9hG4bK123\r\n\
-                   From: <sip:1001@192.168.66.170>;tag=abc\r\n\
-                   To: <sip:1001@192.168.66.170>\r\n\
-                   Call-ID: reg-1@phone\r\n\
-                   CSeq: 1 REGISTER\r\n\
-                   Contact: <sip:1001@192.168.66.104:5060>;expires=120\r\n\
-                   Content-Length: 0\r\n\r\n";
-        let msg = SipMessage::parse(raw).unwrap();
-        assert_eq!(msg.method.as_deref(), Some("REGISTER"));
-        assert_eq!(parse_register_expires(&msg), 120);
-        let uri = extract_uri_angle_or_raw(msg.header("Contact").unwrap());
-        assert_eq!(uri, "sip:1001@192.168.66.104:5060");
-        assert_eq!(extract_sip_user(&uri), "1001");
-    }
 
     #[tokio::test]
     async fn loopback_sip_register_options_inbound_and_outbound_call() {
