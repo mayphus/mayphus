@@ -28,3 +28,43 @@ jobs:
       - run: make check
       - run: cargo check -p mayphus-web-wasm --target wasm32-unknown-unknown
       - run: make test
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tracked filenames for sensitive files
+        shell: bash
+        run: |
+          set -euo pipefail
+          SENS_RE='(^|/)\.env(\.[^/]*)?$|(^|/)(node|server|backup)\.env$|(^|/)(auth|mcp)\.json$|(^|/)config\.properties$|\.(pem|key|p12|pfx|jks|keystore)$|(^|/)id_(rsa|ed25519)$'
+          ALLOW_RE='(\.env\.(example|sample|template)$|^public/mcp\.json$)'
+          blocked="$(git ls-files | grep -E "$SENS_RE" | grep -vE "$ALLOW_RE" || true)"
+          if [ -n "$blocked" ]; then
+            echo "::error::Tracked sensitive filename(s) detected:"
+            printf '  - %s\n' $blocked
+            exit 1
+          fi
+      - name: Scan commits and repo tree with gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /tmp gitleaks
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              RANGE="-n 1"
+            else
+              RANGE="${BEFORE}..${{ github.sha }}"
+            fi
+          fi
+          /tmp/gitleaks git --redact --no-banner --log-opts="$RANGE"
+          /tmp/gitleaks dir --redact --no-banner .
