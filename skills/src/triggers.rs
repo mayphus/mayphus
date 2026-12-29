@@ -24,6 +24,124 @@ fn default_urgency() -> String {
     "normal".to_string()
 }
 
+fn default_watch_prefixes() -> Vec<String> {
+    vec![
+        "person.".into(),
+        "device_tracker.".into(),
+        "light.".into(),
+        "climate.".into(),
+        "lock.".into(),
+        "binary_sensor.xiaomi_person".into(),
+        "binary_sensor.tplink_person".into(),
+        "binary_sensor.a1_mini_printing".into(),
+        "binary_sensor.a1mini_0309aa433100531_print_error".into(),
+        "binary_sensor.a1mini_0309aa433100531_hms_errors".into(),
+        "binary_sensor.mmgg_inland_d0bb_".into(),
+        "binary_sensor.new_device_on_network".into(),
+        "binary_sensor.network_security".into(),
+        "binary_sensor.internet".into(),
+    ]
+}
+
+fn default_salient_prefixes() -> Vec<String> {
+    vec![
+        "person.".into(),
+        "binary_sensor.xiaomi_person".into(),
+        "binary_sensor.tplink_person".into(),
+        "binary_sensor.a1_mini_printing".into(),
+        "binary_sensor.a1mini_0309aa433100531_print_error".into(),
+        "binary_sensor.a1mini_0309aa433100531_hms_errors".into(),
+        "binary_sensor.new_device_on_network".into(),
+        "binary_sensor.network_security".into(),
+    ]
+}
+
+fn default_coalesce_secs() -> u64 {
+    15
+}
+
+fn default_min_interval_secs() -> u64 {
+    180
+}
+
+fn default_periodic_secs() -> u64 {
+    3600
+}
+
+fn default_max_calls_per_hour() -> usize {
+    1
+}
+
+fn default_max_sms_per_hour() -> usize {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_watch_prefixes")]
+    pub watch_prefixes: Vec<String>,
+    #[serde(default = "default_salient_prefixes")]
+    pub salient_prefixes: Vec<String>,
+    #[serde(default)]
+    pub ignore_entities: Vec<String>,
+    #[serde(default = "default_coalesce_secs")]
+    pub coalesce_secs: u64,
+    #[serde(default = "default_min_interval_secs")]
+    pub min_interval_secs: u64,
+    #[serde(default = "default_periodic_secs")]
+    pub periodic_secs: u64,
+    #[serde(default)]
+    pub allow_quiet_periodic: bool,
+    #[serde(default = "default_max_calls_per_hour")]
+    pub max_calls_per_hour: usize,
+    #[serde(default = "default_max_sms_per_hour")]
+    pub max_sms_per_hour: usize,
+}
+
+impl Default for AttentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            watch_prefixes: default_watch_prefixes(),
+            salient_prefixes: default_salient_prefixes(),
+            ignore_entities: Vec::new(),
+            coalesce_secs: default_coalesce_secs(),
+            min_interval_secs: default_min_interval_secs(),
+            periodic_secs: default_periodic_secs(),
+            allow_quiet_periodic: false,
+            max_calls_per_hour: default_max_calls_per_hour(),
+            max_sms_per_hour: default_max_sms_per_hour(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineEvent {
+    pub at_ms: i64,
+    pub local_hhmmss: String,
+    pub source: String,
+    pub entity: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    pub to: String,
+    pub salient: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgmentRecord {
+    pub at_ms: i64,
+    pub reason: String,
+    pub event_count: usize,
+    pub outcome: String,
+    pub tools: Vec<String>,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerLayer {
@@ -100,6 +218,8 @@ pub struct TriggerRule {
 pub struct TriggerFile {
     #[serde(default)]
     pub triggers: Vec<TriggerRule>,
+    #[serde(default)]
+    pub attention: AttentionConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +388,129 @@ pub fn build_agent_triage_prompt(
     lines.join("\n")
 }
 
+pub fn is_transient_state(state: &str) -> bool {
+    let s = state.trim();
+    s.is_empty()
+        || s.eq_ignore_ascii_case("unavailable")
+        || s.eq_ignore_ascii_case("unknown")
+}
+
+pub fn matches_any_prefix(entity: &str, prefixes: &[String]) -> bool {
+    let ent = entity.trim().to_ascii_lowercase();
+    prefixes.iter().any(|p| {
+        let pref = p.trim().to_ascii_lowercase();
+        !pref.is_empty() && ent.starts_with(&pref)
+    })
+}
+
+pub fn is_watched_entity(cfg: &AttentionConfig, entity: &str) -> bool {
+    let ent = entity.trim();
+    if cfg
+        .ignore_entities
+        .iter()
+        .any(|ig| ig.trim().eq_ignore_ascii_case(ent))
+    {
+        return false;
+    }
+    matches_any_prefix(ent, &cfg.watch_prefixes)
+}
+
+pub fn is_salient_entity(cfg: &AttentionConfig, entity: &str) -> bool {
+    is_watched_entity(cfg, entity) && matches_any_prefix(entity, &cfg.salient_prefixes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_attention_prompt(
+    reason: &str,
+    local_time: &str,
+    quiet: bool,
+    timeline: &[TimelineEvent],
+    watched_snapshot: &[(String, String)],
+    recent_actions: &[JudgmentRecord],
+    calls_left: usize,
+    sms_left: usize,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("[Autonomous Situational Attention Check]".to_string());
+    lines.push(format!("Trigger reason: {reason}"));
+    lines.push(format!("Local time: {local_time} (quiet_hours={quiet})"));
+    lines.push(format!(
+        "Remaining autonomous budgets this hour: calls_left={calls_left}, sms_left={sms_left}"
+    ));
+
+    if timeline.is_empty() {
+        lines.push("\nRecent sensory timeline: (no recent events)".to_string());
+    } else {
+        lines.push("\nRecent sensory timeline (oldest to newest):".to_string());
+        let start = timeline.len().saturating_sub(20);
+        for ev in &timeline[start..] {
+            let from_s = ev.from.as_deref().unwrap_or("*");
+            let tag = if ev.salient { "salient" } else { "context" };
+            lines.push(format!(
+                "- [{}] ({}/{tag}) {}: {} -> {}",
+                ev.local_hhmmss, ev.source, ev.entity, from_s, ev.to
+            ));
+        }
+    }
+
+    if !watched_snapshot.is_empty() {
+        lines.push("\nCurrent home state snapshot:".to_string());
+        for (entity, val) in watched_snapshot.iter().take(40) {
+            lines.push(format!("- {entity} = {val}"));
+        }
+    }
+
+    if !recent_actions.is_empty() {
+        lines.push("\nYour recent autonomous actions (do not repeat unnecessarily):".to_string());
+        for act in recent_actions.iter().take(3) {
+            lines.push(format!(
+                "- [{}] tools={:?} summary={}",
+                act.reason, act.tools, act.summary
+            ));
+        }
+    }
+
+    lines.push("\nJudgment instructions:".to_string());
+    lines.push(
+        "Review the combined timeline, home state, local time, and your memories. \
+         Judge whether anything genuinely unusual, forgotten, helpful, or urgent is happening."
+            .to_string(),
+    );
+    lines.push(
+        "- Normal everyday activity requires NO action. Strongly prefer `NOOP` over unnecessary alerts."
+            .to_string(),
+    );
+    lines.push(
+        "- For obvious quiet housekeeping (e.g. a light left on while away or late at night with no activity), you may fix it quietly without disturbing the owner."
+            .to_string(),
+    );
+    lines.push(
+        "- If notifying the owner is warranted, pick the least intrusive channel: \
+         display card / `speaker_speak` (if home and awake) -> `desk_phone_call` (if home) -> \
+         concise plain-text `sms_send` (<= 60 chars) -> `phone_call` (ONLY for genuine urgency)."
+            .to_string(),
+    );
+    if quiet {
+        lines.push(
+            "- It is currently quiet hours (23:00-06:00). Do NOT speak aloud or call unless there is a genuine security or safety emergency."
+                .to_string(),
+        );
+    }
+    if calls_left == 0 {
+        lines.push(
+            "- Call budget exhausted: DO NOT invoke `phone_call` or `desk_phone_call`.".to_string(),
+        );
+    }
+    if sms_left == 0 {
+        lines.push("- SMS budget exhausted: DO NOT invoke `sms_send`.".to_string());
+    }
+    lines.push(
+        "If nothing needs action or notification right now, respond with exactly `NOOP`."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
 #[cfg(feature = "server")]
 mod server {
     use super::*;
@@ -285,7 +528,7 @@ mod server {
     use std::future::Future;
     use std::path::Path;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
     use tokio::sync::{Mutex, RwLock};
@@ -293,18 +536,35 @@ mod server {
     use tracing::{info, warn};
 
     const MAX_RECENT_FIRES: usize = 50;
+    const MAX_TIMELINE_EVENTS: usize = 40;
+    const MAX_RECENT_JUDGMENTS: usize = 30;
+    const BUDGET_WINDOW: Duration = Duration::from_secs(3600);
 
     pub(crate) fn format_now_local(now_secs: i64, tz_off: i64) -> String {
         let (y, m, d, h, min, _) = civil_date_time(now_secs, tz_off);
         format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}")
     }
 
+    pub(crate) fn format_hhmmss_local(now_secs: i64, tz_off: i64) -> String {
+        let (_, _, _, h, min, _) = civil_date_time(now_secs, tz_off);
+        let sec = (now_secs + tz_off).rem_euclid(60);
+        format!("{h:02}:{min:02}:{sec:02}")
+    }
+
     pub struct TriggerEngine {
         rules: RwLock<Vec<TriggerRule>>,
+        attention: RwLock<AttentionConfig>,
         states: RwLock<HashMap<String, String>>,
         last_fired: RwLock<HashMap<String, Instant>>,
         pending_timers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
         recent_fires: RwLock<VecDeque<FireRecord>>,
+        timeline: RwLock<VecDeque<TimelineEvent>>,
+        recent_judgments: RwLock<VecDeque<JudgmentRecord>>,
+        last_judgment_at: RwLock<Option<Instant>>,
+        pending_coalesce: Mutex<Option<tokio::task::JoinHandle<()>>>,
+        pending_salient_count: AtomicUsize,
+        call_timestamps: Mutex<VecDeque<Instant>>,
+        sms_timestamps: Mutex<VecDeque<Instant>>,
         ha_connected: AtomicBool,
         ha_url: OnceLock<String>,
         ha_token: OnceLock<String>,
@@ -320,10 +580,18 @@ mod server {
         pub fn new() -> Self {
             Self {
                 rules: RwLock::new(Vec::new()),
+                attention: RwLock::new(AttentionConfig::default()),
                 states: RwLock::new(HashMap::new()),
                 last_fired: RwLock::new(HashMap::new()),
                 pending_timers: Mutex::new(HashMap::new()),
                 recent_fires: RwLock::new(VecDeque::new()),
+                timeline: RwLock::new(VecDeque::new()),
+                recent_judgments: RwLock::new(VecDeque::new()),
+                last_judgment_at: RwLock::new(None),
+                pending_coalesce: Mutex::new(None),
+                pending_salient_count: AtomicUsize::new(0),
+                call_timestamps: Mutex::new(VecDeque::new()),
+                sms_timestamps: Mutex::new(VecDeque::new()),
                 ha_connected: AtomicBool::new(false),
                 ha_url: OnceLock::new(),
                 ha_token: OnceLock::new(),
@@ -343,10 +611,19 @@ mod server {
             *self.rules.write().await = rules;
         }
 
+        pub async fn set_attention_config(&self, cfg: AttentionConfig) {
+            *self.attention.write().await = cfg;
+        }
+
+        pub async fn timeline_snapshot(&self) -> Vec<TimelineEvent> {
+            self.timeline.read().await.iter().cloned().collect()
+        }
+
         pub async fn load_rules_from_disk(&self, data_dir: &Path) -> Result<usize, String> {
             let path = data_dir.join("triggers.json");
             if !path.is_file() {
                 self.set_rules(Vec::new()).await;
+                self.set_attention_config(AttentionConfig::default()).await;
                 info!("no triggers.json found at {}; loaded 0 rules", path.display());
                 return Ok(0);
             }
@@ -355,8 +632,13 @@ mod server {
             let parsed: TriggerFile = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid triggers.json: {e}"))?;
             let count = parsed.triggers.len();
+            let att_enabled = parsed.attention.enabled;
             self.set_rules(parsed.triggers).await;
-            info!("loaded {count} trigger rule(s) from {}", path.display());
+            self.set_attention_config(parsed.attention).await;
+            info!(
+                "loaded {count} trigger rule(s) (attention_enabled={att_enabled}) from {}",
+                path.display()
+            );
             Ok(count)
         }
 
@@ -491,6 +773,201 @@ mod server {
                     pending.insert(rule.id, handle);
                 }
             }
+
+            // Record into rolling sensory timeline & arm coalesced open-ended attention check.
+            let att = self.attention.read().await.clone();
+            if att.enabled
+                && !is_transient_state(&ev.to)
+                && ev
+                    .from
+                    .as_deref()
+                    .is_none_or(|f| !is_transient_state(f) && !f.trim().eq_ignore_ascii_case(ev.to.trim()))
+                && is_watched_entity(&att, &ev.entity)
+            {
+                let salient = is_salient_entity(&att, &ev.entity);
+                let now_ms = now_unix_ms();
+                let item = TimelineEvent {
+                    at_ms: now_ms,
+                    local_hhmmss: format_hhmmss_local(now_ms / 1000, tz_offset_secs()),
+                    source: ev.source.clone(),
+                    entity: ev.entity.clone(),
+                    from: ev.from.clone(),
+                    to: ev.to.clone(),
+                    salient,
+                };
+                {
+                    let mut tl = self.timeline.write().await;
+                    while tl.len() >= MAX_TIMELINE_EVENTS {
+                        tl.pop_front();
+                    }
+                    tl.push_back(item);
+                }
+                if salient {
+                    self.pending_salient_count.fetch_add(1, Ordering::Relaxed);
+                    self.arm_attention_coalesce(state, att.coalesce_secs, att.min_interval_secs)
+                        .await;
+                }
+            }
+        }
+
+        async fn arm_attention_coalesce(
+            self: &Arc<Self>,
+            state: &AppState,
+            coalesce_secs: u64,
+            min_interval_secs: u64,
+        ) {
+            let mut slot = self.pending_coalesce.lock().await;
+            if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+                return;
+            }
+            let eng = self.clone();
+            let st = state.clone();
+            let handle = tokio::spawn(async move {
+                if coalesce_secs > 0 {
+                    tokio::time::sleep(Duration::from_secs(coalesce_secs)).await;
+                }
+                let remaining = {
+                    let last = eng.last_judgment_at.read().await;
+                    last.map(|t| {
+                        let min_d = Duration::from_secs(min_interval_secs);
+                        min_d.saturating_sub(t.elapsed())
+                    })
+                    .unwrap_or(Duration::ZERO)
+                };
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+                let n = eng.pending_salient_count.swap(0, Ordering::Relaxed);
+                if n > 0 {
+                    let _ = eng.run_attention_judgment(&st, "salient_events").await;
+                }
+                *eng.pending_coalesce.lock().await = None;
+            });
+            *slot = Some(handle);
+        }
+
+        fn prune_window(queue: &mut VecDeque<Instant>) {
+            while queue
+                .front()
+                .is_some_and(|t| t.elapsed() >= BUDGET_WINDOW)
+            {
+                queue.pop_front();
+            }
+        }
+
+        pub async fn run_attention_judgment(
+            &self,
+            state: &AppState,
+            reason: &str,
+        ) -> JudgmentRecord {
+            *self.last_judgment_at.write().await = Some(Instant::now());
+            let att = self.attention.read().await.clone();
+            let calls_left = {
+                let mut q = self.call_timestamps.lock().await;
+                Self::prune_window(&mut q);
+                att.max_calls_per_hour.saturating_sub(q.len())
+            };
+            let sms_left = {
+                let mut q = self.sms_timestamps.lock().await;
+                Self::prune_window(&mut q);
+                att.max_sms_per_hour.saturating_sub(q.len())
+            };
+            let timeline_vec: Vec<TimelineEvent> = self.timeline.read().await.iter().cloned().collect();
+            let event_count = timeline_vec.len();
+            let mut watched_snapshot: Vec<(String, String)> = {
+                let st_map = self.states.read().await;
+                st_map
+                    .iter()
+                    .filter(|(k, v)| is_watched_entity(&att, k) && !is_transient_state(v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            watched_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let recent_actions: Vec<JudgmentRecord> = {
+                let j = self.recent_judgments.read().await;
+                j.iter()
+                    .rev()
+                    .filter(|r| r.outcome == "acted")
+                    .take(3)
+                    .cloned()
+                    .collect()
+            };
+
+            let now_secs = now_unix_ms() / 1000;
+            let tz = tz_offset_secs();
+            let quiet = is_quiet_hours_now(now_secs, tz);
+            let local_time = format_now_local(now_secs, tz);
+            let prompt = build_attention_prompt(
+                reason,
+                &local_time,
+                quiet,
+                &timeline_vec,
+                &watched_snapshot,
+                &recent_actions,
+                calls_left,
+                sms_left,
+            );
+
+            let res = mayphus::agent::run_agent_turn(state, &prompt).await;
+            let mut tools_used = Vec::new();
+            let mut used_call = false;
+            let mut used_sms = false;
+            for step in &res.steps {
+                if let Some(t) = step.get("tool").and_then(Value::as_str) {
+                    tools_used.push(t.to_string());
+                    if step.get("ok").and_then(Value::as_bool) == Some(true) {
+                        if t == "phone_call" || t == "desk_phone_call" {
+                            used_call = true;
+                        } else if t == "sms_send" {
+                            used_sms = true;
+                        }
+                    }
+                }
+            }
+            if used_call {
+                self.call_timestamps.lock().await.push_back(Instant::now());
+            }
+            if used_sms {
+                self.sms_timestamps.lock().await.push_back(Instant::now());
+            }
+
+            let reply_trim = res.reply.trim();
+            let (outcome, summary) = if !res.ok {
+                (
+                    "error".to_string(),
+                    res.error.unwrap_or_else(|| "agent turn failed".into()),
+                )
+            } else if tools_used.is_empty()
+                && (reply_trim.eq_ignore_ascii_case("NOOP")
+                    || reply_trim.to_ascii_uppercase().starts_with("NOOP"))
+            {
+                ("noop".to_string(), "NOOP".to_string())
+            } else {
+                let brief: String = reply_trim.chars().take(240).collect();
+                ("acted".to_string(), brief)
+            };
+
+            let rec = JudgmentRecord {
+                at_ms: now_unix_ms(),
+                reason: reason.to_string(),
+                event_count,
+                outcome: outcome.clone(),
+                tools: tools_used,
+                summary,
+            };
+            {
+                let mut q = self.recent_judgments.write().await;
+                while q.len() >= MAX_RECENT_JUDGMENTS {
+                    q.pop_front();
+                }
+                q.push_back(rec.clone());
+            }
+            info!(
+                "attention judgment complete: reason={reason} outcome={outcome} tools={:?}",
+                rec.tools
+            );
+            rec
         }
 
         async fn execute_trigger(&self, state: &AppState, rule: TriggerRule, ev: IncomingEvent) {
@@ -615,6 +1092,7 @@ mod server {
 
         pub async fn status_json(&self) -> Value {
             let rules = self.rules.read().await.clone();
+            let attention = self.attention.read().await.clone();
             let mut tracked: HashSet<String> = HashSet::new();
             for r in &rules {
                 tracked.insert(r.entity.clone());
@@ -626,6 +1104,9 @@ mod server {
             tracked_list.sort();
             let pending_ids: Vec<String> = self.pending_timers.lock().await.keys().cloned().collect();
             let recent = self.recent_fires_snapshot().await;
+            let timeline: Vec<TimelineEvent> = self.timeline.read().await.iter().cloned().collect();
+            let judgments: Vec<JudgmentRecord> =
+                self.recent_judgments.read().await.iter().cloned().collect();
             json!({
                 "ok": true,
                 "haConnected": self.ha_connected.load(Ordering::Relaxed),
@@ -634,8 +1115,43 @@ mod server {
                 "pendingDebounces": pending_ids,
                 "rules": rules,
                 "recentFires": recent,
+                "attention": attention,
+                "timeline": timeline,
+                "recentJudgments": judgments,
             })
         }
+    }
+
+    pub fn spawn_periodic_attention_loop(engine: Arc<TriggerEngine>, state: AppState) {
+        let mut shutdown_rx = state.shutdown_rx.clone();
+        let boot_at = Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                let att = engine.attention.read().await.clone();
+                if !att.enabled || att.periodic_secs == 0 {
+                    continue;
+                }
+                let quiet = is_quiet_hours_now(now_unix_ms() / 1000, tz_offset_secs());
+                if quiet && !att.allow_quiet_periodic {
+                    continue;
+                }
+                let elapsed = {
+                    let last = engine.last_judgment_at.read().await;
+                    last.map(|t| t.elapsed()).unwrap_or_else(|| boot_at.elapsed())
+                };
+                if elapsed >= Duration::from_secs(att.periodic_secs) {
+                    let _ = engine.run_attention_judgment(&state, "periodic_glance").await;
+                }
+            }
+        });
     }
 
     pub fn spawn_ha_ws_loop(
@@ -832,6 +1348,7 @@ mod server {
             let eng_get = self.engine.clone();
             let eng_reload = self.engine.clone();
             let eng_ev = self.engine.clone();
+            let eng_judge = self.engine.clone();
 
             Router::new()
                 .route(
@@ -858,6 +1375,19 @@ mod server {
                                 )
                                     .into_response(),
                             }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/triggers/judge",
+                    post(move |State(state): State<AppState>| {
+                        let eng = eng_judge.clone();
+                        async move {
+                            let judgment = eng.run_attention_judgment(&state, "manual_check").await;
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "ok": true, "judgment": judgment })),
+                            )
                         }
                     }),
                 )
@@ -897,17 +1427,18 @@ mod server {
                     warn!("triggers.json load failed: {err}");
                 }
                 if !ha_url.trim().is_empty() && !ha_token.trim().is_empty() {
-                    spawn_ha_ws_loop(eng, state, ha_url, ha_token);
+                    spawn_ha_ws_loop(eng.clone(), state.clone(), ha_url, ha_token);
                 } else {
                     info!("HA trigger WebSocket disabled (MAYPHUS_HA_URL / MAYPHUS_HA_TOKEN unset)");
                 }
+                spawn_periodic_attention_loop(eng, state);
             });
         }
     }
 }
 
 #[cfg(feature = "server")]
-pub use server::{spawn_ha_ws_loop, TriggerEngine, TriggersSkill};
+pub use server::{spawn_ha_ws_loop, spawn_periodic_attention_loop, TriggerEngine, TriggersSkill};
 
 #[cfg(test)]
 mod tests {
@@ -1217,6 +1748,117 @@ mod tests {
         let fires2 = eng.recent_fires_snapshot().await;
         assert_eq!(fires2.len(), 2);
         assert_eq!(fires2[1].trigger_id, "debounced-sensor");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attention_filters_and_prompt_budget_guardrails() {
+        let cfg = AttentionConfig {
+            enabled: true,
+            ignore_entities: vec!["light.ignore_me".into()],
+            ..AttentionConfig::default()
+        };
+        assert!(is_transient_state("unavailable"));
+        assert!(is_transient_state("UNKNOWN"));
+        assert!(is_transient_state(""));
+        assert!(!is_transient_state("on"));
+
+        assert!(is_watched_entity(&cfg, "light.yeelink_lamp2_2320_light"));
+        assert!(!is_watched_entity(&cfg, "light.ignore_me"));
+        assert!(!is_watched_entity(&cfg, "sensor.internet_latency"));
+
+        assert!(is_salient_entity(&cfg, "binary_sensor.xiaomi_person_occupancy"));
+        assert!(!is_salient_entity(&cfg, "light.yeelink_lamp2_2320_light"));
+
+        let tl = vec![TimelineEvent {
+            at_ms: 1,
+            local_hhmmss: "22:30:05".into(),
+            source: "ha".into(),
+            entity: "person.mayphus".into(),
+            from: Some("home".into()),
+            to: "not_home".into(),
+            salient: true,
+        }];
+        let snap = vec![("person.mayphus".into(), "not_home".into())];
+        let prompt = build_attention_prompt(
+            "salient_events",
+            "2026-12-29 23:10",
+            true,
+            &tl,
+            &snap,
+            &[],
+            0,
+            0,
+        );
+        assert!(prompt.contains("person.mayphus: home -> not_home"));
+        assert!(prompt.contains("quiet hours (23:00-06:00)"));
+        assert!(prompt.contains("Call budget exhausted"));
+        assert!(prompt.contains("SMS budget exhausted"));
+        assert!(prompt.contains("NOOP"));
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn attention_timeline_records_valid_changes_and_skips_transients() {
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("mayphus-att-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = mayphus::config::NodeConfig::from_env();
+        cfg.data_dir = dir.clone();
+        let store = Arc::new(mayphus::store::NodeStore::open(&dir).unwrap());
+        let state = mayphus::node::AppState::new(cfg, store);
+
+        let eng = Arc::new(TriggerEngine::new());
+        eng.set_attention_config(AttentionConfig {
+            enabled: true,
+            coalesce_secs: 60,
+            ..AttentionConfig::default()
+        })
+        .await;
+
+        // Transient edge -> skipped.
+        eng.process_event(
+            &state,
+            IncomingEvent {
+                source: "ha".into(),
+                entity: "person.mayphus".into(),
+                from: Some("unavailable".into()),
+                to: "home".into(),
+                payload: json!({}),
+            },
+        )
+        .await;
+        // Unwatched sensor -> skipped.
+        eng.process_event(
+            &state,
+            IncomingEvent {
+                source: "ha".into(),
+                entity: "sensor.internet_latency".into(),
+                from: Some("20".into()),
+                to: "45".into(),
+                payload: json!({}),
+            },
+        )
+        .await;
+        // Real watched transition -> recorded.
+        eng.process_event(
+            &state,
+            IncomingEvent {
+                source: "ha".into(),
+                entity: "light.yeelink_lamp2_2320_light".into(),
+                from: Some("off".into()),
+                to: "on".into(),
+                payload: json!({}),
+            },
+        )
+        .await;
+
+        let tl = eng.timeline_snapshot().await;
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl[0].entity, "light.yeelink_lamp2_2320_light");
+        assert!(!tl[0].salient);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
