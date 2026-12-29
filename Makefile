@@ -19,6 +19,7 @@ test:
 	@cargo test -p mayphus --all-features
 	@cargo test -p mayphus-skills --all-features
 	@cargo test -p mayphus-voice
+	@cargo test -p mayphus-sip
 	@cargo test -p mayphus-ui --all-features
 	@cargo test -p mayphus-mcp
 	@cargo test -p mayphus-media

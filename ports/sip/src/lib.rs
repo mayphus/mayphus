@@ -1,7 +1,9 @@
 //! Pure-Rust, zero-Asterisk LAN SIP + RTP bridge connecting a desk phone (e.g. Yealink T19P E2)
 //! directly to Mayphus's local `/voice/stream` endpoint.
 
-use crate::sip_codec::{
+mod codec;
+
+use crate::codec::{
     build_rtp_packet, decode_g711, downsample_pcm16_le_to_8k, encode_g711, parse_rtp_payload,
     upsample_8k_to_16k_pcm16_le, G711Codec,
 };

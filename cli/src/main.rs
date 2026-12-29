@@ -193,7 +193,7 @@ async fn main() {
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
 
-    #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "mcp", feature = "sip")), allow(unused_mut))]
     let mut opts = NodeRunOptions {
         config,
         local_tools: tools,
@@ -207,7 +207,8 @@ async fn main() {
     };
     #[cfg(feature = "mcp")]
     mayphus_mcp::attach(&mut opts).await;
-    mayphus_voice::sip::attach(&mut opts);
+    #[cfg(feature = "sip")]
+    mayphus_sip::attach(&mut opts);
 
     if let Err(err) = run_node_with_options(opts).await {
         eprintln!("mayphus fatal error: {err}");

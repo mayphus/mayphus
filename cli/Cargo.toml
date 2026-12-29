@@ -9,9 +9,10 @@ name = "mayphus"
 path = "src/main.rs"
 
 [features]
-default = ["web-ui", "mcp"]
+default = ["web-ui", "mcp", "sip"]
 web-ui = ["mayphus-ui/web"]
 mcp = ["dep:mayphus-mcp"]
+sip = ["dep:mayphus-sip"]
 media = ["dep:mayphus-media"]
 edge = ["dep:mayphus-edge"]
 eval-memory = []
@@ -21,6 +22,7 @@ mayphus = { path = "../core" }
 mayphus-edge = { path = "../ports/echo-dot/edge", optional = true }
 mayphus-mcp = { path = "../mcp", optional = true }
 mayphus-media = { path = "../media", optional = true }
+mayphus-sip = { path = "../ports/sip", optional = true }
 mayphus-skills = { path = "../skills" }
 mayphus-ui = { path = "../ui", default-features = false, features = ["server"] }
 mayphus-voice = { path = "../voice" }
