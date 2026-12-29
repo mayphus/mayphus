@@ -8,8 +8,7 @@ use crate::display::IndicatorState;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use mayphus_a2ui_parse::{
-    format_countdown_compact, format_temp_c, local_clock_parts, parse_hex_rgb, parse_surface,
-    A2uiBlock, Align,
+    format_countdown_compact, format_temp_c, local_clock_parts, parse_surface, A2uiBlock, Align,
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
