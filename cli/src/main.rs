@@ -244,6 +244,7 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
         extra_protected_routes: vec![mayphus_voice::routes()],
         on_start: vec![mayphus_ui::standby_hook()],
     };
+    mayphus_tools::camera::attach(&mut opts);
     #[cfg(feature = "sense")]
     mayphus_sense::attach(&mut opts);
     #[cfg(feature = "mcp")]

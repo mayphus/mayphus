@@ -51,11 +51,13 @@ mod server_impl {
     use axum::{extract::State, routing::get, Json, Router};
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use mayphus::mesh::{call_peer_tool_with_timeout, find_peers_with_feature, find_tool_owner, peer_has_tool};
-    use mayphus::node::{AppState, Module};
+    use mayphus::node::{AppState, Module, ToolExecutor};
+    use mayphus::NodeRunOptions;
     use serde_json::{json, Value};
     use std::future::Future;
     use std::path::Path;
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::time::Duration;
     use tracing::info;
 
@@ -127,6 +129,89 @@ mod server_impl {
             return Vec::new();
         };
         serde_json::from_str::<Vec<CameraSourceConfig>>(&raw).unwrap_or_default()
+    }
+
+    /// If `{data_dir}/cameras.json` defines HTTP/Frigate snapshot sources, advertise `"camera"`
+    /// and register a local `camera_capture` executor so any mesh peer (e.g. Mi 8 on a call)
+    /// can capture frames from these fixed cameras on demand.
+    pub fn attach(opts: &mut NodeRunOptions) {
+        let sources = load_camera_sources(&opts.config.data_dir);
+        if sources.is_empty() {
+            return;
+        }
+        if !opts.config.features.iter().any(|f| f == "camera") {
+            opts.config.features.push("camera".to_string());
+        }
+        let names: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
+        let has_cap = opts
+            .local_tools
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("camera_capture"));
+        if !has_cap {
+            opts.local_tools.push(json!({
+                "name": "camera_capture",
+                "description": format!(
+                    "Low-level on-demand single-frame capture from configured cameras ({}). Consumed by general camera_look.",
+                    names.join(", ")
+                ),
+                "voice": false,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "camera": { "type": "string", "description": "Camera id or alias" }
+                    }
+                }
+            }));
+        }
+        let base_exec = opts.tool_executor.take();
+        let data_dir = opts.config.data_dir.clone();
+        let http = mayphus::build_http_client();
+        let wrapped: ToolExecutor = Arc::new(move |name: String, args: Value| {
+            let base = base_exec.clone();
+            let dir = data_dir.clone();
+            let client = http.clone();
+            Box::pin(async move {
+                if name == "camera_capture" {
+                    let cur_sources = load_camera_sources(&dir);
+                    if cur_sources.is_empty() {
+                        return Err("no configured cameras in cameras.json".into());
+                    }
+                    let q = args
+                        .get("camera")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let src = if q.is_empty() {
+                        cur_sources.first()
+                    } else {
+                        match_camera_source(&cur_sources, q)
+                    };
+                    let Some(src) = src else {
+                        return Err(format!("no configured camera matching '{q}'"));
+                    };
+                    let frame = fetch_http_snapshot_with_client(&client, src).await?;
+                    return Ok(json!({
+                        "ok": true,
+                        "captured": true,
+                        "camera": frame.camera_label,
+                        "mimeType": frame.mime_type,
+                        "data": frame.data_b64,
+                        "elapsedMs": frame.elapsed_ms,
+                    }));
+                }
+                if let Some(exec) = base {
+                    exec(name, args).await
+                } else {
+                    Err(format!("Unknown local tool: {name}"))
+                }
+            })
+        });
+        opts.tool_executor = Some(wrapped);
+        info!(
+            "camera_capture attached for {} configured source(s): {}",
+            sources.len(),
+            names.join(", ")
+        );
     }
 
     async fn list_all_cameras(state: &AppState) -> Vec<Value> {
@@ -214,8 +299,14 @@ mod server_impl {
             .unwrap_or("image/jpeg")
             .trim()
             .to_string();
+        let label = obj
+            .get("camera")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_label);
         Ok(CapturedFrame {
-            camera_label: fallback_label.to_string(),
+            camera_label: label.to_string(),
             mime_type,
             data_b64,
             width: obj.get("width").and_then(Value::as_u64),
@@ -225,13 +316,12 @@ mod server_impl {
         })
     }
 
-    async fn fetch_http_snapshot(
-        state: &AppState,
+    async fn fetch_http_snapshot_with_client(
+        http: &reqwest::Client,
         src: &CameraSourceConfig,
     ) -> Result<CapturedFrame, String> {
         let t0 = std::time::Instant::now();
-        let resp = state
-            .http
+        let resp = http
             .get(&src.url)
             .timeout(Duration::from_secs(6))
             .send()
@@ -276,6 +366,13 @@ mod server_impl {
         })
     }
 
+    async fn fetch_http_snapshot(
+        state: &AppState,
+        src: &CameraSourceConfig,
+    ) -> Result<CapturedFrame, String> {
+        fetch_http_snapshot_with_client(&state.http, src).await
+    }
+
     async fn capture_from_fleet(state: &AppState, args: &Value) -> Result<CapturedFrame, String> {
         let query = args
             .get("camera")
@@ -305,11 +402,14 @@ mod server_impl {
             }
         }
 
-        let cap_args = json!({
+        let mut cap_args = json!({
             "facing": facing,
             "zoom": zoom,
             "showOnScreen": show_on_screen,
         });
+        if !query.is_empty() {
+            cap_args["camera"] = json!(query);
+        }
 
         // Target a specific mesh node or local node if requested.
         if !query.is_empty() {
@@ -322,15 +422,22 @@ mod server_impl {
                     .await;
                 return parse_capture_tool_output(&res, &state.config.node_id);
             }
-            let matched_peer = {
+            let (matched_peer, all_cam_peers) = {
                 let peers = state.peers.read().await;
-                peers
+                let exact = peers
                     .iter()
                     .find(|(id, meta)| {
                         peer_has_tool(meta, "camera_capture")
                             && (id.eq_ignore_ascii_case(&q_low) || q_low.contains(&id.to_ascii_lowercase()))
                     })
+                    .map(|(id, _)| id.clone());
+                let mut all: Vec<String> = peers
+                    .iter()
+                    .filter(|(_, meta)| peer_has_tool(meta, "camera_capture"))
                     .map(|(id, _)| id.clone())
+                    .collect();
+                all.sort();
+                (exact, all)
             };
             if let Some(peer_id) = matched_peer {
                 let res = call_peer_tool_with_timeout(
@@ -343,12 +450,45 @@ mod server_impl {
                 .await;
                 return parse_capture_tool_output(&res, &peer_id);
             }
+            // Forward named remote camera queries (e.g. 'a1mini', '客厅') to mesh peers hosting
+            // configured cameras (such as pb62).
+            for peer_id in all_cam_peers {
+                let res = call_peer_tool_with_timeout(
+                    state,
+                    &peer_id,
+                    "camera_capture",
+                    &cap_args,
+                    Duration::from_secs(12),
+                )
+                .await;
+                if let Ok(frame) = parse_capture_tool_output(&res, &peer_id) {
+                    return Ok(frame);
+                }
+            }
             return Err(format!(
                 "No camera matching '{query}'. Call camera_look(action=\"list\") to see available cameras."
             ));
         }
 
-        // Default priority: local camera_capture -> mesh peer with camera_capture -> first HTTP source.
+        // Default priority: local node camera (non-HTTP-only) -> mesh peer -> local HTTP source.
+        if !sources.is_empty() {
+            if let Some(owner) = find_tool_owner(state, "camera_capture").await {
+                let res = call_peer_tool_with_timeout(
+                    state,
+                    &owner,
+                    "camera_capture",
+                    &cap_args,
+                    Duration::from_secs(12),
+                )
+                .await;
+                if let Ok(frame) = parse_capture_tool_output(&res, &owner) {
+                    return Ok(frame);
+                }
+            }
+            if let Some(first) = sources.first() {
+                return fetch_http_snapshot(state, first).await;
+            }
+        }
         if state.has_local_tool("camera_capture") {
             let res = state
                 .invoke_tool(None, "camera_capture", &cap_args, Some(Duration::from_secs(12)))
@@ -365,9 +505,6 @@ mod server_impl {
             )
             .await;
             return parse_capture_tool_output(&res, &owner);
-        }
-        if let Some(first) = sources.first() {
-            return fetch_http_snapshot(state, first).await;
         }
         Err("No camera available on this node or connected mesh peers".into())
     }
@@ -445,7 +582,7 @@ mod server_impl {
 }
 
 #[cfg(feature = "server")]
-pub use server_impl::{load_camera_sources, CameraModule};
+pub use server_impl::{attach, load_camera_sources, CameraModule};
 
 #[cfg(test)]
 mod tests {

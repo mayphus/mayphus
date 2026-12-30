@@ -1034,6 +1034,11 @@ public final class MayphusVoiceService extends Service {
                             start.put("suppressMediaDuck", true);
                             start.put("contextHint", contextHint);
                             start.put("initialPrompt", initialPrompt);
+                            if (FlavorBridge.hasCameraCapability(MayphusVoiceService.this)) {
+                                JSONArray caps = new JSONArray();
+                                caps.put("camera");
+                                start.put("capabilities", caps);
+                            }
                             SimpleWebSocket cur = selfRef.get();
                             if (cur != null && voiceWs == cur) cur.sendText(start.toString());
                         } catch (Throwable ignored) {
