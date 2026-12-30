@@ -102,9 +102,9 @@ pub(super) async fn build_live_tools(
 
     if delegate_enabled && seen.insert("delegate".to_string()) {
         let desc = if mcp_count > 0 {
-            "Delegate backend actions in plain language: smart-home / Home Assistant / camera-NVR / MCP controls, TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), simulated time travel (screens/Time PIP/scene image/LEDs/sound/lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
+            "Delegate backend actions in plain language: smart-home / Home Assistant / camera-NVR / MCP controls, TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), dynamic room atmosphere & time travel (`atmosphere`: full-bleed scene image, PIP HUD, LEDs, chimes, room lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
         } else {
-            "Delegate backend actions in plain language: TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), simulated time travel (screens/Time PIP/scene image/LEDs/sound/lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
+            "Delegate backend actions in plain language: TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), dynamic room atmosphere & time travel (`atmosphere`: full-bleed scene image, PIP HUD, LEDs, chimes, room lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
         };
         decls.push(json!({
             "name": "delegate",

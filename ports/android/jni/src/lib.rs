@@ -210,7 +210,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
 
         rt.block_on(async move {
             let mut modules = mayphus_tools::default_modules();
-            modules.push(Arc::new(mayphus_ui::TimeTravelModule));
+            modules.push(Arc::new(mayphus_ui::AtmosphereModule));
             let _ = run_node_with_options(NodeRunOptions {
                 config: cfg,
                 local_tools,

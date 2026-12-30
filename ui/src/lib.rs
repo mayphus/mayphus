@@ -4,9 +4,9 @@ pub mod actions;
 #[cfg(feature = "server")]
 pub mod director;
 #[cfg(feature = "server")]
-pub mod standby;
+pub mod atmosphere;
 #[cfg(feature = "server")]
-pub mod time_travel;
+pub mod standby;
 #[cfg(feature = "server")]
 pub mod visuals;
 #[cfg(feature = "web")]
@@ -315,9 +315,9 @@ mod hooks {
 }
 
 #[cfg(feature = "server")]
-pub use hooks::{hooks, standby_hook, DefaultUi};
+pub use atmosphere::AtmosphereModule;
 #[cfg(feature = "server")]
-pub use time_travel::TimeTravelModule;
+pub use hooks::{hooks, standby_hook, DefaultUi};
 
 #[cfg(all(test, feature = "server"))]
 mod tests {

@@ -42,97 +42,122 @@ pub fn build_now_playing_surface(res: &Value) -> Option<Value> {
     Some(card)
 }
 
-pub struct TimeTravelCardSpec<'a> {
-    pub phase: &'a str, // "jumping" | "arrived" | "returning"
-    pub from_year: i32,
-    pub to_year: i32,
-    pub year_label: &'a str,
-    pub date_label: &'a str,
-    pub location: &'a str,
-    pub atmosphere: &'a str,
-    pub delta_label: &'a str,
+pub struct AtmospherePipSpec<'a> {
+    pub label: &'a str,
+    pub value: &'a str,
+    pub meta: &'a str,
+    pub delta: &'a str,
+    pub show_clock: bool,
+}
+
+pub struct AtmosphereCardSpec<'a> {
+    pub phase: &'a str,      // "transition" | "active" | "clearing"
+    pub transition: &'a str, // "warp" | "fade"
+    pub title: &'a str,
+    pub mood: &'a str,
     pub accent: &'a str,
+    pub from_year: Option<i32>,
+    pub to_year: Option<i32>,
+    pub year_label: Option<&'a str>,
+    pub pip: Option<AtmospherePipSpec<'a>>,
     pub image_src: Option<&'a str>,
     pub loading_image: bool,
     pub started_at_ms: i64,
 }
 
-/// Build an A2UI v1.0 time-travel portal / atmospheric scene + Time PIP surface.
-pub fn build_time_travel_surface(spec: &TimeTravelCardSpec<'_>) -> Value {
+/// Build an A2UI v1.0 dynamic room atmosphere surface (scene backdrop + optional warp transition + floating PIP HUD).
+pub fn build_atmosphere_surface(spec: &AtmosphereCardSpec<'_>) -> Value {
     let accent = sanitize_hex_color(Some(spec.accent), "#38BDF8");
-    let eyebrow = match spec.phase {
-        "jumping" => "TEMPORAL JUMP",
-        "returning" => "RETURNING TO PRESENT",
-        _ => "TIME TRAVEL · ARRIVED",
+    let eyebrow = match (spec.phase, spec.transition) {
+        ("transition", "warp") => "TEMPORAL JUMP",
+        ("transition", _) => "SETTING ATMOSPHERE",
+        ("clearing", _) => "RETURNING TO NORMAL",
+        _ => spec
+            .pip
+            .as_ref()
+            .map(|p| p.label)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("ATMOSPHERE"),
     };
-    let clean_loc = spec.location.trim();
-    let clean_date = spec.date_label.trim();
-    let clean_atmo = spec.atmosphere.trim();
-    let subtitle = match (clean_date.is_empty(), clean_loc.is_empty()) {
-        (false, false) => format!("{clean_date} · {clean_loc}"),
-        (false, true) => clean_date.to_string(),
-        (true, false) => clean_loc.to_string(),
-        (true, true) => String::new(),
-    };
+    let clean_title = spec.title.trim();
+    let clean_mood = spec.mood.trim();
+    let hero_text = spec
+        .year_label
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| spec.pip.as_ref().map(|p| p.value).filter(|s| !s.trim().is_empty()))
+        .unwrap_or(clean_title);
 
     let mut components = Vec::new();
     let mut root_children: Vec<String> = Vec::new();
     components.push(comp_text("eyebrow", eyebrow, "caption", Some(&accent)));
-    components.push(comp_text("year", spec.year_label, "hero", Some("#FFFFFF")));
     root_children.push("eyebrow".into());
-    root_children.push("year".into());
-    if !subtitle.is_empty() {
-        components.push(comp_text("subtitle", &subtitle, "h2", Some("#D1D5DB")));
-        root_children.push("subtitle".into());
+    if !hero_text.is_empty() {
+        components.push(comp_text("hero", hero_text, "hero", Some("#FFFFFF")));
+        root_children.push("hero".into());
     }
-    if !clean_atmo.is_empty() {
-        components.push(comp_text("atmosphere", clean_atmo, "body", Some("#9CA3AF")));
-        root_children.push("atmosphere".into());
+    if !clean_title.is_empty() && clean_title != hero_text {
+        components.push(comp_text("title", clean_title, "h2", Some("#D1D5DB")));
+        root_children.push("title".into());
     }
-    if let Some(src) = spec.image_src.map(str::trim).filter(|s| !s.is_empty()) {
-        let alt = if clean_loc.is_empty() {
-            spec.year_label.to_string()
-        } else {
-            format!("{} ({})", clean_loc, spec.year_label)
-        };
-        components.push(comp_image("scene", src, &alt));
+    if !clean_mood.is_empty() {
+        components.push(comp_text("mood", clean_mood, "body", Some("#9CA3AF")));
+        root_children.push("mood".into());
+    }
+    let clean_img = spec.image_src.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(src) = clean_img {
+        let alt = if clean_title.is_empty() { hero_text } else { clean_title };
+        components.push(comp_image("scene", src, alt));
         root_children.push("scene".into());
     }
-    if spec.phase == "arrived" {
+    if spec.phase == "active" {
         components.push(comp_button(
-            "btn_return",
-            "Return to Present",
+            "btn_clear",
+            "Return to Normal",
             "secondary",
-            "time_travel",
-            json!({ "action": "return" }),
+            "atmosphere",
+            json!({ "action": "clear" }),
         ));
-        components.push(comp_row_aligned("actions", vec!["btn_return"], "sm", false, Some("center")));
+        components.push(comp_row_aligned(
+            "actions",
+            vec!["btn_clear"],
+            "sm",
+            false,
+            Some("center"),
+        ));
         root_children.push("actions".into());
     }
     let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
     components.push(comp_column_aligned("root", root_refs, "sm", Some("center")));
 
-    let sticky = spec.phase != "returning";
+    let sticky = spec.phase != "clearing";
     let ttl_secs = if sticky { 0 } else { 4 };
-    let clean_img = spec.image_src.map(str::trim).filter(|s| !s.is_empty());
+    let pip_json = spec.pip.as_ref().map(|p| {
+        json!({
+            "label": p.label.trim(),
+            "value": p.value.trim(),
+            "meta": p.meta.trim(),
+            "delta": p.delta.trim(),
+            "showClock": p.show_clock,
+        })
+    });
 
     let mut env = json!({
         "type": "show_card",
-        "kind": "time_travel",
-        "cardId": "time-travel-active",
+        "kind": "atmosphere",
+        "cardId": "atmosphere-active",
         "sticky": sticky,
         "ttlSecs": ttl_secs,
         "force": true,
-        "timeTravel": {
+        "atmosphere": {
             "phase": spec.phase,
+            "transition": spec.transition,
+            "title": clean_title,
+            "mood": clean_mood,
+            "accent": accent,
             "fromYear": spec.from_year,
             "toYear": spec.to_year,
             "yearLabel": spec.year_label,
-            "dateLabel": clean_date,
-            "location": clean_loc,
-            "atmosphere": clean_atmo,
-            "deltaLabel": spec.delta_label,
-            "accent": accent,
+            "pip": pip_json,
             "imageSrc": clean_img,
             "loadingImage": spec.loading_image,
             "startedAtMs": spec.started_at_ms

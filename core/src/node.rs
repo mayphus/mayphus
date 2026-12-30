@@ -40,54 +40,54 @@ pub struct NodeDiagnostics {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TimeTravelState {
-    pub target_year: i32,
-    pub date_label: String,
-    pub location: String,
-    pub atmosphere: String,
+pub struct AtmospherePip {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub meta: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub delta: String,
+    #[serde(default)]
+    pub show_clock: bool,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtmosphereState {
+    pub title: String,
+    pub mood: String,
     pub accent: String,
     pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pip: Option<AtmospherePip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_src: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_light_state: Option<String>,
 }
 
-impl TimeTravelState {
-    pub fn year_label(&self) -> String {
-        if self.target_year <= 0 {
-            format!("{} BCE", self.target_year.saturating_abs() + 1)
-        } else {
-            format!("{}", self.target_year)
-        }
-    }
-
+impl AtmosphereState {
     pub fn prompt_block(&self) -> String {
-        let mut out = format!(
-            "\n\n[ACTIVE TIME TRAVEL SIMULATION]\n\
-             - Simulated Era / Year: {} ({})\n\
-             - Location: {}\n\
-             - Atmosphere: {}\n\
-             Stay immersed in this simulated time and place while keeping your active persona voice. \
-             Describe surroundings, era context, and answers naturally as if you and the user are currently there, \
-             until the user asks to jump to another era or return to the present (call `time_travel` with `action=\"return\"`).\n",
-            self.year_label(),
-            self.date_label,
-            self.location,
-            self.atmosphere
-        );
-        if self.atmosphere.trim().is_empty() {
-            out = format!(
-                "\n\n[ACTIVE TIME TRAVEL SIMULATION]\n\
-                 - Simulated Era / Year: {} ({})\n\
-                 - Location: {}\n\
-                 Stay immersed in this simulated time and place while keeping your active persona voice \
-                 until the user asks to jump elsewhere or return to the present (`time_travel` with `action=\"return\"`).\n",
-                self.year_label(),
-                self.date_label,
-                self.location,
-            );
+        let mut out = format!("\n\n[ACTIVE ROOM ATMOSPHERE]\n- Scene: {}\n", self.title);
+        if let Some(pip) = self.pip.as_ref() {
+            if !pip.value.is_empty() {
+                if pip.meta.is_empty() {
+                    out.push_str(&format!("- {}: {}\n", pip.label, pip.value));
+                } else {
+                    out.push_str(&format!("- {}: {} ({})\n", pip.label, pip.value, pip.meta));
+                }
+            }
         }
+        if !self.mood.trim().is_empty() {
+            out.push_str(&format!("- Mood / Surroundings: {}\n", self.mood.trim()));
+        }
+        out.push_str(
+            "Stay naturally immersed in this simulated scene/atmosphere while keeping your active persona voice. \
+             Describe surroundings, era/place context, and answers as if you and the user are currently there, \
+             until the user asks to change scenes or return to normal (call `atmosphere` with `action=\"clear\"`).\n",
+        );
         out
     }
 }
@@ -186,7 +186,7 @@ pub struct AppState {
     pub modules: Vec<Arc<dyn Module>>,
     pub ha_context_cache: Arc<RwLock<Option<(std::time::Instant, String)>>>,
     pub media_library_cache: Arc<RwLock<Option<(std::time::Instant, String)>>>,
-    pub time_travel: Arc<RwLock<Option<TimeTravelState>>>,
+    pub atmosphere: Arc<RwLock<Option<AtmosphereState>>>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -207,17 +207,17 @@ impl AppState {
             modules: Vec::new(),
             ha_context_cache: Arc::new(RwLock::new(None)),
             media_library_cache: Arc::new(RwLock::new(None)),
-            time_travel: Arc::new(RwLock::new(None)),
+            atmosphere: Arc::new(RwLock::new(None)),
             shutdown_rx: tokio::sync::watch::channel(false).1,
         }
     }
 
-    pub async fn time_travel_prompt_block(&self) -> String {
-        self.time_travel
+    pub async fn atmosphere_prompt_block(&self) -> String {
+        self.atmosphere
             .read()
             .await
             .as_ref()
-            .map(TimeTravelState::prompt_block)
+            .map(AtmosphereState::prompt_block)
             .unwrap_or_default()
     }
 

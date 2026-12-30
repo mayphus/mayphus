@@ -231,7 +231,7 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
         tools_for_features(&config.features, config.clone(), display.clone());
 
     let mut modules = mayphus_tools::default_modules();
-    modules.push(std::sync::Arc::new(mayphus_ui::TimeTravelModule));
+    modules.push(std::sync::Arc::new(mayphus_ui::AtmosphereModule));
     #[cfg_attr(not(any(feature = "mcp", feature = "sip", feature = "sense")), allow(unused_mut))]
     let mut opts = NodeRunOptions {
         config,
