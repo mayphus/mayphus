@@ -19,6 +19,7 @@ final class FlavorBridge {
     private Consumer<JSONObject> onCardHandler;
     private LocationCopilotHelper locationHelper;
     private TelephonyHelper telephonyHelper;
+    private TailscaleWifiHelper tailscaleHelper;
 
     static boolean isAppliance() {
         return true;
@@ -94,9 +95,15 @@ final class FlavorBridge {
                 ctx,
                 (state, active) -> onCallState.accept(active, state == TelephonyManager.CALL_STATE_RINGING));
         telephonyHelper.start();
+        tailscaleHelper = new TailscaleWifiHelper(ctx);
+        tailscaleHelper.start();
     }
 
     void stop() {
+        if (tailscaleHelper != null) {
+            tailscaleHelper.stop();
+            tailscaleHelper = null;
+        }
         if (locationHelper != null) {
             locationHelper.stop();
             locationHelper = null;
