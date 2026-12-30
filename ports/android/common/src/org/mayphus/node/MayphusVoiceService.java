@@ -468,6 +468,9 @@ public final class MayphusVoiceService extends Service {
             caps.put("speaker");
             caps.put("display");
             caps.put("android");
+            if (FlavorBridge.hasCameraCapability(this)) {
+                caps.put("camera");
+            }
 
             JSONArray tools = new JSONArray();
             tools.put(makeTool(

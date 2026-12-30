@@ -150,9 +150,6 @@ final class FlavorBridge {
         caps.put("led");
         caps.put("phone");
         caps.put("sms");
-        if (appContext != null && CameraCaptureHelper.hasCameraCapability(appContext)) {
-            caps.put("camera");
-        }
 
         tools.put(MayphusVoiceService.makeTool(
                 "camera_capture",
