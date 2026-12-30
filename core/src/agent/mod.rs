@@ -660,6 +660,7 @@ pub async fn run_agent_turn_with_route(
          For numeric trends or quantitative comparisons, pass `chart` (`type: \"line\"|\"bar\"`, `unit`, `points`) in `ui_show` for a crisp deterministic chart. \
          For conceptual takeaways, quotes, or simplified summaries, pass `layout: \"statement\"` in `ui_show`. \
          For any dynamic room atmosphere, immersive scene/mood ('rainy Kyoto tea house', 'fireplace cabin', 'orbiting Saturn', 'cyberpunk focus'), OR time travel / 时空穿梭 / era jump / return-to-normal request, ALWAYS call `atmosphere` (passing `title`, `mood`, optional `year`/`date` for time travel warp + Time PIP, optional `pip`, `transition`, `imagePrompt`, `accent`, `ledPattern`, `sound`, or `action: \"clear\"` to return to normal) to transform displays, PIP HUD, LEDs, chimes, and room lights together. \
+         For any visual inspection request ('look at this', 'what is this', 'check the 3D printer / living room / Mi 8 camera', '看看这个', '帮我看看'), call `camera_look` (pass `question`, optional `camera` name/node, `facing`, `zoom`; or `action: \"list\"` to list available cameras across the mesh). \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );

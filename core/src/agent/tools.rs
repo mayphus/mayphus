@@ -145,7 +145,7 @@ pub async fn collect_mesh_tools(
 }
 
 pub async fn build_agent_tools(state: &AppState) -> Vec<Value> {
-    const EXCLUDED: &[&str] = &["delegate", "end_session", "voice_mode", "camera_look"];
+    const EXCLUDED: &[&str] = &["delegate", "end_session", "voice_mode", "camera_capture"];
     let mut seen = HashSet::new();
     let collected = collect_mesh_tools(
         state,

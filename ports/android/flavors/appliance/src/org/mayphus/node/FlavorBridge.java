@@ -155,13 +155,13 @@ final class FlavorBridge {
         }
 
         tools.put(MayphusVoiceService.makeTool(
-                "camera_snapshot",
-                "Capture an on-demand photo with Mi 8's camera (back or front, optional 1.0-4.0x digital zoom) and preview it on Mi 8's screen.",
+                "camera_capture",
+                "Low-level camera frame capture returning base64 JPEG from Mi 8 (back or front, optional 1.0-4.0x digital zoom). Consumed by general camera_look.",
                 new String[]{},
                 new JSONObject()
                         .put("facing", new JSONObject().put("type", "string").put("description", "back (default) or front"))
                         .put("zoom", new JSONObject().put("type", "number").put("description", "Optional digital zoom 1.0-4.0"))
-                        .put("showOnScreen", new JSONObject().put("type", "boolean").put("description", "Show snapshot on Mi 8 OLED screen (default true)"))));
+                        .put("showOnScreen", new JSONObject().put("type", "boolean").put("description", "Preview snapshot on Mi 8 OLED screen (default true)"))));
 
         tools.put(MayphusVoiceService.makeTool(
                 "led_set",
@@ -200,7 +200,7 @@ final class FlavorBridge {
     }
 
     String[] handleToolCall(String toolName, JSONObject args, Consumer<String> sendLed) throws Exception {
-        if ("camera_snapshot".equals(toolName)) {
+        if ("camera_capture".equals(toolName)) {
             if (appContext == null) {
                 return new String[]{"err", "Camera context unavailable"};
             }
@@ -209,15 +209,17 @@ final class FlavorBridge {
             boolean showOnScreen = args.optBoolean("showOnScreen", true);
             sendLed.accept("pulse");
             CameraCaptureHelper.Snapshot snap = CameraCaptureHelper.captureSnapshot(appContext, facing, zoom);
+            String b64 = Base64.encodeToString(snap.jpeg, Base64.NO_WRAP);
             if (showOnScreen && onCardHandler != null) {
-                String dataUri = "data:image/jpeg;base64," + Base64.encodeToString(snap.jpeg, Base64.NO_WRAP);
-                JSONObject card = MayphusVoiceService.buildCameraPreviewCard(dataUri);
+                JSONObject card = MayphusVoiceService.buildCameraPreviewCard("data:image/jpeg;base64," + b64);
                 if (card != null) {
                     onCardHandler.accept(card);
                 }
             }
             JSONObject res = new JSONObject();
             res.put("captured", true);
+            res.put("mimeType", "image/jpeg");
+            res.put("data", b64);
             res.put("facing", snap.facing);
             res.put("width", snap.width);
             res.put("height", snap.height);

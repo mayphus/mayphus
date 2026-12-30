@@ -62,12 +62,14 @@ pub(super) async fn build_live_tools(
     if has_camera {
         decls.push(json!({
             "name": "camera_look",
-            "description": "Take a sharp photo with the device camera and inspect it directly. ALWAYS call this immediately when the user points at something or asks 'look at this', 'what is this', 'what animal/plant/object is this', '这是什么', '看看这个', '帮宝宝认一下', or asks to zoom in ('拉近看看'). Pass zoom=2.0 to 4.0 for distant subjects like zoo animals or signs.",
+            "description": "Take a sharp photo with the device camera (or another named fleet camera) and inspect it directly. ALWAYS call this immediately when the user points at something or asks 'look at this', 'what is this', 'what animal/plant/object is this', '这是什么', '看看这个', '帮宝宝认一下', or asks to zoom in ('拉近看看'). Pass zoom=2.0 to 4.0 for distant subjects like zoo animals or signs.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" },
-                    "zoom": { "type": "NUMBER", "description": "Optional digital zoom factor 1.0 to 4.0 (default 1.0; use 2.0-3.5 for distant animals or signs)" }
+                    "zoom": { "type": "NUMBER", "description": "Optional digital zoom factor 1.0 to 4.0 (default 1.0; use 2.0-3.5 for distant animals or signs)" },
+                    "camera": { "type": "STRING", "description": "Optional remote camera name/node (omit to use this device's own camera)" },
+                    "question": { "type": "STRING", "description": "Optional specific question when inspecting a remote camera" }
                 }
             }
         }));
@@ -103,9 +105,9 @@ pub(super) async fn build_live_tools(
 
     if delegate_enabled && seen.insert("delegate".to_string()) {
         let desc = if mcp_count > 0 {
-            "Delegate backend actions in plain language: smart-home / Home Assistant / camera-NVR / MCP controls, TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), dynamic room atmosphere & time travel (`atmosphere`: full-bleed scene image, PIP HUD, LEDs, chimes, room lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
+            "Delegate backend actions in plain language: smart-home / Home Assistant / camera inspection (`camera_look` across Mi 8, 3D printer, living room) / MCP controls, TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), dynamic room atmosphere & time travel (`atmosphere`: full-bleed scene image, PIP HUD, LEDs, chimes, room lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
         } else {
-            "Delegate backend actions in plain language: TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), dynamic room atmosphere & time travel (`atmosphere`: full-bleed scene image, PIP HUD, LEDs, chimes, room lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
+            "Delegate backend actions in plain language: camera inspection (`camera_look` across fleet cameras), TV media playback & control (play shows/music, list local library, pause/resume/stop/next/volume/CEC power), dynamic room atmosphere & time travel (`atmosphere`: full-bleed scene image, PIP HUD, LEDs, chimes, room lights), displaying pictures or visual cards (`ui_show`), timers/alarms/reminders, saving/forgetting/searching memories, driving navigation/routes, or multi-step tasks. Returns a concise factual result to speak."
         };
         decls.push(json!({
             "name": "delegate",

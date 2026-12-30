@@ -436,64 +436,60 @@ pub(super) async fn spawn_voice_tool_call(
     let done_tx = tool_done_tx.clone();
     let cid = call_id.clone();
     let name_bg = name.clone();
-    let handle = if name_bg == "camera_look" {
-        if !has_camera {
-            tokio::spawn(async move {
-                let _ = done_tx.send((
-                    cid,
-                    name_bg,
-                    json!({ "ok": false, "error": "client has no camera capability" }),
-                ));
-            })
+    let remote_cam_requested = args
+        .get("camera")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|c| !c.eq_ignore_ascii_case(&state.config.node_id));
+    let handle = if name_bg == "camera_look" && has_camera && !remote_cam_requested {
+        let facing = args
+            .get("facing")
+            .and_then(|v| v.as_str())
+            .unwrap_or("back");
+        let zoom = args
+            .get("zoom")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(1.0, 4.0);
+        let (img_tx, img_rx) = oneshot::channel();
+        let req_id = if cid.is_empty() {
+            format!("cam-{}", now_unix_ms())
         } else {
-            let facing = args
-                .get("facing")
-                .and_then(|v| v.as_str())
-                .unwrap_or("back");
-            let zoom = args
-                .get("zoom")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(1.0, 4.0);
-            let (img_tx, img_rx) = oneshot::channel();
-            let req_id = if cid.is_empty() {
-                format!("cam-{}", now_unix_ms())
-            } else {
-                cid.clone()
+            cid.clone()
+        };
+        pending_camera.lock().await.insert(req_id.clone(), img_tx);
+        let _ = c_tx
+            .send(Message::Text(
+                json!({
+                    "type": "capture_image",
+                    "id": req_id,
+                    "facing": facing,
+                    "zoom": zoom,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let pending_bg = pending_camera.clone();
+        tokio::spawn(async move {
+            let res = match tokio::time::timeout(Duration::from_secs(9), img_rx).await {
+                Ok(Ok(Ok((mime, b64)))) => json!({
+                    "ok": true,
+                    "captured": true,
+                    "mimeType": mime,
+                    "bytes": (b64.len() * 3) / 4,
+                    "note": "Image frame sent to your vision input; describe what you see directly."
+                }),
+                Ok(Ok(Err(e))) => json!({ "ok": false, "error": e }),
+                Ok(Err(_)) => json!({ "ok": false, "error": "camera capture cancelled" }),
+                Err(_) => {
+                    pending_bg.lock().await.remove(&req_id);
+                    json!({ "ok": false, "error": "camera capture timed out" })
+                }
             };
-            pending_camera.lock().await.insert(req_id.clone(), img_tx);
-            let _ = c_tx
-                .send(Message::Text(
-                    json!({
-                        "type": "capture_image",
-                        "id": req_id,
-                        "facing": facing,
-                        "zoom": zoom,
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
-            let pending_bg = pending_camera.clone();
-            tokio::spawn(async move {
-                let res = match tokio::time::timeout(Duration::from_secs(9), img_rx).await {
-                    Ok(Ok(Ok((mime, b64)))) => json!({
-                        "ok": true,
-                        "captured": true,
-                        "mimeType": mime,
-                        "bytes": (b64.len() * 3) / 4,
-                        "note": "Image frame sent to your vision input; describe what you see directly."
-                    }),
-                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e }),
-                    Ok(Err(_)) => json!({ "ok": false, "error": "camera capture cancelled" }),
-                    Err(_) => {
-                        pending_bg.lock().await.remove(&req_id);
-                        json!({ "ok": false, "error": "camera capture timed out" })
-                    }
-                };
-                let _ = done_tx.send((cid, name_bg, res));
-            })
-        }
+            let _ = done_tx.send((cid, name_bg, res));
+        })
     } else {
         tokio::spawn(async move {
             let res = execute_live_tool(&st, &owners_arc, &name_bg, &args).await;

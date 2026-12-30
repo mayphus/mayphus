@@ -243,6 +243,116 @@ pub async fn call_text_llm(
     Ok(extract_gemini_text(&body))
 }
 
+/// Analyze a single base64-encoded image (JPEG/PNG/WebP) with a text prompt using
+/// Gemini multimodal (preferred when `GEMINI_API_KEY` is configured) or an
+/// OpenAI-compatible vision chat-completions endpoint.
+pub async fn call_vision_llm(
+    client: &reqwest::Client,
+    llm: TextLlmConfig<'_>,
+    mime_type: &str,
+    data_b64: &str,
+    prompt: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let clean_mime = mime_type.trim();
+    let clean_b64 = data_b64.trim();
+    if clean_b64.is_empty() {
+        return Err("empty image data for vision LLM".into());
+    }
+    let clean_prompt = if prompt.trim().is_empty() {
+        "Describe what you see concisely."
+    } else {
+        prompt.trim()
+    };
+
+    if !llm.gemini_api_key.trim().is_empty() {
+        let model = std::env::var("MAYPHUS_VISION_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| llm.gemini_model.trim().to_string());
+        let model = model.trim_start_matches("models/");
+        let url = format!("{DEFAULT_GEMINI_TTS_BASE}/models/{model}:generateContent");
+        let payload = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "text": clean_prompt },
+                    { "inline_data": { "mime_type": clean_mime, "data": clean_b64 } }
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 600
+            }
+        });
+        let res = post_json_with_retry(
+            client,
+            &url,
+            ("x-goog-api-key", llm.gemini_api_key.trim()),
+            &payload,
+            timeout_secs,
+        )
+        .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            let snippet = crate::types::truncate_chars_ellipsis(body.trim(), 300);
+            return Err(if snippet.is_empty() {
+                format!("Gemini vision HTTP {status}")
+            } else {
+                format!("Gemini vision HTTP {status}: {snippet}")
+            });
+        }
+        let body: Value = res.json().await.map_err(|e| e.to_string())?;
+        let text = extract_gemini_text(&body);
+        if text.is_empty() {
+            return Err("Gemini vision returned empty text".into());
+        }
+        return Ok(text);
+    }
+
+    if !llm.llm_api_key.trim().is_empty() {
+        let base = llm.llm_base_url.trim().trim_end_matches('/');
+        let url = format!("{base}/chat/completions");
+        let bearer = format!("Bearer {}", llm.llm_api_key.trim());
+        let data_uri = format!("data:{clean_mime};base64,{clean_b64}");
+        let payload = json!({
+            "model": llm.llm_model.trim(),
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": clean_prompt },
+                    { "type": "image_url", "image_url": { "url": data_uri } }
+                ]
+            }],
+            "temperature": 0.2
+        });
+        let res = post_json_with_retry(
+            client,
+            &url,
+            ("authorization", &bearer),
+            &payload,
+            timeout_secs,
+        )
+        .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("OpenAI-compatible vision HTTP {status}: {body}"));
+        }
+        let body: Value = res.json().await.map_err(|e| e.to_string())?;
+        return Ok(body
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string());
+    }
+
+    Err("Neither GEMINI_API_KEY nor MAYPHUS_LLM_API_KEY is configured for vision".into())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmToolCall {
     pub id: String,

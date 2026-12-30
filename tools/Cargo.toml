@@ -9,6 +9,7 @@ default = ["server"]
 server = [
   "mayphus/server",
   "dep:axum",
+  "dep:base64",
   "dep:reqwest",
   "dep:tokio",
   "dep:tracing",
@@ -16,6 +17,7 @@ server = [
 
 [dependencies]
 axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 mayphus = { path = "../core", default-features = false }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
