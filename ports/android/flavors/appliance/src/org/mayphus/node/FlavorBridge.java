@@ -196,7 +196,7 @@ final class FlavorBridge {
                 new JSONObject().put("digits", new JSONObject().put("type", "string"))));
         tools.put(MayphusVoiceService.makeTool(
                 "sms_send",
-                "Send an SMS text message from Mi 8 (restricted to whitelisted owner numbers; defaults to owner if 'to' is omitted). Keep plain-text messages concise (<= 60 Chinese chars / 1 SMS segment when possible).",
+                "Send an SMS text message from Mi 8 (restricted to whitelisted owner numbers; defaults to owner if 'to' is omitted). Keep plain-text messages concise (<= 140 chars / single SMS segment when possible).",
                 new String[]{"text"},
                 new JSONObject()
                         .put("to", new JSONObject().put("type", "string").put("description", "Whitelisted phone number; omit to text owner"))

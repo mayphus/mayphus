@@ -87,7 +87,7 @@ pub(crate) async fn run_rtp_voice_bridge(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let context_hint = format!(
         "You are currently on a live LAN SIP desk phone call (Yealink T19P E2, direction={direction}). \
-         {}Speak concisely and naturally in Mandarin Chinese. You can use tools or delegate for smart home, \
+         {}Speak concisely and naturally in the caller's language. You can use tools or delegate for smart home, \
          timers, memory, weather, or search. When the conversation is done or the user says goodbye, \
          call `end_session` to hang up.",
         if purpose.is_empty() {
@@ -98,13 +98,13 @@ pub(crate) async fn run_rtp_voice_bridge(
     );
     let initial_prompt = match direction.as_str() {
         "outbound" if !purpose.is_empty() => {
-            format!("System event: The user just picked up the desk phone you rang. State your purpose briefly and naturally in Chinese right now: {purpose}")
+            format!("System event: The user just picked up the desk phone you rang. State your purpose briefly and naturally right now: {purpose}")
         }
         "inbound_reset" => {
-            "System event: The user dialed *0 on the desk phone to start a fresh conversation. Confirm briefly in Chinese that context has been reset and ask how you can help.".to_string()
+            "System event: The user dialed *0 on the desk phone to start a fresh conversation. Confirm briefly that context has been reset and ask how you can help.".to_string()
         }
         _ => {
-            "System event: The user just picked up the desk phone handset to call you. Greet them briefly and naturally in Chinese (e.g. '喂，我在，有什么事？').".to_string()
+            "System event: The user just picked up the desk phone handset to call you. Greet them briefly and naturally.".to_string()
         }
     };
 

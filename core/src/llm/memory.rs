@@ -73,9 +73,6 @@ pub fn is_rejected_memory_candidate(note: &str) -> bool {
         "supports video playback through the assistant",
         "assistant cannot",
         "assistant is unable",
-        "摄像头对助手不可访问",
-        "无法查看摄像头",
-        "助手无法",
     ];
     if CAPABILITY_MARKERS.iter().any(|m| lower.contains(m)) {
         return true;

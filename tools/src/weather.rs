@@ -222,16 +222,16 @@ fn geo_label(geo: &CachedGeo) -> String {
 pub fn known_city_coords(city: &str) -> Option<CachedGeo> {
     let key = city.trim().to_lowercase();
     let (lat, lon, name, country) = match key.as_str() {
-        "hangzhou" | "杭州" => (30.2741, 120.1551, "Hangzhou", "China"),
-        "beijing" | "北京" => (39.9042, 116.4074, "Beijing", "China"),
-        "shanghai" | "上海" => (31.2304, 121.4737, "Shanghai", "China"),
-        "shenzhen" | "深圳" => (22.5431, 114.0579, "Shenzhen", "China"),
-        "guangzhou" | "广州" => (23.1291, 113.2644, "Guangzhou", "China"),
-        "chengdu" | "成都" => (30.5728, 104.0668, "Chengdu", "China"),
-        "hong kong" | "hongkong" | "香港" => (22.3193, 114.1694, "Hong Kong", "China"),
-        "taipei" | "台北" => (25.0330, 121.5654, "Taipei", "Taiwan"),
-        "tokyo" | "东京" => (35.6762, 139.6503, "Tokyo", "Japan"),
-        "singapore" | "新加坡" => (1.3521, 103.8198, "Singapore", "Singapore"),
+        "hangzhou" => (30.2741, 120.1551, "Hangzhou", "China"),
+        "beijing" => (39.9042, 116.4074, "Beijing", "China"),
+        "shanghai" => (31.2304, 121.4737, "Shanghai", "China"),
+        "shenzhen" => (22.5431, 114.0579, "Shenzhen", "China"),
+        "guangzhou" => (23.1291, 113.2644, "Guangzhou", "China"),
+        "chengdu" => (30.5728, 104.0668, "Chengdu", "China"),
+        "hong kong" | "hongkong" => (22.3193, 114.1694, "Hong Kong", "China"),
+        "taipei" => (25.0330, 121.5654, "Taipei", "Taiwan"),
+        "tokyo" => (35.6762, 139.6503, "Tokyo", "Japan"),
+        "singapore" => (1.3521, 103.8198, "Singapore", "Singapore"),
         "san francisco" | "sf" => (37.7749, -122.4194, "San Francisco", "United States"),
         "new york" | "nyc" => (40.7128, -74.0060, "New York", "United States"),
         "london" => (51.5074, -0.1278, "London", "United Kingdom"),
@@ -328,26 +328,16 @@ pub fn extract_city_from_text(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
     const PATTERNS: &[(&str, &str)] = &[
         ("hangzhou", "Hangzhou"),
-        ("杭州", "Hangzhou"),
         ("beijing", "Beijing"),
-        ("北京", "Beijing"),
         ("shanghai", "Shanghai"),
-        ("上海", "Shanghai"),
         ("shenzhen", "Shenzhen"),
-        ("深圳", "Shenzhen"),
         ("guangzhou", "Guangzhou"),
-        ("广州", "Guangzhou"),
         ("chengdu", "Chengdu"),
-        ("成都", "Chengdu"),
         ("hong kong", "Hong Kong"),
         ("hongkong", "Hong Kong"),
-        ("香港", "Hong Kong"),
         ("taipei", "Taipei"),
-        ("台北", "Taipei"),
         ("tokyo", "Tokyo"),
-        ("东京", "Tokyo"),
         ("singapore", "Singapore"),
-        ("新加坡", "Singapore"),
         ("san francisco", "San Francisco"),
         ("new york", "New York"),
         ("london", "London"),
@@ -506,8 +496,8 @@ mod tests {
     fn known_cities_resolve_without_geocoding() {
         let hz = known_city_coords("Hangzhou").expect("Hangzhou");
         assert_eq!(hz.name, "Hangzhou");
-        let hz_zh = known_city_coords("杭州").expect("杭州");
-        assert_eq!(hz_zh.name, "Hangzhou");
+        let tokyo = known_city_coords("Tokyo").expect("Tokyo");
+        assert_eq!(tokyo.name, "Tokyo");
         assert!(known_city_coords("SomeNonExistentTown123").is_none());
     }
 }

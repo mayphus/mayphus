@@ -62,7 +62,7 @@ pub(super) async fn build_live_tools(
     if has_camera {
         decls.push(json!({
             "name": "camera_look",
-            "description": "Take a sharp photo with the device camera (or another named fleet camera) and inspect it, OR open/close the live viewfinder with real-time object tracking. Call immediately when the user asks 'what is this', '这是什么', '看看这个', '帮宝宝认一下', '拉近看看' (zoom=2.0-4.0), OR use action='preview' for '打开取景器/打开摄像头/带宝宝看动物' and action='close' for '关掉摄像头/关闭取景器'.",
+            "description": "Take a sharp photo with the device camera (or another named fleet camera) and inspect it, OR open/close the live viewfinder with real-time object tracking. Call immediately when the user asks 'what is this', 'look at this', 'zoom in' (zoom=2.0-4.0), OR use action='preview' to open the live camera viewfinder and action='close' to close it.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {

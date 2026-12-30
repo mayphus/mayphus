@@ -546,9 +546,6 @@ pub fn select_local_media_in(
             | "continue watching"
             | "last"
             | "where i left off"
-            | "继续"
-            | "接着看"
-            | "继续播放"
     ) {
         if let Some(ref last) = progress.last_played {
             return resume_or_advance_entry(dirs, &files, last);
@@ -558,7 +555,7 @@ pub fn select_local_media_in(
 
     if matches!(
         norm.as_str(),
-        "next" | "next episode" | "next video" | "next track" | "下一集" | "下一个"
+        "next" | "next episode" | "next video" | "next track"
     ) {
         if let Some(ref last) = progress.last_played {
             return next_in_collection(dirs, &files, last);
@@ -593,11 +590,6 @@ pub fn select_local_media_in(
             | "movie"
             | "movies"
             | "cartoon"
-            | "电视"
-            | "视频"
-            | "动画"
-            | "动画片"
-            | "看电视"
     );
     if is_generic {
         if let Some(ref last) = progress.last_played {

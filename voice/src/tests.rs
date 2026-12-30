@@ -265,7 +265,7 @@ async fn direct_voice_mcp_tools_bypass_delegate_with_cap_of_3() {
 #[test]
 fn voice_helpers_filter_noise_and_gate_synthesis() {
     assert!(is_noise_turn("da", "", false));
-    assert!(is_noise_turn("之", "Sorry?", false));
+    assert!(is_noise_turn("uh", "Sorry?", false));
     assert!(is_noise_turn("ça", "Hmm? I'm not sure what you mean by that.", false));
     assert!(!is_noise_turn("ok", "Sure, anything else?", false));
     assert!(!is_noise_turn("hi", "Yes?", true));

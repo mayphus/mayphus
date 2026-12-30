@@ -417,7 +417,7 @@ mod tests {
     fn builds_picture_surface_and_weather_metadata() {
         let pic = build_picture_surface(
             "Cat",
-            "猫",
+            "Feline",
             Some("data:image/jpeg;base64,abc"),
             "Domestic cat",
             "#F59E0B",
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(pic["cardId"], "pic-1");
         assert_eq!(pic["picture"]["loading"], false);
         assert_eq!(pic["picture"]["title"], "Cat");
-        assert_eq!(pic["picture"]["subtitle"], "猫");
+        assert_eq!(pic["picture"]["subtitle"], "Feline");
 
         let wx = build_weather_surface(&json!({
             "ok": true,

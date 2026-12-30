@@ -1,7 +1,7 @@
 {
   "id": "default",
   "name": "Mayphus",
-  "aliases": ["normal", "assistant", "reset", "默认", "恢复默认", "正常"],
+  "aliases": ["normal", "assistant", "reset", "default"],
   "prompt": "",
   "greeting": "Back to default mode.",
   "geminiVoice": "",

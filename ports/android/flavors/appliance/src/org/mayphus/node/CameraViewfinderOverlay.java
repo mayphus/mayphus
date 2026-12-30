@@ -63,17 +63,15 @@ final class CameraViewfinderOverlay {
     static final class TrackBox {
         final int id;
         final String label;
-        final String labelZh;
         final boolean isAnimal;
         final float score;
         final float x1, y1, x2, y2;
         final int hits;
 
-        TrackBox(int id, String label, String labelZh, boolean isAnimal, float score,
+        TrackBox(int id, String label, boolean isAnimal, float score,
                  float x1, float y1, float x2, float y2, int hits) {
             this.id = id;
             this.label = label;
-            this.labelZh = labelZh;
             this.isAnimal = isAnimal;
             this.score = score;
             this.x1 = x1;
@@ -147,7 +145,6 @@ final class CameraViewfinderOverlay {
                 JSONObject o = new JSONObject();
                 o.put("id", b.id);
                 o.put("label", b.label);
-                o.put("labelZh", b.labelZh);
                 o.put("isAnimal", b.isAnimal);
                 o.put("score", Math.round(b.score * 100.0) / 100.0);
                 o.put("x1", Math.round(b.x1 * 1000.0) / 1000.0);
@@ -464,11 +461,11 @@ final class CameraViewfinderOverlay {
         bar.setBackground(pillBg(Color.argb(190, 0, 0, 0), 28, Color.argb(70, 255, 255, 255)));
 
         zoomBtn = makeActionChip("1x", v -> cycleZoom());
-        askBtn = makeActionChip("认一认", v -> triggerTapIdentify(null));
+        askBtn = makeActionChip("Identify", v -> triggerTapIdentify(null));
         askBtn.setTextColor(Color.BLACK);
         askBtn.setBackground(pillBg(Color.rgb(245, 158, 11), 22, 0));
         askBtn.setPadding(dp(22), dp(12), dp(22), dp(12));
-        flipBtn = makeActionChip("后摄", v -> flipLens());
+        flipBtn = makeActionChip("Back", v -> flipLens());
         TextView closeBtn = makeActionChip("✕", v -> close());
 
         addChipWithMargin(bar, zoomBtn, 0);
@@ -515,7 +512,7 @@ final class CameraViewfinderOverlay {
             zoomBtn.setText(zStr);
         }
         if (flipBtn != null) {
-            flipBtn.setText("front".equals(currentFacing) ? "前摄" : "后摄");
+            flipBtn.setText("front".equals(currentFacing) ? "Front" : "Back");
         }
     }
 
@@ -525,9 +522,9 @@ final class CameraViewfinderOverlay {
         }
         if (modelReady) {
             String ms = lastInferenceCostMs > 0 ? (" · " + lastInferenceCostMs + "ms") : "";
-            statusPill.setText("L0 追踪" + ms);
+            statusPill.setText("L0 TRACK" + ms);
         } else {
-            statusPill.setText("LIVE 取景");
+            statusPill.setText("LIVE VIEW");
         }
     }
 
@@ -780,7 +777,6 @@ final class CameraViewfinderOverlay {
                 out.add(new TrackBox(
                         o.optInt("id", i + 1),
                         o.optString("label", "object"),
-                        o.optString("labelZh", "物体"),
                         o.optBoolean("isAnimal", false),
                         (float) o.optDouble("score", 0.0),
                         (float) o.optDouble("x1", 0.0),
@@ -799,12 +795,10 @@ final class CameraViewfinderOverlay {
         if (!open || !identifyInFlight.compareAndSet(false, true)) {
             return;
         }
-        final String hint = target != null
-                ? (target.labelZh + " (" + target.label + ")")
-                : "";
+        final String hint = target != null ? target.label : "";
         mainHandler.post(() -> {
             if (captionBanner != null) {
-                captionBanner.setText(hint.isEmpty() ? "正在识别画面..." : ("已锁定 " + target.labelZh + "，正在识别..."));
+                captionBanner.setText(hint.isEmpty() ? "Identifying scene..." : ("Locked " + target.label + ", identifying..."));
                 captionBanner.setVisibility(View.VISIBLE);
             }
         });
@@ -823,9 +817,9 @@ final class CameraViewfinderOverlay {
                     box.put(target.x2);
                     box.put(target.y2);
                     args.put("cropBox", box);
-                    args.put("question", "画面是特写裁剪（本地检测提示：" + hint + "）。请用简单生动、适合给20个月宝宝听的中文，用一两句话说出这是什么并介绍一个有趣特点。");
+                    args.put("question", "This is a cropped close-up (on-device detector hint: " + hint + "). In one or two clear, lively sentences, identify what this is and share one interesting fact.");
                 } else {
-                    args.put("question", "请用简单生动、适合给20个月宝宝听的中文，用一两句话说出画面中最主要的是什么并介绍一个有趣特点。");
+                    args.put("question", "In one or two clear, lively sentences, identify the main subject in this photo and share one interesting fact.");
                 }
 
                 JSONObject call = new JSONObject();
@@ -833,9 +827,9 @@ final class CameraViewfinderOverlay {
                 call.put("args", args);
                 JSONObject res = postLocalTool(cfg.token, call);
                 String desc = res != null ? res.optString("description", "").trim() : "";
-                String err = res != null ? res.optString("error", "").trim() : "识别失败";
+                String err = res != null ? res.optString("error", "").trim() : "Identification failed";
 
-                final String display = !desc.isEmpty() ? desc : ("识别失败：" + err);
+                final String display = !desc.isEmpty() ? desc : ("Identify failed: " + err);
                 mainHandler.post(() -> {
                     if (captionBanner != null && open) {
                         captionBanner.setText(display);
@@ -853,7 +847,7 @@ final class CameraViewfinderOverlay {
                 Log.w(TAG, "tap identify failed: " + t.getMessage());
                 mainHandler.post(() -> {
                     if (captionBanner != null && open) {
-                        captionBanner.setText("识别出错：" + t.getMessage());
+                        captionBanner.setText("Identify error: " + t.getMessage());
                         captionBanner.setVisibility(View.VISIBLE);
                     }
                 });
@@ -945,7 +939,7 @@ final class CameraViewfinderOverlay {
                 canvas.drawLine(right - c, bottom, right, bottom, bracketPaint);
                 canvas.drawLine(right, bottom - c, right, bottom, bracketPaint);
 
-                String tag = b.labelZh + " " + Math.round(b.score * 100) + "%";
+                String tag = b.label + " " + Math.round(b.score * 100) + "%";
                 float tw = textPaint.measureText(tag);
                 float th = dp(18);
                 float bx = Math.max(dp(4), Math.min(w - tw - pad * 2 - dp(4), left));

@@ -140,7 +140,7 @@ final class TelephonyHelper {
     private static boolean isOwnerAlias(String raw) {
         if (raw == null) return true;
         String t = raw.trim().toLowerCase(Locale.ROOT);
-        return t.isEmpty() || "owner".equals(t) || "me".equals(t) || "主人".equals(t) || "我".equals(t);
+        return t.isEmpty() || "owner".equals(t) || "me".equals(t);
     }
 
     boolean isCallActive() {

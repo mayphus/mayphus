@@ -512,7 +512,7 @@ async fn handle_photos_show(ctrl: Arc<PhotosController>, args: Value) -> Result<
     // Stop any previous slideshow before starting the new one.
     ctrl.stop_active().await;
 
-    // Immediately convert and display Photo #1 ("啪一下就出来").
+    // Immediately convert and display Photo #1 for instant visual feedback.
     let first_uri = prepare_photo_data_uri(&items[0]).await?;
     let first_card = build_slide_card(&items[0], 0, total, &first_uri);
 

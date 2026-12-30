@@ -32,10 +32,6 @@ const CONTEXT_RESET_CUES: &[&str] = &[
     "start fresh",
     "reset context",
     "clear context",
-    "换个话题",
-    "新话题",
-    "重新开始聊",
-    "清空上下文",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,10 +82,6 @@ pub fn parse_context_reset_intent(task: &str) -> Option<&str> {
 
 fn canonical_call_key(name: &str, args: &Value) -> (String, String) {
     (name.to_string(), args.to_string())
-}
-
-fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
 
 pub(crate) fn compact_ha_live_context(raw: &Value) -> Option<String> {
@@ -231,8 +223,6 @@ fn task_may_need_media(task: &str) -> bool {
     const CUES: &[&str] = &[
         "play", "watch", "pause", "resume", "stop", "skip", "next", "previous", "tv", "video",
         "movie", "episode", "cartoon", "series", "music", "volume", "media", "mpv",
-        "播放", "暂停", "继续", "停止", "下一集", "上一集", "电视", "视频", "电影", "动画",
-        "音乐", "声音", "音量",
     ];
     CUES.iter().any(|c| lower.contains(c))
 }
@@ -243,8 +233,6 @@ fn task_may_need_ha(task: &str) -> bool {
         "light", "lamp", "bulb", "bright", "dim", "turn on", "turn off", "switch", "fan",
         "purifier", "ac", "aircon", "climate", "curtain", "blind", "plug", "sensor", "temp",
         "humidity", "pm2.5", "home", "house", "room", "bedroom", "living", "status", "device",
-        "灯", "亮", "暗", "开", "关", "空调", "风扇", "净化", "窗帘", "插座", "传感器", "温度",
-        "湿度", "家里", "房间", "卧室", "客厅", "状态", "设备",
     ];
     CUES.iter().any(|c| lower.contains(c))
 }
@@ -561,20 +549,6 @@ pub fn is_hard_agent_task(task: &str) -> bool {
         "step by step",
         "compare in detail",
         "explain why",
-        "深度",
-        "详细分析",
-        "分析一下",
-        "架构",
-        "排查",
-        "调试",
-        "方案",
-        "权衡",
-        "优缺点",
-        "规划",
-        "原理",
-        "写代码",
-        "重构",
-        "推理",
     ];
     HARD_CUES.iter().any(|c| lower.contains(c))
 }
@@ -602,14 +576,9 @@ pub async fn run_agent_turn_with_route(
     let effective_task = if let Some(remainder) = parse_context_reset_intent(task) {
         let _ = state.store.reset_conversation_context();
         if remainder.is_empty() {
-            let reply = if contains_cjk(task) {
-                "好的，已开启新话题。"
-            } else {
-                "Fresh topic."
-            };
             return AgentResult {
                 ok: true,
-                reply: reply.into(),
+                reply: "Fresh topic.".into(),
                 steps: vec![json!({ "tool": "context_reset", "ok": true })],
                 a2ui_card: None,
                 clear_card: false,
@@ -659,9 +628,9 @@ pub async fn run_agent_turn_with_route(
          For creative, imaginary, or stylized illustrations ('draw/generate/imagine a cat astronaut'), pass `imagePrompt` in `ui_show` to generate a custom dark-background image. \
          For numeric trends or quantitative comparisons, pass `chart` (`type: \"line\"|\"bar\"`, `unit`, `points`) in `ui_show` for a crisp deterministic chart. \
          For conceptual takeaways, quotes, or simplified summaries, pass `layout: \"statement\"` in `ui_show`. \
-         For any dynamic room atmosphere, immersive scene/mood ('rainy Kyoto tea house', 'fireplace cabin', 'orbiting Saturn', 'cyberpunk focus'), OR time travel / 时空穿梭 / era jump / return-to-normal request, ALWAYS call `atmosphere` (passing `title`, `mood`, optional `year`/`date` for time travel warp + Time PIP, optional `pip`, `transition`, `imagePrompt`, `accent`, `ledPattern`, `sound`, or `action: \"clear\"` to return to normal) to transform displays, PIP HUD, LEDs, chimes, and room lights together. \
-         For any visual inspection request ('look at this', 'what is this', 'check the 3D printer / living room / Mi 8 camera', '看看这个', '帮我看看'), call `camera_look` (pass `question`, optional `camera` name/node, `facing`, `zoom`; or `action: \"list\"` to list available cameras across the mesh). \
-         For personal Apple Photos library searches or TV photo slideshows ('show my photos from...', '看看去年的照片', '放宝宝的照片', 'next photo', 'stop slideshow'), call `photos_show` or `photos_control` when available (if not advertised, honestly say the MacBook photo library peer is offline). \
+         For any dynamic room atmosphere, immersive scene/mood ('rainy Kyoto tea house', 'fireplace cabin', 'orbiting Saturn', 'cyberpunk focus'), OR time travel / era jump / return-to-normal request, ALWAYS call `atmosphere` (passing `title`, `mood`, optional `year`/`date` for time travel warp + Time PIP, optional `pip`, `transition`, `imagePrompt`, `accent`, `ledPattern`, `sound`, or `action: \"clear\"` to return to normal) to transform displays, PIP HUD, LEDs, chimes, and room lights together. \
+         For any visual inspection request ('look at this', 'what is this', 'check the 3D printer / living room / Mi 8 camera'), call `camera_look` (pass `question`, optional `camera` name/node, `facing`, `zoom`; or `action: \"list\"` to list available cameras across the mesh). \
+         For personal Apple Photos library searches or TV photo slideshows ('show my photos from...', 'show family photos', 'next photo', 'stop slideshow'), call `photos_show` or `photos_control` when available (if not advertised, honestly say the MacBook photo library peer is offline). \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
@@ -1161,14 +1130,14 @@ mod tests {
     fn parses_explicit_context_reset_cues_without_false_positives() {
         assert_eq!(parse_context_reset_intent("new topic"), Some(""));
         assert_eq!(parse_context_reset_intent("  Start Over. "), Some(""));
-        assert_eq!(parse_context_reset_intent("换个话题"), Some(""));
+        assert_eq!(parse_context_reset_intent("new topic"), Some(""));
         assert_eq!(
             parse_context_reset_intent("new topic, what's the weather?"),
             Some("what's the weather?")
         );
         assert_eq!(
-            parse_context_reset_intent("换个话题：明天会下雨吗？"),
-            Some("明天会下雨吗？")
+            parse_context_reset_intent("start fresh: will it rain tomorrow?"),
+            Some("will it rain tomorrow?")
         );
         assert_eq!(
             parse_context_reset_intent("let's discuss a new topic for my presentation"),
@@ -1604,13 +1573,13 @@ mod tests {
         assert!(!is_hard_agent_task("What's the weather in Hangzhou?"));
         assert!(!is_hard_agent_task("Set a 5 minute timer"));
         assert!(!is_hard_agent_task("Show Saturn on screen"));
-        assert!(!is_hard_agent_task("打开台灯"));
+        assert!(!is_hard_agent_task("Turn on the desk lamp"));
 
         assert!(is_hard_agent_task(
             "Analyze the tradeoffs between peer-to-peer mesh sync and hub-and-spoke."
         ));
         assert!(is_hard_agent_task("Debug why the WebSocket reconnect loops"));
-        assert!(is_hard_agent_task("详细分析一下这个架构方案的优缺点"));
+        assert!(is_hard_agent_task("Compare the trade-offs of this architecture"));
         assert!(is_hard_agent_task(&"a".repeat(185)));
     }
 }

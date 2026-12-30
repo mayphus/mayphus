@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn cjk_renders_nonzero_pixels() {
         let mut c = Canvas::new_black(400, 120);
-        c.draw_text_centered("杭州天气", 200, 20, 56.0, (255, 255, 255));
+        c.draw_text_centered("Weather", 200, 20, 56.0, (255, 255, 255));
         assert!(c.count_non_black_pixels() > 100);
     }
 

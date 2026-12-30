@@ -1198,8 +1198,8 @@ pub fn demo_card() -> Value {
                 "dataModel": { "accent": "#38BDF8" },
                 "components": [
                     { "id": "eyebrow", "component": "Text", "text": "A2UI v1.0", "variant": "caption", "color": "#9CA3AF" },
-                    { "id": "title", "component": "Text", "text": "你好，Mayphus！", "variant": "h1", "color": "#FFFFFF" },
-                    { "id": "body", "component": "Text", "text": "ESP32-S3 端侧原生渲染", "variant": "body", "color": "#D1D5DB" },
+                    { "id": "title", "component": "Text", "text": "Hello, Mayphus!", "variant": "h1", "color": "#FFFFFF" },
+                    { "id": "body", "component": "Text", "text": "ESP32-S3 native on-device rendering", "variant": "body", "color": "#D1D5DB" },
                     { "id": "b0", "component": "Badge", "text": "240×240", "color": "#38BDF8" },
                     { "id": "root", "component": "Column", "children": ["eyebrow", "title", "body", "b0"], "gap": "sm" }
                 ]

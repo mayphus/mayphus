@@ -42,23 +42,6 @@ const SKIP_EXACT_PHRASES: &[&str] = &[
     "hmm",
     "uh",
     "um",
-    "好的",
-    "好",
-    "行",
-    "嗯",
-    "哦",
-    "谢谢",
-    "多谢",
-    "再见",
-    "拜拜",
-    "你好",
-    "嗨",
-    "没事",
-    "不用了",
-    "停",
-    "停止",
-    "晚安",
-    "早上好",
 ];
 
 const WEATHER_KEYWORDS: &[&str] = &[
@@ -69,12 +52,6 @@ const WEATHER_KEYWORDS: &[&str] = &[
     "rain today",
     "rain tomorrow",
     "humidity",
-    "天气",
-    "气温",
-    "温度",
-    "下雨",
-    "预报",
-    "几度",
 ];
 
 fn strip_edge_punct(s: &str) -> String {
@@ -89,7 +66,7 @@ fn strip_edge_punct(s: &str) -> String {
         .to_lowercase()
 }
 
-/// Fast 0ms filter: skip obvious conversational filler while keeping short concrete nouns like "cat" or "猫".
+/// Fast 0ms filter: skip obvious conversational filler while keeping short concrete nouns like "cat".
 pub fn should_skip_visual_director(user_text: &str, assistant_text: &str) -> bool {
     let u = strip_edge_punct(user_text);
     let a = strip_edge_punct(assistant_text);
@@ -105,11 +82,9 @@ pub fn should_skip_visual_director(user_text: &str, assistant_text: &str) -> boo
     const CLOSING_FILLER_TOKENS: &[&str] = &[
         "ok", "okay", "alright", "all", "right", "thanks", "thank", "you", "bye", "goodbye",
         "see", "good", "night", "close", "stop", "never", "mind", "nevermind", "that's", "thats",
-        "done", "好的", "好", "行", "谢谢", "再见", "拜拜", "晚安", "关闭",
+        "done",
     ];
-    const FAREWELL_TOKENS: &[&str] = &[
-        "bye", "goodbye", "night", "close", "再见", "拜拜", "晚安", "关闭",
-    ];
+    const FAREWELL_TOKENS: &[&str] = &["bye", "goodbye", "night", "close"];
     let tokens: Vec<&str> = u
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '.' | '。' | '!' | '！' | ';'))
         .filter(|t| !t.is_empty())
@@ -136,9 +111,9 @@ pub fn looks_like_weather_query(user_text: &str) -> bool {
 fn extract_known_weather_city(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
     [
-        "hangzhou", "杭州", "beijing", "北京", "shanghai", "上海", "shenzhen", "深圳",
-        "guangzhou", "广州", "chengdu", "成都", "hong kong", "香港", "taipei", "台北",
-        "tokyo", "东京", "singapore", "新加坡", "san francisco", "new york", "london",
+        "hangzhou", "beijing", "shanghai", "shenzhen",
+        "guangzhou", "chengdu", "hong kong", "taipei",
+        "tokyo", "singapore", "san francisco", "new york", "london",
     ]
     .into_iter()
     .find(|c| lower.contains(c))
@@ -284,7 +259,7 @@ Return ONLY ONE valid JSON object (no markdown, no explanation):
 2) Keep current slide visible & extend its timer to 90s (continuing to discuss what's already on screen):
    {{"action":"keep"}}
 
-3) Go back to the previous slide ("go back", "previous slide", "上一页"):
+3) Go back to the previous slide ("go back", "previous slide"):
    {{"action":"previous"}}
 
 4) Clear the screen back to black ("clear", "dismiss", "hide the display"):
@@ -720,15 +695,12 @@ mod tests {
         assert!(should_skip_visual_director("Okay, goodbye.", "Goodbye."));
         assert!(should_skip_visual_director("Alright, bye!", "Bye."));
         assert!(should_skip_visual_director("Thanks, see you.", "See you."));
-        assert!(should_skip_visual_director("好的，再见", "再见。"));
         assert!(should_skip_visual_director("close", "Goodbye."));
-        assert!(should_skip_visual_director("好的", "好的。"));
         assert!(should_skip_visual_director("   ", ""));
 
         assert!(!should_skip_visual_director("Show me a cat", "Here is a cat."));
         assert!(!should_skip_visual_director("Jupiter", "Jupiter is a gas giant."));
         assert!(!should_skip_visual_director("cat", "That's a cat."));
-        assert!(!should_skip_visual_director("猫", "这是猫。"));
         assert!(!should_skip_visual_director("What is photosynthesis?", "Plants convert light..."));
         assert!(!should_skip_visual_director("apple", "An apple is a fruit."));
     }
@@ -737,7 +709,7 @@ mod tests {
     fn detects_weather_queries_and_city_override() {
         assert!(looks_like_weather_query("What's the weather?"));
         assert!(looks_like_weather_query("Will it rain today?"));
-        assert!(looks_like_weather_query("今天杭州天气怎么样"));
+        assert!(looks_like_weather_query("What is the temperature in Hangzhou?"));
         assert!(!looks_like_weather_query("cat"));
 
         assert_eq!(extract_weather_city("What's the weather?"), None);
@@ -747,14 +719,10 @@ mod tests {
         );
         assert!(should_skip_visual_director("", "In Hangzhou, it's clear."));
         assert_eq!(extract_weather_city("Weather in Tokyo tomorrow?").as_deref(), Some("tokyo"));
-        assert_eq!(extract_weather_city("上海今天几度").as_deref(), Some("上海"));
+        assert_eq!(extract_weather_city("Forecast for Shanghai today").as_deref(), Some("shanghai"));
         assert_eq!(
             extract_weather_city("It's 18°C and cloudy in Hangzhou.").as_deref(),
             Some("hangzhou")
-        );
-        assert_eq!(
-            extract_weather_city("杭州今天多云，18度。").as_deref(),
-            Some("杭州")
         );
     }
 
@@ -764,7 +732,7 @@ mod tests {
             parse_director_decision(r#"{"action":"none"}"#).unwrap()["action"],
             "none"
         );
-        let fenced = "```json\n{\"action\":\"picture\",\"query\":\"Cat\",\"title\":\"Cat\",\"subtitle\":\"猫\"}\n```";
+        let fenced = "```json\n{\"action\":\"picture\",\"query\":\"Cat\",\"title\":\"Cat\",\"subtitle\":\"Feline\"}\n```";
         let pic = parse_director_decision(fenced).expect("fenced picture");
         assert_eq!(pic["action"], "picture");
         assert_eq!(pic["query"], "Cat");

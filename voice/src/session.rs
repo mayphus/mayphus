@@ -432,7 +432,7 @@ pub(super) fn is_noise_turn(user_text: &str, assistant_text: &str, has_tools: bo
         let lower = u.to_ascii_lowercase();
         let is_real_short = matches!(
             lower.as_str(),
-            "ok" | "no" | "hi" | "yo" | "go" | "on" | "好" | "嗯" | "不" | "停" | "行" | "对" | "是" | "好的" | "谢谢" | "继续" | "暂停" | "闭嘴"
+            "ok" | "no" | "hi" | "yo" | "go" | "on" | "yes" | "stop" | "thanks" | "next" | "pause" | "resume"
         );
         return !is_real_short;
     }
@@ -467,7 +467,6 @@ pub(super) fn should_synthesize_session_memory_turns(turns: &[SessionTurn]) -> b
     const MEMORY_CUES: &[&str] = &[
         "remember", "forget", "prefer", "always", "never", "allergic",
         "my name", "i like", "i live", "i moved", "switch",
-        "记住", "忘掉", "别忘", "以后", "喜欢", "不喜欢", "过敏", "搬到",
     ];
     let mut user_chars = 0usize;
     let mut user_words = 0usize;

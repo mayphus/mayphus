@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-EXTRA_CHARS = "°·–—…‘’“”，。！？：；、（）【】《》￥℃℉%±×÷→←↑↓✓✕★☆•喵霾嗯哦嘛呗啥咱"
+EXTRA_CHARS = "°·–—…‘’“”℃℉%±×÷→←↑↓✓✕★☆•"
 
 
 def collect_chars() -> str:

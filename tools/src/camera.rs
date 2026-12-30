@@ -470,7 +470,7 @@ mod server_impl {
                 .await;
                 return parse_capture_tool_output(&res, &peer_id);
             }
-            // Forward named remote camera queries (e.g. 'a1mini', '客厅') to mesh peers hosting
+            // Forward named remote camera queries (e.g. 'a1mini', 'living room') to mesh peers hosting
             // configured cameras (such as pb62).
             for peer_id in all_cam_peers {
                 let res = call_peer_tool_with_timeout(
@@ -588,10 +588,9 @@ mod server_impl {
                 .iter()
                 .take(4)
                 .filter_map(|d| {
-                    let zh = d.get("labelZh").and_then(Value::as_str)?;
-                    let en = d.get("label").and_then(Value::as_str).unwrap_or("");
+                    let en = d.get("label").and_then(Value::as_str)?;
                     let sc = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                    Some(format!("{zh}({en} {}%)", (sc * 100.0).round() as i64))
+                    Some(format!("{en} ({}%)", (sc * 100.0).round() as i64))
                 })
                 .collect();
             if labels.is_empty() {
@@ -663,18 +662,18 @@ mod tests {
                 id: "a1mini".into(),
                 label: "3D Printer".into(),
                 url: "http://127.0.0.1:5000/api/a1mini/latest.jpg".into(),
-                aliases: vec!["printer".into(), "打印机".into()],
+                aliases: vec!["printer".into(), "3d printer".into()],
             },
             CameraSourceConfig {
                 id: "xiaomi".into(),
                 label: "Living Room".into(),
                 url: "http://127.0.0.1:5000/api/xiaomi/latest.jpg".into(),
-                aliases: vec!["客厅".into()],
+                aliases: vec!["living room".into()],
             },
         ];
         assert_eq!(match_camera_source(&sources, "a1mini").map(|s| s.id.as_str()), Some("a1mini"));
-        assert_eq!(match_camera_source(&sources, "帮我看下打印机").map(|s| s.id.as_str()), Some("a1mini"));
-        assert_eq!(match_camera_source(&sources, "客厅").map(|s| s.id.as_str()), Some("xiaomi"));
+        assert_eq!(match_camera_source(&sources, "check the 3d printer").map(|s| s.id.as_str()), Some("a1mini"));
+        assert_eq!(match_camera_source(&sources, "living room").map(|s| s.id.as_str()), Some("xiaomi"));
         assert!(match_camera_source(&sources, "bedroom").is_none());
     }
 

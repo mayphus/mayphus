@@ -124,8 +124,7 @@ pub fn parse_target_year(val: &Value) -> Option<i32> {
         return None;
     }
     let low = raw.to_ascii_lowercase();
-    let is_bce =
-        low.contains("bce") || low.contains("bc") || raw.contains("公元前") || raw.starts_with('-');
+    let is_bce = low.contains("bce") || low.contains("bc") || raw.starts_with('-');
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     let num: i32 = digits.parse().ok()?;
     if is_bce {
@@ -178,8 +177,6 @@ pub fn infer_accent(year: Option<i32>, present_year: i32, title: &str, mood: &st
         || hay.contains("autumn")
         || hay.contains("cozy")
         || hay.contains("warm")
-        || hay.contains("壁炉")
-        || hay.contains("暖")
     {
         "#F59E0B"
     } else if hay.contains("forest")
@@ -188,8 +185,6 @@ pub fn infer_accent(year: Option<i32>, present_year: i32, title: &str, mood: &st
         || hay.contains("bamboo")
         || hay.contains("garden")
         || hay.contains("nature")
-        || hay.contains("森林")
-        || hay.contains("茶")
     {
         "#34D399"
     } else if hay.contains("neon") || hay.contains("synth") || hay.contains("retro") || hay.contains("80s") {
@@ -199,8 +194,6 @@ pub fn infer_accent(year: Option<i32>, present_year: i32, title: &str, mood: &st
         || hay.contains("saturn")
         || hay.contains("galaxy")
         || hay.contains("cosmos")
-        || hay.contains("太空")
-        || hay.contains("宇宙")
     {
         "#A78BFA"
     } else {
@@ -217,12 +210,10 @@ pub fn infer_light_brightness(year: Option<i32>, present_year: i32, title: &str,
         || hay.contains("fire")
         || hay.contains("noir")
         || hay.contains("dark")
-        || hay.contains("夜")
-        || hay.contains("宇宙")
     {
         return 28;
     }
-    if hay.contains("rain") || hay.contains("cozy") || hay.contains("tea") || hay.contains("雨") {
+    if hay.contains("rain") || hay.contains("cozy") || hay.contains("tea") {
         return 42;
     }
     if let Some(y) = year {
@@ -1177,12 +1168,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_ce_bce_and_chinese_years() {
+    fn parses_ce_bce_and_signed_years() {
         assert_eq!(parse_target_year(&json!(2060)), Some(2060));
         assert_eq!(parse_target_year(&json!("1988")), Some(1988));
-        assert_eq!(parse_target_year(&json!("2060年")), Some(2060));
+        assert_eq!(parse_target_year(&json!("2060 CE")), Some(2060));
         assert_eq!(parse_target_year(&json!("221 BCE")), Some(-220));
-        assert_eq!(parse_target_year(&json!("公元前221年")), Some(-220));
+        assert_eq!(parse_target_year(&json!("221 BC")), Some(-220));
         assert_eq!(format_year_label(-220), "221 BCE");
         assert_eq!(format_delta_label(2060, 2026), "+34 YRS");
         assert_eq!(format_delta_label(1988, 2026), "-38 YRS");

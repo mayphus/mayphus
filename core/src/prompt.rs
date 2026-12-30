@@ -160,7 +160,7 @@ pub fn build_voice_tool_guidance_with_caps(
             media_bits.push("`media_control` (action: pause/resume/play_pause/stop/next/mute/volume_up/volume_down/power_on/power_off/status/library) for playback, volume, HDMI CEC display power, and library browsing");
         }
         parts.push(format!(
-            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked what cartoons/shows/videos are in the local library, call `media_control(action=\"library\")` immediately instead of asking back. When TV media is active and the user asks for the next episode (e.g. 'next', '下一集', or close speech homophones like '下一级'), call `media_control(action=\"next\")` directly. Do NOT invent YouTube searches—use local library titles (check `library` if unsure).",
+            "Use {}. media_play and media_control automatically remember where you left off (or advance to the next episode if finished). When asked what cartoons/shows/videos are in the local library, call `media_control(action=\"library\")` immediately instead of asking back. When TV media is active and the user asks for the next episode, call `media_control(action=\"next\")` directly. Do NOT invent YouTube searches—use local library titles (check `library` if unsure).",
             media_bits.join(" and ")
         ));
     }

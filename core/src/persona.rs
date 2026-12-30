@@ -322,16 +322,16 @@ mod tests {
     fn resolves_builtin_personas_by_id_name_and_aliases() {
         let cat = builtin_personas();
         assert_eq!(resolve_persona(&cat, "default").map(|p| p.id.as_str()), Some("default"));
-        assert_eq!(resolve_persona(&cat, "恢复默认").map(|p| p.id.as_str()), Some("default"));
-        assert_eq!(resolve_persona(&cat, "傻妞").map(|p| p.id.as_str()), Some("shaniu"));
-        assert_eq!(resolve_persona(&cat, "哈儿酒泉").map(|p| p.id.as_str()), Some("hal9000"));
+        assert_eq!(resolve_persona(&cat, "reset").map(|p| p.id.as_str()), Some("default"));
+        assert_eq!(resolve_persona(&cat, "shaniu").map(|p| p.id.as_str()), Some("shaniu"));
+        assert_eq!(resolve_persona(&cat, "2001").map(|p| p.id.as_str()), Some("hal9000"));
         assert_eq!(resolve_persona(&cat, "HAL 9000").map(|p| p.id.as_str()), Some("hal9000"));
         assert_eq!(resolve_persona(&cat, "J.A.R.V.I.S.").map(|p| p.id.as_str()), Some("jarvis"));
         assert_eq!(resolve_persona(&cat, "Samantha").map(|p| p.id.as_str()), Some("her"));
-        assert_eq!(resolve_persona(&cat, "塔斯").map(|p| p.id.as_str()), Some("tars"));
+        assert_eq!(resolve_persona(&cat, "interstellar").map(|p| p.id.as_str()), Some("tars"));
         assert_eq!(resolve_persona(&cat, "portal").map(|p| p.id.as_str()), Some("glados"));
         assert_eq!(resolve_persona(&cat, "550W").map(|p| p.id.as_str()), Some("moss"));
-        assert_eq!(resolve_persona(&cat, "大白").map(|p| p.id.as_str()), Some("baymax"));
+        assert_eq!(resolve_persona(&cat, "big hero 6").map(|p| p.id.as_str()), Some("baymax"));
         assert!(resolve_persona(&cat, "nonexistent_role").is_none());
     }
 
@@ -348,7 +348,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("02_custom.json"),
-            r##"{"id":"doraemon","name":"哆啦A梦","aliases":["蓝胖子"],"prompt":"You are Doraemon.","geminiVoice":"Puck","accent":"#0EA5E9"}"##,
+            r##"{"id":"doraemon","name":"Doraemon","aliases":["robot cat"],"prompt":"You are Doraemon.","geminiVoice":"Puck","accent":"#0EA5E9"}"##,
         )
         .unwrap();
         std::fs::write(dir.join("03_bad.json"), "{not json").unwrap();
@@ -358,7 +358,7 @@ mod tests {
         let hal = resolve_persona(&cat, "hal9000").expect("overridden hal9000");
         assert_eq!(hal.name, "HAL Custom");
         assert_eq!(hal.gemini_voice, "Fenrir");
-        let dora = resolve_persona(&cat, "蓝胖子").expect("custom doraemon");
+        let dora = resolve_persona(&cat, "robot cat").expect("custom doraemon");
         assert_eq!(dora.id, "doraemon");
         assert_eq!(dora.accent, "#0EA5E9");
 

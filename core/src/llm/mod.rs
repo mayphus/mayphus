@@ -766,7 +766,7 @@ mod tests {
 Here are the updates:
 - ADD: [preference] User drinks oolong tea in the afternoon.
 - ADD: [profile] User has a television.
-- ADD: 用户摄像头对助手不可访问，助手无法查看摄像头画面。
+- ADD: User camera is inaccessible to the assistant and cannot be viewed.
 - REINFORCE: User is in Hangzhou.
 - REPLACE: User communicates in both Chinese and Korean. => [preference] User communicates in Chinese and English.
 - FORGET: Passing topic about Xiamen.

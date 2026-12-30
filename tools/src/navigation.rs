@@ -242,7 +242,9 @@ pub fn pick_best_poi(query: &str, pois: &[Value], require_strong: bool) -> Optio
 }
 
 fn strip_admin_suffix(s: &str) -> &str {
-    s.trim().trim_end_matches('市').trim_end_matches('省')
+    s.trim()
+        .trim_end_matches(" City")
+        .trim_end_matches(" Province")
 }
 
 pub fn format_destination_label(
@@ -1118,27 +1120,27 @@ mod tests {
     fn poi_matching_prevents_cross_city_hijack_and_handles_array_fields() {
         let pois = vec![
             json!({
-                "name": "长沙臭豆腐(学院路店)",
+                "name": "Changsha Stinky Tofu (College Rd)",
                 "location": "120.1300,30.2800",
-                "cityname": "杭州市",
+                "cityname": "Hangzhou City",
                 "address": []
             }),
             json!({
-                "name": "星巴克(湖滨店)",
+                "name": "Starbucks (Lakeside)",
                 "location": "120.1620,30.2530",
-                "cityname": "杭州市",
-                "pname": "浙江省",
-                "address": "延安路"
+                "cityname": "Hangzhou City",
+                "pname": "Zhejiang Province",
+                "address": "Yan'an Rd"
             }),
         ];
-        assert!(!poi_strongly_matches("长沙学院", "长沙臭豆腐(学院路店)"));
-        assert!(pick_best_poi("长沙学院", &pois, true).is_none());
-        let sb = pick_best_poi("星巴克", &pois, true).expect("local strong match");
-        assert_eq!(sb.name, "星巴克(湖滨店)");
-        assert_eq!(sb.city, "杭州市");
+        assert!(!poi_strongly_matches("Changsha University", "Changsha Stinky Tofu (College Rd)"));
+        assert!(pick_best_poi("Changsha University", &pois, true).is_none());
+        let sb = pick_best_poi("Starbucks", &pois, true).expect("local strong match");
+        assert_eq!(sb.name, "Starbucks (Lakeside)");
+        assert_eq!(sb.city, "Hangzhou City");
 
         // Nationwide search allows fallback to top POI when not strongly matching.
-        let top = pick_best_poi("湖北武穴", &pois, false).expect("nationwide fallback");
+        let top = pick_best_poi("Wuxue Hubei", &pois, false).expect("nationwide fallback");
         assert_eq!(top.address, "");
     }
 
@@ -1147,37 +1149,37 @@ mod tests {
         let same_city = ResolvedPlace {
             lon: 120.16,
             lat: 30.25,
-            name: "西湖".into(),
-            city: "杭州市".into(),
+            name: "West Lake".into(),
+            city: "Hangzhou City".into(),
             address: "".into(),
         };
         assert_eq!(
-            format_destination_label("西湖", &same_city, Some("杭州市")),
-            "西湖"
+            format_destination_label("West Lake", &same_city, Some("Hangzhou City")),
+            "West Lake"
         );
 
         let cross_city = ResolvedPlace {
             lon: 113.03,
             lat: 28.25,
-            name: "长沙学院".into(),
-            city: "长沙市".into(),
-            address: "洪山路98号".into(),
+            name: "Changsha University".into(),
+            city: "Changsha City".into(),
+            address: "98 Hongshan Rd".into(),
         };
         assert_eq!(
-            format_destination_label("长沙学院", &cross_city, Some("杭州市")),
-            "长沙学院"
+            format_destination_label("Changsha University", &cross_city, Some("Hangzhou City")),
+            "Changsha University"
         );
 
         let cross_no_city_in_name = ResolvedPlace {
             lon: 115.54,
             lat: 29.84,
-            name: "武穴北站".into(),
-            city: "黄冈市".into(),
+            name: "Wuxue North Station".into(),
+            city: "Huanggang City".into(),
             address: "".into(),
         };
         assert_eq!(
-            format_destination_label("武穴北站", &cross_no_city_in_name, Some("杭州市")),
-            "武穴北站 (黄冈市)"
+            format_destination_label("Wuxue North Station", &cross_no_city_in_name, Some("Hangzhou City")),
+            "Wuxue North Station (Huanggang City)"
         );
 
         assert_eq!(format_eta(18), "18 min");

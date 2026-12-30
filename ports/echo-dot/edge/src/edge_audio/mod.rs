@@ -762,7 +762,7 @@ mod tests {
             "stop", false, after_guard, playback_end, started, Some(ended)
         ));
         assert!(should_barge_in_on_post_turn_transcript(
-            "停下", false, after_guard, playback_end, started, Some(ended)
+            "stop", false, after_guard, playback_end, started, Some(ended)
         ));
         // Still speaking
         assert!(!should_barge_in_on_post_turn_transcript(

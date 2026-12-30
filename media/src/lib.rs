@@ -970,7 +970,7 @@ mod tests {
     fn natural_sort_and_progress_resume_next_logic() {
         assert_eq!(natural_cmp("S01E02.mp4", "S01E10.mp4"), Ordering::Less);
         assert_eq!(natural_cmp("S01E9.mp4", "S01E10.mp4"), Ordering::Less);
-        assert_eq!(natural_cmp("第2集.mp4", "第10集.mp4"), Ordering::Less);
+        assert_eq!(natural_cmp("Episode 2.mp4", "Episode 10.mp4"), Ordering::Less);
 
         let base = std::env::temp_dir().join(format!("mayphus-progress-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1013,7 +1013,7 @@ mod tests {
         assert!(!loaded.last_played.as_ref().unwrap().completed);
 
         // Querying "Bluey", "something", or "continue" resumes S01E02 at 123.5s.
-        for q in ["Bluey", "something", "continue", "继续"] {
+        for q in ["Bluey", "something", "continue", "resume"] {
             let sel = select_local_media_in(&dirs, q, &loaded).expect(q);
             assert_eq!(sel.path, e2_str, "query={q}");
             assert_eq!(sel.resume_sec, 123.5, "query={q}");

@@ -126,7 +126,7 @@ async fn ui_show_image_only_uses_centered_picture_surface() {
         "ui_show",
         &json!({
             "title": "Cat",
-            "subtitle": "猫",
+            "subtitle": "Feline",
             "imageUrl": "data:image/jpeg;base64,AA=="
         }),
     )

@@ -142,7 +142,6 @@ pub(super) fn should_fire_early_director(user_text: &str, is_weather: bool) -> b
     const EXPLICIT_CUES: &[&str] = &[
         "show", "picture", "photo", "draw", "generate", "illustrate", "chart", "graph",
         "diagram", "compare", "display", "screen", "slide", "previous", "go back",
-        "显示", "看", "画", "图", "对比", "上一页", "回退", "清屏",
     ];
     if EXPLICIT_CUES.iter().any(|c| lower.contains(c)) {
         return true;
@@ -518,12 +517,12 @@ mod tests {
     fn early_director_only_fires_for_weather_explicit_cues_or_short_nouns() {
         assert!(should_fire_early_director("What's the weather?", true));
         assert!(should_fire_early_director("Show me a chart of power draw", false));
-        assert!(should_fire_early_director("画一只猫", false));
+        assert!(should_fire_early_director("Draw a cat", false));
         assert!(should_fire_early_director("cat", false));
-        assert!(should_fire_early_director("猫", false));
+        assert!(should_fire_early_director("dog", false));
         assert!(!should_fire_early_director("Why do airplanes stay in the sky?", false));
         assert!(!should_fire_early_director("Tell me something interesting about space", false));
-        assert!(!should_fire_early_director("为什么天空是蓝色的？", false));
+        assert!(!should_fire_early_director("Why is the sky blue?", false));
     }
 
     #[test]
@@ -532,7 +531,7 @@ mod tests {
         assert!(!has_first_sentence_for_director("Sure, one second."));
         assert!(!has_first_sentence_for_director("Yes."));
         assert!(!has_first_sentence_for_director("That's a great question!"));
-        assert!(!has_first_sentence_for_director("好的，我来介绍一下。"));
+        assert!(!has_first_sentence_for_director("Okay, let me explain."));
         assert!(has_first_sentence_for_director(
             "It travels through the dark, over twenty-five billion kilometers"
         ));
@@ -540,7 +539,7 @@ mod tests {
             "Airplanes fly because wings deflect air downward and create lift."
         ));
         assert!(has_first_sentence_for_director(
-            "天空呈现蓝色是因为瑞利散射，短波蓝光比红光更容易在大气中散开，所以我们白天看到的都是蓝天。"
+            "The sky appears blue due to Rayleigh scattering, which scatters shorter blue wavelengths more strongly."
         ));
         assert!(has_first_sentence_for_director(
             "This is a long continuous explanation without punctuation that keeps going past eighty five characters easily"

@@ -67,7 +67,7 @@ pub fn golden_memory_cases() -> Vec<MemoryEvalCase> {
             category: "must_add",
             existing: &[],
             known_context: &[],
-            transcript: "User: 以后你回答问题尽量一句话说完，不要太啰嗦。\nAssistant: 好的，以后简短回答。",
+            transcript: "User: From now on, please keep your answers to one short sentence and avoid rambling.\nAssistant: Understood, I will keep my answers brief.",
             expect: MemoryExpectation::Add {
                 expected_tier: Some("preference"),
                 keywords: &["brief", "concise", "short", "one sentence", "sentence"],

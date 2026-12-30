@@ -1118,13 +1118,13 @@ pub fn build_standby_surface_for_persona(
 
 fn turn_arrow(instruction: &str) -> &'static str {
     let low = instruction.to_ascii_lowercase();
-    if instruction.contains("掉头") || low.contains("u-turn") {
+    if low.contains("u-turn") {
         "↺"
-    } else if instruction.contains("左") || low.contains("left") {
+    } else if low.contains("left") {
         "↰"
-    } else if instruction.contains("右") || low.contains("right") {
+    } else if low.contains("right") {
         "↱"
-    } else if instruction.contains("到达") || low.contains("arrive") {
+    } else if low.contains("arrive") {
         "◎"
     } else {
         "↑"
@@ -1329,13 +1329,13 @@ mod tests {
         let s_card = build_standby_surface_for_persona(1_798_213_680, 28_800, None, Some(shaniu), None);
         let s_comps = a2ui_components(&s_card).unwrap();
         assert!(!s_comps.iter().any(|c| c["component"] == "Image"));
-        assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "真人模式"));
-        assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "乖"));
+        assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "Human"));
+        assert!(s_comps.iter().any(|c| c["component"] == "Badge" && c["text"] == "Sweet"));
     }
 
     #[test]
     fn sets_center_align_only_on_centered_surfaces() {
-        let pic = build_picture_surface("Cat", "猫", None, "Cat", "#F59E0B", 30, None);
+        let pic = build_picture_surface("Cat", "Feline", None, "Cat", "#F59E0B", 30, None);
         let pic_root = a2ui_components(&pic).unwrap().iter().find(|c| c["id"] == "root").unwrap();
         assert_eq!(pic_root["align"], "center");
 
@@ -1387,9 +1387,9 @@ mod tests {
         assert!(comps.iter().any(|c| c["component"] == "Button"
             && c["action"]["name"] == "navigate"
             && c["action"]["context"]["action"] == "stop"));
-        assert_eq!(turn_arrow("前方右转进入湖滨路"), "↱");
-        assert_eq!(turn_arrow("左转"), "↰");
-        assert_eq!(turn_arrow("掉头"), "↺");
+        assert_eq!(turn_arrow("Turn right onto Lakeside Rd"), "↱");
+        assert_eq!(turn_arrow("Turn left ahead"), "↰");
+        assert_eq!(turn_arrow("Make a U-turn"), "↺");
 
         let idle = build_nav_surface_parts("Station", "Summary", &[], false);
         assert_eq!(idle["sticky"], false);
