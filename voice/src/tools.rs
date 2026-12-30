@@ -69,7 +69,7 @@ pub(super) async fn build_live_tools(
                     "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" },
                     "zoom": { "type": "NUMBER", "description": "Optional digital zoom factor 1.0 to 4.0 (default 1.0; use 2.0-3.5 for distant animals or signs)" },
                     "camera": { "type": "STRING", "description": "Optional remote camera name/node (omit to use this device's own camera)" },
-                    "question": { "type": "STRING", "description": "Optional specific question when inspecting a remote camera" }
+                    "question": { "type": "STRING", "description": "Specific question or focus for what to identify/describe (e.g. 'what animal is this', 'read the sign', 'describe what you see')" }
                 }
             }
         }));

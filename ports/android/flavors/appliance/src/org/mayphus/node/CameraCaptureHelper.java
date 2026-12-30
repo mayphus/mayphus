@@ -2,7 +2,10 @@ package org.mayphus.node;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
+import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -19,6 +22,7 @@ import android.os.HandlerThread;
 import android.util.Base64;
 import android.util.Log;
 import android.util.Size;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
@@ -38,9 +42,10 @@ final class CameraCaptureHelper {
     private static final String TAG = "MayphusNode";
     private static final int TARGET_LONG_EDGE = 1280;
     private static final int MAX_LONG_EDGE = 1600;
-    private static final int MIN_WARMUP_FRAMES = 5;
-    private static final int MAX_WARMUP_FRAMES = 20;
-    private static final long MAX_WARMUP_MS = 650L;
+    private static final int MIN_WARMUP_FRAMES = 6;
+    private static final int MAX_WARMUP_FRAMES = 25;
+    private static final long MAX_WARMUP_MS = 900L;
+    private static final int REENCODE_JPEG_QUALITY = 78;
 
     static final class Snapshot {
         final byte[] jpeg;
@@ -173,6 +178,53 @@ final class CameraCaptureHelper {
         return aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
                 || aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
                 || aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED;
+    }
+
+    private static boolean isAfReady(Integer afState) {
+        if (afState == null) {
+            return true;
+        }
+        return afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                || afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                || afState == CaptureResult.CONTROL_AF_STATE_INACTIVE
+                || afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED
+                || afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+    }
+
+    /**
+     * Re-encode the HAL JPEG cleanly with upright pixels (avoiding bloated ~800 KB HAL
+     * EXIF/thumbnail payloads and EXIF orientation mismatches across vision models).
+     */
+    private static byte[] normalizeJpeg(byte[] raw, int orientationDeg, int[] outDims) {
+        try {
+            Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+            if (bmp == null) {
+                return raw;
+            }
+            Bitmap upright = bmp;
+            // Camera2 HAL already applies JPEG_ORIENTATION on most devices (making portrait
+            // height > width). Only rotate if sensor orientation was 90/270 and pixels stayed landscape.
+            int rot = ((orientationDeg % 360) + 360) % 360;
+            boolean expectPortrait = (rot == 90 || rot == 270);
+            if (expectPortrait && bmp.getWidth() > bmp.getHeight()) {
+                Matrix m = new Matrix();
+                m.postRotate(rot);
+                upright = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+                if (upright != bmp) {
+                    bmp.recycle();
+                }
+            }
+            outDims[0] = upright.getWidth();
+            outDims[1] = upright.getHeight();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(192 * 1024);
+            upright.compress(Bitmap.CompressFormat.JPEG, REENCODE_JPEG_QUALITY, baos);
+            upright.recycle();
+            byte[] compact = baos.toByteArray();
+            return compact.length > 0 ? compact : raw;
+        } catch (Throwable t) {
+            Log.w(TAG, "JPEG normalize fallback to raw: " + t.getMessage());
+            return raw;
+        }
     }
 
     static Snapshot captureSnapshot(Context ctx, String facing, float zoom) throws Exception {
@@ -356,7 +408,8 @@ final class CameraCaptureHelper {
                                                             int frames = warmupFrames.incrementAndGet();
                                                             long dt = System.currentTimeMillis() - warmupStart;
                                                             boolean aeOk = isAeReady(res.get(CaptureResult.CONTROL_AE_STATE));
-                                                            if ((frames >= MIN_WARMUP_FRAMES && aeOk)
+                                                            boolean afOk = isAfReady(res.get(CaptureResult.CONTROL_AF_STATE));
+                                                            if ((frames >= MIN_WARMUP_FRAMES && aeOk && afOk)
                                                                     || frames >= MAX_WARMUP_FRAMES
                                                                     || dt >= MAX_WARMUP_MS) {
                                                                 handler.removeCallbacks(fireStill);
@@ -410,24 +463,27 @@ final class CameraCaptureHelper {
                         errHolder[0] != null ? errHolder[0] : "camera capture timed out");
             }
 
+            int[] outDims = new int[] { jpegSize.getWidth(), jpegSize.getHeight() };
+            byte[] finalJpeg = normalizeJpeg(jpegHolder[0], jpegOrientation, outDims);
             long elapsed = System.currentTimeMillis() - t0;
             // Save latest snapshot locally for quick inspection/debugging (overwritten each shot).
             try {
                 File out = new File(ctx.getFilesDir(), "last_camera.jpg");
                 try (FileOutputStream fos = new FileOutputStream(out)) {
-                    fos.write(jpegHolder[0]);
+                    fos.write(finalJpeg);
                 }
             } catch (Throwable ignored) {
             }
 
-            Log.i(TAG, "Camera snapshot captured: " + jpegSize.getWidth() + "x" + jpegSize.getHeight()
+            Log.i(TAG, "Camera snapshot captured: " + outDims[0] + "x" + outDims[1]
                     + " ori=" + jpegOrientation + " zoom=" + appliedZoomHolder[0]
                     + " warmupFrames=" + warmupFrames.get()
-                    + " bytes=" + jpegHolder[0].length + " ms=" + elapsed);
+                    + " rawBytes=" + jpegHolder[0].length + " bytes=" + finalJpeg.length
+                    + " ms=" + elapsed);
             return new Snapshot(
-                    jpegHolder[0],
-                    jpegSize.getWidth(),
-                    jpegSize.getHeight(),
+                    finalJpeg,
+                    outDims[0],
+                    outDims[1],
                     jpegOrientation,
                     appliedZoomHolder[0],
                     warmupFrames.get(),

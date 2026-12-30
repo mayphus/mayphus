@@ -442,7 +442,16 @@ pub(super) async fn spawn_voice_tool_call(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .is_some_and(|c| !c.eq_ignore_ascii_case(&state.config.node_id));
-    let handle = if name_bg == "camera_look" && has_camera && !remote_cam_requested {
+    // Prefer the unified CameraModule (`camera_capture` + vision LLM) whenever this node owns a
+    // local `camera_capture` tool and has a configured vision LLM, so Gemini Live receives a
+    // crisp factual description directly in `toolResponse` instead of relying on `realtimeInput.video`.
+    let use_unified_camera_module =
+        state.has_local_tool("camera_capture") && state.config.text_llm_config().is_configured();
+    let handle = if name_bg == "camera_look"
+        && has_camera
+        && !remote_cam_requested
+        && !use_unified_camera_module
+    {
         let facing = args
             .get("facing")
             .and_then(|v| v.as_str())
