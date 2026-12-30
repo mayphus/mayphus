@@ -169,7 +169,6 @@ fn sip_tool_decls() -> Vec<Value> {
         json!({
             "name": "desk_phone_call",
             "description": "Ring the LAN SIP desk phone (Yealink) via INVITE and start a live AI voice call when picked up.",
-            "voice": false,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -183,7 +182,6 @@ fn sip_tool_decls() -> Vec<Value> {
         json!({
             "name": "desk_phone_hangup",
             "description": "Hang up any active or ringing LAN SIP desk phone call (sends SIP BYE/CANCEL).",
-            "voice": false,
             "parameters": {
                 "type": "object",
                 "properties": {}

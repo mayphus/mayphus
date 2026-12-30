@@ -699,7 +699,6 @@ pub fn attach(opts: &mut NodeRunOptions) {
         json!({
             "name": "photos_show",
             "description": "Search the MacBook's Apple Photos library via osxphotos and immediately display matching photos on the TV / OLED displays (Photo #1 appears right away, followed by an automatic slideshow). Filter by person, year, place, label (Apple Vision tags like 'dog', 'beach', 'giraffe'), album, keyword, favorite, or free-form query.",
-            "voice": false,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -722,7 +721,6 @@ pub fn attach(opts: &mut NodeRunOptions) {
         json!({
             "name": "photos_control",
             "description": "Control an active Apple Photos slideshow (next, prev, pause, resume, stop, status) or list named people ('people') in the library.",
-            "voice": false,
             "parameters": {
                 "type": "object",
                 "properties": {

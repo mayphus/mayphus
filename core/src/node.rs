@@ -18,7 +18,10 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -429,6 +432,8 @@ impl AppState {
 }
 
 pub fn spawn_persona_led_feedback(state: AppState, led_rgb: Option<String>) {
+    static PERSONA_LED_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PERSONA_LED_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     tokio::spawn(async move {
         let mut owners: Vec<String> = Vec::new();
         if state.has_local_tool("led_set") {
@@ -456,13 +461,17 @@ pub fn spawn_persona_led_feedback(state: AppState, led_rgb: Option<String>) {
                     .await;
             }
             tokio::time::sleep(Duration::from_millis(2500)).await;
-        }
-        if state.diagnostics.read().await.active_voice_sessions == 0 {
-            for owner in &owners {
-                let _ = state
-                    .invoke_tool(Some(owner), "led_set", &json!({ "state": "idle" }), None)
-                    .await;
+            if PERSONA_LED_SEQ.load(Ordering::Relaxed) != seq {
+                return;
             }
+        }
+        // Always reset the hardware frame back to idle after the persona flash.
+        // Any LED peer actively animating a local voice session keeps its local
+        // current_led state and refreshes its ring animation within 85ms.
+        for owner in &owners {
+            let _ = state
+                .invoke_tool(Some(owner), "led_set", &json!({ "state": "idle" }), None)
+                .await;
         }
     });
 }

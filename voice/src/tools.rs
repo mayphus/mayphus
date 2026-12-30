@@ -82,7 +82,14 @@ pub(super) async fn build_live_tools(
         .collect();
 
     let delegate_excludes: &[&str] = if delegate_enabled && !dev_tools {
-        &["media_play", "media_control"]
+        &[
+            "media_play",
+            "media_control",
+            "photos_show",
+            "photos_control",
+            "desk_phone_call",
+            "desk_phone_hangup",
+        ]
     } else {
         &[]
     };

@@ -133,11 +133,18 @@ async fn default_voice_toolset_stays_lean() {
     state.peers.write().await.insert(
         "macbook".into(),
         json!({
+            "features": ["mesh", "photos"],
             "tools": [
-                { "name": "shell_exec", "description": "Shell", "voice": false, "dev": true, "parameters": {} }
+                { "name": "shell_exec", "description": "Shell", "voice": false, "dev": true, "parameters": {} },
+                { "name": "photos_show", "description": "Photos", "parameters": {} },
+                { "name": "photos_control", "description": "Photos control", "parameters": {} }
             ]
         }),
     );
+    state.local_tools.write().unwrap().extend([
+        json!({ "name": "desk_phone_call", "description": "Call desk phone", "parameters": {} }),
+        json!({ "name": "desk_phone_hangup", "description": "Hang up desk phone", "parameters": {} }),
+    ]);
     let (decls, tool_owners) = build_live_tools(&state, false).await;
     let names: Vec<&str> = decls
         .iter()
@@ -172,6 +179,10 @@ async fn default_voice_toolset_stays_lean() {
     for hidden in [
         "media_play",
         "media_control",
+        "photos_show",
+        "photos_control",
+        "desk_phone_call",
+        "desk_phone_hangup",
         "ui_show",
         "timer",
         "memory_write",
@@ -191,6 +202,24 @@ async fn default_voice_toolset_stays_lean() {
         assert!(
             !names.contains(&hidden),
             "hidden/dev tool '{hidden}' should not be in default voice toolset: {names:?}"
+        );
+    }
+    let agent_decls = mayphus::agent::build_agent_tools(&state).await;
+    let agent_names: Vec<&str> = agent_decls
+        .iter()
+        .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+        .collect();
+    for required in [
+        "media_play",
+        "media_control",
+        "photos_show",
+        "photos_control",
+        "desk_phone_call",
+        "desk_phone_hangup",
+    ] {
+        assert!(
+            agent_names.contains(&required),
+            "agent toolset must expose '{required}': {agent_names:?}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
