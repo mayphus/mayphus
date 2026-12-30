@@ -257,22 +257,26 @@ mod server_impl {
         Json(json!({ "ok": true, "cameras": cameras }))
     }
 
-    struct CapturedFrame {
-        camera_label: String,
-        mime_type: String,
-        data_b64: String,
-        width: Option<u64>,
-        height: Option<u64>,
-        zoom: Option<f64>,
-        elapsed_ms: Option<u64>,
+    pub(super) struct CapturedFrame {
+        pub(super) camera_label: String,
+        pub(super) mime_type: String,
+        pub(super) data_b64: String,
+        pub(super) width: Option<u64>,
+        pub(super) height: Option<u64>,
+        pub(super) zoom: Option<f64>,
+        pub(super) elapsed_ms: Option<u64>,
     }
 
-    fn parse_capture_tool_output(res: &Value, fallback_label: &str) -> Result<CapturedFrame, String> {
+    pub(super) fn parse_capture_tool_output(
+        res: &Value,
+        fallback_label: &str,
+    ) -> Result<CapturedFrame, String> {
         let inner = res.get("output").unwrap_or(res);
-        // Handle Android's nested `{ ok: true, output: "<json-string>" }` envelope if present.
+        // Handle Android's `{ ok: true, output: "<json-string>" }` both locally (where `inner`
+        // IS the JSON string) and over mesh RPC (where `inner` is `{ ok: true, output: "<json-string>" }`).
         let parsed_owned: Option<Value> = inner
-            .get("output")
-            .and_then(Value::as_str)
+            .as_str()
+            .or_else(|| inner.get("output").and_then(Value::as_str))
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
         let obj = parsed_owned.as_ref().unwrap_or(inner);
 
@@ -608,5 +612,24 @@ mod tests {
         assert_eq!(match_camera_source(&sources, "帮我看下打印机").map(|s| s.id.as_str()), Some("a1mini"));
         assert_eq!(match_camera_source(&sources, "客厅").map(|s| s.id.as_str()), Some("xiaomi"));
         assert!(match_camera_source(&sources, "bedroom").is_none());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn parses_local_and_mesh_wrapped_android_camera_capture_outputs() {
+        let payload = r#"{"captured":true,"mimeType":"image/jpeg","data":"YWJj","width":960,"height":1280}"#;
+        let local = serde_json::json!({ "ok": true, "output": payload });
+        let f1 = server_impl::parse_capture_tool_output(&local, "mi8").expect("local android shape");
+        assert_eq!(f1.data_b64, "YWJj");
+        assert_eq!(f1.width, Some(960));
+        assert_eq!(f1.height, Some(1280));
+
+        let mesh = serde_json::json!({ "ok": true, "output": { "ok": true, "output": payload } });
+        let f2 = server_impl::parse_capture_tool_output(&mesh, "mi8").expect("mesh android shape");
+        assert_eq!(f2.data_b64, "YWJj");
+
+        let direct = serde_json::json!({ "ok": true, "mimeType": "image/jpeg", "data": "eHl6" });
+        let f3 = server_impl::parse_capture_tool_output(&direct, "pb62").expect("direct shape");
+        assert_eq!(f3.data_b64, "eHl6");
     }
 }
