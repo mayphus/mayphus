@@ -5,7 +5,7 @@ use std::time::Duration;
 
 pub fn peer_tool_timeout(tool_name: &str) -> Duration {
     match tool_name {
-        "media_play" | "photos_show" => Duration::from_secs(30),
+        "media_play" | "photos_show" | "photos_control" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
 }

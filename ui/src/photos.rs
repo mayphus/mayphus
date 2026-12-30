@@ -386,13 +386,15 @@ fn build_slide_card(item: &PhotoItem, idx: usize, total: usize, data_uri: &str) 
 async fn run_osxphotos_query(args: &Value) -> Result<Vec<PhotoItem>, String> {
     let bin = resolve_osxphotos_bin();
     let cli_args = build_osxphotos_query_args(args);
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        Command::new(&bin).args(&cli_args).output(),
-    )
-    .await
-    .map_err(|_| "osxphotos query timed out".to_string())?
-    .map_err(|e| format!("failed to run osxphotos ({}): {e}", bin.display()))?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&cli_args).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| {
+            "osxphotos query timed out (check macOS Privacy & Security -> Photos / Full Disk Access for mayphus)"
+                .to_string()
+        })?
+        .map_err(|e| format!("failed to run osxphotos ({}): {e}", bin.display()))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -414,16 +416,24 @@ async fn run_osxphotos_query(args: &Value) -> Result<Vec<PhotoItem>, String> {
 
 async fn run_osxphotos_people() -> Result<Value, String> {
     let bin = resolve_osxphotos_bin();
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new(&bin).args(["persons", "--json"]).output(),
-    )
-    .await
-    .map_err(|_| "osxphotos persons timed out".to_string())?
-    .map_err(|e| format!("failed to run osxphotos: {e}"))?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(["persons", "--json"]).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| {
+            "osxphotos persons timed out (check macOS Privacy & Security -> Photos / Full Disk Access for mayphus)"
+                .to_string()
+        })?
+        .map_err(|e| format!("failed to run osxphotos: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("osxphotos persons failed: {}", stderr.trim()));
+        let msg = stderr.trim();
+        if msg.contains("Error copying") || msg.contains("Operation not permitted") {
+            return Err(
+                "MacBook Photos library access denied by macOS privacy (grant Full Disk Access to mayphus in System Settings -> Privacy & Security -> Full Disk Access)".into(),
+            );
+        }
+        return Err(format!("osxphotos persons failed: {msg}"));
     }
     let val: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("parse persons json failed: {e}"))?;
