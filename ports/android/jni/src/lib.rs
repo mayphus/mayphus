@@ -204,9 +204,12 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         if !token.trim().is_empty() {
             cfg.admin_token = token.trim().into();
         }
-        let clean_peer = peer_url.trim();
-        if !clean_peer.is_empty() && !is_self_loop_url(clean_peer) {
-            cfg.peers = vec![clean_peer.into()];
+        let filtered_candidates: Vec<String> = mayphus::mesh::parse_peer_candidates(&peer_url)
+            .into_iter()
+            .filter(|u| !is_self_loop_url(u))
+            .collect();
+        if !filtered_candidates.is_empty() {
+            cfg.peers = vec![filtered_candidates.join("|")];
         } else {
             cfg.peers.clear();
         }

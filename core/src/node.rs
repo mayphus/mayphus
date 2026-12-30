@@ -10,6 +10,7 @@ pub use crate::mesh::run_peer_connectors;
 pub use crate::types::now_unix_ms;
 
 use crate::config::{civil_date_time, tz_offset_secs, NodeConfig};
+use crate::mesh::PeerSender;
 use crate::prompt::{check_output_gate, GateDecision};
 use crate::store::NodeStore;
 use serde::Serialize;
@@ -24,7 +25,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{oneshot, RwLock};
 use tokio_tungstenite::tungstenite::Message as TgMessage;
 use tracing::warn;
 
@@ -179,7 +180,9 @@ pub struct AppState {
     pub store: Arc<NodeStore>,
     pub http: reqwest::Client,
     pub peers: Arc<RwLock<HashMap<String, Value>>>,
-    pub peer_senders: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    pub peer_senders: Arc<RwLock<HashMap<String, PeerSender>>>,
+    pub active_peer_urls: Arc<RwLock<HashMap<String, String>>>,
+    pub peer_reconnects: Arc<RwLock<HashMap<String, u64>>>,
     pub pending_calls: Arc<RwLock<HashMap<String, oneshot::Sender<Value>>>>,
     pub diagnostics: Arc<RwLock<NodeDiagnostics>>,
     pub local_tools: Arc<std::sync::RwLock<Vec<Value>>>,
@@ -201,6 +204,8 @@ impl AppState {
             http: crate::build_http_client(),
             peers: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
+            active_peer_urls: Arc::new(RwLock::new(HashMap::new())),
+            peer_reconnects: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NodeDiagnostics::default())),
             local_tools: Arc::new(std::sync::RwLock::new(Vec::new())),

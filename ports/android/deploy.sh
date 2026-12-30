@@ -144,7 +144,8 @@ WHITELIST_VAL="${MAYPHUS_PHONE_WHITELIST:-${PHONE_WHITELIST:-$EXISTING_WHITELIST
 HOME_SSID_VAL="${MAYPHUS_HOME_WIFI_SSID:-${HOME_WIFI_SSID:-$EXISTING_HOME_SSID}}"
 TS_EXIT_NODE_VAL="${MAYPHUS_TAILSCALE_EXIT_NODE:-${TAILSCALE_EXIT_NODE:-$EXISTING_TS_EXIT_NODE}}"
 if [ -z "$EXISTING_TOKEN" ]; then
-  ENROLL_URL="${CORE_URL%/}/api/auth/enroll"
+  PRIMARY_CORE_URL="${CORE_URL%%|*}"
+  ENROLL_URL="${PRIMARY_CORE_URL%/}/api/auth/enroll"
   if [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
     ENROLL_JSON="$(ssh "$ADB_HOST" "curl -fsS -X POST $(printf '%q' "$ENROLL_URL") -H \"content-type: application/json\" -d '{\"nodeId\":\"mi8\",\"name\":\"Mi 8\",\"deviceKind\":\"android\"}'")"
   else

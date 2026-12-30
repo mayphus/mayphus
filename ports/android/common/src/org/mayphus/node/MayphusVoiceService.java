@@ -376,12 +376,22 @@ public final class MayphusVoiceService extends Service {
         t.start();
     }
 
+    private String primaryBaseUrl() {
+        String s = baseUrl == null ? "" : baseUrl.trim();
+        int pipe = s.indexOf('|');
+        if (pipe > 0) {
+            s = s.substring(0, pipe).trim();
+        }
+        return s.replaceAll("/+$", "");
+    }
+
     private URI toWsUri(String path) throws Exception {
-        String wsBase = baseUrl.startsWith("https://")
-                ? "wss://" + baseUrl.substring("https://".length())
-                : baseUrl.startsWith("http://")
-                    ? "ws://" + baseUrl.substring("http://".length())
-                    : baseUrl;
+        String base = primaryBaseUrl();
+        String wsBase = base.startsWith("https://")
+                ? "wss://" + base.substring("https://".length())
+                : base.startsWith("http://")
+                    ? "ws://" + base.substring("http://".length())
+                    : base;
         return URI.create(wsBase + path);
     }
 
@@ -671,7 +681,7 @@ public final class MayphusVoiceService extends Service {
         try {
             String ttsUrl = (localCoreStarted && !geminiApiKey.isEmpty())
                     ? "http://127.0.0.1:9123/api/voice/tts"
-                    : (baseUrl + "/api/voice/tts");
+                    : (primaryBaseUrl() + "/api/voice/tts");
             HttpURLConnection conn = (HttpURLConnection) URI.create(ttsUrl).toURL().openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(6000);
@@ -742,7 +752,7 @@ public final class MayphusVoiceService extends Service {
             if (localCoreStarted) {
                 postJson("http://127.0.0.1:9123/api/diagnostics/phone-call", body);
             }
-            String trimmedBase = baseUrl == null ? "" : baseUrl.trim();
+            String trimmedBase = primaryBaseUrl();
             if (!trimmedBase.isEmpty()
                     && !trimmedBase.contains("127.0.0.1:9123")
                     && !trimmedBase.contains("localhost:9123")) {
@@ -832,7 +842,7 @@ public final class MayphusVoiceService extends Service {
             payload.put("task", task);
             String targetUrl = localCoreStarted
                     ? "http://127.0.0.1:9123/api/agent"
-                    : (baseUrl.replaceAll("/+$", "") + "/api/agent");
+                    : (primaryBaseUrl() + "/api/agent");
             Log.i(TAG, "Triggering autonomous SMS agent for whitelisted sender " + sender);
             postJson(targetUrl, payload);
         } catch (Throwable err) {

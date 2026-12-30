@@ -117,10 +117,16 @@ pub fn format_nodes_list(nodes: &Value, now_ms: i64) -> String {
     for p in peers {
         let pid = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("?");
         let seen = format_age(p.get("lastSeenMs").and_then(|v| v.as_i64()), now_ms);
-        let route = match p.get("via").and_then(|v| v.as_str()) {
+        let mut route = match p.get("via").and_then(|v| v.as_str()) {
             Some(via) if !via.is_empty() => format!("via {via}"),
             _ => "direct".to_string(),
         };
+        if let Some(rtt) = p.get("rttMs").and_then(|v| v.as_i64()) {
+            route.push_str(&format!(" ({rtt}ms)"));
+        }
+        if let Some(recons) = p.get("reconnects").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+            route.push_str(&format!(" r={recons}"));
+        }
         out.push_str(&format!(
             "{pid:<18} {seen:<10} {route:<24} {}\n",
             features_str(&p)

@@ -1,3 +1,4 @@
+use crate::mesh::{parse_peer_candidates, MeshFrame};
 use crate::node::AppState;
 use crate::store::{MemoryRecord, MessageSyncRecord, TimerRecord};
 use serde_json::{json, Value};
@@ -40,21 +41,26 @@ impl std::str::FromStr for SyncKind {
     }
 }
 
-
 async fn broadcast_frame(state: &AppState, frame: String) {
-    let senders: Vec<_> = state.peer_senders.read().await.values().cloned().collect();
-    for tx in senders {
-        let _ = tx.send(frame.clone());
+    let senders: Vec<_> = {
+        let map = state.peer_senders.read().await;
+        map.iter().map(|(id, tx)| (id.clone(), tx.clone())).collect()
+    };
+    for (id, tx) in senders {
+        if let Err(code) = tx.try_send(frame.clone()) {
+            if code == "queue_full" {
+                warn!("mesh broadcast dropped for slow peer {id} (queue_full)");
+            }
+        }
     }
 }
 
 pub async fn broadcast_state_updated(state: &AppState, kind: SyncKind) {
-    let frame = json!({
-        "type": "state.updated",
-        "kind": kind.as_str(),
-        "from": state.config.node_id
-    })
-    .to_string();
+    let frame = MeshFrame::StateUpdated {
+        kind: kind.as_str().to_string(),
+        from: Some(state.config.node_id.clone()),
+    }
+    .to_json_string();
     broadcast_frame(state, frame).await;
 }
 
@@ -63,21 +69,24 @@ pub async fn broadcast_persona_updated(
     persona: &crate::persona::ActivePersona,
     exclude_peer: Option<&str>,
 ) {
-    let frame = json!({
-        "type": "persona.updated",
-        "persona": persona,
-        "from": state.config.node_id
-    })
-    .to_string();
+    let frame = MeshFrame::PersonaUpdated {
+        persona: persona.clone(),
+        from: Some(state.config.node_id.clone()),
+    }
+    .to_json_string();
     let senders: Vec<_> = {
         let map = state.peer_senders.read().await;
         map.iter()
             .filter(|(id, _)| exclude_peer.is_none_or(|ex| id.as_str() != ex))
-            .map(|(_, tx)| tx.clone())
+            .map(|(id, tx)| (id.clone(), tx.clone()))
             .collect()
     };
-    for tx in senders {
-        let _ = tx.send(frame.clone());
+    for (id, tx) in senders {
+        if let Err(code) = tx.try_send(frame.clone()) {
+            if code == "queue_full" {
+                warn!("persona.updated dropped for slow peer {id} (queue_full)");
+            }
+        }
     }
 }
 
@@ -131,11 +140,7 @@ pub async fn sync_kind_with_peer_timeout(
     };
 
     let url = format!("{base}/api/sync/{}", kind.as_str());
-    let mut req = state
-        .http
-        .post(&url)
-        .timeout(timeout)
-        .json(&payload);
+    let mut req = state.http.post(&url).timeout(timeout).json(&payload);
     let tok = state.config.admin_token.trim();
     if !tok.is_empty() {
         req = req.bearer_auth(tok);
@@ -167,9 +172,22 @@ pub async fn sync_kind_with_peer_timeout(
     }
 }
 
+pub async fn resolve_active_peer_url(state: &AppState, peer_spec: &str) -> Option<String> {
+    if let Some(active) = state.active_peer_urls.read().await.get(peer_spec).cloned() {
+        return Some(active);
+    }
+    parse_peer_candidates(peer_spec).into_iter().next()
+}
+
 pub async fn broadcast_and_sync(state: AppState, kind: SyncKind) {
     broadcast_state_updated(&state, kind).await;
-    let futs = state.config.peers.iter().map(|peer_url| {
+    let mut urls = Vec::with_capacity(state.config.peers.len());
+    for peer_spec in &state.config.peers {
+        if let Some(url) = resolve_active_peer_url(&state, peer_spec).await {
+            urls.push(url);
+        }
+    }
+    let futs = urls.iter().map(|peer_url| {
         let state = &state;
         async move {
             if let Err(err) = sync_kind_with_peer(state, peer_url, kind).await {
@@ -179,4 +197,3 @@ pub async fn broadcast_and_sync(state: AppState, kind: SyncKind) {
     });
     futures_util::future::join_all(futs).await;
 }
-
