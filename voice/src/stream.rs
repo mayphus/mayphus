@@ -110,6 +110,9 @@ enum ClientInput {
         name: String,
         context: Value,
     },
+    SetPersona {
+        role: String,
+    },
     FinishQuietly,
     Stop,
 }
@@ -475,6 +478,18 @@ fn spawn_client_reader(
                                     v.get("context").cloned().unwrap_or_else(|| json!({}));
                                 let _ = c_in_tx.send(ClientInput::A2uiAction { name, context });
                             }
+                            Some("persona") => {
+                                let role = v
+                                    .get("role")
+                                    .or_else(|| v.get("id"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if !role.is_empty() {
+                                    let _ = c_in_tx.send(ClientInput::SetPersona { role });
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -541,6 +556,9 @@ async fn reconnect_gemini_while_buffering(
                     Some(ClientInput::A2uiAction { name, context }) => {
                         let _ = state.ui.execute_a2ui_action(state, &name, &context).await;
                     }
+                    Some(ClientInput::SetPersona { role }) => {
+                        let _ = state.apply_persona_update(Some(&role), None, false).await;
+                    }
                     Some(ClientInput::BargeIn) => {}
                     Some(ClientInput::FinishQuietly)
                     | Some(ClientInput::Stop)
@@ -550,6 +568,18 @@ async fn reconnect_gemini_while_buffering(
                 }
             }
         }
+    }
+}
+
+fn build_persona_greeting_prompt(pname: &str, greeting: &str) -> String {
+    if greeting.trim().is_empty() {
+        format!(
+            "System event: You have just been activated as {pname}. Give a very brief in-character activation greeting matching the user's language."
+        )
+    } else {
+        format!(
+            "System event: You have just been activated as {pname}. Deliver your brief activation greeting in character now (match the user's language; signature line reference: {greeting})."
+        )
     }
 }
 
@@ -887,15 +917,7 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
         }
         if let Some((pname, greeting)) = pending_greeting.take() {
             if provider == VoiceProvider::Gemini {
-                let prompt = if greeting.trim().is_empty() {
-                    format!(
-                        "System event: You have just been activated as {pname}. Give a very brief in-character activation greeting matching the user's language."
-                    )
-                } else {
-                    format!(
-                        "System event: You have just been activated as {pname}. Deliver your brief activation greeting in character now (match the user's language; signature line reference: {greeting})."
-                    )
-                };
+                let prompt = build_persona_greeting_prompt(&pname, &greeting);
                 let frame = json!({
                     "clientContent": {
                         "turns": [{
@@ -1023,6 +1045,91 @@ async fn voice_ws_loop(mut client_ws: WebSocket, state: AppState) {
                                 let res = st_bg.ui.execute_a2ui_action(&st_bg, &name, &context).await;
                                 let _ = out_tx.send(res);
                             });
+                        }
+                        Some(ClientInput::SetPersona { role }) => {
+                            match state.apply_persona_update(Some(&role), None, false).await {
+                                Ok((spec, active, _changed)) => {
+                                    active_persona_ts = active.updated_at_ms;
+                                    let _ = persona_rx.borrow_and_update();
+                                    let (
+                                        new_instructions,
+                                        new_tools,
+                                        new_owners,
+                                        new_persona_id,
+                                        new_voice,
+                                    ) = build_initial_voice_context(
+                                        &state,
+                                        has_camera,
+                                        session.context_hint.as_deref(),
+                                        None,
+                                    )
+                                    .await;
+                                    match provider {
+                                        VoiceProvider::Qwen => {
+                                            let _ = g_out_tx
+                                                .send(r#"{"type":"response.cancel"}"#.to_string());
+                                            let upd = build_qwen_session_update(
+                                                &new_voice,
+                                                &new_instructions,
+                                                &new_tools,
+                                            );
+                                            let _ = g_out_tx.send(upd.to_string());
+                                            session.instructions = new_instructions;
+                                            session.tool_decls = new_tools;
+                                            session.tool_owners = new_owners;
+                                            session.active_persona_id = new_persona_id;
+                                            session.active_voice = new_voice;
+                                            let _ = c_tx
+                                                .send(Message::Text(
+                                                    json!({
+                                                        "type": "voice_config",
+                                                        "persona": session.active_persona_id,
+                                                        "voice": session.active_voice,
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await;
+                                            let prompt = build_persona_greeting_prompt(
+                                                &spec.name,
+                                                &spec.greeting,
+                                            );
+                                            for frame in encode_qwen_text_prompt_frames(&prompt) {
+                                                let _ = g_out_tx.send(frame);
+                                            }
+                                        }
+                                        VoiceProvider::Gemini => {
+                                            if session.active_persona_id != new_persona_id
+                                                && persona_reloads < MAX_PERSONA_RELOADS
+                                            {
+                                                break SessionLoopExit::ReloadPersona {
+                                                    announce_greeting: Some(spec.greeting),
+                                                };
+                                            }
+                                            let prompt = build_persona_greeting_prompt(
+                                                &spec.name,
+                                                &spec.greeting,
+                                            );
+                                            let frame = json!({
+                                                "clientContent": {
+                                                    "turns": [{
+                                                        "role": "user",
+                                                        "parts": [{ "text": prompt }]
+                                                    }],
+                                                    "turnComplete": true
+                                                }
+                                            })
+                                            .to_string();
+                                            let _ = g_out_tx.send(frame);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "voice client persona switch '{role}' failed: {err}"
+                                    );
+                                }
+                            }
                         }
                         Some(ClientInput::BargeIn) => {
                             if provider == VoiceProvider::Qwen {

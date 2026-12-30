@@ -1071,12 +1071,35 @@ public final class MayphusVoiceService extends Service {
                 selfRef.set(ws);
                 voiceWs = ws;
                 ws.connectAsync();
-                audio.startCallBridge(() -> running && callVoiceMode, () -> voiceWs, this::stopVoiceSession);
+                audio.startCallBridge(
+                        () -> running && callVoiceMode,
+                        () -> voiceWs,
+                        this::handleCallDtmf,
+                        this::stopVoiceSession);
                 Log.i(TAG, "Started call voice session (dir=" + dir + " peer=" + num + ")");
             } catch (Throwable err) {
                 Log.w(TAG, "startCallVoiceSession failed: " + err.getMessage());
                 sendLed("error");
                 stopVoiceSession();
+            }
+        }
+    }
+
+    private void handleCallDtmf(char digit) {
+        Log.i(TAG, "Call DTMF detected: " + digit);
+        if (digit == '1') {
+            audio.flushCallTx();
+            SimpleWebSocket ws = voiceWs;
+            if (ws != null && ws.isOpen()) {
+                try {
+                    JSONObject frame = new JSONObject();
+                    frame.put("type", "persona");
+                    frame.put("role", "shaniu");
+                    ws.sendText(frame.toString());
+                    Log.i(TAG, "Call DTMF '1' -> switching persona to shaniu");
+                } catch (Throwable err) {
+                    Log.w(TAG, "Call DTMF persona switch failed: " + err.getMessage());
+                }
             }
         }
     }

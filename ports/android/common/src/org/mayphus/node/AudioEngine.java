@@ -153,6 +153,7 @@ final class AudioEngine {
     void startCallBridge(
             BooleanSupplier keepRunning,
             Supplier<SimpleWebSocket> wsSupplier,
+            Consumer<Character> onDtmf,
             Runnable onFatalError) {
         stopCallBridge();
         callBridgeRunning = true;
@@ -172,20 +173,28 @@ final class AudioEngine {
                 }
                 Log.i(TAG, "Call audio bridge connected to 127.0.0.1:" + CALL_AUDIO_TCP_PORT);
                 DataInputStream in = new DataInputStream(sock.getInputStream());
+                DtmfDetector dtmf = new DtmfDetector(CALL_AUDIO_SAMPLE_RATE);
                 byte[] hdr = new byte[4];
                 byte[] pcm = new byte[4096];
+                byte[] silence = new byte[4096];
                 while (callBridgeRunning && keepRunning.getAsBoolean() && wsSupplier.get() != null) {
                     in.readFully(hdr);
                     int type = hdr[0] & 0xFF;
                     int len = (hdr[2] & 0xFF) | ((hdr[3] & 0xFF) << 8);
                     if (len > pcm.length) {
                         pcm = new byte[len];
+                        silence = new byte[len];
                     }
                     if (len > 0) {
                         in.readFully(pcm, 0, len);
                     }
                     if (type == CALL_AUDIO_MSG_PCM && len > 0) {
-                        pushUplinkPcm(pcm, len, wsSupplier);
+                        dtmf.feed(pcm, len, onDtmf);
+                        if (dtmf.isToneActive()) {
+                            pushUplinkPcm(silence, len, wsSupplier);
+                        } else {
+                            pushUplinkPcm(pcm, len, wsSupplier);
+                        }
                     }
                 }
             } catch (EOFException ignored) {

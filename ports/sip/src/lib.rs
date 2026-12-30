@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{info, warn};
 
 const RING_TIMEOUT: Duration = Duration::from_secs(35);
+const CANCEL_ACK_WINDOW: Duration = Duration::from_secs(32);
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -281,6 +282,32 @@ struct ActiveCall {
     state: CallState,
 }
 
+struct PendingCancel {
+    call_id: String,
+    remote_contact: String,
+    from_hdr: String,
+    to_hdr: String,
+    invite_branch: String,
+    invite_cseq: u32,
+    expires_at: Instant,
+    logged_final: bool,
+}
+
+impl PendingCancel {
+    fn from_call(call: &ActiveCall) -> Self {
+        Self {
+            call_id: call.call_id.clone(),
+            remote_contact: call.remote_contact.clone(),
+            from_hdr: call.from_hdr.clone(),
+            to_hdr: call.to_hdr.clone(),
+            invite_branch: call.invite_branch.clone(),
+            invite_cseq: call.invite_cseq,
+            expires_at: Instant::now() + CANCEL_ACK_WINDOW,
+            logged_final: false,
+        }
+    }
+}
+
 async fn send_sip_text(sock: &UdpSocket, addr: SocketAddr, msg: &str) {
     if let Err(err) = sock.send_to(msg.as_bytes(), addr).await {
         warn!("SIP UDP send to {addr} failed: {err}");
@@ -292,6 +319,7 @@ async fn run_sip_server(ctrl: Arc<SipController>, sock: Arc<UdpSocket>, state: A
     let _ = ctrl.cmd_tx.set(cmd_tx);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BridgeEvent>();
     let mut active_call: Option<ActiveCall> = None;
+    let mut pending_cancel: Option<PendingCancel> = None;
     let mut buf = vec![0u8; 8192];
     let local_port = sock
         .local_addr()
@@ -342,6 +370,7 @@ async fn run_sip_server(ctrl: Arc<SipController>, sock: Arc<UdpSocket>, state: A
                         &state,
                         &ev_tx,
                         &mut active_call,
+                        &mut pending_cancel,
                         local_port,
                         &local_contact,
                         src,
@@ -450,6 +479,9 @@ async fn run_sip_server(ctrl: Arc<SipController>, sock: Arc<UdpSocket>, state: A
                             let _ = reply_tx.send(Err("No active desk phone call".into()));
                             continue;
                         };
+                        if call.state == CallState::RingingOutbound {
+                            pending_cancel = Some(PendingCancel::from_call(&call));
+                        }
                         terminate_call(&ctrl, &sock, local_port, &mut call).await;
                         let _ = reply_tx.send(Ok(json!({ "hungUp": true, "callId": call.call_id })));
                     }
@@ -472,6 +504,7 @@ async fn run_sip_server(ctrl: Arc<SipController>, sock: Arc<UdpSocket>, state: A
                         {
                             if let Some(mut call) = active_call.take() {
                                 info!("SIP outbound call {cid} timed out ringing; sending CANCEL");
+                                pending_cancel = Some(PendingCancel::from_call(&call));
                                 terminate_call(&ctrl, &sock, local_port, &mut call).await;
                             }
                         }
@@ -743,6 +776,7 @@ async fn handle_sip_response(
     state: &AppState,
     ev_tx: &mpsc::UnboundedSender<BridgeEvent>,
     active_call: &mut Option<ActiveCall>,
+    pending_cancel: &mut Option<PendingCancel>,
     local_port: u16,
     local_contact: &str,
     src: SocketAddr,
@@ -756,10 +790,86 @@ async fn handle_sip_response(
     if cseq_method != "INVITE" {
         return;
     }
+    if pending_cancel
+        .as_ref()
+        .is_some_and(|pc| pc.expires_at <= Instant::now())
+    {
+        *pending_cancel = None;
+    }
     let matches = active_call
         .as_ref()
         .is_some_and(|c| c.call_id == call_id && c.state == CallState::RingingOutbound);
     if !matches {
+        // RFC 3261 §17.1.1.3: ACK 3xx–6xx (especially 487 Request Cancelled) for recently
+        // cancelled/rejected outbound INVITEs so the phone stops retransmitting, and
+        // ACK+BYE if a 200 OK raced with our CANCEL.
+        if let Some(pc) = pending_cancel.as_mut().filter(|pc| pc.call_id == call_id) {
+            if status >= 300 {
+                let to_hdr = msg.header("To").unwrap_or(&pc.to_hdr);
+                let ack = build_request(
+                    "ACK",
+                    &pc.remote_contact,
+                    &pc.invite_branch,
+                    &ctrl.config.advertise_ip,
+                    local_port,
+                    &pc.from_hdr,
+                    to_hdr,
+                    &pc.call_id,
+                    pc.invite_cseq,
+                    None,
+                    None,
+                );
+                send_sip_text(sock, src, &ack).await;
+                if !pc.logged_final {
+                    pc.logged_final = true;
+                    info!(
+                        "SIP outbound call {} terminated (status={status}); sent ACK",
+                        pc.call_id
+                    );
+                }
+            } else if (200..300).contains(&status) {
+                let pc = pending_cancel.take().unwrap();
+                let to_hdr = msg.header("To").unwrap_or(&pc.to_hdr);
+                let contact = msg
+                    .header("Contact")
+                    .map(extract_uri_angle_or_raw)
+                    .unwrap_or_else(|| pc.remote_contact.clone());
+                let ack_branch = format!("z9hG4bK{}", next_id("ack"));
+                let ack = build_request(
+                    "ACK",
+                    &contact,
+                    &ack_branch,
+                    &ctrl.config.advertise_ip,
+                    local_port,
+                    &pc.from_hdr,
+                    to_hdr,
+                    &pc.call_id,
+                    pc.invite_cseq,
+                    Some(local_contact),
+                    None,
+                );
+                send_sip_text(sock, src, &ack).await;
+                let bye_branch = format!("z9hG4bK{}", next_id("bye"));
+                let bye = build_request(
+                    "BYE",
+                    &contact,
+                    &bye_branch,
+                    &ctrl.config.advertise_ip,
+                    local_port,
+                    &pc.from_hdr,
+                    to_hdr,
+                    &pc.call_id,
+                    pc.invite_cseq.saturating_add(1),
+                    None,
+                    None,
+                );
+                send_sip_text(sock, src, &bye).await;
+                info!(
+                    "SIP outbound call {} answered during CANCEL race; sent ACK+BYE",
+                    pc.call_id
+                );
+            }
+        }
         return;
     }
 
@@ -835,6 +945,9 @@ async fn handle_sip_response(
 
     // 3xx/4xx/5xx/6xx final failure response: send RFC 3261 ACK with original INVITE branch & clear call.
     if let Some(call) = active_call.take() {
+        let mut pc = PendingCancel::from_call(&call);
+        pc.logged_final = true;
+        *pending_cancel = Some(pc);
         let to_hdr = msg.header("To").unwrap_or(&call.to_hdr);
         let ack = build_request(
             "ACK",
@@ -1014,6 +1127,48 @@ mod tests {
             .unwrap();
         let out_bye = SipMessage::parse(std::str::from_utf8(&buf[..nbye]).unwrap()).unwrap();
         assert_eq!(out_bye.method.as_deref(), Some("BYE"));
+
+        // 5. Outbound CANCEL -> phone sends 200 OK (CANCEL) + 487 Request Cancelled -> server ACKs 487
+        let call_res2 = ctrl.outbound_call("cancel test".into()).await.unwrap();
+        assert!(call_res2.get("calling").is_some());
+        let (nc, _) = tokio::time::timeout(Duration::from_secs(2), phone_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let inv2 = SipMessage::parse(std::str::from_utf8(&buf[..nc]).unwrap()).unwrap();
+        assert_eq!(inv2.method.as_deref(), Some("INVITE"));
+
+        let ringing = build_response(&inv2, 180, "Ringing", Some("ring-tag"), None, None);
+        phone_sock.send_to(ringing.as_bytes(), server_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let hang_res = ctrl.hangup().await.unwrap();
+        assert_eq!(hang_res.get("hungUp").and_then(Value::as_bool), Some(true));
+        let (ncan, _) = tokio::time::timeout(Duration::from_secs(2), phone_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let cancel_req = SipMessage::parse(std::str::from_utf8(&buf[..ncan]).unwrap()).unwrap();
+        assert_eq!(cancel_req.method.as_deref(), Some("CANCEL"));
+
+        let cancel_ok = build_response(&cancel_req, 200, "OK", Some("ring-tag"), None, None);
+        phone_sock.send_to(cancel_ok.as_bytes(), server_addr).await.unwrap();
+        let resp_487 = build_response(&inv2, 487, "Request Cancelled", Some("ring-tag"), None, None);
+        phone_sock.send_to(resp_487.as_bytes(), server_addr).await.unwrap();
+
+        let (nack487, _) =
+            tokio::time::timeout(Duration::from_secs(2), phone_sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let ack487 = SipMessage::parse(std::str::from_utf8(&buf[..nack487]).unwrap()).unwrap();
+        assert_eq!(ack487.method.as_deref(), Some("ACK"));
+        assert_eq!(ack487.header("Call-ID"), inv2.header("Call-ID"));
+        assert_eq!(ack487.header("Via"), inv2.header("Via"));
+        assert!(ack487
+            .header("To")
+            .is_some_and(|t| t.contains("tag=ring-tag")));
+        assert_eq!(ack487.header("CSeq"), Some("1 ACK"));
 
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
