@@ -137,8 +137,12 @@ EXISTING_TOKEN="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.
 EXISTING_LLM_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^LLM_API_KEY=//p' | tr -d '\r\n')"
 EXISTING_AMAP_KEY="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^AMAP_KEY=//p' | tr -d '\r\n')"
 EXISTING_WHITELIST="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^PHONE_WHITELIST=//p' | tr -d '\r\n')"
+EXISTING_HOME_SSID="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^HOME_WIFI_SSID=//p' | tr -d '\r\n')"
+EXISTING_TS_EXIT_NODE="$(adb_cmd shell 'cat /data/user/0/org.mayphus.node/files/config.properties 2>/dev/null || true' | sed -n 's/^TAILSCALE_EXIT_NODE=//p' | tr -d '\r\n')"
 AMAP_VAL="${MAYPHUS_AMAP_KEY:-${AMAP_KEY:-$EXISTING_AMAP_KEY}}"
 WHITELIST_VAL="${MAYPHUS_PHONE_WHITELIST:-${PHONE_WHITELIST:-$EXISTING_WHITELIST}}"
+HOME_SSID_VAL="${MAYPHUS_HOME_WIFI_SSID:-${HOME_WIFI_SSID:-$EXISTING_HOME_SSID}}"
+TS_EXIT_NODE_VAL="${MAYPHUS_TAILSCALE_EXIT_NODE:-${TAILSCALE_EXIT_NODE:-$EXISTING_TS_EXIT_NODE}}"
 if [ -z "$EXISTING_TOKEN" ]; then
   ENROLL_URL="${CORE_URL%/}/api/auth/enroll"
   if [ -n "${ADB_HOST:-}" ] && [ "$ADB_HOST" != "local" ]; then
@@ -174,7 +178,7 @@ fi
 if [ -z "$LLM_KEY" ]; then
   LLM_KEY="$EXISTING_LLM_KEY"
 fi
-CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nLLM_API_KEY=%s\nAMAP_KEY=%s\nPHONE_WHITELIST=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$LLM_KEY" "$AMAP_VAL" "$WHITELIST_VAL" | base64 | tr -d '\r\n')"
+CFG_B64="$(printf 'BASE_URL=%s\nTOKEN=%s\nNODE_ID=%s\nGEMINI_API_KEY=%s\nLLM_API_KEY=%s\nAMAP_KEY=%s\nPHONE_WHITELIST=%s\nHOME_WIFI_SSID=%s\nTAILSCALE_EXIT_NODE=%s\n' "$CORE_URL" "$EXISTING_TOKEN" "$DEVICE_NAME" "$GEMINI_KEY" "$LLM_KEY" "$AMAP_VAL" "$WHITELIST_VAL" "$HOME_SSID_VAL" "$TS_EXIT_NODE_VAL" | base64 | tr -d '\r\n')"
 
 adb_shell_stdin <<EOF
 set -e

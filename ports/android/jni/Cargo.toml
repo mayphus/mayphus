@@ -8,6 +8,10 @@ license.workspace = true
 name = "mayphus_android"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+vision = ["dep:tract-onnx"]
+
 [dependencies]
 jni = "0.21"
 mayphus = { path = "../../../core" }
@@ -19,4 +23,4 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-tract-onnx = "0.21"
+tract-onnx = { version = "0.21", optional = true }

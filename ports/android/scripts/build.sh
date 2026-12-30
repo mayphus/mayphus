@@ -35,12 +35,19 @@ for tool in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" "$BUI
   fi
 done
 
-echo "[android/build] compiling Rust libmayphus_android.so (arm64-v8a)..."
-(cd "$RUST_DIR" && \
-  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_CC" \
-  CC_aarch64_linux_android="$NDK_CC" \
-  AR_aarch64_linux_android="$NDK_AR" \
-  cargo build -p mayphus-android --target aarch64-linux-android --release)
+build_rust_so() {
+  local flavor="$1"
+  local cargo_args=(-p mayphus-android --target aarch64-linux-android --release)
+  if [ "$flavor" = "appliance" ]; then
+    cargo_args+=(--features vision)
+  fi
+  echo "[android/build][$flavor] compiling Rust libmayphus_android.so (arm64-v8a)..."
+  (cd "$RUST_DIR" && \
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_CC" \
+    CC_aarch64_linux_android="$NDK_CC" \
+    AR_aarch64_linux_android="$NDK_AR" \
+    cargo build "${cargo_args[@]}")
+}
 
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v \
@@ -66,6 +73,8 @@ build_apk() {
     echo "[android/build] ERROR: missing manifest for flavor '$flavor': $flavor_dir/AndroidManifest.xml" >&2
     exit 1
   fi
+
+  build_rust_so "$flavor"
 
   if [ "$flavor" = "appliance" ]; then
     echo "[android/build] compiling native mayphus-hw..."

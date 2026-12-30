@@ -14,6 +14,7 @@ check:
 	@cargo check -p mayphus-ui --no-default-features --features server
 	@cargo check -p mayphus-cli --no-default-features --features edge
 	@cargo check -p mayphus-android
+	@cargo check -p mayphus-android --features vision
 
 test:
 	@cargo test -p mayphus --all-features

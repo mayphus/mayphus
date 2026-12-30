@@ -1,3 +1,4 @@
+#[cfg(feature = "vision")]
 mod vision;
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JString, JValue};
@@ -278,23 +279,30 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_isNavigationConfigured(
 
 #[no_mangle]
 pub extern "system" fn Java_org_mayphus_node_NativeCore_visionInit<'local>(
-    mut env: JNIEnv<'local>,
+    #[cfg_attr(not(feature = "vision"), allow(unused_mut, unused_variables))] mut env: JNIEnv<'local>,
     _class: JClass<'local>,
-    model_path: JString<'local>,
+    #[cfg_attr(not(feature = "vision"), allow(unused_variables))] model_path: JString<'local>,
 ) -> jboolean {
-    let path: String = env
-        .get_string(&model_path)
-        .map(|s| s.into())
-        .unwrap_or_default();
-    if path.trim().is_empty() {
-        return 0;
-    }
-    match vision::init_model(path.trim()) {
-        Ok(()) => 1,
-        Err(err) => {
-            tracing::warn!("visionInit failed ({path}): {err}");
-            0
+    #[cfg(feature = "vision")]
+    {
+        let path: String = env
+            .get_string(&model_path)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        if path.trim().is_empty() {
+            return 0;
         }
+        match vision::init_model(path.trim()) {
+            Ok(()) => 1,
+            Err(err) => {
+                tracing::warn!("visionInit failed ({path}): {err}");
+                0
+            }
+        }
+    }
+    #[cfg(not(feature = "vision"))]
+    {
+        0
     }
 }
 
@@ -302,10 +310,11 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_visionInit<'local>(
 pub extern "system" fn Java_org_mayphus_node_NativeCore_visionDetect<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
-    rgb_bytes: JByteArray<'local>,
-    width: jint,
-    height: jint,
+    #[cfg_attr(not(feature = "vision"), allow(unused_variables))] rgb_bytes: JByteArray<'local>,
+    #[cfg_attr(not(feature = "vision"), allow(unused_variables))] width: jint,
+    #[cfg_attr(not(feature = "vision"), allow(unused_variables))] height: jint,
 ) -> jni::sys::jstring {
+    #[cfg(feature = "vision")]
     let result = if width > 0 && height > 0 {
         match env.convert_byte_array(rgb_bytes) {
             Ok(buf) => match vision::detect_rgb(&buf, width as usize, height as usize) {
@@ -320,6 +329,8 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_visionDetect<'local>(
     } else {
         "[]".into()
     };
+    #[cfg(not(feature = "vision"))]
+    let result = "[]".to_string();
     env.new_string(result)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -330,5 +341,6 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_visionResetTracker(
     _env: JNIEnv,
     _class: JClass,
 ) {
+    #[cfg(feature = "vision")]
     vision::reset_tracker();
 }
