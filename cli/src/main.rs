@@ -230,6 +230,8 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
     let (tools, exec): (Vec<Value>, Option<ToolExecutor>) =
         tools_for_features(&config.features, config.clone(), display.clone());
 
+    let mut modules = mayphus_tools::default_modules();
+    modules.push(std::sync::Arc::new(mayphus_ui::TimeTravelModule));
     #[cfg_attr(not(any(feature = "mcp", feature = "sip", feature = "sense")), allow(unused_mut))]
     let mut opts = NodeRunOptions {
         config,
@@ -237,7 +239,7 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
         tool_executor: exec,
         display: Some(display),
         ui: Some(mayphus_ui::hooks()),
-        modules: mayphus_tools::default_modules(),
+        modules,
         extra_public_routes: vec![],
         extra_protected_routes: vec![mayphus_voice::routes()],
         on_start: vec![mayphus_ui::standby_hook()],

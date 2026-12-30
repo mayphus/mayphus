@@ -42,6 +42,109 @@ pub fn build_now_playing_surface(res: &Value) -> Option<Value> {
     Some(card)
 }
 
+pub struct TimeTravelCardSpec<'a> {
+    pub phase: &'a str, // "jumping" | "arrived" | "returning"
+    pub from_year: i32,
+    pub to_year: i32,
+    pub year_label: &'a str,
+    pub date_label: &'a str,
+    pub location: &'a str,
+    pub atmosphere: &'a str,
+    pub delta_label: &'a str,
+    pub accent: &'a str,
+    pub image_src: Option<&'a str>,
+    pub loading_image: bool,
+    pub started_at_ms: i64,
+}
+
+/// Build an A2UI v1.0 time-travel portal / atmospheric scene + Time PIP surface.
+pub fn build_time_travel_surface(spec: &TimeTravelCardSpec<'_>) -> Value {
+    let accent = sanitize_hex_color(Some(spec.accent), "#38BDF8");
+    let eyebrow = match spec.phase {
+        "jumping" => "TEMPORAL JUMP",
+        "returning" => "RETURNING TO PRESENT",
+        _ => "TIME TRAVEL · ARRIVED",
+    };
+    let clean_loc = spec.location.trim();
+    let clean_date = spec.date_label.trim();
+    let clean_atmo = spec.atmosphere.trim();
+    let subtitle = match (clean_date.is_empty(), clean_loc.is_empty()) {
+        (false, false) => format!("{clean_date} · {clean_loc}"),
+        (false, true) => clean_date.to_string(),
+        (true, false) => clean_loc.to_string(),
+        (true, true) => String::new(),
+    };
+
+    let mut components = Vec::new();
+    let mut root_children: Vec<String> = Vec::new();
+    components.push(comp_text("eyebrow", eyebrow, "caption", Some(&accent)));
+    components.push(comp_text("year", spec.year_label, "hero", Some("#FFFFFF")));
+    root_children.push("eyebrow".into());
+    root_children.push("year".into());
+    if !subtitle.is_empty() {
+        components.push(comp_text("subtitle", &subtitle, "h2", Some("#D1D5DB")));
+        root_children.push("subtitle".into());
+    }
+    if !clean_atmo.is_empty() {
+        components.push(comp_text("atmosphere", clean_atmo, "body", Some("#9CA3AF")));
+        root_children.push("atmosphere".into());
+    }
+    if let Some(src) = spec.image_src.map(str::trim).filter(|s| !s.is_empty()) {
+        let alt = if clean_loc.is_empty() {
+            spec.year_label.to_string()
+        } else {
+            format!("{} ({})", clean_loc, spec.year_label)
+        };
+        components.push(comp_image("scene", src, &alt));
+        root_children.push("scene".into());
+    }
+    if spec.phase == "arrived" {
+        components.push(comp_button(
+            "btn_return",
+            "Return to Present",
+            "secondary",
+            "time_travel",
+            json!({ "action": "return" }),
+        ));
+        components.push(comp_row_aligned("actions", vec!["btn_return"], "sm", false, Some("center")));
+        root_children.push("actions".into());
+    }
+    let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
+    components.push(comp_column_aligned("root", root_refs, "sm", Some("center")));
+
+    let sticky = spec.phase != "returning";
+    let ttl_secs = if sticky { 0 } else { 4 };
+    let clean_img = spec.image_src.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut env = json!({
+        "type": "show_card",
+        "kind": "time_travel",
+        "cardId": "time-travel-active",
+        "sticky": sticky,
+        "ttlSecs": ttl_secs,
+        "force": true,
+        "timeTravel": {
+            "phase": spec.phase,
+            "fromYear": spec.from_year,
+            "toYear": spec.to_year,
+            "yearLabel": spec.year_label,
+            "dateLabel": clean_date,
+            "location": clean_loc,
+            "atmosphere": clean_atmo,
+            "deltaLabel": spec.delta_label,
+            "accent": accent,
+            "imageSrc": clean_img,
+            "loadingImage": spec.loading_image,
+            "startedAtMs": spec.started_at_ms
+        },
+        "a2ui": a2ui_surface(&accent, "root", components)
+    });
+    if let Some(src) = clean_img {
+        env["backdropUrl"] = json!(src);
+    }
+    env
+}
+
 pub fn build_picture_surface(
     title: &str,
     subtitle: &str,

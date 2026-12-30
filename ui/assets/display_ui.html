@@ -41,12 +41,21 @@
   #backdrop-img {
     width: 100%; height: 100%; object-fit: cover;
     opacity: 0.44; filter: saturate(0.92) contrast(1.06); transform: scale(1.03);
+    transition: opacity 650ms ease, transform 1200ms ease;
+  }
+  #backdrop.tt-scene #backdrop-img {
+    opacity: 0.86; filter: saturate(1.04) contrast(1.04); transform: scale(1.0);
   }
   #backdrop::after {
     content: ''; position: absolute; inset: 0;
     background:
       radial-gradient(ellipse at 65% 32%, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.72) 72%, #000000 100%),
       linear-gradient(180deg, rgba(0, 0, 0, 0.34) 0%, rgba(0, 0, 0, 0.58) 55%, rgba(0, 0, 0, 0.88) 100%);
+  }
+  #backdrop.tt-scene::after {
+    background:
+      radial-gradient(ellipse at 50% 42%, rgba(0, 0, 0, 0.0) 35%, rgba(0, 0, 0, 0.55) 100%),
+      linear-gradient(180deg, rgba(0, 0, 0, 0.18) 0%, rgba(0, 0, 0, 0.06) 52%, rgba(0, 0, 0, 0.78) 100%);
   }
   #stage {
     position: fixed; inset: 0; z-index: 1;
@@ -234,17 +243,86 @@
   .pic-sub { font-size: clamp(20px, 2.8vw, 36px); font-weight: 450; color: var(--muted); line-height: 1.25; }
   body.mode-tv .pic-title { font-size: clamp(56px, 5.5vw, 84px); }
   body.mode-tv .pic-sub { font-size: clamp(30px, 3vw, 44px); }
+  /* Time Travel Portal & Floating Time PIP */
+  .tt-warp {
+    position: relative; width: 100%; height: 100%; min-height: 70vh;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; text-align: center; overflow: hidden;
+  }
+  .tt-vortex {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    pointer-events: none; z-index: 0;
+  }
+  .tt-ring {
+    position: absolute; border-radius: 50%;
+    border: 1.5px solid var(--tt-accent, #38BDF8);
+    box-shadow: 0 0 28px color-mix(in srgb, var(--tt-accent, #38BDF8) 45%, transparent);
+    opacity: 0.55;
+    animation: ttPulse 1.4s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+  }
+  .tt-ring.r1 { width: min(44vw, 380px); height: min(44vw, 380px); border-style: dashed; animation: ttSpin 2.4s linear infinite; }
+  .tt-ring.r2 { width: min(64vw, 560px); height: min(64vw, 560px); opacity: 0.38; animation: ttSpinRev 3.6s linear infinite; }
+  .tt-ring.r3 { width: min(86vw, 760px); height: min(86vw, 760px); opacity: 0.22; animation: ttPulse 1.6s ease-out infinite; }
+  @keyframes ttSpin { from { transform: rotate(0deg) scale(0.92); } 50% { transform: rotate(180deg) scale(1.06); } to { transform: rotate(360deg) scale(0.92); } }
+  @keyframes ttSpinRev { from { transform: rotate(360deg) scale(1.04); } 50% { transform: rotate(180deg) scale(0.94); } to { transform: rotate(0deg) scale(1.04); } }
+  @keyframes ttPulse { 0% { transform: scale(0.55); opacity: 0.72; } 100% { transform: scale(1.35); opacity: 0; } }
+  .tt-warp-fg { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .tt-year-roll {
+    font-family: var(--mono); font-size: clamp(68px, 16vw, 196px); font-weight: 700;
+    line-height: 1.0; letter-spacing: -0.04em; font-variant-numeric: tabular-nums;
+    color: #ffffff;
+    text-shadow: 0 0 36px color-mix(in srgb, var(--tt-accent, #38BDF8) 55%, transparent);
+  }
+  body.mode-tv .tt-year-roll { font-size: clamp(128px, 17vw, 240px); }
+  .tt-dest { font-size: clamp(20px, 3vw, 38px); font-weight: 500; color: var(--text-2); letter-spacing: 0.02em; }
+  .tt-scene-wrap {
+    width: 100%; height: 100%; min-height: calc(100vh - 96px);
+    display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start;
+    padding-right: min(36vw, 360px);
+    text-shadow: 0 2px 22px rgba(0, 0, 0, 0.92);
+  }
+  .tt-scene-loc { font-size: clamp(26px, 4vw, 52px); font-weight: 650; color: #ffffff; letter-spacing: -0.02em; line-height: 1.12; }
+  .tt-scene-atmo { font-size: clamp(14px, 1.8vw, 22px); color: var(--text-2); max-width: 640px; margin-top: 6px; line-height: 1.4; }
+  .tt-scene-loading { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 10px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--tt-accent, #38BDF8); }
+  .tt-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tt-accent, #38BDF8); box-shadow: 0 0 10px var(--tt-accent, #38BDF8); animation: ttBlink 1.2s ease-in-out infinite; }
+  @keyframes ttBlink { 0%, 100% { opacity: 1; } 50% { opacity: 0.28; } }
+
+  /* Floating Picture-in-Picture Temporal Chronometer */
+  #time-pip {
+    position: fixed; right: clamp(16px, 3vw, 44px); bottom: clamp(16px, 3vw, 44px);
+    z-index: 10; display: none; flex-direction: column; gap: 6px;
+    min-width: clamp(210px, 24vw, 320px); max-width: min(88vw, 360px);
+    padding: 14px 18px;
+    background: rgba(0, 0, 0, 0.82);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid color-mix(in srgb, var(--tt-accent, #38BDF8) 55%, rgba(255,255,255,0.18));
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    color: var(--text);
+  }
+  #time-pip.visible { display: flex; }
+  .pip-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-family: var(--mono); font-size: clamp(10px, 1vw, 13px); letter-spacing: 0.12em; text-transform: uppercase; color: var(--tt-accent, #38BDF8); }
+  .pip-head-left { display: inline-flex; align-items: center; gap: 7px; }
+  .pip-delta { color: var(--text-2); border: 1px solid var(--line-strong); padding: 1px 6px; font-size: clamp(10px, 0.95vw, 12px); }
+  .pip-main { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+  .pip-year { font-family: var(--mono); font-size: clamp(32px, 4.2vw, 56px); font-weight: 700; line-height: 1.0; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: #ffffff; }
+  .pip-clock { font-family: var(--mono); font-size: clamp(16px, 2vw, 24px); font-weight: 500; font-variant-numeric: tabular-nums; color: var(--tt-accent, #38BDF8); }
+  .pip-meta { font-family: var(--mono); font-size: clamp(11px, 1.15vw, 15px); color: var(--text-2); letter-spacing: 0.04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pip-ret { margin-top: 6px; align-self: flex-start; padding: 6px 12px; font-size: 11px; }
+  body.mode-tv .pip-ret { display: none; }
   @media (max-aspect-ratio: 4/5) {
     .wx-main { flex-direction: column; align-items: flex-start; gap: 16px; }
     .wx-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .surface-split > .row { grid-template-columns: 1fr; gap: 20px; }
     .surface-split .img { max-height: 38vh; width: auto; max-width: 100%; }
+    .tt-scene-wrap { padding-right: 0; padding-bottom: 136px; }
+    #time-pip { left: 16px; right: 16px; bottom: 16px; max-width: none; }
   }
 </style>
 </head>
 <body>
   <div id="backdrop"><img id="backdrop-img" alt=""></div>
   <div id="stage"></div>
+  <div id="time-pip" aria-live="polite"></div>
 <script>
 (function () {
   var params = new URLSearchParams(window.location.search || '');
@@ -256,9 +334,12 @@
   var backdrop = document.getElementById('backdrop');
   var backdropImg = document.getElementById('backdrop-img');
   var stage = document.getElementById('stage');
+  var timePip = document.getElementById('time-pip');
   var cardTimer = null;
   var countdownTimer = null;
   var shiftTimer = null;
+  var pipClockTimer = null;
+  var warpRaf = null;
   var eventSource = null;
   var reconnectTimer = null;
   var hadCard = false;
@@ -297,6 +378,163 @@
     if (cardTimer) { clearTimeout(cardTimer); cardTimer = null; }
     if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
     if (shiftTimer) { clearInterval(shiftTimer); shiftTimer = null; }
+    if (warpRaf) { cancelAnimationFrame(warpRaf); warpRaf = null; }
+  }
+
+  function hideTimePip() {
+    if (pipClockTimer) { clearInterval(pipClockTimer); pipClockTimer = null; }
+    if (timePip) {
+      timePip.classList.remove('visible');
+      timePip.innerHTML = '';
+    }
+  }
+
+  function formatYearDisplay(y) {
+    var n = Math.round(y);
+    if (n <= 0) return (Math.abs(n) + 1) + ' BCE';
+    return String(n);
+  }
+
+  function showTimePip(tt) {
+    if (!timePip) return;
+    if (pipClockTimer) { clearInterval(pipClockTimer); pipClockTimer = null; }
+    var accent = tt.accent || '#38BDF8';
+    timePip.style.setProperty('--tt-accent', accent);
+    timePip.innerHTML = '';
+
+    var head = el('div', 'pip-head');
+    var hl = el('div', 'pip-head-left');
+    hl.appendChild(el('span', 'tt-dot'));
+    hl.appendChild(el('span', '', 'TIME PIP'));
+    head.appendChild(hl);
+    if (tt.deltaLabel) head.appendChild(el('span', 'pip-delta', tt.deltaLabel));
+    timePip.appendChild(head);
+
+    var main = el('div', 'pip-main');
+    main.appendChild(el('div', 'pip-year', tt.yearLabel || formatYearDisplay(tt.toYear || 2026)));
+    var clockEl = el('div', 'pip-clock', '');
+    main.appendChild(clockEl);
+    timePip.appendChild(main);
+
+    var metaParts = [];
+    if (tt.dateLabel) metaParts.push(tt.dateLabel);
+    if (tt.location) metaParts.push(tt.location);
+    if (metaParts.length) timePip.appendChild(el('div', 'pip-meta', metaParts.join(' · ')));
+
+    if (mode !== 'tv') {
+      var retBtn = el('button', 'btn pip-ret', 'Return to Present');
+      retBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        retBtn.disabled = true;
+        var headers = { 'Content-Type': 'application/json' };
+        var tok = getToken();
+        if (tok) headers['Authorization'] = 'Bearer ' + tok;
+        fetch('/api/a2ui/action', {
+          method: 'POST',
+          headers: headers,
+          body: JSON.stringify({ name: 'time_travel', context: { action: 'return' } })
+        }).catch(function () { retBtn.disabled = false; });
+      });
+      timePip.appendChild(retBtn);
+    }
+
+    var tickClock = function () {
+      var d = new Date();
+      clockEl.textContent =
+        String(d.getHours()).padStart(2, '0') + ':' +
+        String(d.getMinutes()).padStart(2, '0') + ':' +
+        String(d.getSeconds()).padStart(2, '0');
+    };
+    tickClock();
+    pipClockTimer = setInterval(tickClock, 1000);
+    timePip.classList.add('visible');
+  }
+
+  function renderTimeTravel(envelope) {
+    var tt = envelope.timeTravel;
+    var accent = tt.accent || '#38BDF8';
+    var phase = tt.phase || 'arrived';
+
+    if (phase === 'arrived' && activeCardId === (envelope.cardId || null) && activeCardKind === 'time_travel' && hadCard) {
+      var existingScene = stage.querySelector('.tt-scene-wrap');
+      if (existingScene) {
+        if (tt.imageSrc) {
+          backdrop.classList.add('tt-scene');
+          setBackdrop(tt.imageSrc);
+          var ld = existingScene.querySelector('.tt-scene-loading');
+          if (ld) ld.remove();
+        }
+        showTimePip(tt);
+        scheduleTtl(envelope);
+        return;
+      }
+    }
+
+    if (phase === 'jumping' || phase === 'returning') {
+      hideTimePip();
+      backdrop.classList.remove('tt-scene');
+      setBackdrop('');
+      var wrap = el('div', 'surface tt-warp');
+      wrap.style.setProperty('--tt-accent', accent);
+      var vortex = el('div', 'tt-vortex');
+      vortex.appendChild(el('div', 'tt-ring r1'));
+      vortex.appendChild(el('div', 'tt-ring r2'));
+      vortex.appendChild(el('div', 'tt-ring r3'));
+      wrap.appendChild(vortex);
+
+      var fg = el('div', 'tt-warp-fg');
+      fg.appendChild(el('div', 'caption', phase === 'returning' ? 'RETURNING TO PRESENT' : 'TEMPORAL JUMP · LOCKING COORDINATES'));
+      var fromY = Number(tt.fromYear || 2026);
+      var toY = Number(tt.toYear || 2026);
+      var rollEl = el('div', 'tt-year-roll', formatYearDisplay(fromY));
+      fg.appendChild(rollEl);
+      var destParts = [];
+      if (tt.location) destParts.push(tt.location);
+      if (tt.dateLabel) destParts.push(tt.dateLabel);
+      if (destParts.length) fg.appendChild(el('div', 'tt-dest', destParts.join(' · ')));
+      wrap.appendChild(fg);
+
+      activeCardId = envelope.cardId || null;
+      swapSurface(wrap, false);
+      scheduleTtl(envelope);
+
+      var tStart = performance.now();
+      var dur = phase === 'returning' ? 1600 : 2500;
+      var step = function (now) {
+        var p = Math.min(1, (now - tStart) / dur);
+        var eased = p < 0.5 ? (2 * p * p) : (1 - Math.pow(-2 * p + 2, 2) / 2);
+        var cur = fromY + (toY - fromY) * eased;
+        rollEl.textContent = p >= 1 ? (tt.yearLabel || formatYearDisplay(toY)) : formatYearDisplay(cur);
+        if (p < 1) warpRaf = requestAnimationFrame(step);
+        else warpRaf = null;
+      };
+      warpRaf = requestAnimationFrame(step);
+      return;
+    }
+
+    // Arrived: atmospheric scene backdrop + floating Time PIP chronometer
+    var sceneWrap = el('div', 'surface tt-scene-wrap');
+    sceneWrap.style.setProperty('--tt-accent', accent);
+    if (!tt.imageSrc && tt.loadingImage) {
+      var ldRow = el('div', 'tt-scene-loading');
+      ldRow.appendChild(el('span', 'tt-dot'));
+      ldRow.appendChild(el('span', '', 'RENDERING ERA ATMOSPHERE'));
+      sceneWrap.appendChild(ldRow);
+    }
+    if (tt.location) sceneWrap.appendChild(el('div', 'tt-scene-loc', tt.location));
+    if (tt.atmosphere) sceneWrap.appendChild(el('div', 'tt-scene-atmo', tt.atmosphere));
+
+    activeCardId = envelope.cardId || null;
+    if (tt.imageSrc) {
+      backdrop.classList.add('tt-scene');
+      setBackdrop(tt.imageSrc);
+    } else {
+      backdrop.classList.remove('tt-scene');
+      setBackdrop('');
+    }
+    swapSurface(sceneWrap, false);
+    showTimePip(tt);
+    scheduleTtl(envelope);
   }
 
   function startPixelShift(surfaceEl) {
@@ -342,6 +580,8 @@
 
   function clearCard(notifyHost) {
     stopTimers();
+    hideTimePip();
+    backdrop.classList.remove('tt-scene');
     var wasVisible = hadCard || stage.childNodes.length > 0;
     hadCard = false;
     activeCardId = null;
@@ -615,6 +855,16 @@
       return;
     }
     var wasStandby = (activeCardKind === 'standby');
+    if (envelope.kind === 'time_travel' && envelope.timeTravel) {
+      renderTimeTravel(envelope);
+      return;
+    }
+    if (envelope.kind === 'standby') {
+      backdrop.classList.remove('tt-scene');
+      hideTimePip();
+    } else {
+      backdrop.classList.remove('tt-scene');
+    }
     if (envelope.kind === 'weather' && envelope.weather) {
       renderWeather(envelope);
       return;
@@ -812,7 +1062,7 @@
             scheduleTtl({ kind: activeCardKind, sticky: false, ttlSecs: msg.ttlSecs || 60 });
           }
         }
-        else if (msg.a2ui || msg.weather || msg.picture) renderA2UI(msg);
+        else if (msg.a2ui || msg.weather || msg.picture || msg.timeTravel) renderA2UI(msg);
       } catch (e) {}
     };
   }

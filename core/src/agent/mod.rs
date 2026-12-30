@@ -646,6 +646,7 @@ pub async fn run_agent_turn_with_route(
 
     let (persona_spec, active_persona) = state.active_persona();
     let persona_block = crate::persona::render_persona_prompt_block(&persona_spec, &active_persona);
+    let tt_block = state.time_travel_prompt_block().await;
     let mut system = format!(
         "You are the user's personal agent.\n\
          Local time: {local_time}\n\
@@ -658,6 +659,7 @@ pub async fn run_agent_turn_with_route(
          For creative, imaginary, or stylized illustrations ('draw/generate/imagine a cat astronaut'), pass `imagePrompt` in `ui_show` to generate a custom dark-background image. \
          For numeric trends or quantitative comparisons, pass `chart` (`type: \"line\"|\"bar\"`, `unit`, `points`) in `ui_show` for a crisp deterministic chart. \
          For conceptual takeaways, quotes, or simplified summaries, pass `layout: \"statement\"` in `ui_show`. \
+         For any time travel / 时空穿梭 / era jump / return-to-present request, ALWAYS call `time_travel` (with `year`, `location`, `atmosphere`, and optional `date`/`imagePrompt`, or `action: \"return\"`) to orchestrate screens, Time PIP, atmospheric scene image, LEDs, sound, and lights. \
          Never claim an action succeeded if its tool returned ok=false or was not called. \
          When done, respond with ONE concise plain-text factual summary suitable to speak aloud (no markdown, no filler)."
     );
@@ -700,6 +702,9 @@ pub async fn run_agent_turn_with_route(
     }
     if !persona_block.is_empty() {
         system.push_str(&persona_block);
+    }
+    if !tt_block.is_empty() {
+        system.push_str(&tt_block);
     }
     if let Some(screen) = state.display.active_card_summary() {
         system.push_str(&format!(

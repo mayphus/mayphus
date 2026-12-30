@@ -344,6 +344,10 @@ pub(super) async fn build_initial_voice_context(
     if !persona_block.is_empty() {
         instructions.push_str(&persona_block);
     }
+    let tt_block = state.time_travel_prompt_block().await;
+    if !tt_block.is_empty() {
+        instructions.push_str(&tt_block);
+    }
     let active_mode = state
         .store
         .kv_get("voice:mode")

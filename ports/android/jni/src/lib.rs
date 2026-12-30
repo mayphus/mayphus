@@ -209,13 +209,15 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
         }
 
         rt.block_on(async move {
+            let mut modules = mayphus_tools::default_modules();
+            modules.push(Arc::new(mayphus_ui::TimeTravelModule));
             let _ = run_node_with_options(NodeRunOptions {
                 config: cfg,
                 local_tools,
                 tool_executor,
                 display: None,
                 ui: Some(mayphus_ui::hooks()),
-                modules: mayphus_tools::default_modules(),
+                modules,
                 extra_public_routes: vec![],
                 extra_protected_routes: vec![mayphus_voice::routes()],
                 on_start: vec![],

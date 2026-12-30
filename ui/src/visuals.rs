@@ -9,7 +9,7 @@ const USER_AGENT: &str = "Mayphus/1.0 (personal-assistant)";
 pub const DEFAULT_IMAGE_GEN_MODEL: &str = "gemini-3.1-flash-image";
 const MAX_DOWNLOAD_BYTES: usize = 3 * 1024 * 1024;
 const MAX_DATA_URI_BYTES: usize = 120 * 1024;
-const MAX_GENERATED_DATA_URI_BYTES: usize = 450 * 1024;
+const MAX_GENERATED_DATA_URI_BYTES: usize = 600 * 1024;
 const THUMB_TARGET_PX: u32 = 500;
 const THUMB_COMPACT_PX: u32 = 330;
 const ALLOWED_MIMES: &[&str] = &["image/jpeg", "image/png", "image/webp"];
@@ -455,6 +455,16 @@ pub async fn generate_picture(
     api_key: &str,
     prompt: &str,
 ) -> Result<FetchedPicture, String> {
+    generate_picture_with_aspect(http, data_dir, api_key, prompt, "1:1").await
+}
+
+pub async fn generate_picture_with_aspect(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    api_key: &str,
+    prompt: &str,
+    aspect_ratio: &str,
+) -> Result<FetchedPicture, String> {
     let key = api_key.trim();
     if key.is_empty() {
         return Err("missing GEMINI_API_KEY for image generation".into());
@@ -463,7 +473,15 @@ pub async fn generate_picture(
     if clean_prompt.is_empty() {
         return Err("empty image generation prompt".into());
     }
-    let norm = normalize_query(&format!("gen:{clean_prompt}"));
+    let aspect = match aspect_ratio.trim() {
+        "16:9" | "9:16" | "4:3" | "3:4" | "1:1" => aspect_ratio.trim(),
+        _ => "1:1",
+    };
+    let norm = if aspect == "1:1" {
+        normalize_query(&format!("gen:{clean_prompt}"))
+    } else {
+        normalize_query(&format!("gen:{aspect}:{clean_prompt}"))
+    };
     if let Some(cached) = read_cached_picture(data_dir, &norm) {
         return Ok(cached);
     }
@@ -483,7 +501,7 @@ pub async fn generate_picture(
         "contents": [{ "parts": [{ "text": styled_prompt }] }],
         "generationConfig": {
             "responseModalities": ["IMAGE"],
-            "imageConfig": { "imageSize": "512px", "aspectRatio": "1:1" }
+            "imageConfig": { "imageSize": "512px", "aspectRatio": aspect }
         }
     });
 
