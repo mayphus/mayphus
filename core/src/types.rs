@@ -79,6 +79,26 @@ pub fn lowercase_json_schema(schema: &Value) -> Value {
     }
 }
 
+pub fn to_gemini_tool_decls(decls: &[Value]) -> Vec<Value> {
+    decls
+        .iter()
+        .filter_map(|d| {
+            let name = d.get("name")?.as_str()?;
+            let desc = d.get("description").and_then(Value::as_str).unwrap_or(name);
+            let params = normalize_tool_schema(
+                d.get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            );
+            Some(json!({
+                "name": name,
+                "description": desc,
+                "parameters": params
+            }))
+        })
+        .collect()
+}
+
 pub fn to_openai_tool_decls(decls: &[Value]) -> Vec<Value> {
     decls
         .iter()
@@ -459,5 +479,39 @@ pub fn normalize_tool_schema(raw: Value) -> Value {
             "type": "object",
             "properties": raw
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_tool_decls_normalize_array_items_and_strip_extra_fields() {
+        let decls = vec![json!({
+            "name": "camera_look",
+            "description": "Look through a camera",
+            "voice": true,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cropBox": { "type": "array", "description": "box" },
+                    "typedBox": { "type": "array", "items": { "type": "number" } }
+                }
+            }
+        })];
+        let out = to_gemini_tool_decls(&decls);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].get("voice").is_none());
+        assert_eq!(out[0]["parameters"]["type"], "OBJECT");
+        assert_eq!(out[0]["parameters"]["properties"]["cropBox"]["type"], "ARRAY");
+        assert_eq!(
+            out[0]["parameters"]["properties"]["cropBox"]["items"]["type"],
+            "STRING"
+        );
+        assert_eq!(
+            out[0]["parameters"]["properties"]["typedBox"]["items"]["type"],
+            "NUMBER"
+        );
     }
 }

@@ -649,7 +649,7 @@ pub async fn call_text_llm_tool_step_routed(
         payload["systemInstruction"] = json!({ "parts": [{ "text": system }] });
     }
     if !tools.is_empty() {
-        payload["tools"] = json!([{ "functionDeclarations": tools }]);
+        payload["tools"] = json!([{ "functionDeclarations": crate::types::to_gemini_tool_decls(tools) }]);
     }
     let res = post_json_with_retry(
         client,

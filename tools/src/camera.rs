@@ -100,6 +100,7 @@ mod server_impl {
                         },
                         "cropBox": {
                             "type": "array",
+                            "items": { "type": "number" },
                             "description": "Optional normalized [x1,y1,x2,y2] bounding box for smart-cropped capture"
                         }
                     }

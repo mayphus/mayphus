@@ -77,7 +77,7 @@ pub fn build_gemini_live_setup(
         tool_entries.push(json!({ "googleSearch": {} }));
     }
     if !tools.is_empty() {
-        tool_entries.push(json!({ "functionDeclarations": tools }));
+        tool_entries.push(json!({ "functionDeclarations": mayphus::types::to_gemini_tool_decls(tools) }));
     }
     if !tool_entries.is_empty() {
         setup["tools"] = Value::Array(tool_entries);
@@ -205,7 +205,11 @@ mod tests {
         let tools = with_search["setup"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0], json!({ "googleSearch": {} }));
-        assert_eq!(tools[1]["functionDeclarations"], json!(fns));
+        assert_eq!(tools[1]["functionDeclarations"][0]["name"], "timer");
+        assert_eq!(
+            tools[1]["functionDeclarations"][0]["parameters"]["type"],
+            "OBJECT"
+        );
 
         let without_search = build_gemini_live_setup(
             "gemini-live-1",

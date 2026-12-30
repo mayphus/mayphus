@@ -159,7 +159,10 @@ final class FlavorBridge {
                         .put("facing", new JSONObject().put("type", "string").put("description", "back (default) or front"))
                         .put("zoom", new JSONObject().put("type", "number").put("description", "Optional digital zoom 1.0-4.0"))
                         .put("showOnScreen", new JSONObject().put("type", "boolean").put("description", "Preview snapshot on Mi 8 OLED screen (default true)"))
-                        .put("cropBox", new JSONObject().put("type", "array").put("description", "Optional normalized [x1,y1,x2,y2] smart-crop region"))));
+                        .put("cropBox", new JSONObject()
+                                .put("type", "array")
+                                .put("items", new JSONObject().put("type", "number"))
+                                .put("description", "Optional normalized [x1,y1,x2,y2] smart-crop region"))));
         tools.put(MayphusVoiceService.makeTool(
                 "camera_viewfinder",
                 "Open or close Mi 8's live Camera2 OLED viewfinder with on-device YOLO11n detection and object tracking.",
