@@ -5,7 +5,7 @@ use std::time::Duration;
 
 pub fn peer_tool_timeout(tool_name: &str) -> Duration {
     match tool_name {
-        "media_play" => Duration::from_secs(30),
+        "media_play" | "photos_show" => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
 }
@@ -21,6 +21,8 @@ pub fn tool_capability(tool_name: &str) -> Option<&'static str> {
         Some("led")
     } else if tool_name.starts_with("camera_") {
         Some("camera")
+    } else if tool_name.starts_with("photos_") {
+        Some("photos")
     } else if tool_name.starts_with("mcp_") {
         Some("mcp")
     } else {

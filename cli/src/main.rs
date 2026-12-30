@@ -245,6 +245,7 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
         on_start: vec![mayphus_ui::standby_hook()],
     };
     mayphus_tools::camera::attach(&mut opts);
+    mayphus_ui::photos::attach(&mut opts);
     #[cfg(feature = "sense")]
     mayphus_sense::attach(&mut opts);
     #[cfg(feature = "mcp")]

@@ -6,6 +6,8 @@ pub mod director;
 #[cfg(feature = "server")]
 pub mod atmosphere;
 #[cfg(feature = "server")]
+pub mod photos;
+#[cfg(feature = "server")]
 pub mod standby;
 #[cfg(feature = "server")]
 pub mod visuals;
