@@ -3,6 +3,7 @@ package org.mayphus.node;
 import android.content.Context;
 import android.content.Intent;
 import android.telephony.TelephonyManager;
+import android.util.Base64;
 import android.util.Log;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -14,6 +15,8 @@ import org.json.JSONObject;
 final class FlavorBridge {
     private static final String TAG = "MayphusNode";
 
+    private Context appContext;
+    private Consumer<JSONObject> onCardHandler;
     private LocationCopilotHelper locationHelper;
     private TelephonyHelper telephonyHelper;
 
@@ -61,8 +64,14 @@ final class FlavorBridge {
         return CameraCaptureHelper.hasCameraCapability(ctx);
     }
 
-    static void captureAndSendImage(Context ctx, SimpleWebSocket ws, String reqId, String facing) {
-        CameraCaptureHelper.captureAndSendImage(ctx, ws, reqId, facing);
+    static void captureAndSendImage(
+            Context ctx,
+            SimpleWebSocket ws,
+            String reqId,
+            String facing,
+            float zoom,
+            Consumer<String> onPreviewDataUri) {
+        CameraCaptureHelper.captureAndSendImage(ctx, ws, reqId, facing, zoom, onPreviewDataUri);
     }
 
     void start(
@@ -72,6 +81,8 @@ final class FlavorBridge {
             Consumer<String> onCue,
             BooleanSupplier isCoreReady,
             BiConsumer<Boolean, Boolean> onCallState) {
+        this.appContext = ctx.getApplicationContext();
+        this.onCardHandler = onCard;
         if (localCoreStarted && NativeCore.isNavigationConfigured()) {
             locationHelper = new LocationCopilotHelper(ctx, onCard, onCue, isCoreReady);
             locationHelper.start();
@@ -139,6 +150,18 @@ final class FlavorBridge {
         caps.put("led");
         caps.put("phone");
         caps.put("sms");
+        if (appContext != null && CameraCaptureHelper.hasCameraCapability(appContext)) {
+            caps.put("camera");
+        }
+
+        tools.put(MayphusVoiceService.makeTool(
+                "camera_snapshot",
+                "Capture an on-demand photo with Mi 8's camera (back or front, optional 1.0-4.0x digital zoom) and preview it on Mi 8's screen.",
+                new String[]{},
+                new JSONObject()
+                        .put("facing", new JSONObject().put("type", "string").put("description", "back (default) or front"))
+                        .put("zoom", new JSONObject().put("type", "number").put("description", "Optional digital zoom 1.0-4.0"))
+                        .put("showOnScreen", new JSONObject().put("type", "boolean").put("description", "Show snapshot on Mi 8 OLED screen (default true)"))));
 
         tools.put(MayphusVoiceService.makeTool(
                 "led_set",
@@ -177,6 +200,34 @@ final class FlavorBridge {
     }
 
     String[] handleToolCall(String toolName, JSONObject args, Consumer<String> sendLed) throws Exception {
+        if ("camera_snapshot".equals(toolName)) {
+            if (appContext == null) {
+                return new String[]{"err", "Camera context unavailable"};
+            }
+            String facing = args.optString("facing", "back").trim();
+            float zoom = (float) args.optDouble("zoom", 1.0);
+            boolean showOnScreen = args.optBoolean("showOnScreen", true);
+            sendLed.accept("pulse");
+            CameraCaptureHelper.Snapshot snap = CameraCaptureHelper.captureSnapshot(appContext, facing, zoom);
+            if (showOnScreen && onCardHandler != null) {
+                String dataUri = "data:image/jpeg;base64," + Base64.encodeToString(snap.jpeg, Base64.NO_WRAP);
+                JSONObject card = MayphusVoiceService.buildCameraPreviewCard(dataUri);
+                if (card != null) {
+                    onCardHandler.accept(card);
+                }
+            }
+            JSONObject res = new JSONObject();
+            res.put("captured", true);
+            res.put("facing", snap.facing);
+            res.put("width", snap.width);
+            res.put("height", snap.height);
+            res.put("orientation", snap.orientation);
+            res.put("zoom", snap.appliedZoom);
+            res.put("warmupFrames", snap.warmupFrames);
+            res.put("bytes", snap.jpeg.length);
+            res.put("elapsedMs", snap.elapsedMs);
+            return new String[]{"ok", res.toString()};
+        }
         if ("led_set".equals(toolName)) {
             String state = args.optString("state", "idle").trim();
             sendLed.accept(state);

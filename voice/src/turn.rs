@@ -450,6 +450,11 @@ pub(super) async fn spawn_voice_tool_call(
                 .get("facing")
                 .and_then(|v| v.as_str())
                 .unwrap_or("back");
+            let zoom = args
+                .get("zoom")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(1.0, 4.0);
             let (img_tx, img_rx) = oneshot::channel();
             let req_id = if cid.is_empty() {
                 format!("cam-{}", now_unix_ms())
@@ -463,6 +468,7 @@ pub(super) async fn spawn_voice_tool_call(
                         "type": "capture_image",
                         "id": req_id,
                         "facing": facing,
+                        "zoom": zoom,
                     })
                     .to_string()
                     .into(),
@@ -470,7 +476,7 @@ pub(super) async fn spawn_voice_tool_call(
                 .await;
             let pending_bg = pending_camera.clone();
             tokio::spawn(async move {
-                let res = match tokio::time::timeout(Duration::from_secs(6), img_rx).await {
+                let res = match tokio::time::timeout(Duration::from_secs(9), img_rx).await {
                     Ok(Ok(Ok((mime, b64)))) => json!({
                         "ok": true,
                         "captured": true,

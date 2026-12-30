@@ -54,7 +54,13 @@ final class FlavorBridge {
         return false;
     }
 
-    static void captureAndSendImage(Context ctx, SimpleWebSocket ws, String reqId, String facing) {
+    static void captureAndSendImage(
+            Context ctx,
+            SimpleWebSocket ws,
+            String reqId,
+            String facing,
+            float zoom,
+            Consumer<String> onPreviewDataUri) {
     }
 
     void start(

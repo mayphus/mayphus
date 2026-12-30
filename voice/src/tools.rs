@@ -62,11 +62,12 @@ pub(super) async fn build_live_tools(
     if has_camera {
         decls.push(json!({
             "name": "camera_look",
-            "description": "Take a single snapshot with the device camera and inspect it directly. Use when the user says 'look at this', 'what is this', or asks you to read/identify something visually.",
+            "description": "Take a sharp photo with the device camera and inspect it directly. ALWAYS call this immediately when the user points at something or asks 'look at this', 'what is this', 'what animal/plant/object is this', '这是什么', '看看这个', '帮宝宝认一下', or asks to zoom in ('拉近看看'). Pass zoom=2.0 to 4.0 for distant subjects like zoo animals or signs.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" }
+                    "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" },
+                    "zoom": { "type": "NUMBER", "description": "Optional digital zoom factor 1.0 to 4.0 (default 1.0; use 2.0-3.5 for distant animals or signs)" }
                 }
             }
         }));

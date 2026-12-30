@@ -1165,8 +1165,20 @@ public final class MayphusVoiceService extends Service {
             } else if ("capture_image".equals(type)) {
                 final String reqId = frame.optString("id", "");
                 final String facing = frame.optString("facing", "back");
+                final float zoom = (float) frame.optDouble("zoom", 1.0);
+                sendLed("pulse");
                 executor.submit(() -> FlavorBridge.captureAndSendImage(
-                        MayphusVoiceService.this, voiceWs, reqId, facing));
+                        MayphusVoiceService.this,
+                        voiceWs,
+                        reqId,
+                        facing,
+                        zoom,
+                        dataUri -> {
+                            JSONObject preview = buildCameraPreviewCard(dataUri);
+                            if (preview != null) {
+                                dispatchShowCard(preview, true);
+                            }
+                        }));
             } else if ("error".equals(type)) {
                 sendLed("error");
                 stopVoiceSession();
@@ -1187,6 +1199,55 @@ public final class MayphusVoiceService extends Service {
     }
 
     @SuppressWarnings("deprecation")
+    static JSONObject buildCameraPreviewCard(String imageDataUri) {
+        if (imageDataUri == null || imageDataUri.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            JSONArray components = new JSONArray();
+            components.put(new JSONObject()
+                    .put("id", "image")
+                    .put("component", "Image")
+                    .put("src", imageDataUri)
+                    .put("alt", "Camera snapshot"));
+            components.put(new JSONObject()
+                    .put("id", "root")
+                    .put("component", "Column")
+                    .put("align", "center")
+                    .put("gap", "sm")
+                    .put("children", new JSONArray().put("image")));
+
+            JSONObject createSurface = new JSONObject()
+                    .put("surfaceId", "main")
+                    .put("catalogId", "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json")
+                    .put("dataModel", new JSONObject().put("accent", "#38BDF8"))
+                    .put("components", components);
+
+            JSONObject a2ui = new JSONObject()
+                    .put("version", "1.0")
+                    .put("createSurface", createSurface);
+
+            JSONObject picture = new JSONObject()
+                    .put("title", "")
+                    .put("subtitle", "")
+                    .put("imageSrc", imageDataUri)
+                    .put("alt", "Camera snapshot")
+                    .put("loading", false);
+
+            return new JSONObject()
+                    .put("type", "show_card")
+                    .put("kind", "picture")
+                    .put("cardId", "camera-look-" + System.currentTimeMillis())
+                    .put("sticky", false)
+                    .put("ttlSecs", 30)
+                    .put("picture", picture)
+                    .put("a2ui", a2ui);
+        } catch (Throwable err) {
+            Log.w(TAG, "buildCameraPreviewCard failed: " + err.getMessage());
+            return null;
+        }
+    }
+
     private void dispatchShowCard(JSONObject card, boolean pushToLocalDisplay) {
         try {
             if (FlavorBridge.wakeActivityOnCard()) {
