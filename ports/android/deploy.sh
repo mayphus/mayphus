@@ -230,6 +230,11 @@ chmod 644 /data/user/0/org.mayphus.node/files/vision/detector.onnx
 EOF
 fi
 adb_push "$ROOT_DIR/build/mayphus-hw" "/data/local/tmp/mayphus-hw.new"
+if [ -f "$ROOT_DIR/flavors/appliance/scripts/tailscale-watchdog.sh" ]; then
+  adb_cmd shell 'mkdir -p /data/local/mayphus/tailscale'
+  adb_push "$ROOT_DIR/flavors/appliance/scripts/tailscale-watchdog.sh" "/data/local/mayphus/tailscale/watchdog.sh"
+  adb_cmd shell 'chmod 755 /data/local/mayphus/tailscale/watchdog.sh'
+fi
 adb_shell_stdin <<'EOF'
 set -e
 chmod 755 /data/local/tmp/mayphus-hw.new
@@ -243,6 +248,10 @@ for p in $(pidof mayphus-hw 2>/dev/null || true); do
 done
 nohup /data/local/tmp/mayphus-hw >/data/local/tmp/mayphus-hw.log 2>&1 </dev/null &
 sleep 0.3
+
+if [ -x /data/local/mayphus/tailscale/tailscaled ] && [ -x /data/local/mayphus/tailscale/watchdog.sh ]; then
+  nohup /data/local/mayphus/tailscale/watchdog.sh >/dev/null 2>&1 </dev/null &
+fi
 
 am force-stop com.android.settings >/dev/null 2>&1 || true
 am force-stop org.mayphus.node >/dev/null 2>&1 || true
