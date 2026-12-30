@@ -214,6 +214,21 @@ setprop persist.adb.tcp.port 5555 2>/dev/null || true
 EOF
 
 echo "[android] deploying native mayphus-hw daemon..."
+VISION_MODEL="${MAYPHUS_VISION_ONNX:-$HOME/.mayphus/models/yolo11n-320.onnx}"
+if [ -f "$VISION_MODEL" ]; then
+  echo "[android] syncing on-device YOLO11n vision model ($(du -h "$VISION_MODEL" | awk '{print $1}'))..."
+  adb_push "$VISION_MODEL" "/data/local/tmp/detector.onnx"
+  adb_shell_stdin <<'EOF'
+set -e
+APP_UID=$(stat -c '%u' /data/user/0/org.mayphus.node 2>/dev/null || dumpsys package org.mayphus.node | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -n 1)
+mkdir -p /data/user/0/org.mayphus.node/files/vision
+mv -f /data/local/tmp/detector.onnx /data/user/0/org.mayphus.node/files/vision/detector.onnx
+if [ -n "$APP_UID" ]; then
+  chown -R "$APP_UID:$APP_UID" /data/user/0/org.mayphus.node/files/vision
+fi
+chmod 644 /data/user/0/org.mayphus.node/files/vision/detector.onnx
+EOF
+fi
 adb_push "$ROOT_DIR/build/mayphus-hw" "/data/local/tmp/mayphus-hw.new"
 adb_shell_stdin <<'EOF'
 set -e

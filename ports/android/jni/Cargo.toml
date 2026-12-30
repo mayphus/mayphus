@@ -14,7 +14,9 @@ mayphus = { path = "../../../core" }
 mayphus-tools = { path = "../../../tools" }
 mayphus-ui = { path = "../../../ui" }
 mayphus-voice = { path = "../../../voice" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+tract-onnx = "0.21"

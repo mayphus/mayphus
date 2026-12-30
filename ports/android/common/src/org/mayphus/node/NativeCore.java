@@ -55,4 +55,10 @@ public final class NativeCore {
     public static native boolean hasActiveTrip();
 
     public static native boolean isNavigationConfigured();
+
+    public static native boolean visionInit(String modelPath);
+
+    public static native String visionDetect(byte[] rgb, int width, int height);
+
+    public static native void visionResetTracker();
 }

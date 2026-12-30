@@ -62,10 +62,11 @@ pub(super) async fn build_live_tools(
     if has_camera {
         decls.push(json!({
             "name": "camera_look",
-            "description": "Take a sharp photo with the device camera (or another named fleet camera) and inspect it directly. ALWAYS call this immediately when the user points at something or asks 'look at this', 'what is this', 'what animal/plant/object is this', '这是什么', '看看这个', '帮宝宝认一下', or asks to zoom in ('拉近看看'). Pass zoom=2.0 to 4.0 for distant subjects like zoo animals or signs.",
+            "description": "Take a sharp photo with the device camera (or another named fleet camera) and inspect it, OR open/close the live viewfinder with real-time object tracking. Call immediately when the user asks 'what is this', '这是什么', '看看这个', '帮宝宝认一下', '拉近看看' (zoom=2.0-4.0), OR use action='preview' for '打开取景器/打开摄像头/带宝宝看动物' and action='close' for '关掉摄像头/关闭取景器'.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
+                    "action": { "type": "STRING", "description": "look (default), preview (open live viewfinder with object tracking), close (close viewfinder), or list" },
                     "facing": { "type": "STRING", "description": "Optional camera lens: 'back' (default) or 'front'" },
                     "zoom": { "type": "NUMBER", "description": "Optional digital zoom factor 1.0 to 4.0 (default 1.0; use 2.0-3.5 for distant animals or signs)" },
                     "camera": { "type": "STRING", "description": "Optional remote camera name/node (omit to use this device's own camera)" },
@@ -89,6 +90,7 @@ pub(super) async fn build_live_tools(
             "photos_control",
             "desk_phone_call",
             "desk_phone_hangup",
+            "camera_viewfinder",
         ]
     } else {
         &[]

@@ -228,6 +228,17 @@ final class CameraCaptureHelper {
     }
 
     static Snapshot captureSnapshot(Context ctx, String facing, float zoom) throws Exception {
+        return captureSnapshot(ctx, facing, zoom, null);
+    }
+
+    static Snapshot captureSnapshot(
+            Context ctx, String facing, float zoom, float[] cropBoxNorm) throws Exception {
+        // Fast path: if the live Camera2 viewfinder is open, grab a warm frame in <80ms
+        // without conflicting with the active CameraDevice.
+        Snapshot warm = CameraViewfinderOverlay.captureWarmSnapshot(ctx, facing, zoom, cropBoxNorm);
+        if (warm != null) {
+            return warm;
+        }
         if (ctx.checkSelfPermission(android.Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
             throw new SecurityException("camera permission not granted");

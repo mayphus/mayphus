@@ -76,7 +76,7 @@ mod server_impl {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "description": "look (default) or list"
+                            "description": "look (default), preview/open (open live viewfinder with on-device object detection), close (close live viewfinder), or list"
                         },
                         "question": {
                             "type": "string",
@@ -97,6 +97,10 @@ mod server_impl {
                         "showOnScreen": {
                             "type": "boolean",
                             "description": "Preview the captured snapshot on the capturing device screen if supported (default true)"
+                        },
+                        "cropBox": {
+                            "type": "array",
+                            "description": "Optional normalized [x1,y1,x2,y2] bounding box for smart-cropped capture"
                         }
                     }
                 }
@@ -265,6 +269,7 @@ mod server_impl {
         pub(super) height: Option<u64>,
         pub(super) zoom: Option<f64>,
         pub(super) elapsed_ms: Option<u64>,
+        pub(super) detections: Vec<Value>,
     }
 
     pub(super) fn parse_capture_tool_output(
@@ -309,6 +314,11 @@ mod server_impl {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback_label);
+        let detections = obj
+            .get("detections")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         Ok(CapturedFrame {
             camera_label: label.to_string(),
             mime_type,
@@ -317,6 +327,7 @@ mod server_impl {
             height: obj.get("height").and_then(Value::as_u64),
             zoom: obj.get("zoom").and_then(Value::as_f64),
             elapsed_ms: obj.get("elapsedMs").and_then(Value::as_u64),
+            detections,
         })
     }
 
@@ -367,6 +378,7 @@ mod server_impl {
             height: None,
             zoom: None,
             elapsed_ms: Some(t0.elapsed().as_millis() as u64),
+            detections: Vec::new(),
         })
     }
 
@@ -413,6 +425,9 @@ mod server_impl {
         });
         if !query.is_empty() {
             cap_args["camera"] = json!(query);
+        }
+        if let Some(crop) = args.get("cropBox").filter(|v| v.is_array()) {
+            cap_args["cropBox"] = crop.clone();
         }
 
         // Target a specific mesh node or local node if requested.
@@ -528,6 +543,30 @@ mod server_impl {
                 "count": cameras.len(),
             });
         }
+        if matches!(action.as_str(), "preview" | "open" | "close" | "viewfinder") {
+            let vf_action = if action == "close" { "close" } else { "open" };
+            let vf_args = json!({
+                "action": vf_action,
+                "facing": args.get("facing").and_then(Value::as_str).unwrap_or("back"),
+                "zoom": args.get("zoom").and_then(Value::as_f64).unwrap_or(1.0),
+            });
+            if state.has_local_tool("camera_viewfinder") {
+                return state
+                    .invoke_tool(None, "camera_viewfinder", &vf_args, Some(Duration::from_secs(6)))
+                    .await;
+            }
+            if let Some(owner) = find_tool_owner(state, "camera_viewfinder").await {
+                return call_peer_tool_with_timeout(
+                    state,
+                    &owner,
+                    "camera_viewfinder",
+                    &vf_args,
+                    Duration::from_secs(6),
+                )
+                .await;
+            }
+            return json!({ "ok": false, "error": "No live viewfinder available on this node or peers" });
+        }
 
         let frame = match capture_from_fleet(state, args).await {
             Ok(f) => f,
@@ -540,9 +579,29 @@ mod server_impl {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Identify and concisely describe what you see in this photo.");
+        let det_hint = if frame.detections.is_empty() {
+            String::new()
+        } else {
+            let labels: Vec<String> = frame
+                .detections
+                .iter()
+                .take(4)
+                .filter_map(|d| {
+                    let zh = d.get("labelZh").and_then(Value::as_str)?;
+                    let en = d.get("label").and_then(Value::as_str).unwrap_or("");
+                    let sc = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                    Some(format!("{zh}({en} {}%)", (sc * 100.0).round() as i64))
+                })
+                .collect();
+            if labels.is_empty() {
+                String::new()
+            } else {
+                format!(" On-device detector hint: {}.", labels.join(", "))
+            }
+        };
         let prompt = format!(
-            "You are inspecting a live camera snapshot from '{}'. Answer concisely, accurately, and naturally (matching the user's language if specified): {question}",
-            frame.camera_label
+            "You are inspecting a live camera snapshot from '{}'.{} Answer concisely, accurately, and naturally (matching the user's language if specified): {question}",
+            frame.camera_label, det_hint
         );
 
         let desc = match mayphus::llm::call_vision_llm(
@@ -573,7 +632,7 @@ mod server_impl {
             desc.chars().count()
         );
 
-        json!({
+        let mut out = json!({
             "ok": true,
             "camera": frame.camera_label,
             "description": desc,
@@ -581,7 +640,11 @@ mod server_impl {
             "height": frame.height,
             "zoom": frame.zoom,
             "elapsedMs": frame.elapsed_ms,
-        })
+        });
+        if !frame.detections.is_empty() {
+            out["detections"] = Value::Array(frame.detections);
+        }
+        out
     }
 }
 

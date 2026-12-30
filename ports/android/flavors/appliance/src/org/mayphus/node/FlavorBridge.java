@@ -153,12 +153,21 @@ final class FlavorBridge {
 
         tools.put(MayphusVoiceService.makeTool(
                 "camera_capture",
-                "Low-level camera frame capture returning base64 JPEG from Mi 8 (back or front, optional 1.0-4.0x digital zoom). Consumed by general camera_look.",
+                "Low-level camera frame capture returning base64 JPEG from Mi 8 (back or front, optional 1.0-4.0x digital zoom, optional normalized cropBox). Consumed by general camera_look.",
                 new String[]{},
                 new JSONObject()
                         .put("facing", new JSONObject().put("type", "string").put("description", "back (default) or front"))
                         .put("zoom", new JSONObject().put("type", "number").put("description", "Optional digital zoom 1.0-4.0"))
-                        .put("showOnScreen", new JSONObject().put("type", "boolean").put("description", "Preview snapshot on Mi 8 OLED screen (default true)"))));
+                        .put("showOnScreen", new JSONObject().put("type", "boolean").put("description", "Preview snapshot on Mi 8 OLED screen (default true)"))
+                        .put("cropBox", new JSONObject().put("type", "array").put("description", "Optional normalized [x1,y1,x2,y2] smart-crop region"))));
+        tools.put(MayphusVoiceService.makeTool(
+                "camera_viewfinder",
+                "Open or close Mi 8's live Camera2 OLED viewfinder with on-device YOLO11n detection and object tracking.",
+                new String[]{"action"},
+                new JSONObject()
+                        .put("action", new JSONObject().put("type", "string").put("description", "open | close | status"))
+                        .put("facing", new JSONObject().put("type", "string").put("description", "back (default) or front"))
+                        .put("zoom", new JSONObject().put("type", "number").put("description", "Optional digital zoom 1.0-4.0"))));
 
         tools.put(MayphusVoiceService.makeTool(
                 "led_set",
@@ -197,17 +206,61 @@ final class FlavorBridge {
     }
 
     String[] handleToolCall(String toolName, JSONObject args, Consumer<String> sendLed) throws Exception {
+        if ("camera_viewfinder".equals(toolName)) {
+            if (appContext == null) {
+                return new String[]{"err", "Camera context unavailable"};
+            }
+            String action = args.optString("action", "open").trim().toLowerCase();
+            if ("status".equals(action)) {
+                JSONObject st = new JSONObject();
+                st.put("open", CameraViewfinderOverlay.isActive());
+                st.put("facing", CameraViewfinderOverlay.activeFacing());
+                st.put("detections", CameraViewfinderOverlay.latestDetectionsJson());
+                return new String[]{"ok", st.toString()};
+            }
+            String facing = args.optString("facing", "back").trim();
+            float zoom = (float) args.optDouble("zoom", 1.0);
+            if ("open".equals(action) || "preview".equals(action)) {
+                try {
+                    Intent act = new Intent(appContext, BlackHomeActivity.class);
+                    act.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    act.putExtra("viewfinder_action", "open");
+                    act.putExtra("facing", facing);
+                    act.putExtra("zoom", zoom);
+                    appContext.startActivity(act);
+                } catch (Throwable ignored) {
+                }
+            }
+            Intent b = new Intent(BlackHomeActivity.ACTION_VIEWFINDER);
+            b.setPackage(appContext.getPackageName());
+            b.putExtra("viewfinder_action", "close".equals(action) ? "close" : "open");
+            b.putExtra("facing", facing);
+            b.putExtra("zoom", zoom);
+            appContext.sendBroadcast(b);
+            return new String[]{"ok", "close".equals(action) ? "Viewfinder closed" : "Live viewfinder opened"};
+        }
         if ("camera_capture".equals(toolName)) {
             if (appContext == null) {
                 return new String[]{"err", "Camera context unavailable"};
             }
             String facing = args.optString("facing", "back").trim();
             float zoom = (float) args.optDouble("zoom", 1.0);
-            boolean showOnScreen = args.optBoolean("showOnScreen", true);
+            boolean showOnScreen = args.optBoolean("showOnScreen", !CameraViewfinderOverlay.isActive());
+            float[] cropBox = null;
+            JSONArray cropArr = args.optJSONArray("cropBox");
+            if (cropArr != null && cropArr.length() == 4) {
+                cropBox = new float[]{
+                        (float) cropArr.optDouble(0, 0.0),
+                        (float) cropArr.optDouble(1, 0.0),
+                        (float) cropArr.optDouble(2, 1.0),
+                        (float) cropArr.optDouble(3, 1.0)
+                };
+            }
             sendLed.accept("pulse");
-            CameraCaptureHelper.Snapshot snap = CameraCaptureHelper.captureSnapshot(appContext, facing, zoom);
+            CameraCaptureHelper.Snapshot snap =
+                    CameraCaptureHelper.captureSnapshot(appContext, facing, zoom, cropBox);
             String b64 = Base64.encodeToString(snap.jpeg, Base64.NO_WRAP);
-            if (showOnScreen && onCardHandler != null) {
+            if (showOnScreen && !CameraViewfinderOverlay.isActive() && onCardHandler != null) {
                 JSONObject card = MayphusVoiceService.buildCameraPreviewCard("data:image/jpeg;base64," + b64);
                 if (card != null) {
                     onCardHandler.accept(card);
@@ -225,6 +278,10 @@ final class FlavorBridge {
             res.put("warmupFrames", snap.warmupFrames);
             res.put("bytes", snap.jpeg.length);
             res.put("elapsedMs", snap.elapsedMs);
+            JSONArray dets = CameraViewfinderOverlay.latestDetectionsJson();
+            if (dets.length() > 0) {
+                res.put("detections", dets);
+            }
             return new String[]{"ok", res.toString()};
         }
         if ("led_set".equals(toolName)) {

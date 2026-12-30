@@ -1,5 +1,7 @@
-use jni::objects::{GlobalRef, JClass, JString, JValue};
-use jni::sys::jboolean;
+mod vision;
+
+use jni::objects::{GlobalRef, JByteArray, JClass, JString, JValue};
+use jni::sys::{jboolean, jint};
 use jni::{JNIEnv, JavaVM};
 use mayphus::node::ToolExecutor;
 use mayphus::{config::NodeConfig, run_node_with_options, NodeRunOptions};
@@ -272,4 +274,61 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_isNavigationConfigured(
     } else {
         0
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mayphus_node_NativeCore_visionInit<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    model_path: JString<'local>,
+) -> jboolean {
+    let path: String = env
+        .get_string(&model_path)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    if path.trim().is_empty() {
+        return 0;
+    }
+    match vision::init_model(path.trim()) {
+        Ok(()) => 1,
+        Err(err) => {
+            tracing::warn!("visionInit failed ({path}): {err}");
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mayphus_node_NativeCore_visionDetect<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    rgb_bytes: JByteArray<'local>,
+    width: jint,
+    height: jint,
+) -> jni::sys::jstring {
+    let result = if width > 0 && height > 0 {
+        match env.convert_byte_array(rgb_bytes) {
+            Ok(buf) => match vision::detect_rgb(&buf, width as usize, height as usize) {
+                Ok(tracks) => serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".into()),
+                Err(err) => {
+                    tracing::debug!("visionDetect error: {err}");
+                    "[]".into()
+                }
+            },
+            Err(_) => "[]".into(),
+        }
+    } else {
+        "[]".into()
+    };
+    env.new_string(result)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mayphus_node_NativeCore_visionResetTracker(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    vision::reset_tracker();
 }
