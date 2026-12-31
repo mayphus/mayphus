@@ -69,6 +69,215 @@ impl Style {
     }
 }
 
+const SLASH_COMMANDS: &[&str] = &[
+    "help", "status", "nodes", "memory", "timers", "persona", "standby", "sense", "call", "reset",
+    "setup", "exit", "quit",
+];
+
+#[cfg(any(feature = "readline", test))]
+const SLASH_WITH_ARGS: &[&str] = &["memory", "timers", "persona", "standby", "sense", "call"];
+
+pub(crate) fn resolve_slash_command(raw: &str) -> Result<&'static str, String> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "h" | "?" => return Ok("help"),
+        "q" => return Ok("quit"),
+        _ => {}
+    }
+    if let Some(&exact) = SLASH_COMMANDS.iter().find(|&&c| c == low) {
+        return Ok(exact);
+    }
+    let matches: Vec<&'static str> = SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| c.starts_with(low.as_str()))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(format!("unknown command '/{raw}' (type /help)")),
+        _ => {
+            let list = matches
+                .iter()
+                .map(|m| format!("/{m}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!("ambiguous command '/{raw}' (matches: {list})"))
+        }
+    }
+}
+
+#[cfg(any(feature = "readline", test))]
+fn persona_completion_ids() -> Vec<String> {
+    mayphus::persona::builtin_personas()
+        .into_iter()
+        .map(|p| p.id)
+        .collect()
+}
+
+/// Pure slash-command completion returning `(replace_start_byte, Vec<(display, replacement)>)`.
+#[cfg(any(feature = "readline", test))]
+pub(crate) fn complete_slash_input(line: &str) -> Option<(usize, Vec<(String, String)>)> {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let body = line.get(trimmed_start..)?.strip_prefix('/')?;
+    let slash_pos = trimmed_start;
+
+    // First token: `/<cmd>`
+    if !body.contains(char::is_whitespace) {
+        let prefix = body.to_ascii_lowercase();
+        let mut items = Vec::new();
+        for &cmd in SLASH_COMMANDS {
+            if cmd == "quit" && !prefix.starts_with('q') {
+                continue;
+            }
+            if cmd.starts_with(prefix.as_str()) {
+                let display = format!("/{cmd}");
+                let replacement = if SLASH_WITH_ARGS.contains(&cmd) {
+                    format!("/{cmd} ")
+                } else {
+                    display.clone()
+                };
+                items.push((display, replacement));
+            }
+        }
+        return Some((slash_pos, items));
+    }
+
+    // Second / third token completion for commands with known subcommands/values.
+    let (raw_cmd, rest) = body.split_once(char::is_whitespace)?;
+    let cmd = resolve_slash_command(raw_cmd).ok()?;
+    let arg = rest.trim_start();
+    let arg_start = line.len() - arg.len();
+
+    let (token_start, token_prefix, candidates): (usize, &str, Vec<String>) =
+        if let Some((sub, tail)) = arg.split_once(char::is_whitespace) {
+            // Third token (e.g. `/persona set <id>`)
+            let tail_trimmed = tail.trim_start();
+            if cmd == "persona"
+                && matches!(sub, "set" | "switch")
+                && !tail_trimmed.contains(char::is_whitespace)
+            {
+                (line.len() - tail_trimmed.len(), tail_trimmed, persona_completion_ids())
+            } else {
+                return None;
+            }
+        } else {
+            let list: Vec<String> = match cmd {
+                "memory" => ["list", "search", "add", "forget"].into_iter().map(String::from).collect(),
+                "timers" => ["list", "set", "cancel"].into_iter().map(String::from).collect(),
+                "standby" => ["clock", "atmosphere", "gallery", "next"].into_iter().map(String::from).collect(),
+                "sense" => ["status", "judge", "reload"].into_iter().map(String::from).collect(),
+                "persona" => {
+                    let mut v: Vec<String> = ["list", "set", "reset"].into_iter().map(String::from).collect();
+                    v.extend(persona_completion_ids());
+                    v
+                }
+                _ => return None,
+            };
+            (arg_start, arg, list)
+        };
+
+    let low = token_prefix.to_ascii_lowercase();
+    let items: Vec<(String, String)> = candidates
+        .into_iter()
+        .filter(|c| c.to_ascii_lowercase().starts_with(low.as_str()))
+        .map(|c| {
+            let repl = if matches!(c.as_str(), "search" | "add" | "forget" | "set" | "cancel") {
+                format!("{c} ")
+            } else {
+                c.clone()
+            };
+            (c, repl)
+        })
+        .collect();
+    Some((token_start, items))
+}
+
+#[cfg(feature = "readline")]
+mod readline_support {
+    use super::complete_slash_input;
+    use rustyline::completion::{Completer, Pair};
+    use rustyline::highlight::Highlighter;
+    use rustyline::hint::{Hinter, HistoryHinter};
+    use rustyline::validate::Validator;
+    use rustyline::{Context, Helper};
+    use std::borrow::Cow;
+
+    pub(super) struct ReplHelper {
+        history_hinter: HistoryHinter,
+        color: bool,
+    }
+
+    impl ReplHelper {
+        pub(super) fn new(color: bool) -> Self {
+            Self {
+                history_hinter: HistoryHinter::new(),
+                color,
+            }
+        }
+    }
+
+    impl Completer for ReplHelper {
+        type Candidate = Pair;
+
+        fn complete(
+            &self,
+            line: &str,
+            pos: usize,
+            _ctx: &Context<'_>,
+        ) -> rustyline::Result<(usize, Vec<Pair>)> {
+            let slice = &line[..pos];
+            let Some((start, items)) = complete_slash_input(slice) else {
+                return Ok((pos, Vec::new()));
+            };
+            let pairs = items
+                .into_iter()
+                .map(|(display, replacement)| Pair {
+                    display,
+                    replacement,
+                })
+                .collect();
+            Ok((start, pairs))
+        }
+    }
+
+    impl Hinter for ReplHelper {
+        type Hint = String;
+
+        fn hint(&self, line: &str, pos: usize, ctx: &Context<'_>) -> Option<String> {
+            if pos < line.len() || line.trim().is_empty() {
+                return None;
+            }
+            if line.trim_start().starts_with('/') {
+                let (start, items) = complete_slash_input(line)?;
+                let typed = &line[start..pos];
+                if typed.is_empty() || typed == "/" {
+                    return None;
+                }
+                let first = items.first()?;
+                return first
+                    .0
+                    .strip_prefix(typed)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+            }
+            self.history_hinter.hint(line, pos, ctx)
+        }
+    }
+
+    impl Highlighter for ReplHelper {
+        fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+            if self.color {
+                Cow::Owned(format!("\x1b[2m{hint}\x1b[0m"))
+            } else {
+                Cow::Borrowed(hint)
+            }
+        }
+    }
+
+    impl Validator for ReplHelper {}
+    impl Helper for ReplHelper {}
+}
+
 pub(crate) fn parse_repl_args(args: &[String]) -> Result<Option<String>, String> {
     let (rest, url) = extract_url_flags(args, REPL_USAGE)?;
     if let Some(arg) = rest.first() {
@@ -496,7 +705,8 @@ fn print_help() {
   /nodes                  list self and connected peers
   /memory [search|add|forget]   manage living memories
   /timers [set|cancel]    manage timers & reminders
-  /persona [set|reset]    view or switch fleet persona
+  /persona [id|set|reset] view or switch fleet persona
+  /standby [clock|atmosphere|gallery|next]  standby display mode
   /sense [judge|reload]   view sensory timeline & triggers
   /call [node:]<tool> [json]    invoke a tool directly
   /reset                  clear conversation context
@@ -682,8 +892,48 @@ async fn handle_slash(
                         .await?;
                     println!("Persona reset to default.");
                 }
-                _ => return Err("Usage: /persona [list|set <id>|reset]".into()),
+                role_id => {
+                    let body = client
+                        .post_json("/api/persona", Some(&json!({ "role": role_id })))
+                        .await?;
+                    print!("{}", crate::cmd::persona::format_persona_switch(&body));
+                }
             }
+        }
+        "standby" => {
+            let (sub, arg) = match rest.split_once(char::is_whitespace) {
+                Some((s, a)) => (s.trim(), a.trim()),
+                None => (rest.trim(), ""),
+            };
+            let body = match sub {
+                "" | "status" | "get" => client.get_json("/api/standby").await?,
+                "next" | "cycle" => {
+                    client
+                        .post_json("/api/standby", Some(&json!({ "action": "next" })))
+                        .await?
+                }
+                mode => {
+                    let mut payload = json!({ "action": "set", "mode": mode });
+                    if !arg.is_empty() {
+                        payload["query"] = json!(arg);
+                    }
+                    client.post_json("/api/standby", Some(&payload)).await?
+                }
+            };
+            if body.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("standby command failed");
+                return Err(err.into());
+            }
+            let mode = body.get("mode").and_then(Value::as_str).unwrap_or("clock");
+            let q = body
+                .get("galleryQuery")
+                .and_then(Value::as_str)
+                .map(|s| format!(" (query={s})"))
+                .unwrap_or_default();
+            println!("Standby mode: {mode}{q}");
         }
         "sense" => match rest {
             "" | "status" => {
@@ -769,21 +1019,86 @@ pub async fn run_repl_cli(args: &[String]) -> Result<(), String> {
         connect_or_bootstrap(url_override.as_deref()).await?;
 
     println!("{}", style.bold(&format_header_line(&health, embedded.is_some())));
-    println!("{}", style.dim("Type a message, / for commands, Ctrl+D to quit.\n"));
+    println!(
+        "{}",
+        style.dim("Type a message, / + Tab for commands, Ctrl+D to quit.\n")
+    );
+
+    #[cfg(feature = "readline")]
+    let history_path = default_data_dir().join("repl_history");
+    #[cfg(feature = "readline")]
+    let mut rl_editor = if io::stdin().is_terminal() {
+        let rl_cfg = rustyline::Config::builder()
+            .completion_type(rustyline::CompletionType::List)
+            .max_history_size(500)
+            .ok()
+            .and_then(|b| b.history_ignore_dups(true).ok())
+            .map(|b| b.build())
+            .unwrap_or_default();
+        rustyline::Editor::with_config(rl_cfg).ok().map(|mut ed| {
+            ed.set_helper(Some(readline_support::ReplHelper::new(style.color)));
+            let _ = ed.load_history(&history_path);
+            ed
+        })
+    } else {
+        None
+    };
 
     loop {
-        print!("{}", style.prompt());
-        let _ = io::stdout().flush();
-        let line = tokio::task::spawn_blocking(|| {
-            let mut buf = String::new();
-            match io::stdin().read_line(&mut buf) {
-                Ok(0) => Ok(None),
-                Ok(_) => Ok(Some(buf)),
-                Err(e) => Err(format!("read stdin: {e}")),
+        let prompt_str = style.prompt();
+        #[cfg(feature = "readline")]
+        let line: Option<String> = if let Some(mut ed) = rl_editor.take() {
+            let p = prompt_str.to_string();
+            let (ed_back, res) = tokio::task::spawn_blocking(move || {
+                let r = ed.readline(&p);
+                (ed, r)
+            })
+            .await
+            .map_err(|e| format!("stdin task: {e}"))?;
+            rl_editor = Some(ed_back);
+            match res {
+                Ok(s) => {
+                    if !s.trim().is_empty() {
+                        if let Some(ref mut ed) = rl_editor {
+                            let _ = ed.add_history_entry(s.as_str());
+                        }
+                    }
+                    Some(s)
+                }
+                Err(rustyline::error::ReadlineError::Interrupted) => continue,
+                Err(rustyline::error::ReadlineError::Eof) => None,
+                Err(e) => return Err(format!("read stdin: {e}")),
             }
-        })
-        .await
-        .map_err(|e| format!("stdin task: {e}"))??;
+        } else {
+            print!("{prompt_str}");
+            let _ = io::stdout().flush();
+            tokio::task::spawn_blocking(|| {
+                let mut buf = String::new();
+                match io::stdin().read_line(&mut buf) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(buf)),
+                    Err(e) => Err(format!("read stdin: {e}")),
+                }
+            })
+            .await
+            .map_err(|e| format!("stdin task: {e}"))??
+        };
+
+        #[cfg(not(feature = "readline"))]
+        let line: Option<String> = {
+            print!("{prompt_str}");
+            let _ = io::stdout().flush();
+            tokio::task::spawn_blocking(|| {
+                let mut buf = String::new();
+                match io::stdin().read_line(&mut buf) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(buf)),
+                    Err(e) => Err(format!("read stdin: {e}")),
+                }
+            })
+            .await
+            .map_err(|e| format!("stdin task: {e}"))??
+        };
 
         let Some(raw) = line else {
             println!();
@@ -793,9 +1108,16 @@ pub async fn run_repl_cli(args: &[String]) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((cmd, rest)) = parse_slash_command(trimmed) {
+        if let Some((raw_cmd, rest)) = parse_slash_command(trimmed) {
+            let cmd = match resolve_slash_command(raw_cmd) {
+                Ok(c) => c,
+                Err(err) => {
+                    println!("{}", style.red(&format!("error: {err}")));
+                    continue;
+                }
+            };
             match cmd {
-                "exit" | "quit" | "q" => break,
+                "exit" | "quit" => break,
                 "setup" => {
                     if let Some(node) = embedded.take() {
                         node.shutdown().await;
@@ -825,6 +1147,14 @@ pub async fn run_repl_cli(args: &[String]) -> Result<(), String> {
         } else {
             run_turn(&client, trimmed, &style).await;
         }
+    }
+
+    #[cfg(feature = "readline")]
+    if let Some(ref mut ed) = rl_editor {
+        if let Some(parent) = history_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = ed.save_history(&history_path);
     }
 
     if let Some(node) = embedded.take() {
@@ -857,6 +1187,38 @@ mod tests {
             Some(("memory", "add   likes tea"))
         );
         assert_eq!(parse_slash_command("turn on the lamp"), None);
+
+        // Unique prefix matching (gdb style)
+        assert_eq!(resolve_slash_command("stat").unwrap(), "status");
+        assert_eq!(resolve_slash_command("stan").unwrap(), "standby");
+        assert_eq!(resolve_slash_command("p").unwrap(), "persona");
+        assert_eq!(resolve_slash_command("m").unwrap(), "memory");
+        assert_eq!(resolve_slash_command("?").unwrap(), "help");
+        assert_eq!(resolve_slash_command("q").unwrap(), "quit");
+        assert!(resolve_slash_command("st").unwrap_err().contains("ambiguous"));
+        assert!(resolve_slash_command("nope").unwrap_err().contains("unknown"));
+
+        // Slash Tab completion
+        let (start, root_cands) = complete_slash_input("/").unwrap();
+        assert_eq!(start, 0);
+        assert!(root_cands.iter().any(|(d, _)| d == "/persona"));
+        assert!(root_cands.iter().any(|(d, _)| d == "/standby"));
+
+        let (start_p, p_cands) = complete_slash_input("/p").unwrap();
+        assert_eq!(start_p, 0);
+        assert_eq!(p_cands, vec![("/persona".into(), "/persona ".into())]);
+
+        let (start_sh, sh_cands) = complete_slash_input("/persona sh").unwrap();
+        assert_eq!(start_sh, 9);
+        assert_eq!(sh_cands, vec![("shaniu".into(), "shaniu".into())]);
+
+        let (start_set, set_cands) = complete_slash_input("/persona set ha").unwrap();
+        assert_eq!(start_set, 13);
+        assert_eq!(set_cands, vec![("hal9000".into(), "hal9000".into())]);
+
+        let (start_sb, sb_cands) = complete_slash_input("/standby g").unwrap();
+        assert_eq!(start_sb, 9);
+        assert_eq!(sb_cands, vec![("gallery".into(), "gallery".into())]);
     }
 
     #[test]

@@ -9,13 +9,14 @@ name = "mayphus"
 path = "src/main.rs"
 
 [features]
-default = ["web-ui", "mcp", "sip", "sense"]
+default = ["web-ui", "mcp", "sip", "sense", "readline"]
 web-ui = ["mayphus-stage/web"]
 mcp = ["dep:mayphus-mcp"]
 sip = ["mayphus-voice/sip"]
 sense = ["dep:mayphus-sense"]
 media = ["mayphus-stage/media"]
 edge = ["dep:mayphus-edge"]
+readline = ["dep:rustyline"]
 eval-memory = []
 
 [dependencies]
@@ -27,6 +28,7 @@ mayphus-stage = { path = "../stage", default-features = false, features = ["serv
 mayphus-tools = { path = "../tools" }
 mayphus-voice = { path = "../voice" }
 reqwest = { workspace = true }
+rustyline = { version = "15", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
