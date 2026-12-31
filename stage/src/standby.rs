@@ -278,16 +278,18 @@ async fn fetch_gallery_frame(state: &AppState, query: Option<&str>) -> Option<Ca
         if let Some(obj) = args.as_object_mut() {
             if q.eq_ignore_ascii_case("favorites") || q.eq_ignore_ascii_case("favorite") {
                 obj.insert("favorite".into(), json!(true));
-            } else {
+            } else if !q.eq_ignore_ascii_case("all") && !q.eq_ignore_ascii_case("recent") {
                 obj.insert("query".into(), json!(q));
             }
         }
+    } else if let Some(obj) = args.as_object_mut() {
+        obj.insert("favorite".into(), json!(true));
     }
     let res = if let Some(peer) = owner {
-        call_peer_tool_with_timeout(state, &peer, "photos_show", &args, Duration::from_secs(12)).await
+        call_peer_tool_with_timeout(state, &peer, "photos_show", &args, Duration::from_secs(30)).await
     } else if state.has_local_tool("photos_show") {
         state
-            .invoke_tool(None, "photos_show", &args, Some(Duration::from_secs(12)))
+            .invoke_tool(None, "photos_show", &args, Some(Duration::from_secs(30)))
             .await
     } else {
         return None;
