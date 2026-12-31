@@ -1,6 +1,6 @@
 //! Pure SIP/SDP message parser, builder, and LAN IP validation helpers.
 
-use crate::codec::G711Codec;
+use super::codec::G711Codec;
 use std::net::{IpAddr, Ipv4Addr};
 
 pub(crate) fn is_allowed_sip_ip(ip: IpAddr, allow_non_lan: bool) -> bool {

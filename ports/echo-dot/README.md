@@ -18,7 +18,6 @@ On boot, `scripts/start-mayphus.sh` stops 60 Amazon, Alexa, OTA, telemetry, and 
 - **Wake-word detection (`MAYPHUS_KWS=pryon|sherpa`):**
   - Default `pryon` ([pryon_kws.c](native/pryon_kws.c)) dynamically loads the on-device `/system/lib/libpryon.so` across 6 phase-staggered beams—no stock `mixer` daemon needed.
   - `sherpa` ([sherpa_kws.c](native/sherpa_kws.c)) uses streaming `sherpa-onnx` Zipformer KWS.
-  - [mixer_backend.c](native/mixer_backend.c) is kept as a stock `mixer` reference tier.
 - **Playback & time ([audio_out.c](native/audio_out.c), [ntp.c](native/ntp.c)):** Direct speaker output via `tinyalsa` and SNTP sync (the Dot has no battery-backed RTC).
 
 ## Multi-Room Wake Arbitration (`edge/`)

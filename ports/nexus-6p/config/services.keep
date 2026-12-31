@@ -1,9 +1,0 @@
-adbd
-ueventd
-netd
-wpa_supplicant
-thermal-engine
-time_daemon
-qseecomd
-rmt_storage
-vold

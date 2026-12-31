@@ -15,7 +15,6 @@
 #include "tinyalsa_dyn.h"
 
 int cmd_sync_clock(int argc, char **argv);
-int cmd_mixer_dispatch(int argc, char **argv, volatile sig_atomic_t *running);
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -288,7 +287,7 @@ static int cmd_probe(struct tinyalsa_api *api) {
 static void usage(const char *prog) {
     fprintf(stderr,
             "usage:\n"
-            "  %s capture                                   # 9ch local/mixer DSP -> S16_LE 16k mono stdout\n"
+            "  %s capture                                   # 9ch local DSP -> S16_LE 16k mono stdout\n"
             "  %s wake-capture                              # seamless wake->capture on one ALSA handle\n"
             "  %s raw-capture [secs]                        # 9ch S24_3LE 16k raw stdout (7 mics + ref)\n"
             "  %s play [vol_pct]                            # S16_LE 24k mono stdin -> 48k stereo/jack\n"
@@ -329,11 +328,6 @@ int main(int argc, char **argv) {
         int th = (argc >= 6) ? atoi(argv[5]) : 2;
         const char *outp = (argc >= 7) ? argv[6] : NULL;
         return local_dsp_bench(argv[2], argv[3], pw, th, outp);
-    }
-
-    const char *audio_backend = getenv("MAYPHUS_AUDIO_BACKEND");
-    if (audio_backend && strcmp(audio_backend, "mixer") == 0) {
-        return cmd_mixer_dispatch(argc, argv, &g_running);
     }
 
     struct tinyalsa_api api;

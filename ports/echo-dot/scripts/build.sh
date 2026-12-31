@@ -31,7 +31,6 @@ echo "[echo-dot/build] compiling mayphus-echo-audio + local DSP + Pryon/sherpa K
   -I "$ROOT_DIR/native" \
   "$ROOT_DIR/native/mayphus-echo-audio.c" \
   "$ROOT_DIR/native/audio_out.c" \
-  "$ROOT_DIR/native/mixer_backend.c" \
   "$ROOT_DIR/native/dtln_aec.c" \
   "$ROOT_DIR/native/local_dsp.c" \
   "$ROOT_DIR/native/pryon_kws.c" \

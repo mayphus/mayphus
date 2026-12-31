@@ -1,6 +1,6 @@
 //! Full-duplex RTP <-> `/voice/stream` audio bridge for active SIP desk phone calls.
 
-use crate::codec::{
+use super::codec::{
     build_rtp_packet, decode_g711, downsample_pcm16_le_to_8k, encode_g711, parse_rtp_payload,
     upsample_8k_to_16k_pcm16_le, G711Codec,
 };

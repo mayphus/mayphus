@@ -252,7 +252,7 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
     #[cfg(feature = "mcp")]
     mayphus_mcp::attach(&mut opts).await;
     #[cfg(feature = "sip")]
-    mayphus_sip::attach(&mut opts);
+    mayphus_voice::sip::attach(&mut opts);
     opts
 }
 

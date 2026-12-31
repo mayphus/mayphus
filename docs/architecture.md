@@ -44,8 +44,10 @@ voice/                mayphus-voice (realtime duplex voice & cached TTS)
   src/gemini_live.rs  Gemini Live setup & TTS API client
   src/qwen_realtime.rs Qwen Realtime frame encoding
   src/tts.rs          cached server TTS (/api/voice/tts)
+  src/sip/            optional zero-Asterisk LAN SIP+RTP desk phone bridge (feature `sip`)
 
 stage/                mayphus-stage (unified room stage: A2UI v1.0, standby, Visual Director, atmosphere, photos, web display & optional media)
+  a2ui-parse/         shared zero-dep A2UI v1.0 surface parser (`mayphus-a2ui-parse`) for native pixel renderers (`esp32`)
   src/a2ui/           mod.rs, surfaces.rs, art.rs (portable, --no-default-features)
   src/actions.rs      A2UI action dispatcher (feature `server`)
   src/atmosphere.rs   dynamic room atmosphere & time-travel orchestration (feature `server`)
@@ -72,13 +74,10 @@ cli/                  mayphus-cli (`mayphus` binary, lean CLI & assembly)
   src/memory_eval.rs  20-case golden memory synthesis eval (feature `eval-memory`)
 
 ports/
-  a2ui-parse/         shared zero-dep A2UI v1.0 surface parser for native pixel renderers (`esp32`, `nexus-6p`)
   android/            Shared JNI core (`jni/`), common Java (`common/`), and 3 APK flavors (`flavors/{appliance,phone,tv}/`)
   echo-dot/           Echo Dot 2 Rust edge bridge (`edge/`), C/NEON DSP & Fire OS scripts
   esp32/              generic ESP32-S3 thin client (`/voice/stream` + native A2UI v1.0 240×240 renderer)
-  nexus-6p/           bare-Linux aarch64 Nexus 6P daemon (direct `/dev/graphics/fb0` OLED + `libtinyalsa.so`)
-  sip/                zero-Asterisk LAN SIP+RTP desk phone bridge (`lib.rs`, `proto.rs`, `bridge.rs`, `codec.rs`) over `/voice/stream`
-  web/                `wasm32-unknown-unknown` browser node (`core` + `tools` + `ui`, `default-features = false`)
+  web/                `wasm32-unknown-unknown` browser node (`core` + `tools` + `stage`, `default-features = false`)
 ops/                  parameterized deploy, backup, shared adb-common.sh & HIL scripts & Pi 4 kiosk
 examples/             generic env, systemd templates & YouTube Live bridge/overlay
 ```
@@ -87,7 +86,7 @@ examples/             generic env, systemd templates & YouTube Live bridge/overl
 
 - **One agent core (`core/src/agent/`):** Voice `delegate`, `POST /api/agent`, and `mayphus ask` all route through `run_agent_turn` and `execute_core_tool` instead of duplicating agent loops.
 - **Tiered living memory (`core/src/store/memory.rs`):** SQLite-backed memory with Ebbinghaus decay, FTS5 search, tombstone-based LWW sync across `memories`, `messages`, and `timers`, and sleep-time consolidation (`agent/consolidation.rs`).
-- **Dual-channel A2UI v1.0 visuals (`ui/`, [docs/a2ui.md](a2ui.md)):** The Visual Director launches early at `tts_start` via fast JSON LLM so minimal `#000000` A2UI v1.0 cards and real photos render while voice is still speaking. REST/MCP pushes (`POST /api/display/card`, `/api/display/clear`) await peer receipts and report `ok`, `visible`, `localSubscribers`, `subscribers`, and `mediaPlaying`. `core/` hooks into `ui/` strictly via the `UiHooks` trait (`NoopUiHooks` default).
+- **Dual-channel A2UI v1.0 visuals (`stage/`, [docs/a2ui.md](a2ui.md)):** The Visual Director launches early at `tts_start` via fast JSON LLM so minimal `#000000` A2UI v1.0 cards and real photos render while voice is still speaking. REST/MCP pushes (`POST /api/display/card`, `/api/display/clear`) await peer receipts and report `ok`, `visible`, `localSubscribers`, `subscribers`, and `mediaPlaying`. `core/` hooks into `stage/` strictly via the `UiHooks` trait (`NoopUiHooks` default).
 - **Lean voice toolset & safety gates (`voice/`, `core/src/prompt.rs`):** Default voice tools stay compact (≤ 12), shared tool assembly uses `core/src/agent/tools.rs::collect_mesh_tools`, and hard-coded speaker output gates (`phone_call_active`, default quiet hours `23:00–06:00`) guard audio playback without static per-user profiles.
 - **Proactive sensory triggers (`sense/`):** Combines zero-LLM L0 reflexes (debounce, cooldown, state preconditions), L1 rule-scoped agent triage, and an L2 coalesced/periodic rolling sensory timeline attention loop driven by Home Assistant WebSocket events and `/api/events`. Guarded by quiet hours, per-hour call/SMS budgets, and `NOOP` bias, while adding zero voice tools.
 - **OpenAI-compatible & Gemini LLM adapters (`core/src/llm/`):** Supports Gemini (including `thoughtSignature` preservation across tool steps and transient transport retry) alongside OpenAI-compatible text endpoints.

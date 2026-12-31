@@ -1,5 +1,5 @@
 //! Shared zero-dependency A2UI v1.0 surface parser and display formatting helpers
-//! used by native pixel renderers (`ports/esp32`, `ports/nexus-6p`).
+//! used by native pixel renderers (e.g. `ports/esp32`).
 
 use serde_json::Value;
 use std::collections::HashMap;

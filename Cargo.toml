@@ -6,12 +6,11 @@ members = [
   "sense",
   "voice",
   "stage",
+  "stage/a2ui-parse",
   "mcp",
   "cli",
-  "ports/a2ui-parse",
   "ports/android/jni",
   "ports/echo-dot/edge",
-  "ports/sip",
   "ports/web",
 ]
 

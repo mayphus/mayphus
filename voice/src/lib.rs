@@ -3,6 +3,8 @@ mod events;
 pub mod gemini_live;
 pub mod qwen_realtime;
 mod session;
+#[cfg(feature = "sip")]
+pub mod sip;
 mod stream;
 mod tools;
 pub mod tts;

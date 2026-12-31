@@ -5,9 +5,9 @@ mod bridge;
 mod codec;
 mod proto;
 
-use crate::bridge::{run_rtp_voice_bridge, BridgeEvent};
-use crate::codec::G711Codec;
-use crate::proto::{
+use super::sip::bridge::{run_rtp_voice_bridge, BridgeEvent};
+use super::sip::codec::G711Codec;
+use super::sip::proto::{
     build_request, build_response, build_sdp, ensure_tag, extract_sip_user,
     extract_uri_angle_or_raw, is_allowed_sip_ip, parse_register_expires, parse_sdp_audio,
     SipMessage,

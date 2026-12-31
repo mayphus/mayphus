@@ -19,8 +19,6 @@ ports/echo-dot/.env.local
 ports/esp32/build/
 ports/esp32/.embuild/
 ports/esp32/.env.local
-ports/nexus-6p/.env.local
-ports/nexus-6p/target/
 ports/*/backups/
 secrets.env
 auth.json
