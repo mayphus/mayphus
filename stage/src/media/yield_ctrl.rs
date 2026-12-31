@@ -1,4 +1,4 @@
-use crate::{
+use super::{
     is_video_playing, play_media_url_full, snapshot_active_media_progress, stop_mpv_process_only,
     ACTIVE_MEDIA_COLLECTION, ACTIVE_MEDIA_PATH, ACTIVE_MEDIA_POS, ACTIVE_MEDIA_TITLE,
 };

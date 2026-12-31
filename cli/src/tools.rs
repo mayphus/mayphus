@@ -1,7 +1,7 @@
 #[cfg(feature = "edge")]
 use mayphus_edge::led::{set_led, write_led_ring_frame};
 #[cfg(feature = "media")]
-use mayphus_media::{
+use mayphus_stage::media::{
     clear_yielded_media, has_yielded_media, hdmi_cec_power, is_video_playing, list_media_library,
     mpv_control, mpv_status, play_media_target, play_next_media, restore_yielded_media,
     stop_local_media, yield_media_for_card,
@@ -203,7 +203,7 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                         "play_pause" | "pause" | "resume" | "mute" | "volume_up"
                         | "volume_down" => {
                             if matches!(action, "resume" | "play_pause")
-                                && (has_yielded_media().await || !mayphus_media::is_media_playing().await)
+                                && (has_yielded_media().await || !mayphus_stage::media::is_media_playing().await)
                             {
                                 display.clear_card();
                             }
@@ -226,7 +226,7 @@ pub fn node_io_tool_executor(cfg: NodeConfig, display: DisplayHandle) -> ToolExe
                             "extended": extended
                         }));
                     }
-                    if mayphus_ui::a2ui::a2ui_components(&args).is_none() {
+                    if mayphus_stage::a2ui::a2ui_components(&args).is_none() {
                         return Err("a2ui v1.0 createSurface with components array required".into());
                     }
                     let is_standby = args.get("kind").and_then(Value::as_str) == Some("standby");

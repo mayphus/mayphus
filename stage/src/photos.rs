@@ -509,6 +509,23 @@ async fn handle_photos_show(ctrl: Arc<PhotosController>, args: Value) -> Result<
         .unwrap_or(8)
         .clamp(4, 30);
 
+    let return_image_only = args
+        .get("returnImageOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if return_image_only {
+        let first_uri = prepare_photo_data_uri(&items[0]).await?;
+        let item = &items[0];
+        return Ok(json!({
+            "ok": true,
+            "count": total,
+            "imageUrl": first_uri,
+            "title": item.title,
+            "dateLabel": item.date_label,
+            "placeLabel": item.place_label,
+        }));
+    }
+
     // Stop any previous slideshow before starting the new one.
     ctrl.stop_active().await;
 

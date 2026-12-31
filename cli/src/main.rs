@@ -231,21 +231,22 @@ pub(crate) async fn build_node_options(config: NodeConfig) -> NodeRunOptions {
         tools_for_features(&config.features, config.clone(), display.clone());
 
     let mut modules = mayphus_tools::default_modules();
-    modules.push(std::sync::Arc::new(mayphus_ui::AtmosphereModule));
+    modules.push(std::sync::Arc::new(mayphus_stage::AtmosphereModule));
+    modules.push(std::sync::Arc::new(mayphus_stage::StandbyModule));
     #[cfg_attr(not(any(feature = "mcp", feature = "sip", feature = "sense")), allow(unused_mut))]
     let mut opts = NodeRunOptions {
         config,
         local_tools: tools,
         tool_executor: exec,
         display: Some(display),
-        ui: Some(mayphus_ui::hooks()),
+        ui: Some(mayphus_stage::hooks()),
         modules,
         extra_public_routes: vec![],
         extra_protected_routes: vec![mayphus_voice::routes()],
-        on_start: vec![mayphus_ui::standby_hook()],
+        on_start: vec![mayphus_stage::standby_hook()],
     };
     mayphus_tools::camera::attach(&mut opts);
-    mayphus_ui::photos::attach(&mut opts);
+    mayphus_stage::photos::attach(&mut opts);
     #[cfg(feature = "sense")]
     mayphus_sense::attach(&mut opts);
     #[cfg(feature = "mcp")]

@@ -56,7 +56,7 @@ Optional top-level card metadata (used by specialized renderers): `fireAtMs`, `c
 
 - **Canonical builder & validator:** `ui/src/a2ui/` (`a2ui_surface`, `a2ui_components`, `build_*_surface`, `art.rs`) — compiles with `--no-default-features` and reused by `cli`, `mcp`, `ports/android/jni`, and `ports/web` (`mayphus_core.wasm`).
 - **Renderers:**
-  - Web / Android / Pi 4 kiosk: `ui/assets/display_ui.html`
+  - Web / Android / Pi 4 kiosk: `stage/assets/display_ui.html`
   - Public website (`mayphus.org`): `website/src/web/a2ui.ts` + `website/src/web/app.css`
   - Nexus 6P (bare-Linux `/dev/graphics/fb0`): `ports/nexus-6p/src/a2ui.rs`
   - ESP32-S3 (240×240 ST7789, native on-device): `ports/esp32/src/a2ui.rs`

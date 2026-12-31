@@ -18,7 +18,7 @@ use mayphus_tools::weather::{
     forecast_url, geocode_url, known_city_coords, parse_forecast_response, parse_geocode_response,
     weather_tool_decl,
 };
-use mayphus_ui::a2ui::{
+use mayphus_stage::a2ui::{
     build_dynamic_surface, build_notice_surface, build_picture_surface,
     build_standby_surface_for_persona, build_timer_surface, build_weather_surface,
     persona_art_data_uri,

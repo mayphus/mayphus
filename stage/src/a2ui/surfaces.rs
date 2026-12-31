@@ -995,6 +995,21 @@ pub fn build_notice_surface(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandbyCue {
+    pub label: String,
+    pub accent: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StandbyOptions<'a> {
+    pub mode: &'a str,
+    pub cue: Option<StandbyCue>,
+    pub backdrop_url: Option<&'a str>,
+    pub caption: Option<&'a str>,
+    pub subcaption: Option<&'a str>,
+}
+
 pub fn build_standby_surface(
     unix_secs: i64,
     tz_offset_secs: i64,
@@ -1009,6 +1024,24 @@ pub fn build_standby_surface_for_persona(
     weather: Option<&Value>,
     persona: Option<&mayphus::persona::PersonaSpec>,
     active: Option<&mayphus::persona::ActivePersona>,
+) -> Value {
+    build_standby_surface_with_options(
+        unix_secs,
+        tz_offset_secs,
+        weather,
+        persona,
+        active,
+        &StandbyOptions::default(),
+    )
+}
+
+pub fn build_standby_surface_with_options(
+    unix_secs: i64,
+    tz_offset_secs: i64,
+    weather: Option<&Value>,
+    persona: Option<&mayphus::persona::PersonaSpec>,
+    active: Option<&mayphus::persona::ActivePersona>,
+    options: &StandbyOptions<'_>,
 ) -> Value {
     const DOW: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MON: [&str; 12] = [
@@ -1100,6 +1133,12 @@ pub fn build_standby_surface_for_persona(
         }
     }
 
+    if let Some(ref cue) = options.cue {
+        let cue_accent = sanitize_hex_color(Some(&cue.accent), &accent);
+        components.push(comp_badge("cue", &cue.label, &cue_accent));
+        root_children.push("cue".into());
+    }
+
     if let Some(ref line) = weather_line {
         components.push(comp_text("weather", line, "body", Some("#9CA3AF")));
         root_children.push("weather".into());
@@ -1107,13 +1146,50 @@ pub fn build_standby_surface_for_persona(
     let root_refs: Vec<&str> = root_children.iter().map(String::as_str).collect();
     components.push(comp_column_aligned("root", root_refs, "sm", Some("center")));
 
-    json!({
+    let mode = match options.mode.trim() {
+        "atmosphere" => "atmosphere",
+        "gallery" => "gallery",
+        _ => "clock",
+    };
+    let mut standby_meta = json!({
+        "mode": mode,
+        "accent": accent,
+        "presence": true,
+        "clock": clock,
+        "date": date_label,
+    });
+    if let Some(obj) = standby_meta.as_object_mut() {
+        if let Some(cap) = options.caption.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("caption".into(), json!(cap));
+        }
+        if let Some(sub) = options.subcaption.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("subcaption".into(), json!(sub));
+        }
+        if let Some(ref cue) = options.cue {
+            obj.insert(
+                "cue".into(),
+                json!({
+                    "label": cue.label,
+                    "accent": sanitize_hex_color(Some(&cue.accent), &accent),
+                }),
+            );
+        }
+    }
+
+    let mut env = json!({
         "type": "show_card",
         "kind": "standby",
         "sticky": true,
         "ttlSecs": 0,
+        "standby": standby_meta,
         "a2ui": a2ui_surface(&accent, "root", components)
-    })
+    });
+    if let Some(url) = options.backdrop_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = env.as_object_mut() {
+            obj.insert("backdropUrl".into(), json!(url));
+        }
+    }
+    env
 }
 
 fn turn_arrow(instruction: &str) -> &'static str {

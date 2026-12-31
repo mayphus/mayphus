@@ -10,11 +10,11 @@ path = "src/main.rs"
 
 [features]
 default = ["web-ui", "mcp", "sip", "sense"]
-web-ui = ["mayphus-ui/web"]
+web-ui = ["mayphus-stage/web"]
 mcp = ["dep:mayphus-mcp"]
 sip = ["dep:mayphus-sip"]
 sense = ["dep:mayphus-sense"]
-media = ["dep:mayphus-media"]
+media = ["mayphus-stage/media"]
 edge = ["dep:mayphus-edge"]
 eval-memory = []
 
@@ -22,11 +22,10 @@ eval-memory = []
 mayphus = { path = "../core" }
 mayphus-edge = { path = "../ports/echo-dot/edge", optional = true }
 mayphus-mcp = { path = "../mcp", optional = true }
-mayphus-media = { path = "../media", optional = true }
 mayphus-sense = { path = "../sense", optional = true }
 mayphus-sip = { path = "../ports/sip", optional = true }
+mayphus-stage = { path = "../stage", default-features = false, features = ["server"] }
 mayphus-tools = { path = "../tools" }
-mayphus-ui = { path = "../ui", default-features = false, features = ["server"] }
 mayphus-voice = { path = "../voice" }
 reqwest = { workspace = true }
 serde = { workspace = true }

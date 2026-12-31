@@ -1055,8 +1055,8 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "mayphus",
+ "mayphus-stage",
  "mayphus-tools",
- "mayphus-ui",
  "mayphus-voice",
  "serde",
  "serde_json",
@@ -1073,11 +1073,10 @@ dependencies = [
  "mayphus",
  "mayphus-edge",
  "mayphus-mcp",
- "mayphus-media",
  "mayphus-sense",
  "mayphus-sip",
+ "mayphus-stage",
  "mayphus-tools",
- "mayphus-ui",
  "mayphus-voice",
  "reqwest",
  "serde",
@@ -1104,19 +1103,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "mayphus",
- "mayphus-ui",
+ "mayphus-stage",
  "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "mayphus-media"
-version = "0.1.0"
-dependencies = [
- "mayphus",
  "serde",
  "serde_json",
  "tokio",
@@ -1150,12 +1138,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "mayphus-tools"
+name = "mayphus-stage"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "mayphus",
+ "mayphus-tools",
  "reqwest",
  "serde",
  "serde_json",
@@ -1164,14 +1154,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mayphus-ui"
+name = "mayphus-tools"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "futures-util",
  "mayphus",
- "mayphus-tools",
  "reqwest",
  "serde",
  "serde_json",
@@ -1202,8 +1190,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "mayphus",
+ "mayphus-stage",
  "mayphus-tools",
- "mayphus-ui",
  "serde",
  "serde_json",
 ]

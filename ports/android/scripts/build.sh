@@ -87,7 +87,7 @@ build_apk() {
   echo "[android/build][$flavor] compiling resources with aapt2..."
   rm -rf "$work_dir"
   mkdir -p "$res_dir" "$raw_stage/raw" "$gen_dir" "$obj_dir" "$dex_dir"
-  cp "$RUST_DIR/ui/assets/display_ui.html" "$raw_stage/raw/display.html"
+  cp "$RUST_DIR/stage/assets/display_ui.html" "$raw_stage/raw/display.html"
 
   local res_zips=()
   "$BUILD_TOOLS/aapt2" compile --dir "$COMMON_DIR/res" -o "$res_dir/common.zip"

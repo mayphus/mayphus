@@ -1,6 +1,6 @@
 use mayphus::store::{filter_memories_by_query, score_and_sort_memories, scored_to_json, normalize_memory_tier, MemoryRecord};
 use mayphus::types::now_unix_ms;
-use mayphus_ui::a2ui::{build_dynamic_surface, build_picture_surface};
+use mayphus_stage::a2ui::{build_dynamic_surface, build_picture_surface};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -701,7 +701,7 @@ mod tests {
             .route(
                 "/api/display/card",
                 post(|Json(body): Json<Value>| async move {
-                    let has_components = mayphus_ui::a2ui::a2ui_components(&body).is_some();
+                    let has_components = mayphus_stage::a2ui::a2ui_components(&body).is_some();
                     Json(json!({ "ok": has_components, "kind": body["kind"] }))
                 }),
             )

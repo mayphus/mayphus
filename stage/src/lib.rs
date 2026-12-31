@@ -2,9 +2,11 @@ pub mod a2ui;
 #[cfg(feature = "server")]
 pub mod actions;
 #[cfg(feature = "server")]
-pub mod director;
-#[cfg(feature = "server")]
 pub mod atmosphere;
+#[cfg(feature = "server")]
+pub mod director;
+#[cfg(feature = "media")]
+pub mod media;
 #[cfg(feature = "server")]
 pub mod photos;
 #[cfg(feature = "server")]
@@ -320,6 +322,8 @@ mod hooks {
 pub use atmosphere::AtmosphereModule;
 #[cfg(feature = "server")]
 pub use hooks::{hooks, standby_hook, DefaultUi};
+#[cfg(feature = "server")]
+pub use standby::StandbyModule;
 
 #[cfg(all(test, feature = "server"))]
 mod tests {

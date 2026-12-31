@@ -16,7 +16,7 @@ vision = ["dep:tract-onnx"]
 jni = "0.21"
 mayphus = { path = "../../../core" }
 mayphus-tools = { path = "../../../tools" }
-mayphus-ui = { path = "../../../ui" }
+mayphus-stage = { path = "../../../stage" }
 mayphus-voice = { path = "../../../voice" }
 serde = { workspace = true }
 serde_json = { workspace = true }

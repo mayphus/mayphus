@@ -216,13 +216,14 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_start(
 
         rt.block_on(async move {
             let mut modules = mayphus_tools::default_modules();
-            modules.push(Arc::new(mayphus_ui::AtmosphereModule));
+            modules.push(Arc::new(mayphus_stage::AtmosphereModule));
+            modules.push(Arc::new(mayphus_stage::StandbyModule));
             let _ = run_node_with_options(NodeRunOptions {
                 config: cfg,
                 local_tools,
                 tool_executor,
                 display: None,
-                ui: Some(mayphus_ui::hooks()),
+                ui: Some(mayphus_stage::hooks()),
                 modules,
                 extra_public_routes: vec![],
                 extra_protected_routes: vec![mayphus_voice::routes()],
@@ -244,7 +245,7 @@ pub extern "system" fn Java_org_mayphus_node_NativeCore_setLocation<'local>(
         .map(|s| s.into())
         .unwrap_or_default();
     if let Some(status) = mayphus_tools::navigation::record_location_fix(&val) {
-        let card = mayphus_ui::a2ui::build_nav_surface(&status).unwrap_or(serde_json::Value::Null);
+        let card = mayphus_stage::a2ui::build_nav_surface(&status).unwrap_or(serde_json::Value::Null);
         let cue = status.get("cue").cloned().unwrap_or(serde_json::Value::Null);
         let payload = serde_json::json!({ "card": card, "cue": cue }).to_string();
         if let Ok(jstr) = env.new_string(payload) {

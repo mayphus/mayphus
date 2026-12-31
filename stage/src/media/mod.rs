@@ -1,13 +1,15 @@
 mod cec;
 mod library;
-mod stage;
+mod yield_ctrl;
 
 pub use cec::hdmi_cec_power;
 pub use library::*;
-pub use stage::{clear_yielded_media, has_yielded_media, restore_yielded_media, yield_media_for_card};
-use stage::YIELDED_MEDIA;
+pub use yield_ctrl::{
+    clear_yielded_media, has_yielded_media, restore_yielded_media, yield_media_for_card,
+};
+use yield_ctrl::YIELDED_MEDIA;
 #[cfg(test)]
-use stage::YieldedMedia;
+use yield_ctrl::YieldedMedia;
 
 use mayphus::types::now_unix_ms;
 use serde_json::{json, Value};

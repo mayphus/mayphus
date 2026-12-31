@@ -87,7 +87,7 @@ async fn agent_turn_can_emit_dynamic_ui_card() {
     cfg.peers.clear();
 
     let mut state = AppState::new(cfg, store);
-    state.ui = mayphus_ui::hooks();
+    state.ui = mayphus_stage::hooks();
 
     let res = run_agent_turn(&state, "Show living room status").await;
     srv.abort();
@@ -119,7 +119,7 @@ async fn ui_show_image_only_uses_centered_picture_surface() {
     cfg.data_dir = dir.clone();
     cfg.peers.clear();
     let mut state = AppState::new(cfg, store);
-    state.ui = mayphus_ui::hooks();
+    state.ui = mayphus_stage::hooks();
     let res = execute_core_tool(
         &state,
         &HashMap::new(),

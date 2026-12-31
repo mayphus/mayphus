@@ -11,6 +11,6 @@ crate-type = ["cdylib", "rlib"]
 base64 = { workspace = true }
 mayphus = { path = "../../core", default-features = false }
 mayphus-tools = { path = "../../tools", default-features = false }
-mayphus-ui = { path = "../../ui", default-features = false }
+mayphus-stage = { path = "../../stage", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }

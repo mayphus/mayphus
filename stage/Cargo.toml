@@ -1,5 +1,5 @@
 [package]
-name = "mayphus-ui"
+name = "mayphus-stage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,6 +18,10 @@ web = [
   "server",
   "dep:axum",
   "dep:futures-util",
+]
+media = [
+  "dep:tokio",
+  "dep:tracing",
 ]
 
 [dependencies]

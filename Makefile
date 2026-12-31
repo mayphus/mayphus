@@ -10,8 +10,9 @@ check:
 	@cargo clippy -p mayphus-cli --features media,edge --all-targets -- -D warnings
 	@cargo check -p mayphus --no-default-features
 	@cargo check -p mayphus-tools --no-default-features
-	@cargo check -p mayphus-ui --no-default-features
-	@cargo check -p mayphus-ui --no-default-features --features server
+	@cargo check -p mayphus-stage --no-default-features
+	@cargo check -p mayphus-stage --no-default-features --features server
+	@cargo check -p mayphus-stage --no-default-features --features media
 	@cargo check -p mayphus-cli --no-default-features --features edge
 	@cargo check -p mayphus-android
 	@cargo check -p mayphus-android --features vision
@@ -23,9 +24,8 @@ test:
 	@cargo test -p mayphus-voice
 	@cargo test -p mayphus-sip
 	@cargo test -p mayphus-a2ui-parse
-	@cargo test -p mayphus-ui --all-features
+	@cargo test -p mayphus-stage --all-features
 	@cargo test -p mayphus-mcp
-	@cargo test -p mayphus-media
 	@cargo test -p mayphus-edge
 	@cargo test -p mayphus-cli --features media,edge
 	@cd ports/android && python3 -m unittest discover -s test -p "test_*.py"

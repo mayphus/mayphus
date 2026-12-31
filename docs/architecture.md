@@ -45,25 +45,22 @@ voice/                mayphus-voice (realtime duplex voice & cached TTS)
   src/qwen_realtime.rs Qwen Realtime frame encoding
   src/tts.rs          cached server TTS (/api/voice/tts)
 
-ui/                   mayphus-ui (A2UI v1.0, standby, Visual Director & web display)
+stage/                mayphus-stage (unified room stage: A2UI v1.0, standby, Visual Director, atmosphere, photos, web display & optional media)
   src/a2ui/           mod.rs, surfaces.rs, art.rs (portable, --no-default-features)
   src/actions.rs      A2UI action dispatcher (feature `server`)
+  src/atmosphere.rs   dynamic room atmosphere & time-travel orchestration (feature `server`)
   src/director.rs     dual-channel async Visual Director (feature `server`)
-  src/standby.rs      always-on standby display with overnight TV dim (feature `server`)
+  src/photos.rs       Apple Photos osxphotos peer bridge (feature `server`)
+  src/standby.rs      living standby stage (`clock`/`atmosphere`/`gallery` modes, contextual focus cue, overnight TV dim)
   src/visuals.rs      photo fetcher & disk cache (feature `server`)
   src/web.rs          embedded #000000 /display, SSE & /api/a2ui/action (feature `web`)
+  src/media/          mpv playback, library scan/resume, HDMI CEC & stage yield/auto-resume (optional feature `media`)
   assets/             web_ui.html, display_ui.html
 
 mcp/                  mayphus-mcp (symmetric MCP client & server)
   src/client.rs       McpManager, /api/mcp/config & attach()
   src/transport.rs    stdio & HTTP/SSE JSON-RPC transports
   src/server.rs       stdio JSON-RPC server (`mayphus mcp`) reusing NodeClient
-
-media/                mayphus-media (optional `media` feature on cli)
-  src/lib.rs          mpv playback & IPC
-  src/library.rs      local library scan, natural sorting & progress resume
-  src/cec.rs          HDMI CEC power control
-  src/stage.rs        UI Stage yield/auto-resume state machine
 
 cli/                  mayphus-cli (`mayphus` binary, lean CLI & assembly)
   src/main.rs         CLI dispatch & node daemon entry
